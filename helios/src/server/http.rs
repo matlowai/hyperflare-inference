@@ -509,9 +509,17 @@ pub(super) async fn generate(
             }
             let result = match event {
                 GenerationEvent::PromptLogprobs { start, tokens, values } => encoder.prompt_logprobs(index, start, &tokens, &values),
-                GenerationEvent::LogprobToken(value) => decoders[index]
-                    .push_logprob(value)
-                    .and_then(|events| encoder.apply(index, events)),
+                GenerationEvent::LogprobToken(value) => {
+                    if decoded.request.options.logprobs.is_some() {
+                        decoders[index]
+                            .push_logprob(value)
+                            .and_then(|events| encoder.apply(index, events))
+                    } else {
+                        decoders[index]
+                            .push(value.token)
+                            .and_then(|events| encoder.apply(index, events))
+                    }
+                }
                 GenerationEvent::Token(token) => decoders[index]
                     .push(token)
                     .and_then(|events| encoder.apply(index, events)),

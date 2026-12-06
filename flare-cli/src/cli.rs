@@ -15,8 +15,8 @@ use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser, builder::Typ
 use flare_helios::{
     engram::Storage,
     offload::{
-        KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
-        parse_pool_address, parse_size,
+        KvCompression, PoolOptions, PrefixCacheOffload, parse_daily_write_gb,
+        parse_drain_on_shutdown, parse_max_age, parse_pool_address, parse_size,
     },
     runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
 };
@@ -1093,6 +1093,10 @@ pub struct ServingOptions {
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Prefix cache options")]
     pub prefix_cache_disk_limit: Option<u64>,
 
+    /// Rolling 24-hour SSD write budget in GiB for prefix cache disk spills; 0 routes all new checkpoints to DRAM-only [default: unlimited].
+    #[arg(long, value_name = "GB", value_parser = parse_daily_write_gb, help_heading = "Prefix cache options")]
+    pub prefix_cache_disk_max_write_gb_per_day: Option<u64>,
+
     /// Drain DRAM to local disk or the pool at shutdown. Use 90s or 2m to limit the drain, or off to disable it [default: prefix_cache.drain_on_shutdown, else off].
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "on",
         value_name = "DURATION|on|off", value_parser = parse_drain_on_shutdown, help_heading = "Prefix cache options")]
@@ -1286,6 +1290,14 @@ impl ServingOptions {
         if let Some(bytes) = self.prefix_cache_disk_limit {
             options.extend(["--prefix-cache-disk-limit".into(), bytes.to_string()]);
         }
+        if let Some(bytes) = self.prefix_cache_disk_max_write_gb_per_day {
+            let value = if bytes % (1u64 << 30) == 0 {
+                (bytes >> 30).to_string()
+            } else {
+                (bytes as f64 / (1u64 << 30) as f64).to_string()
+            };
+            options.extend(["--prefix-cache-disk-max-write-gb-per-day".into(), value]);
+        }
         if let Some(timeout) = self.prefix_cache_drain_on_shutdown {
             let value = match timeout {
                 std::time::Duration::MAX => "on".into(),
@@ -1348,6 +1360,7 @@ impl ServingOptions {
                 memory_bytes: self.prefix_cache_memory,
                 disk: self.prefix_cache_disk.clone(),
                 disk_limit: self.prefix_cache_disk_limit,
+                disk_max_write_bytes_per_day: self.prefix_cache_disk_max_write_gb_per_day,
                 drain_on_shutdown: self.prefix_cache_drain_on_shutdown.unwrap_or_default(),
                 max_age: self.prefix_cache_max_age.unwrap_or_default(),
                 pool: self.prefix_cache_pool.clone().map(|address| PoolOptions {
@@ -1821,10 +1834,41 @@ mod tests {
                 memory_bytes: Some(3 << 29),
                 disk: Some(PathBuf::from("prefixes")),
                 disk_limit: Some(0),
+                disk_max_write_bytes_per_day: None,
                 drain_on_shutdown: std::time::Duration::ZERO,
                 max_age: std::time::Duration::ZERO,
                 pool: None,
             }
+        );
+
+        let budgeted = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-disk",
+            "prefixes",
+            "--prefix-cache-disk-max-write-gb-per-day",
+            "50",
+        ]);
+        assert_eq!(
+            budgeted.load_options().prefix_cache.disk_max_write_bytes_per_day,
+            Some(50u64 << 30)
+        );
+        assert!(
+            budgeted
+                .rank_options()
+                .windows(2)
+                .any(|pair| pair == ["--prefix-cache-disk-max-write-gb-per-day", "50"])
+        );
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model.safetensors",
+                "--prefix-cache-disk-max-write-gb-per-day",
+                "-5",
+            ])
+            .is_err()
         );
     }
 

@@ -697,6 +697,18 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
     if present(body, "core_parameters") {
         options.core_parameters = core_parameter_map(&body["core_parameters"])?;
     }
+    if present(body, "loop_breaker_mode") {
+        let mode = field(body, "loop_breaker_mode")
+            .map_err(|_| crate::Error::from("loop_breaker_mode must be a string (\"off\", \"soft_nudge\", or \"nudge_close_think\")"))?;
+        let parsed = LoopBreakerMode::parse(mode)?;
+        if protocol == Protocol::Completions && parsed != LoopBreakerMode::Off {
+            return Err("loop_breaker_mode is not supported by raw Completions".into());
+        }
+        options.loop_breaker_mode = parsed;
+    }
+    if present(body, "monitor_entropy") {
+        options.monitor_entropy = flag(body, "monitor_entropy", false)?;
+    }
     if present(body, "chat_template_kwargs") {
         options.template.extend(
             body["chat_template_kwargs"]

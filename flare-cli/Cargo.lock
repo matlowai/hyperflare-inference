@@ -1002,6 +1002,7 @@ dependencies = [
  "clap",
  "flare",
  "flare-helios",
+ "flare-selene",
  "libc",
  "libloading",
  "prost",

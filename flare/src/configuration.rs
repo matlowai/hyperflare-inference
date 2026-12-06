@@ -1,6 +1,8 @@
 //! Typed host configuration independent of frontend argument parsing.
 use flare_helios::{
-    offload::{KvCompression, parse_drain_on_shutdown, parse_max_age, parse_size},
+    offload::{
+        KvCompression, parse_daily_write_gb, parse_drain_on_shutdown, parse_max_age, parse_size,
+    },
     runtime_core::PoolMemoryLimit,
 };
 use serde::Deserialize;
@@ -56,6 +58,7 @@ pub struct Memory {
 pub struct PrefixCache {
     pub memory: Option<String>,
     pub disk_limit: Option<String>,
+    pub disk_max_write_gb_per_day: Option<String>,
     pub drain_on_shutdown: Option<String>,
     pub max_age: Option<String>,
     pub compression: Option<String>,
@@ -107,6 +110,10 @@ impl Configuration {
             nonempty(configuration.prefix_cache.disk_limit.as_deref()),
             "prefix_cache.disk_limit",
         )?;
+        if let Some(value) = nonempty(configuration.prefix_cache.disk_max_write_gb_per_day.as_deref()) {
+            parse_daily_write_gb(value)
+                .map_err(|error| format!("prefix_cache.disk_max_write_gb_per_day: {error}"))?;
+        }
         if let Some(value) = nonempty(configuration.prefix_cache.drain_on_shutdown.as_deref()) {
             parse_drain_on_shutdown(value)
                 .map_err(|error| format!("prefix_cache.drain_on_shutdown: {error}"))?;

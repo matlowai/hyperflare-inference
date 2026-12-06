@@ -1629,3 +1629,125 @@ fn compaction_pressure_ages_out_stale_protected_entry_without_page_evictions() {
     assert!(cache.checkpoint(fresh).is_ok());
     assert!(cache.checkpoint(chain_head).is_ok());
 }
+
+#[test]
+fn clone_with_replaced_pages_preserves_pinned_source_and_fence_safety() {
+    let mut cache = cache();
+    let orig_history = history(4, 0);
+    let prefix_cp = created(&mut cache, &orig_history, &proposal(None, 64, &[0], 0, 1));
+    cache.advance_completed(Fence(1)).unwrap();
+    let source_cp = created(
+        &mut cache,
+        &orig_history,
+        &proposal(Some(prefix_cp), 256, &[1, 2, 3], 1, 2),
+    );
+    cache.advance_completed(Fence(2)).unwrap();
+
+    // Pin source_cp to simulate an in-flight reader on the original checkpoint.
+    cache.pin(source_cp).unwrap();
+    cache.mark_used(source_cp, Fence(50)).unwrap();
+
+    // Build a patched history where page 1 ([64..128)) and page 2 ([128..192)) changed
+    // while page 0 ([0..64)) and page 3 ([192..256)) remain intact.
+    let mut patched_history = PrefixHistory::new([7; 32]);
+    let mut patched_tokens: Vec<u32> = (0..256).collect();
+    for token in &mut patched_tokens[64..192] {
+        *token += 10_000;
+    }
+    patched_history.append(&patched_tokens, &[]).unwrap();
+
+    // Reject reusing an already-owned page in replacement_pages (must never mutate in place).
+    assert!(
+        cache
+            .clone_with_replaced_pages(
+                source_cp,
+                1,
+                3,
+                &[PageId(1), PageId(10)],
+                &patched_history,
+                StateSnapshot {
+                    id: SnapshotId(2),
+                    consumed_tokens: 256,
+                },
+                Fence(5),
+                RetentionRole::Endpoint,
+                10,
+            )
+            .is_err()
+    );
+
+    // Clone copy-on-write replacing [1..3) with fresh pages [10, 11].
+    let patched_cp = match cache
+        .clone_with_replaced_pages(
+            source_cp,
+            1,
+            3,
+            &[PageId(10), PageId(11)],
+            &patched_history,
+            StateSnapshot {
+                id: SnapshotId(2),
+                consumed_tokens: 256,
+            },
+            Fence(5),
+            RetentionRole::Endpoint,
+            10,
+        )
+        .unwrap()
+    {
+        PublishResult::Created { id, ready } => {
+            assert!(!ready);
+            id
+        }
+        other => panic!("expected Created, got {other:?}"),
+    };
+    cache.advance_completed(Fence(5)).unwrap();
+
+    // Source checkpoint stays completely immutable and still pinned.
+    assert_eq!(
+        cache.page_chain(source_cp).unwrap(),
+        vec![PageId(0), PageId(1), PageId(2), PageId(3)]
+    );
+    assert_eq!(cache.checkpoint(source_cp).unwrap().pin_count(), 1);
+    // Patched checkpoint reuses ancestor prefix_cp (PageId(0)) and shares PageId(3) CoW.
+    assert_eq!(cache.checkpoint(patched_cp).unwrap().parent(), Some(prefix_cp));
+    assert_eq!(
+        cache.page_chain(patched_cp).unwrap(),
+        vec![PageId(0), PageId(10), PageId(11), PageId(3)]
+    );
+    assert!(cache.is_page_shared(PageId(3)));
+    assert!(!cache.is_page_shared(PageId(10)));
+
+    // Unpin and evict source_cp while patched_cp is pinned: only replaced pages [1, 2]
+    // and source snapshot retire; shared PageId(3) MUST stay owned!
+    cache.pin(patched_cp).unwrap();
+    cache.mark_used(patched_cp, Fence(20)).unwrap();
+    cache.unpin(source_cp).unwrap();
+    let retired_source = cache.evict_checkpoint(source_cp).unwrap();
+    assert_eq!(retired_source.pages, vec![PageId(1), PageId(2)]);
+    assert_eq!(retired_source.retire_after, Fence(50));
+
+    // Advance fence only to 25: source's pages [1, 2] are still gated on Fence(50).
+    let update25 = cache.advance_completed(Fence(25)).unwrap();
+    assert!(update25.reusable.pages.is_empty());
+
+    // Now unpin and evict patched_cp (used through Fence(20)): shared PageId(3) must
+    // inherit Fence(50) from source_cp so it cannot be reused prematurely!
+    cache.unpin(patched_cp).unwrap();
+    let retired_patched = cache.evict_checkpoint(patched_cp).unwrap();
+    assert_eq!(
+        retired_patched.pages,
+        vec![PageId(10), PageId(11), PageId(3)]
+    );
+    assert_eq!(retired_patched.retire_after, Fence(50));
+
+    let update49 = cache.advance_completed(Fence(49)).unwrap();
+    assert!(update49.reusable.pages.is_empty());
+    let update50 = cache.advance_completed(Fence(50)).unwrap();
+    let mut reusable = update50.reusable.pages;
+    reusable.sort_by_key(|p| p.0);
+    assert_eq!(
+        reusable,
+        vec![PageId(1), PageId(2), PageId(3), PageId(10), PageId(11)]
+    );
+    assert!(!cache.is_page_shared(PageId(3)));
+}

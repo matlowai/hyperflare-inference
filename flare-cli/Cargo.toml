@@ -37,6 +37,7 @@ socket2 = "0.6"
 tempfile = "3"
 
 [dev-dependencies]
+flare-selene = { path = "../selene", features = ["test-support"] }
 prost = "0.14"
 
 # DGX Spark and Grace hosts serve multi-host cores over RoCEnante, which loads libibverbs.so.1 lazily at run time.

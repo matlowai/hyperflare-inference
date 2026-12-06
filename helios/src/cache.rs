@@ -197,6 +197,14 @@ pub struct CacheStats {
     pub owned_snapshots: usize,
 }
 
+/// Reference count and maximum GPU retirement fence for a `PageId` shared
+/// copy-on-write across multiple checkpoints (via `clone_with_replaced_pages`).
+#[derive(Clone, Copy, Debug)]
+struct SharedPage {
+    refs: usize,
+    max_fence: Fence,
+}
+
 /// CPU cache policy over externally allocated GPU storage.
 ///
 /// A Created result transfers logical ownership of the proposal's private pages
@@ -213,6 +221,7 @@ pub struct PrefixCheckpointCache {
     nodes: BTreeMap<CheckpointId, Checkpoint>,
     prefixes: HashMap<PrefixKey, CheckpointId>,
     owned_pages: HashSet<PageId>,
+    shared_pages: HashMap<PageId, SharedPage>,
     owned_snapshots: HashSet<SnapshotId>,
     retirement: Vec<RetiredResources>,
     completed: Fence,
@@ -249,6 +258,7 @@ impl PrefixCheckpointCache {
             nodes: BTreeMap::new(),
             prefixes: HashMap::new(),
             owned_pages: HashSet::new(),
+            shared_pages: HashMap::new(),
             owned_snapshots: HashSet::new(),
             retirement: Vec::new(),
             completed: Fence(0),
@@ -599,6 +609,169 @@ impl PrefixCheckpointCache {
         Ok(pages)
     }
 
+    /// Whether `page` is currently shared copy-on-write across multiple live checkpoints.
+    pub fn is_page_shared(&self, page: PageId) -> bool {
+        self.shared_pages.get(&page).is_some_and(|s| s.refs > 1)
+    }
+
+    /// Creates a new immutable checkpoint cloning `source_id`'s `PageId` chain with
+    /// `[p_start..p_end)` replaced copy-on-write by `replacement_pages`.
+    ///
+    /// Existing checkpoints and pinned pages remain strictly immutable: shared pages
+    /// outside `[p_start..p_end)` are reference-counted and will not be retired until
+    /// every checkpoint referencing them has retired past the maximum GPU `Fence` of
+    /// all holders.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clone_with_replaced_pages(
+        &mut self,
+        source_id: CheckpointId,
+        p_start: usize,
+        p_end: usize,
+        replacement_pages: &[PageId],
+        new_history: &PrefixHistory,
+        new_snapshot: StateSnapshot,
+        ready_after: Fence,
+        role: RetentionRole,
+        use_epoch: u64,
+    ) -> Result<PublishResult> {
+        self.history_matches(new_history)?;
+        let source_ready = self.checkpoint(source_id)?.ready;
+        if !source_ready {
+            return Err("cannot clone a checkpoint before GPU readiness".into());
+        }
+        let source_chain = self.page_chain(source_id)?;
+        let total_pages = source_chain.len();
+        if p_start > p_end || p_end > total_pages {
+            return Err(format!(
+                "replacement page range [{p_start}..{p_end}) exceeds source chain length {total_pages}"
+            )
+            .into());
+        }
+        let new_total_pages = p_start
+            .checked_add(replacement_pages.len())
+            .and_then(|n| n.checked_add(total_pages - p_end))
+            .ok_or("patched checkpoint page count overflow")?;
+        let consumed_tokens = new_snapshot.consumed_tokens;
+        if consumed_tokens == 0
+            || consumed_tokens / self.page_tokens as u64 != new_total_pages as u64
+        {
+            return Err(
+                "patched snapshot consumed-token length must match the resulting page chain".into(),
+            );
+        }
+        let prefix = new_history.key_at(consumed_tokens).ok_or(
+            "patched checkpoint endpoint must be an existing nonempty prefix in the supplied history",
+        )?;
+        let bucket = new_history.bucket_at(consumed_tokens).ok_or(
+            "patched checkpoint endpoint has no aligned hash-block boundary in the supplied history",
+        )?;
+        let mut candidate_pages = HashSet::with_capacity(replacement_pages.len());
+        for page in replacement_pages {
+            if page.0 >= self.page_capacity
+                || self.owned_pages.contains(page)
+                || !candidate_pages.insert(*page)
+            {
+                return Err(
+                    "replacement pages are out of capacity, duplicated, or already owned".into(),
+                );
+            }
+        }
+        if new_snapshot.id.0 >= self.snapshot_capacity
+            || self.owned_snapshots.contains(&new_snapshot.id)
+        {
+            return Err("patched checkpoint snapshot is out of capacity or already owned".into());
+        }
+        // Reuse the deepest ready ancestor in `source_id`'s chain whose prefix matches
+        // `new_history` and ends at or before `p_start` on a page boundary.
+        let p_start_tokens = (p_start as u64).saturating_mul(self.page_tokens as u64);
+        let source_ancestors = self.chain(source_id)?;
+        let parent = source_ancestors.into_iter().find(|&anc_id| {
+            let anc = &self.nodes[&anc_id];
+            anc.ready
+                && anc.prefix.consumed_tokens <= p_start_tokens
+                && anc.prefix.consumed_tokens % self.page_tokens as u64 == 0
+                && new_history.key_at(anc.prefix.consumed_tokens) == Some(anc.prefix)
+        });
+        let parent_chain = match parent {
+            Some(pid) => self.chain(pid)?,
+            None => Vec::new(),
+        };
+        if let Some(id) = self.prefixes.get(&prefix).copied() {
+            let existing = self.nodes.get_mut(&id).unwrap();
+            existing.role = existing.role.max(role);
+            let ready = existing.ready;
+            self.touch_hit(id, use_epoch)?;
+            for ancestor in parent_chain {
+                let node = self.nodes.get_mut(&ancestor).unwrap();
+                node.last_use = node.last_use.max(ready_after);
+            }
+            return Ok(PublishResult::Existing { id, ready });
+        }
+        let anc_pages = parent
+            .map(|pid| (self.nodes[&pid].prefix.consumed_tokens / self.page_tokens as u64) as usize)
+            .unwrap_or(0);
+        let shared_prefix = &source_chain[anc_pages..p_start];
+        let shared_suffix = &source_chain[p_end..total_pages];
+        let mut tail_pages =
+            Vec::with_capacity(shared_prefix.len() + replacement_pages.len() + shared_suffix.len());
+        tail_pages.extend_from_slice(shared_prefix);
+        tail_pages.extend_from_slice(replacement_pages);
+        tail_pages.extend_from_slice(shared_suffix);
+        let next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or("checkpoint ID counter exhausted")?;
+        let id = CheckpointId::new(self.next_id);
+        let ready = ready_after <= self.completed;
+        for &shared_page in shared_prefix.iter().chain(shared_suffix.iter()) {
+            let entry = self.shared_pages.entry(shared_page).or_insert(SharedPage {
+                refs: 1,
+                max_fence: Fence(0),
+            });
+            entry.refs += 1;
+        }
+        let node = Checkpoint {
+            id,
+            parent,
+            prefix,
+            bucket,
+            tail_pages,
+            snapshot: new_snapshot.id,
+            ready_after,
+            ready,
+            last_use: ready_after,
+            child_count: 0,
+            only_child: None,
+            direct_pins: 0,
+            pins: 0,
+            accessed: use_epoch,
+            role,
+            reused: false,
+            reused_at_evicted_pages: self.evicted_pages,
+            reused_at_evicted_nodes: self.evicted_checkpoints,
+        };
+        self.next_id = next_id;
+        self.owned_pages.extend(candidate_pages);
+        self.owned_snapshots.insert(new_snapshot.id);
+        if let Some(pid) = parent {
+            let parent_node = self.nodes.get_mut(&pid).unwrap();
+            parent_node.child_count += 1;
+            parent_node.only_child = if parent_node.child_count == 1 {
+                Some(id)
+            } else {
+                None
+            };
+        }
+        for ancestor in parent_chain {
+            let node = self.nodes.get_mut(&ancestor).unwrap();
+            node.last_use = node.last_use.max(ready_after);
+        }
+        self.prefixes.insert(prefix, id);
+        self.count(&node);
+        self.nodes.insert(id, node);
+        Ok(PublishResult::Created { id, ready })
+    }
+
     pub fn pin(&mut self, id: CheckpointId) -> Result<()> {
         if !self.checkpoint(id)?.ready {
             return Err("cannot pin a checkpoint before GPU readiness".into());
@@ -669,13 +842,28 @@ impl PrefixCheckpointCache {
             };
             self.nodes.get_mut(&parent).unwrap().only_child = only_child;
         }
+        let mut retire_after = node.last_use.max(node.ready_after);
+        let mut retired_pages = Vec::with_capacity(node.tail_pages.len());
+        for page in node.tail_pages {
+            if let Some(shared) = self.shared_pages.get_mut(&page) {
+                shared.max_fence = shared.max_fence.max(retire_after);
+                shared.refs -= 1;
+                if shared.refs == 0 {
+                    retire_after = retire_after.max(shared.max_fence);
+                    self.shared_pages.remove(&page);
+                    retired_pages.push(page);
+                }
+            } else {
+                retired_pages.push(page);
+            }
+        }
         let retired = RetiredResources {
             checkpoint: id,
             key: node.prefix,
             heir: None,
-            pages: node.tail_pages,
+            pages: retired_pages,
             snapshot: node.snapshot,
-            retire_after: node.last_use.max(node.ready_after),
+            retire_after,
         };
         self.retirement.push(retired.clone());
         retired
@@ -929,8 +1117,22 @@ impl PrefixCheckpointCache {
         }
         // Nodes whose pages a node now holds because they were compacted into it.
         let mut absorbed: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
+        let mut shared_retired: HashMap<PageId, usize> = HashMap::new();
         let mut removed = HashSet::new();
         let mut out = Reclaimable::default();
+        let mut push_reclaimable = |pages: &[PageId]| {
+            for &page in pages {
+                if let Some(shared) = self.shared_pages.get(&page) {
+                    let count = shared_retired.entry(page).or_insert(0);
+                    *count += 1;
+                    if *count >= shared.refs {
+                        out.pages.push(page);
+                    }
+                } else {
+                    out.pages.push(page);
+                }
+            }
+        };
         let mut work: Vec<_> = self.nodes.keys().copied().collect();
         while let Some(next) = work.pop() {
             if removed.contains(&next) {
@@ -944,9 +1146,9 @@ impl PrefixCheckpointCache {
             if pinned(node) == 0 && children == 0 {
                 removed.insert(next);
                 out.snapshots.push(node.snapshot);
-                out.pages.extend_from_slice(&node.tail_pages);
+                push_reclaimable(&node.tail_pages);
                 for from in absorbed.remove(&next).unwrap_or_default() {
-                    out.pages.extend_from_slice(&self.nodes[&from].tail_pages);
+                    push_reclaimable(&self.nodes[&from].tail_pages);
                 }
                 if let Some(up) = parent[&next] {
                     *live.get_mut(&up).unwrap() -= 1;

@@ -76,6 +76,8 @@ pub struct PrefixCacheOffload {
     pub disk: Option<PathBuf>,
     /// Bytes of record files kept on disk; zero selects no disk store.
     pub disk_limit: Option<u64>,
+    /// Rolling 24-hour SSD write budget in bytes for disk spills; `None` disables the cap.
+    pub disk_max_write_bytes_per_day: Option<u64>,
     /// Zero disables shutdown persistence; MAX drains without a time limit.
     pub drain_on_shutdown: Duration,
     pub max_age: Duration,
@@ -315,6 +317,24 @@ pub fn parse_max_age(text: &str) -> std::result::Result<Duration, String> {
         .ok_or_else(|| "max age must be off or a positive duration such as 2h".into())
 }
 
+/// Parse a nonnegative daily SSD write budget in GiB (e.g. `"50"`, `"12.5"`, or `"0"`).
+pub fn parse_daily_write_gb(text: &str) -> std::result::Result<u64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("daily SSD write budget must be a nonnegative number of GiB".into());
+    }
+    let value: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("daily SSD write budget {trimmed:?} must be a nonnegative number of GiB"))?;
+    let bytes = value * (1u64 << 30) as f64;
+    if !value.is_finite() || value < 0.0 || !bytes.is_finite() || bytes >= u64::MAX as f64 {
+        return Err(format!(
+            "daily SSD write budget {trimmed:?} must be a finite nonnegative number of GiB"
+        ));
+    }
+    Ok(bytes as u64)
+}
+
 fn invalid_size(text: &str) -> String {
     format!("size {text:?} must be a number with an optional K, M, G, or T suffix, such as \"16G\"")
 }
@@ -384,6 +404,7 @@ pub struct Prepared {
     pub pool: Option<pool::PreparedPool>,
     pub drain_on_shutdown: Duration,
     pub max_age: Duration,
+    pub disk_max_write_bytes_per_day: Option<u64>,
     pub timings: PrepareTimings,
 }
 
@@ -481,6 +502,9 @@ impl Prepared {
                 format!("{} records", self.scanned.len()),
                 "staged".to_owned(),
             ];
+            if let Some(daily_limit) = self.disk_max_write_bytes_per_day {
+                details.push(format!("daily write cap {}", gibibytes(daily_limit)));
+            }
             if let Some(scan) = self.timings.disk_scan {
                 details.push(format!("scan {}", elapsed_seconds(scan)));
             }
@@ -835,6 +859,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         inputs,
         drain_on_shutdown: options.drain_on_shutdown,
         max_age: options.max_age,
+        disk_max_write_bytes_per_day: options.disk_max_write_bytes_per_day,
         disk_budget,
         resolved: Resolved {
             memory_bytes,
@@ -881,6 +906,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         inputs: _,
         drain_on_shutdown,
         max_age,
+        disk_max_write_bytes_per_day,
         disk_budget,
         resolved,
         identity,
@@ -953,6 +979,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         (Some(memory), Some(disk)) => {
             let mut store = composite::CompositeStore::new(memory, disk)?;
             store.drain_on_shutdown = drain_on_shutdown;
+            store.max_write_bytes_per_day = disk_max_write_bytes_per_day;
             Some(Box::new(store))
         }
         (Some(memory), None) => Some(Box::new(memory)),

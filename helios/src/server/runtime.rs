@@ -37,6 +37,8 @@ pub struct Prompt {
     pub core_parameters: crate::model::CoreParameters,
     pub max_new_tokens: u32,
     pub reasoning_cut: Option<ReasoningCut>,
+    /// Optional online `<think>` repetition loop-breaker configuration.
+    pub loop_breaker: Option<LoopBreaker>,
     pub stop_sequences: Vec<Vec<u32>>,
     pub stop_strings: Vec<String>,
     pub grammar: Option<crate::grammar::RequestGrammar>,
@@ -45,6 +47,9 @@ pub struct Prompt {
     /// Generate through end-of-sequence tokens until the output limit, as vLLM's `ignore_eos`.
     pub ignore_eos: bool,
     pub logprobs: bool,
+    /// Enable GPU logprobs capture internally (e.g. for `H_top20` entropy telemetry)
+    /// while stripping logprobs from client HTTP/SSE output when `logprobs == false`.
+    pub internal_logprobs: bool,
     pub logprob_token_ids: Vec<u32>,
     pub prompt_logprobs: bool,
     /// Retain the last eligible interior message boundary as the conversation anchor
@@ -63,7 +68,349 @@ pub struct ReasoningCut {
     pub output: Option<crate::output::OutputConfig>,
 }
 
+/// Configuration for the online `<think>` repetition loop-breaker.
+#[derive(Clone)]
+pub struct LoopBreaker {
+    pub mode: super::inference::LoopBreakerMode,
+    /// Token sequence injected when a reasoning repetition loop is detected.
+    pub inject: Vec<u32>,
+    /// Whether `inject` closes reasoning (`</think>`) or keeps it open (`soft_nudge`).
+    pub closes_reasoning: bool,
+    /// Output framing used to track `reasoning_open()` when neither `reasoning_cut`
+    /// nor `grammar_reasoning` already initialized a decoder.
+    pub output: Option<crate::output::OutputConfig>,
+}
+
+/// Default n-gram length for the online `<think>` repetition detector.
+pub const LOOP_BREAKER_NGRAM: usize = 10;
+/// Minimum occurrences of any n-gram in the trailing window required to trigger.
+pub const LOOP_BREAKER_MIN_REPS: usize = 4;
+/// Trailing reasoning token window inspected by the repetition detector.
+pub const LOOP_BREAKER_WINDOW: usize = 512;
+/// Minimum reasoning tokens generated before running the first loop check.
+pub const LOOP_BREAKER_MIN_TOKENS: usize = 48;
+/// Check cadence (in reasoning tokens) once `LOOP_BREAKER_MIN_TOKENS` is reached.
+pub const LOOP_BREAKER_CHECK_STRIDE: usize = 8;
+
+/// Returns `true` if any contiguous `ngram`-token subsequence occurs at least
+/// `min_reps` times within the trailing `window` tokens of `tokens`.
+pub fn has_token_ngram_loop(
+    tokens: &[u32],
+    ngram: usize,
+    min_reps: usize,
+    window: usize,
+) -> bool {
+    if ngram == 0 || min_reps <= 1 || window < ngram {
+        return false;
+    }
+    let start = tokens.len().saturating_sub(window);
+    let tail = &tokens[start..];
+    if tail.len() < ngram {
+        return false;
+    }
+    let mut counts: HashMap<&[u32], usize> = HashMap::with_capacity(tail.len() - ngram + 1);
+    for gram in tail.windows(ngram) {
+        let count = counts.entry(gram).or_insert(0);
+        *count += 1;
+        if *count >= min_reps {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lightweight ring-buffer `<think>` repetition detector.
+///
+/// Inspects the last `LOOP_BREAKER_WINDOW` (512) reasoning tokens every
+/// `LOOP_BREAKER_CHECK_STRIDE` (8) tokens starting at `LOOP_BREAKER_MIN_TOKENS` (48),
+/// firing at most once per request.
+#[derive(Clone, Debug)]
+pub struct ThinkLoopDetector {
+    ring: VecDeque<u32>,
+    reasoning_tokens: usize,
+    triggered: bool,
+}
+
+impl Default for ThinkLoopDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThinkLoopDetector {
+    pub fn new() -> Self {
+        Self {
+            ring: VecDeque::with_capacity(LOOP_BREAKER_WINDOW),
+            reasoning_tokens: 0,
+            triggered: false,
+        }
+    }
+
+    /// Records one token emitted strictly while `reasoning_open()` is true.
+    /// Returns `true` on the single step where a loop is first detected.
+    pub fn push_reasoning_token(&mut self, token: u32) -> bool {
+        if self.triggered {
+            return false;
+        }
+        if self.ring.len() == LOOP_BREAKER_WINDOW {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(token);
+        self.reasoning_tokens += 1;
+        if self.reasoning_tokens >= LOOP_BREAKER_MIN_TOKENS
+            && self.reasoning_tokens % LOOP_BREAKER_CHECK_STRIDE == 0
+        {
+            let slice = self.ring.make_contiguous();
+            if has_token_ngram_loop(
+                slice,
+                LOOP_BREAKER_NGRAM,
+                LOOP_BREAKER_MIN_REPS,
+                LOOP_BREAKER_WINDOW,
+            ) {
+                self.triggered = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn triggered(&self) -> bool {
+        self.triggered
+    }
+
+    pub fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
+    }
+
+    pub fn window_len(&self) -> usize {
+        self.ring.len()
+    }
+}
+
+/// Computes per-step truncated Shannon entropy `H_top20 = -sum(p_i * ln(p_i))` in nats
+/// from a token's top-20 natural log-probabilities.
+pub fn truncated_shannon_entropy_top20(logprobs: &crate::execution::TokenLogprobs) -> f32 {
+    let mut h = 0.0f64;
+    for &(_, lp) in logprobs.top.iter().take(20) {
+        if !lp.is_finite() {
+            continue;
+        }
+        let lp = f64::from(lp).min(0.0);
+        let p = lp.exp();
+        if p > 0.0 {
+            h -= p * lp;
+        }
+    }
+    if h.is_finite() && h > 0.0 {
+        h as f32
+    } else {
+        0.0
+    }
+}
+
+/// Per-request peak and rolling-window logit entropy (`H_top20`) telemetry.
+#[derive(Clone, Debug)]
+pub struct EntropyTracker {
+    window: VecDeque<f32>,
+    window_cap: usize,
+    window_sum: f64,
+    pub last: Option<f32>,
+    pub peak: f32,
+    pub samples: u64,
+}
+
+impl Default for EntropyTracker {
+    fn default() -> Self {
+        Self::new(32)
+    }
+}
+
+impl EntropyTracker {
+    pub fn new(window_cap: usize) -> Self {
+        let cap = window_cap.max(1);
+        Self {
+            window: VecDeque::with_capacity(cap),
+            window_cap: cap,
+            window_sum: 0.0,
+            last: None,
+            peak: 0.0,
+            samples: 0,
+        }
+    }
+
+    pub fn observe(&mut self, entropy: f32) {
+        if !entropy.is_finite() {
+            return;
+        }
+        let entropy = entropy.max(0.0);
+        if self.window.len() == self.window_cap
+            && let Some(evicted) = self.window.pop_front()
+        {
+            self.window_sum = (self.window_sum - f64::from(evicted)).max(0.0);
+        }
+        self.window.push_back(entropy);
+        self.window_sum += f64::from(entropy);
+        self.last = Some(entropy);
+        if entropy > self.peak {
+            self.peak = entropy;
+        }
+        self.samples += 1;
+    }
+
+    pub fn rolling_mean(&self) -> f32 {
+        if self.window.is_empty() {
+            0.0
+        } else {
+            (self.window_sum / self.window.len() as f64) as f32
+        }
+    }
+}
+
+/// Result of splicing a new golden prefix in front of a live sequence's generated suffix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RebasedTokens {
+    pub tokens: Vec<u32>,
+    pub new_prompt_len: usize,
+    pub preserved_suffix_len: usize,
+}
+
+/// Swaps `live_tokens[..old_prefix_len]` for `golden_prefix_tokens` while keeping
+/// the generated suffix `live_tokens[old_prefix_len..]` intact.
+pub fn splice_rebased_prefix_tokens(
+    live_tokens: &[u32],
+    old_prefix_len: usize,
+    golden_prefix_tokens: &[u32],
+    max_sequence_tokens: usize,
+) -> Result<RebasedTokens> {
+    if golden_prefix_tokens.is_empty() {
+        return Err("golden prefix tokens must be nonempty".into());
+    }
+    if old_prefix_len > live_tokens.len() {
+        return Err(format!(
+            "old prefix length {old_prefix_len} exceeds live token count {}",
+            live_tokens.len()
+        )
+        .into());
+    }
+    let suffix = &live_tokens[old_prefix_len..];
+    let total = golden_prefix_tokens
+        .len()
+        .checked_add(suffix.len())
+        .ok_or("rebased sequence length overflow")?;
+    if total > max_sequence_tokens {
+        return Err(Error::admission(
+            AdmissionError::Context,
+            "rebased sequence exceeds model context",
+        ));
+    }
+    let mut tokens = Vec::with_capacity(total);
+    tokens.extend_from_slice(golden_prefix_tokens);
+    tokens.extend_from_slice(suffix);
+    Ok(RebasedTokens {
+        tokens,
+        new_prompt_len: golden_prefix_tokens.len(),
+        preserved_suffix_len: suffix.len(),
+    })
+}
+
+/// Recomputes sorted message boundaries after swapping `[0..old_prefix_len)` for a new
+/// prefix of length `new_prefix_len`.
+pub fn rebase_message_boundaries(
+    old_boundaries: &[usize],
+    old_prefix_len: usize,
+    new_prefix_len: usize,
+    golden_boundaries: Option<&[usize]>,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    if let Some(golden) = golden_boundaries {
+        out.extend(
+            golden
+                .iter()
+                .copied()
+                .filter(|&b| b > 0 && b <= new_prefix_len),
+        );
+    }
+    for &b in old_boundaries {
+        if b > old_prefix_len {
+            let shifted = (b - old_prefix_len).saturating_add(new_prefix_len);
+            out.push(shifted);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Result of truncating a live sequence back to an earlier `<think>` token offset
+/// and appending a `[RULED_OUT: ...]` marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RewoundTokens {
+    pub tokens: Vec<u32>,
+    pub truncated_to: usize,
+    pub discarded_tokens: usize,
+    pub appended_tokens: usize,
+}
+
+/// Formats a canonical dead-branch marker injected on `<think>` rewind.
+pub fn format_ruled_out_marker(summary: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        "\n[RULED_OUT: dead branch pruned]\n".to_owned()
+    } else {
+        format!("\n[RULED_OUT: {trimmed}]\n")
+    }
+}
+
+/// Truncates `live_tokens` to `rewind_offset` (within `prompt_tokens..=live_tokens.len()`)
+/// and appends `ruled_out_tokens`, validating the result fits within `max_sequence_tokens`.
+pub fn splice_rewind_dead_branch_tokens(
+    live_tokens: &[u32],
+    prompt_tokens: usize,
+    rewind_offset: usize,
+    ruled_out_tokens: &[u32],
+    max_sequence_tokens: usize,
+) -> Result<RewoundTokens> {
+    if prompt_tokens > live_tokens.len() {
+        return Err("prompt token count exceeds live token history".into());
+    }
+    if rewind_offset < prompt_tokens {
+        return Err(format!(
+            "dead-branch rewind offset {rewind_offset} precedes prompt boundary {prompt_tokens}"
+        )
+        .into());
+    }
+    if rewind_offset > live_tokens.len() {
+        return Err(format!(
+            "dead-branch rewind offset {rewind_offset} exceeds live token count {}",
+            live_tokens.len()
+        )
+        .into());
+    }
+    let total = rewind_offset
+        .checked_add(ruled_out_tokens.len())
+        .ok_or("rewound sequence length overflow")?;
+    if total > max_sequence_tokens {
+        return Err(Error::admission(
+            AdmissionError::Context,
+            "rewound sequence exceeds model context",
+        ));
+    }
+    let mut tokens = Vec::with_capacity(total);
+    tokens.extend_from_slice(&live_tokens[..rewind_offset]);
+    tokens.extend_from_slice(ruled_out_tokens);
+    Ok(RewoundTokens {
+        tokens,
+        truncated_to: rewind_offset,
+        discarded_tokens: live_tokens.len() - rewind_offset,
+        appended_tokens: ruled_out_tokens.len(),
+    })
+}
+
 impl Prompt {
+    #[inline]
+    pub(crate) fn needs_device_logprobs(&self) -> bool {
+        self.logprobs || self.internal_logprobs
+    }
     fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
         // optional observation. A reasoning cut's forced tokens are part of `after`.
@@ -692,6 +1039,12 @@ struct GrammarPark {
     drop_reasoning: bool,
 }
 
+struct LoopBreakPark {
+    exact_len: usize,
+    emitted: u32,
+    remaining: u32,
+}
+
 enum GrammarTransitionAction {
     ToggleInPlace,
     CheckpointPark { pause_for_drain: bool },
@@ -765,6 +1118,9 @@ struct Active<'a> {
     // The client decoder runs on another thread; the worker needs reasoning state at the cut.
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
     pending_grammar_park: Option<GrammarPark>,
+    pending_loop_break: Option<LoopBreakPark>,
+    loop_detector: ThinkLoopDetector,
+    entropy: EntropyTracker,
 }
 
 /// Output accounting retained across admissions.
@@ -847,6 +1203,8 @@ struct Parked<'a> {
     checkpoint_accounting: crate::scheduler::CheckpointAccounting,
     held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
+    loop_detector: ThinkLoopDetector,
+    entropy: EntropyTracker,
 }
 
 impl Active<'_> {
@@ -2102,8 +2460,24 @@ impl<'a> Worker<'a> {
                                         Some(output.clone()),
                                     )
                                 })
+                            })
+                            .or_else(|| {
+                                incoming
+                                    .prompt
+                                    .loop_breaker
+                                    .as_mut()
+                                    .and_then(|lb| lb.output.take())
+                                    .map(|output| {
+                                        super::output::Decoder::new(
+                                            self.frontend,
+                                            &self.config.eos_token_ids,
+                                            Some(output),
+                                        )
+                                    })
                             }),
                         held_logprobs: VecDeque::new(),
+                        loop_detector: ThinkLoopDetector::new(),
+                        entropy: EntropyTracker::default(),
                     }
                 }
             };
@@ -2130,6 +2504,9 @@ impl<'a> Worker<'a> {
                 held_logprobs: parked.held_logprobs,
                 reasoning: parked.reasoning,
                 pending_grammar_park: None,
+                pending_loop_break: None,
+                loop_detector: parked.loop_detector,
+                entropy: parked.entropy,
             });
             progress = true;
         }
@@ -2320,6 +2697,8 @@ impl<'a> Worker<'a> {
         let mut stopped = Vec::new();
         let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
         let mut checkpoint_parks: Vec<(usize, RequestHandle, GrammarPark, bool)> = Vec::new();
+        let mut loop_breaks: Vec<(usize, RequestHandle, LoopBreakPark)> = Vec::new();
+        let mut loop_checkpoint_parks: Vec<(usize, RequestHandle, LoopBreakPark, bool)> = Vec::new();
         let speculative = !self.config.speculative_widths.is_empty();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
@@ -2330,6 +2709,10 @@ impl<'a> Worker<'a> {
             if stopped.contains(&token.request)
                 || transitions.iter().any(|(_, h, _)| *h == token.request)
                 || checkpoint_parks.iter().any(|(_, h, _, _)| *h == token.request)
+                || loop_breaks.iter().any(|(_, h, _)| *h == token.request)
+                || loop_checkpoint_parks
+                    .iter()
+                    .any(|(_, h, _, _)| *h == token.request)
             {
                 continue;
             }
@@ -2337,7 +2720,7 @@ impl<'a> Worker<'a> {
                 .as_mut()
                 .filter(|a| a.request == token.request)
             {
-                if request.pending_grammar_park.is_some() {
+                if request.pending_grammar_park.is_some() || request.pending_loop_break.is_some() {
                     continue;
                 }
                 let speculative_grammar = request.incoming.speculative_grammar_reasoning();
@@ -2454,11 +2837,14 @@ impl<'a> Worker<'a> {
                 let before = request.incoming.publications.get();
                 let terminating_eos = !request.incoming.prompt.ignore_eos
                     && self.config.eos_token_ids.contains(&token.token);
-                let logprob = if request.incoming.prompt.logprobs && !terminating_eos {
+                let raw_logprob = if request.incoming.prompt.needs_device_logprobs()
+                    && self.config.max_top_logprobs != 0
+                    && !terminating_eos
+                {
                     match completion.logprobs.as_mut().and_then(|v| v[slot][position].take()) {
                         Some(value) if value.token == token.token
                             && value.top.iter().all(|(id, _)| (*id as usize) < self.config.contract.vocabulary) => Some(value),
-                        _ => {
+                        _ if request.incoming.prompt.logprobs => {
                             request.incoming.fail(Error::execution(
                                 ExecutionError::Completion,
                                 "generated token is missing its raw logprob record",
@@ -2466,7 +2852,18 @@ impl<'a> Worker<'a> {
                             stopped.push(token.request);
                             continue;
                         }
+                        _ => None,
                     }
+                } else {
+                    None
+                };
+                if let Some(ref value) = raw_logprob {
+                    let h = truncated_shannon_entropy_top20(value);
+                    request.entropy.observe(h);
+                }
+                // Strip logprobs from HTTP output whenever the client did not request them.
+                let logprob = if request.incoming.prompt.logprobs {
+                    raw_logprob
                 } else {
                     None
                 };
@@ -2680,6 +3077,47 @@ impl<'a> Worker<'a> {
                             }
                         }
                     }
+                } else if !terminating_eos
+                    && is_open
+                    && request.incoming.prompt.loop_breaker.is_some()
+                    && request.loop_detector.push_reasoning_token(token.token)
+                {
+                    let live = self.scheduler.request(token.request)?;
+                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
+                    let emitted = live.generated_tokens.saturating_sub(skipped);
+                    let extra = request
+                        .incoming
+                        .prompt
+                        .reasoning_cut
+                        .as_ref()
+                        .map_or(0, |cut| cut.after);
+                    let remaining = request
+                        .incoming
+                        .prompt
+                        .max_new_tokens
+                        .saturating_sub(emitted)
+                        .saturating_add(extra);
+                    let exact_len = live.prompt_tokens + emitted as usize;
+                    if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
+                        let park = LoopBreakPark {
+                            exact_len,
+                            emitted,
+                            remaining,
+                        };
+                        if skipped == 0
+                            && live.error_code.is_none()
+                            && !live.deferred_prefill()
+                        {
+                            loop_checkpoint_parks.push((
+                                slot,
+                                token.request,
+                                park,
+                                live.pending() > 0,
+                            ));
+                        } else {
+                            loop_breaks.push((slot, token.request, park));
+                        }
+                    }
                 }
             }
         }
@@ -2689,27 +3127,49 @@ impl<'a> Worker<'a> {
             let Some(active) = self.active[slot].as_ref() else {
                 continue;
             };
-            if active.request != lane.request || active.pending_grammar_park.is_none() {
+            if active.request != lane.request {
                 continue;
             }
-            let live = self.scheduler.request(lane.request)?;
-            if !live.paused_for_park() || live.pending() != 0 {
-                continue;
-            }
-            let exact_len = active.pending_grammar_park.as_ref().unwrap().exact_len;
-            if live.error_code.is_some() {
-                self.active[slot].as_mut().unwrap().pending_grammar_park = None;
-                self.scheduler.finish_for_park(lane.request)?;
-            } else if live.consumed_tokens <= exact_len as u64 && !live.deferred_prefill() {
-                self.scheduler.finish_for_park(lane.request)?;
-            } else {
-                let park = self.active[slot]
-                    .as_mut()
-                    .unwrap()
-                    .pending_grammar_park
-                    .take()
-                    .unwrap();
-                transitions.push((slot, lane.request, park));
+            if active.pending_grammar_park.is_some() {
+                let live = self.scheduler.request(lane.request)?;
+                if !live.paused_for_park() || live.pending() != 0 {
+                    continue;
+                }
+                let exact_len = active.pending_grammar_park.as_ref().unwrap().exact_len;
+                if live.error_code.is_some() {
+                    self.active[slot].as_mut().unwrap().pending_grammar_park = None;
+                    self.scheduler.finish_for_park(lane.request)?;
+                } else if live.consumed_tokens <= exact_len as u64 && !live.deferred_prefill() {
+                    self.scheduler.finish_for_park(lane.request)?;
+                } else {
+                    let park = self.active[slot]
+                        .as_mut()
+                        .unwrap()
+                        .pending_grammar_park
+                        .take()
+                        .unwrap();
+                    transitions.push((slot, lane.request, park));
+                }
+            } else if active.pending_loop_break.is_some() {
+                let live = self.scheduler.request(lane.request)?;
+                if !live.paused_for_park() || live.pending() != 0 {
+                    continue;
+                }
+                let exact_len = active.pending_loop_break.as_ref().unwrap().exact_len;
+                if live.error_code.is_some() {
+                    self.active[slot].as_mut().unwrap().pending_loop_break = None;
+                    self.scheduler.finish_for_park(lane.request)?;
+                } else if live.consumed_tokens <= exact_len as u64 && !live.deferred_prefill() {
+                    self.scheduler.finish_for_park(lane.request)?;
+                } else {
+                    let park = self.active[slot]
+                        .as_mut()
+                        .unwrap()
+                        .pending_loop_break
+                        .take()
+                        .unwrap();
+                    loop_breaks.push((slot, lane.request, park));
+                }
             }
         }
         for (slot, handle, park, pause_for_drain) in checkpoint_parks {
@@ -2720,8 +3180,19 @@ impl<'a> Worker<'a> {
             }
             self.active[slot].as_mut().unwrap().pending_grammar_park = Some(park);
         }
+        for (slot, handle, park, pause_for_drain) in loop_checkpoint_parks {
+            if pause_for_drain {
+                self.scheduler.pause_for_park(handle)?;
+            } else {
+                self.scheduler.finish_for_park(handle)?;
+            }
+            self.active[slot].as_mut().unwrap().pending_loop_break = Some(park);
+        }
         for (slot, _, park) in transitions {
             self.park_grammar_transition(slot, &park)?;
+        }
+        for (slot, _, park) in loop_breaks {
+            self.execute_loop_break(slot, &park, false)?;
         }
         Ok(())
     }
@@ -2770,6 +3241,27 @@ impl<'a> Worker<'a> {
                             Some(park.speculative_reasoning),
                             park.drop_reasoning,
                         )?;
+                    }
+                    progress = true;
+                    continue;
+                }
+            }
+            if let Some(request) = &mut self.active[slot] {
+                let live = self.scheduler.request(request.request)?;
+                if live.phase == RequestPhase::Finishing
+                    && live.last_use() <= self.scheduler.completed()
+                    && !live.paused_for_park()
+                    && let Some(park) = request.pending_loop_break.take()
+                {
+                    if let Some(error) = live.error_code {
+                        let handle = request.request;
+                        request
+                            .incoming
+                            .fail(ExecutionError::Device { code: error }.into());
+                        self.scheduler.finish(handle)?;
+                        self.clear_active_slot(slot);
+                    } else {
+                        self.execute_loop_break(slot, &park, true)?;
                     }
                     progress = true;
                     continue;
@@ -2979,7 +3471,7 @@ impl<'a> Worker<'a> {
         let Some(active) = self.active[slot].as_ref() else {
             return Ok(false);
         };
-        if active.pending_grammar_park.is_some() {
+        if active.pending_grammar_park.is_some() || active.pending_loop_break.is_some() {
             return Ok(false);
         }
         let handle = active.request;
@@ -3029,6 +3521,180 @@ impl<'a> Worker<'a> {
         )
     }
 
+    fn execute_loop_break(
+        &mut self,
+        slot: usize,
+        park: &LoopBreakPark,
+        publish_terminal: bool,
+    ) -> Result<()> {
+        let Some(request) = self.active[slot].as_mut() else {
+            return Ok(());
+        };
+        let handle = request.request;
+        let Some(loop_breaker) = request.incoming.prompt.loop_breaker.take() else {
+            return Ok(());
+        };
+        if request.incoming.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let live = self.scheduler.request(handle)?;
+        let reused_prompt_tokens = request
+            .carried
+            .reused_prompt_tokens
+            .unwrap_or(live.reused_prompt_tokens());
+        if loop_breaker.closes_reasoning
+            && let Some(grammar) = &mut request.incoming.prompt.grammar
+            && let Err(error) = grammar.sync_mask()
+        {
+            request.incoming.fail(
+                ExecutionError::Completion(Failure::caused_by(
+                    format!("loop_breaker grammar advancement failed: {error}"),
+                    error,
+                ))
+                .into(),
+            );
+            self.scheduler.cancel(handle)?;
+            self.clear_active_slot(slot);
+            return Ok(());
+        }
+        let inject_allowed = !loop_breaker.inject.is_empty()
+            && (!loop_breaker.closes_reasoning
+                || request.incoming.prompt.grammar.as_ref().is_none_or(|grammar| {
+                    loop_breaker.inject.len() == 1 && grammar.allows(loop_breaker.inject[0])
+                }));
+        let reasoning_still_open = request
+            .reasoning
+            .as_ref()
+            .is_some_and(|reasoning| reasoning.reasoning_open());
+        let publications_before = request.incoming.publications.get();
+        let mut injected = Vec::new();
+        let mut loop_stop = false;
+        let mut abandon = false;
+        if reasoning_still_open && inject_allowed {
+            let max_inject = (park.remaining as usize).min(
+                self.config
+                    .limits
+                    .max_sequence_tokens
+                    .saturating_sub(park.exact_len),
+            );
+            for &token in loop_breaker.inject.iter().take(max_inject) {
+                match request.close_reasoning(
+                    token,
+                    &self.config.eos_token_ids,
+                    reused_prompt_tokens,
+                ) {
+                    Ok(stopped) => {
+                        injected.push(token);
+                        if let Some(reasoning) = &mut request.reasoning {
+                            let _ = reasoning.push(token);
+                        }
+                        if stopped {
+                            loop_stop = true;
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        request.incoming.fail(error);
+                        abandon = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !injected.is_empty() && !abandon {
+            if request.incoming.publications.get() != publications_before {
+                let published_ns = super::observation::monotonic_ns();
+                self.scheduler.advance_to(published_ns)?;
+                request.carried.last_output_ns = Some(
+                    request
+                        .carried
+                        .last_output_ns
+                        .map_or(published_ns, |prev| prev.max(published_ns)),
+                );
+            }
+            self.metrics
+                .reasoning_budget_cuts
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics.progress(0, injected.len(), 0, 0, 0, 0);
+        }
+        if !abandon && request.incoming.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if abandon {
+            self.scheduler.cancel(handle)?;
+            self.clear_active_slot(slot);
+            return Ok(());
+        }
+        if loop_breaker.closes_reasoning && !injected.is_empty() {
+            request.incoming.prompt.reasoning_cut = None;
+            if request.incoming.prompt.grammar.is_some() {
+                request.incoming.grammar_reasoning_mode = Some(false);
+            }
+        }
+        let remaining = park.remaining.saturating_sub(injected.len() as u32);
+        if loop_stop || remaining == 0 {
+            let live = self.scheduler.request(handle)?;
+            let prompt_tokens = request
+                .carried
+                .prompt_tokens
+                .unwrap_or(live.prompt_tokens);
+            let generated_tokens = request.carried.generated_tokens + park.emitted;
+            request.incoming.emit_finished(GenerationEvent::Finished {
+                prompt_tokens,
+                generated_tokens,
+                reused_prompt_tokens,
+                reason: if loop_stop { "stop" } else { "length" },
+                termination: if loop_stop {
+                    crate::output::Termination::UserStop
+                } else {
+                    crate::output::Termination::OutputLimit
+                },
+                stop_sequence: request
+                    .text_stops
+                    .as_ref()
+                    .and_then(|s| s.matched().map(str::to_owned)),
+            });
+            self.scheduler.cancel(handle)?;
+            self.clear_active_slot(slot);
+            return Ok(());
+        }
+        let drop_reasoning = loop_breaker.closes_reasoning
+            && !injected.is_empty()
+            && !request.incoming.allow_reasoning_reentry();
+        if publish_terminal {
+            if drop_reasoning {
+                request.reasoning = None;
+            }
+            self.park(slot, &injected, remaining)?;
+        } else {
+            let live = self.scheduler.request(handle)?;
+            let mut tokens = live.tokens()[..park.exact_len].to_vec();
+            if !injected.is_empty() {
+                trim_incomplete_utf8_tail(&self.frontend, &mut tokens, live.prompt_tokens);
+            }
+            tokens.extend_from_slice(&injected);
+            let close_grammar = loop_breaker.closes_reasoning
+                && !injected.is_empty()
+                && self.active[slot]
+                    .as_ref()
+                    .unwrap()
+                    .incoming
+                    .prompt
+                    .grammar
+                    .is_some();
+            self.park_with_tokens(
+                slot,
+                tokens,
+                park.emitted,
+                remaining,
+                false,
+                close_grammar.then_some(false),
+                drop_reasoning,
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn park_with_tokens(
         &mut self,
@@ -3039,6 +3705,32 @@ impl<'a> Worker<'a> {
         publish_terminal: bool,
         grammar_reasoning_mode: Option<bool>,
         drop_reasoning: bool,
+    ) -> Result<()> {
+        self.park_with_tokens_inner(
+            slot,
+            tokens,
+            None,
+            generated,
+            remaining,
+            publish_terminal,
+            grammar_reasoning_mode,
+            drop_reasoning,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn park_with_tokens_inner(
+        &mut self,
+        slot: usize,
+        tokens: Vec<u32>,
+        message_boundaries: Option<Vec<usize>>,
+        generated: u32,
+        remaining: u32,
+        publish_terminal: bool,
+        grammar_reasoning_mode: Option<bool>,
+        drop_reasoning: bool,
+        rebuild_text_metadata: bool,
     ) -> Result<()> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
@@ -3059,8 +3751,15 @@ impl<'a> Worker<'a> {
             active.reasoning = None;
         }
         let mut incoming = active.incoming;
-        crate::model::prompt_metadata(&mut incoming.prompt.data)
-            .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
+        if rebuild_text_metadata {
+            crate::model::prompt_metadata(&mut incoming.prompt.data).resize_text(tokens.len())?;
+        } else {
+            crate::model::prompt_metadata(&mut incoming.prompt.data)
+                .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
+        }
+        if let Some(boundaries) = message_boundaries {
+            incoming.prompt.message_boundaries = boundaries;
+        }
         incoming.prompt.tokens = tokens;
         incoming.prompt.max_new_tokens = remaining;
         if let Some(mode) = grammar_reasoning_mode {
@@ -3081,6 +3780,8 @@ impl<'a> Worker<'a> {
             text_stops: active.text_stops,
             held_logprobs: active.held_logprobs,
             reasoning: active.reasoning,
+            loop_detector: active.loop_detector,
+            entropy: active.entropy,
             carried: Carried {
                 prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
                 reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
@@ -3091,6 +3792,124 @@ impl<'a> Worker<'a> {
         };
         self.parked.push_back((incoming, parked));
         Ok(())
+    }
+
+    /// Generalizes `park_with_tokens` for KVLink mid-decode golden prefix rebase:
+    /// swaps `[0..old_prefix_len)` for `golden_prefix_tokens` while keeping the live
+    /// `<think>` suffix, stop/reasoning decoders, loop/entropy state, and SSE stream intact.
+    #[allow(dead_code)]
+    pub(crate) fn rebase_with_prefix(
+        &mut self,
+        slot: usize,
+        old_prefix_len: usize,
+        golden_prefix_tokens: &[u32],
+        golden_message_boundaries: Option<&[usize]>,
+    ) -> Result<RebasedTokens> {
+        let active = self
+            .active
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or("cannot rebase an empty active slot")?;
+        if !active.incoming.prompt.conditioning.is_empty() {
+            return Err("mid-decode prefix rebase is only supported for text-only requests".into());
+        }
+        let handle = active.request;
+        let live = self.scheduler.request(handle)?;
+        let rebased = splice_rebased_prefix_tokens(
+            live.tokens(),
+            old_prefix_len,
+            golden_prefix_tokens,
+            self.config.limits.max_sequence_tokens,
+        )?;
+        let boundaries = rebase_message_boundaries(
+            &active.incoming.prompt.message_boundaries,
+            old_prefix_len,
+            rebased.new_prompt_len,
+            golden_message_boundaries,
+        );
+        let generated = live.generated_tokens;
+        let remaining = active
+            .incoming
+            .prompt
+            .max_new_tokens
+            .saturating_sub(generated);
+        self.park_with_tokens_inner(
+            slot,
+            rebased.tokens.clone(),
+            Some(boundaries),
+            generated,
+            remaining,
+            false,
+            None,
+            false,
+            true,
+        )?;
+        Ok(rebased)
+    }
+
+    /// Generalizes `park_grammar_transition` for KVLink mid-`<think>` dead-branch rewind:
+    /// truncates the live token sequence back to `rewind_offset` (at or after the prompt
+    /// boundary) and appends `[RULED_OUT: ...]`, preserving SSE continuity and re-admitting
+    /// against the deepest cached prefix checkpoint at or before `rewind_offset`.
+    #[allow(dead_code)]
+    pub(crate) fn rewind_dead_branch(
+        &mut self,
+        slot: usize,
+        rewind_offset: usize,
+        ruled_out_summary: &str,
+    ) -> Result<RewoundTokens> {
+        let active = self
+            .active
+            .get(slot)
+            .and_then(Option::as_ref)
+            .ok_or("cannot rewind an empty active slot")?;
+        if !active.incoming.prompt.conditioning.is_empty() {
+            return Err("dead-branch rewind is only supported for text-only requests".into());
+        }
+        let handle = active.request;
+        let marker = format_ruled_out_marker(ruled_out_summary);
+        let ruled_out_tokens = self.frontend.encode(&marker, false)?;
+        let live = self.scheduler.request(handle)?;
+        let rewound = splice_rewind_dead_branch_tokens(
+            live.tokens(),
+            live.prompt_tokens,
+            rewind_offset,
+            &ruled_out_tokens,
+            self.config.limits.max_sequence_tokens,
+        )?;
+        let generated = live.generated_tokens;
+        let reused_prompt_tokens = active
+            .carried
+            .reused_prompt_tokens
+            .unwrap_or(live.reused_prompt_tokens());
+        let max_new = active.incoming.prompt.max_new_tokens;
+        let remaining = max_new
+            .saturating_sub(generated)
+            .saturating_sub(ruled_out_tokens.len() as u32);
+        if let Some(active_mut) = self.active[slot].as_mut() {
+            for &token in &ruled_out_tokens {
+                let _ = active_mut.close_reasoning(
+                    token,
+                    &self.config.eos_token_ids,
+                    reused_prompt_tokens,
+                )?;
+                if let Some(reasoning) = &mut active_mut.reasoning {
+                    let _ = reasoning.push(token);
+                }
+            }
+        }
+        self.park_with_tokens_inner(
+            slot,
+            rewound.tokens.clone(),
+            None,
+            generated,
+            remaining,
+            false,
+            None,
+            false,
+            true,
+        )?;
+        Ok(rewound)
     }
 
     fn retire(&mut self, stopped: &[RequestHandle]) -> Result<()> {
@@ -3195,7 +4014,7 @@ impl<'a> Worker<'a> {
             if let Some(active) = &self.active[slot] {
                 let start = slot * size_of::<i32>();
                 let end = start + size_of::<i32>();
-                if active.incoming.prompt.logprobs {
+                if active.incoming.prompt.needs_device_logprobs() {
                     flags[start..end].copy_from_slice(&1i32.to_ne_bytes());
                 }
                 let ids = &active.incoming.prompt.logprob_token_ids;
@@ -3617,6 +4436,8 @@ impl<'a> Worker<'a> {
                 carried: active.carried,
                 held_logprobs: active.held_logprobs,
                 reasoning: active.reasoning,
+                loop_detector: active.loop_detector,
+                entropy: active.entropy,
             },
         ));
     }
@@ -4416,9 +5237,11 @@ mod tests {
                 core_parameters: Default::default(),
                 max_new_tokens: 10,
                 reasoning_cut: None,
+                loop_breaker: None,
                 stop_sequences: vec![],
                 stop_strings: vec![],
                 logprobs: false,
+                internal_logprobs: false,
                 logprob_token_ids: vec![],
                 prompt_logprobs: false,
                 ignore_eos: false,
@@ -4735,6 +5558,9 @@ mod tests {
             checkpoint_accounting: Default::default(),
             reasoning: None,
             pending_grammar_park: None,
+            pending_loop_break: None,
+            loop_detector: ThinkLoopDetector::new(),
+            entropy: EntropyTracker::default(),
         };
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         active[failed.slot as usize] = Some(make_active(failed, incoming));
@@ -4931,6 +5757,9 @@ mod tests {
             checkpoint_accounting: Default::default(),
             reasoning: None,
             pending_grammar_park: None,
+            pending_loop_break: None,
+            loop_detector: ThinkLoopDetector::new(),
+            entropy: EntropyTracker::default(),
         };
         request.incoming.observe_token(0, 0);
         assert!(!request.emit_output(0, &[248046], None).unwrap());
@@ -5559,6 +6388,135 @@ mod tests {
         );
 
         peer_handle.join().unwrap();
+    }
+
+    #[test]
+    fn token_ngram_loop_detector_zero_fp_and_immediate_catch() {
+        // Clean sequence of 600 unique tokens -> 0 false positives.
+        let clean: Vec<u32> = (1000..1600).collect();
+        assert!(!has_token_ngram_loop(
+            &clean,
+            LOOP_BREAKER_NGRAM,
+            LOOP_BREAKER_MIN_REPS,
+            LOOP_BREAKER_WINDOW,
+        ));
+        let mut clean_detector = ThinkLoopDetector::new();
+        for &tok in &clean {
+            assert!(!clean_detector.push_reasoning_token(tok));
+        }
+        assert!(!clean_detector.triggered());
+        assert_eq!(clean_detector.window_len(), LOOP_BREAKER_WINDOW);
+
+        // 3 repetitions of a 10-gram -> below threshold (min_reps = 4), must not trigger.
+        let phrase: Vec<u32> = (10..20).collect();
+        let three_reps: Vec<u32> = phrase.iter().copied().cycle().take(30).collect();
+        assert!(!has_token_ngram_loop(
+            &three_reps,
+            LOOP_BREAKER_NGRAM,
+            LOOP_BREAKER_MIN_REPS,
+            LOOP_BREAKER_WINDOW,
+        ));
+
+        // 4 repetitions of a 10-gram -> immediate catch.
+        let four_reps: Vec<u32> = phrase.iter().copied().cycle().take(40).collect();
+        assert!(has_token_ngram_loop(
+            &four_reps,
+            LOOP_BREAKER_NGRAM,
+            LOOP_BREAKER_MIN_REPS,
+            LOOP_BREAKER_WINDOW,
+        ));
+
+        // Detector enforces tok >= 48, check stride 8, and max 1 trigger per request.
+        let mut detector = ThinkLoopDetector::new();
+        let mut triggers = Vec::new();
+        for step in 1..=80usize {
+            let tok = phrase[(step - 1) % phrase.len()];
+            if detector.push_reasoning_token(tok) {
+                triggers.push(step);
+            }
+        }
+        assert_eq!(triggers, vec![48]);
+        assert!(detector.triggered());
+    }
+
+    #[test]
+    fn truncated_shannon_entropy_top20_and_tracker() {
+        use crate::execution::TokenLogprobs;
+
+        // Deterministic distribution (p=1.0, lp=0.0) -> H = 0.0.
+        let det = TokenLogprobs {
+            token: 1,
+            logprob: 0.0,
+            top: vec![(1, 0.0)],
+        };
+        assert!(truncated_shannon_entropy_top20(&det).abs() < 1e-6);
+
+        // Uniform binary distribution (p=0.5 each) -> H = ln(2).
+        let ln2 = std::f32::consts::LN_2;
+        let binary = TokenLogprobs {
+            token: 1,
+            logprob: -ln2,
+            top: vec![(1, -ln2), (2, -ln2)],
+        };
+        assert!((truncated_shannon_entropy_top20(&binary) - ln2).abs() < 1e-5);
+
+        // Uniform over 20 tokens -> H = ln(20); extra 21st entry is ignored by top-20 truncation.
+        let lp20 = -(20.0f32).ln();
+        let mut top21: Vec<(u32, f32)> = (0..20).map(|i| (i, lp20)).collect();
+        top21.push((99, -0.5));
+        let uniform20 = TokenLogprobs {
+            token: 0,
+            logprob: lp20,
+            top: top21,
+        };
+        assert!((truncated_shannon_entropy_top20(&uniform20) - (20.0f32).ln()).abs() < 1e-4);
+
+        // EntropyTracker tracks peak and rolling window accurately.
+        let mut tracker = EntropyTracker::new(2);
+        tracker.observe(0.5);
+        tracker.observe(2.0);
+        tracker.observe(1.0);
+        assert_eq!(tracker.samples, 3);
+        assert_eq!(tracker.last, Some(1.0));
+        assert!((tracker.peak - 2.0).abs() < 1e-6);
+        assert!((tracker.rolling_mean() - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rebase_and_rewind_token_splicing_and_boundaries() {
+        let live = vec![1, 2, 3, 4, 100, 101, 102];
+        // Swap 4-token old prefix for 2-token golden prefix (shrinking), preserving <think> suffix.
+        let rebased = splice_rebased_prefix_tokens(&live, 4, &[90, 91], 64).unwrap();
+        assert_eq!(rebased.tokens, vec![90, 91, 100, 101, 102]);
+        assert_eq!(rebased.new_prompt_len, 2);
+        assert_eq!(rebased.preserved_suffix_len, 3);
+
+        // Growing golden prefix + boundary shift.
+        let rebased_grow = splice_rebased_prefix_tokens(&live, 4, &[80, 81, 82, 83, 84], 64).unwrap();
+        assert_eq!(rebased_grow.tokens, vec![80, 81, 82, 83, 84, 100, 101, 102]);
+        let boundaries = rebase_message_boundaries(&[2, 4, 6], 4, 5, Some(&[3, 5]));
+        assert_eq!(boundaries, vec![3, 5, 7]);
+
+        // Reject invalid rebase bounds.
+        assert!(splice_rebased_prefix_tokens(&live, 4, &[], 64).is_err());
+        assert!(splice_rebased_prefix_tokens(&live, 8, &[90], 64).is_err());
+        assert!(splice_rebased_prefix_tokens(&live, 4, &[90, 91], 4).is_err());
+
+        // Dead-branch rewind: truncate from 7 tokens back to offset 5 (prompt=4), append marker.
+        let rewound = splice_rewind_dead_branch_tokens(&live, 4, 5, &[500, 501], 64).unwrap();
+        assert_eq!(rewound.tokens, vec![1, 2, 3, 4, 100, 500, 501]);
+        assert_eq!(rewound.truncated_to, 5);
+        assert_eq!(rewound.discarded_tokens, 2);
+        assert_eq!(rewound.appended_tokens, 2);
+        assert_eq!(
+            format_ruled_out_marker("wrong hypothesis"),
+            "\n[RULED_OUT: wrong hypothesis]\n"
+        );
+
+        // Reject rewind before prompt boundary, past live tokens, or over context limit.
+        assert!(splice_rewind_dead_branch_tokens(&live, 4, 3, &[500], 64).is_err());
+        assert!(splice_rewind_dead_branch_tokens(&live, 4, 8, &[500], 64).is_err());
+        assert!(splice_rewind_dead_branch_tokens(&live, 4, 5, &[500, 501], 6).is_err());
     }
 }
 

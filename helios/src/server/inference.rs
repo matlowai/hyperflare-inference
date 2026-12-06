@@ -131,6 +131,37 @@ pub struct LogprobOptions {
     pub token_ids: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopBreakerMode {
+    #[default]
+    Off,
+    SoftNudge,
+    NudgeCloseThink,
+}
+
+impl LoopBreakerMode {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "off" => Ok(Self::Off),
+            "soft_nudge" => Ok(Self::SoftNudge),
+            "nudge_close_think" => Ok(Self::NudgeCloseThink),
+            _ => Err(
+                "loop_breaker_mode must be \"off\", \"soft_nudge\", or \"nudge_close_think\""
+                    .into(),
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::SoftNudge => "soft_nudge",
+            Self::NudgeCloseThink => "nudge_close_think",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ThinkingBudget {
     Required(u64),
@@ -153,6 +184,8 @@ pub struct Options {
     pub effort: Option<Effort>,
     pub output_limit: Option<u64>,
     pub thinking_budget: Option<ThinkingBudget>,
+    pub loop_breaker_mode: LoopBreakerMode,
+    pub monitor_entropy: bool,
     pub stops: Vec<String>,
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,

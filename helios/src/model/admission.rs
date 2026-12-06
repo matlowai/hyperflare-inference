@@ -54,6 +54,30 @@ impl PromptMetadataMut<'_> {
         }
         Ok(())
     }
+
+    /// Rebuilds text-only continuation metadata for an arbitrary post-splice length
+    /// (used by mid-decode prefix rebase and dead-branch rewind, where total length
+    /// may grow or shrink). Rejects prompts carrying image tokens.
+    pub(crate) fn resize_text(self, after: usize) -> Result<()> {
+        if self
+            .vision_token_indices
+            .as_ref()
+            .is_some_and(|indices| indices.iter().any(|&index| index >= 0))
+        {
+            return Err("text splice metadata rebuild does not support multimodal prompts".into());
+        }
+        let end = i64::try_from(after)
+            .map_err(|_| "text splice length exceeds position range")?;
+        if let Some(positions) = self.positions {
+            positions.clear();
+            positions.extend((0..end).map(|position| [position; 3]));
+        }
+        if let Some(indices) = self.vision_token_indices {
+            indices.clear();
+            indices.resize(after, -1);
+        }
+        Ok(())
+    }
 }
 
 /// Device-side grammar masking state for an admitted request.

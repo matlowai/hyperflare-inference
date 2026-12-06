@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use super::{inference::ToolChoice, runtime::{Prompt, ReasoningCut}};
+use super::{
+    inference::{LoopBreakerMode, ToolChoice},
+    runtime::{LoopBreaker, Prompt, ReasoningCut},
+};
 use crate::{
     AdmissionError, Error, Failure, FrontendError, Result,
     frontend::{Frontend, images::ImageProcessor},
@@ -424,6 +427,67 @@ pub(super) fn prepare_validated_inference(
                 .cloned()
         })
         .flatten();
+    let loop_breaker = match opts.loop_breaker_mode {
+        LoopBreakerMode::Off => None,
+        LoopBreakerMode::SoftNudge => {
+            if let Some(output) = output.as_ref() {
+                if output.content.start == crate::output::tagged::OutputStart::Content
+                    && config.contract.frontend.reasoning.is_none()
+                {
+                    None
+                } else {
+                    let inject = frontend.encode(
+                        "\nWait, I am repeating myself. Let me step back, summarize what I know, and proceed directly.\n",
+                        false,
+                    )?;
+                    (!inject.is_empty()).then(|| LoopBreaker {
+                        mode: LoopBreakerMode::SoftNudge,
+                        inject,
+                        closes_reasoning: false,
+                        output: Some(output.clone()),
+                    })
+                }
+            } else {
+                None
+            }
+        }
+        LoopBreakerMode::NudgeCloseThink => {
+            if let Some(output) = output.as_ref() {
+                if output.content.start == crate::output::tagged::OutputStart::Content {
+                    None
+                } else if let Some(close) =
+                    thinking_budget_close(frontend, config, output.content.start)?
+                {
+                    let mut inject = if grammar.is_some() {
+                        vec![close]
+                    } else {
+                        let mut tokens = frontend.encode(
+                            "\nI am repeating myself; stopping reasoning to give the final answer now.\n",
+                            false,
+                        )?;
+                        tokens.push(close);
+                        tokens.extend(output.reasoning_close_tail());
+                        tokens
+                    };
+                    if inject.is_empty() {
+                        inject.push(close);
+                    }
+                    Some(LoopBreaker {
+                        mode: LoopBreakerMode::NudgeCloseThink,
+                        inject,
+                        closes_reasoning: true,
+                        output: Some(output.clone()),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
+    let internal_logprobs = (opts.monitor_entropy || opts.loop_breaker_mode != LoopBreakerMode::Off)
+        && config.max_top_logprobs > 0;
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
@@ -438,12 +502,14 @@ pub(super) fn prepare_validated_inference(
             core_parameters,
             max_new_tokens,
             reasoning_cut,
+            loop_breaker,
             stop_sequences,
             stop_strings,
             grammar,
             grammar_reasoning,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
+            internal_logprobs,
             logprob_token_ids: opts
                 .logprobs
                 .as_ref()

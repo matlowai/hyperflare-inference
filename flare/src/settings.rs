@@ -5,7 +5,9 @@ mod runtime;
 use crate::configuration::{Configuration, expand, nonempty, size};
 use crate::options::HubOptions;
 use flare_helios::{
-    offload::{PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age},
+    offload::{
+        PrefixCacheOffload, parse_daily_write_gb, parse_drain_on_shutdown, parse_max_age,
+    },
     runtime_core::{LoadOptions, MemoryLimit},
 };
 pub(crate) use runtime::RuntimeIdentity;
@@ -155,6 +157,14 @@ impl Settings {
                 nonempty(configuration.prefix_cache.disk_limit.as_deref()),
                 "prefix_cache.disk_limit",
             )?,
+            disk_max_write_bytes_per_day: nonempty(
+                configuration
+                    .prefix_cache
+                    .disk_max_write_gb_per_day
+                    .as_deref(),
+            )
+            .map(parse_daily_write_gb)
+            .transpose()?,
             drain_on_shutdown: nonempty(configuration.prefix_cache.drain_on_shutdown.as_deref())
                 .map(parse_drain_on_shutdown)
                 .transpose()?

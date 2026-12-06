@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use clap::{ArgMatches, parser::ValueSource};
 use flare_helios::{
-    offload::{parse_drain_on_shutdown, parse_max_age},
+    offload::{parse_daily_write_gb, parse_drain_on_shutdown, parse_max_age},
     runtime_core::{MemoryLimit, PoolMemoryLimit},
 };
 
@@ -107,6 +107,13 @@ impl Configuration {
                         nonempty(self.prefix_cache.disk_limit.as_deref()),
                         "prefix_cache.disk_limit",
                     )?;
+                }
+                if serving.prefix_cache_disk_max_write_gb_per_day.is_none() {
+                    serving.prefix_cache_disk_max_write_gb_per_day = nonempty(
+                        self.prefix_cache.disk_max_write_gb_per_day.as_deref(),
+                    )
+                    .map(parse_daily_write_gb)
+                    .transpose()?;
                 }
                 if serving.prefix_cache_drain_on_shutdown.is_none() {
                     serving.prefix_cache_drain_on_shutdown =

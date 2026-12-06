@@ -94,6 +94,8 @@ struct Inbound {
 
 /// Disk writes started for parked records at once.
 const MAX_SPILLS: usize = 8;
+/// Rolling window for the optional daily SSD write-budget guardrail.
+const DAILY_WRITE_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// Bounded GPU compaction lineage (`heir -> evicted`) retained while DRAM-only records exist.
 const MAX_COMPACTED_PARENTS: usize = 4096;
 
@@ -107,8 +109,14 @@ struct Parked {
 /// The composite's jobs on the staged transport, by the ids it issued.
 #[derive(Clone, Copy)]
 enum DiskJob {
-    Write(PrefixKey),
-    Read { fetch: PrefixKey, node: PrefixKey },
+    Write {
+        key: PrefixKey,
+        estimated_bytes: u64,
+    },
+    Read {
+        fetch: PrefixKey,
+        node: PrefixKey,
+    },
 }
 
 pub struct CompositeStore {
@@ -125,6 +133,19 @@ pub struct CompositeStore {
     disk_outbound_rate: Rate,
     disk_inbound_rate: Rate,
     pub drain_on_shutdown: Duration,
+    /// Optional rolling 24-hour SSD write budget in bytes (consumer SSD TBW guard).
+    /// When exhausted, new checkpoints stay in DRAM (`dram_only`) without touching SSD.
+    pub max_write_bytes_per_day: Option<u64>,
+    /// Rolling 24-hour ledger of `(timestamp, bytes)` written to SSD.
+    daily_writes: VecDeque<(Instant, u64)>,
+    /// Cached sum of `daily_writes` within the rolling 24-hour window.
+    daily_bytes_written: u64,
+    /// Estimated SSD write bytes currently in flight across active write jobs.
+    in_flight_disk_write_bytes: u64,
+    /// Timestamp of the last warning emitted when the daily SSD write budget was exhausted.
+    daily_budget_warned_at: Option<Instant>,
+    /// Count of checkpoints routed to `dram_only` because the daily SSD write budget was exhausted.
+    daily_budget_dram_only_fallbacks: u64,
     /// Records whose memory copy landed, by key.
     parked: HashMap<PrefixKey, Parked>,
     /// Scratch reused across polls.
@@ -148,7 +169,7 @@ pub struct CompositeStore {
     /// In-flight captures started before a lineage reset (`evictions_lost` or
     /// `compacted_parent` trim) whose fork votes are suppressed upon completion.
     suppressed_fork_votes: HashSet<PrefixKey>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     test_now: Option<Instant>,
 }
 
@@ -218,6 +239,12 @@ impl CompositeStore {
             disk_outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             disk_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             drain_on_shutdown: Duration::ZERO,
+            max_write_bytes_per_day: None,
+            daily_writes: VecDeque::new(),
+            daily_bytes_written: 0,
+            in_flight_disk_write_bytes: 0,
+            daily_budget_warned_at: None,
+            daily_budget_dram_only_fallbacks: 0,
             parked: HashMap::new(),
             memory_events: Vec::new(),
             transport_events: Vec::new(),
@@ -229,7 +256,7 @@ impl CompositeStore {
             compacted_parent: HashMap::new(),
             compacted_order: VecDeque::new(),
             suppressed_fork_votes: HashSet::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             test_now: None,
         })
     }
@@ -242,14 +269,116 @@ impl CompositeStore {
         &self.disk
     }
 
-    /// Current clock instant for `retry_after` backoff checks; overridable in tests.
+    pub fn set_max_write_bytes_per_day(&mut self, limit: Option<u64>) {
+        self.max_write_bytes_per_day = limit;
+    }
+
+    /// Bytes written to SSD within the active rolling 24-hour window.
+    pub fn daily_disk_bytes_written(&mut self) -> u64 {
+        let now = self.retry_now();
+        self.prune_daily_writes(now);
+        self.daily_bytes_written
+    }
+
+    /// Number of checkpoints routed to `dram_only` due to daily SSD write-budget exhaustion.
+    pub fn daily_budget_dram_only_fallbacks(&self) -> u64 {
+        self.daily_budget_dram_only_fallbacks
+    }
+
+    /// Whether `key` is currently retained in DRAM-only mode without an SSD spill.
+    pub fn is_dram_only(&self, key: &PrefixKey) -> bool {
+        self.dram_only.contains(key)
+    }
+
+    /// Number of checkpoints currently retained in DRAM-only mode.
+    pub fn dram_only_count(&self) -> usize {
+        self.dram_only.len()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_now(&mut self, now: Option<Instant>) {
+        self.test_now = now;
+    }
+
+    /// Current clock instant for backoff and rolling-window checks; overridable in tests.
     #[inline]
     fn retry_now(&self) -> Instant {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(now) = self.test_now {
             return now;
         }
         Instant::now()
+    }
+
+    fn prune_daily_writes(&mut self, now: Instant) {
+        while let Some(&(ts, bytes)) = self.daily_writes.front() {
+            if now.saturating_duration_since(ts) >= DAILY_WRITE_WINDOW {
+                self.daily_writes.pop_front();
+                self.daily_bytes_written = self.daily_bytes_written.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+        if let Some(warned) = self.daily_budget_warned_at
+            && now.saturating_duration_since(warned) >= DAILY_WRITE_WINDOW
+        {
+            self.daily_budget_warned_at = None;
+        }
+    }
+
+    fn record_daily_disk_write(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let now = self.retry_now();
+        self.prune_daily_writes(now);
+        if let Some((last_ts, last_bytes)) = self.daily_writes.back_mut()
+            && now.saturating_duration_since(*last_ts) < Duration::from_secs(1)
+        {
+            *last_bytes = last_bytes.saturating_add(bytes);
+        } else {
+            self.daily_writes.push_back((now, bytes));
+        }
+        self.daily_bytes_written = self.daily_bytes_written.saturating_add(bytes);
+    }
+
+    /// Returns `true` when writing `additional_bytes` to SSD would exceed the configured
+    /// rolling 24-hour SSD write budget, logging a warning once per 24-hour window.
+    fn daily_write_budget_exhausted_for(&mut self, additional_bytes: u64) -> bool {
+        let Some(limit) = self.max_write_bytes_per_day else {
+            return false;
+        };
+        let now = self.retry_now();
+        self.prune_daily_writes(now);
+        let committed_and_inflight = self
+            .daily_bytes_written
+            .saturating_add(self.in_flight_disk_write_bytes);
+        let projected = committed_and_inflight.saturating_add(additional_bytes);
+        let exhausted = limit == 0 || committed_and_inflight >= limit || projected > limit;
+        if exhausted {
+            let should_warn = self
+                .daily_budget_warned_at
+                .is_none_or(|warned| now.saturating_duration_since(warned) >= DAILY_WRITE_WINDOW);
+            if should_warn {
+                self.daily_budget_warned_at = Some(now);
+                eprintln!(
+                    "warning: prefix cache daily SSD write budget exhausted (written={} B, in_flight={} B, limit={} B/24h); routing new checkpoints to DRAM-only until rolling 24h window resets",
+                    self.daily_bytes_written, self.in_flight_disk_write_bytes, limit
+                );
+            }
+        }
+        exhausted
+    }
+
+    fn estimated_disk_write_bytes(&self, key: &PrefixKey, tail_pages: usize, row: bool) -> u64 {
+        if let Some(record) = self.memory.record(key)
+            && let Some(packed) = &record.packed
+        {
+            return packed.stored_bytes(row);
+        }
+        self.disk
+            .layout()
+            .record_bytes_for(tail_pages as u64, row)
     }
 
     fn backoff_active(&self) -> bool {
@@ -277,8 +406,8 @@ impl CompositeStore {
                 })
     }
 
-    #[cfg(test)]
-    fn poll_at(&mut self, events: &mut Vec<StoreEvent>, now: Instant) -> Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn poll_at(&mut self, events: &mut Vec<StoreEvent>, now: Instant) -> Result<()> {
         self.test_now = Some(now);
         self.poll(events)
     }
@@ -411,7 +540,11 @@ impl CompositeStore {
         self.stats.restores_by_tier[crate::Tier::Nvme as usize] += after.fetched - before.fetched;
         self.stats.fetch_failed += after.fetch_failed - before.fetch_failed;
         self.stats.reused_tokens += after.reused_tokens - before.reused_tokens;
-        self.stats.bytes_out += after.bytes_out - before.bytes_out;
+        let streamed_written = after.bytes_out - before.bytes_out;
+        self.stats.bytes_out += streamed_written;
+        if streamed_written > 0 {
+            self.record_daily_disk_write(streamed_written);
+        }
         self.stats.bytes_in += after.bytes_in - before.bytes_in;
         let vote_allowed = stored_key.is_some_and(|key| !self.suppressed_fork_votes.remove(&key));
         if after.stored > before.stored {
@@ -587,7 +720,14 @@ impl CompositeStore {
         let row = self
             .disk
             .needs_row_excluding(checkpoint, Some(&self.dram_only));
+        let (_, tail_pages) = self
+            .disk
+            .plan_record_meta_excluding(checkpoint, Some(&self.dram_only));
+        let estimated_bytes = layout.record_bytes_for(tail_pages as u64, row);
         let chain_slots = layout.record_slots(total_pages, row);
+        if self.daily_write_budget_exhausted_for(estimated_bytes) {
+            return Ok(StoreOutcome::Retry(StoreReason::Budget));
+        }
         let composite_rates = self
             .memory
             .fits(chain_slots)
@@ -675,6 +815,10 @@ impl CompositeStore {
             return;
         };
         if !self.resident(&key, tail_pages, row) {
+            return;
+        }
+        let estimated_bytes = self.estimated_disk_write_bytes(&key, tail_pages, row);
+        if self.daily_write_budget_exhausted_for(estimated_bytes) {
             return;
         }
         self.dram_only.remove(&key);
@@ -1031,9 +1175,16 @@ impl CompositeStore {
             .node(&key)
             .map(|node| node.published_ancestors.clone())
             .unwrap_or_default();
+        let estimated_write_bytes = packed_write_bytes.unwrap_or_else(|| {
+            self.disk
+                .layout()
+                .record_bytes_for(outbound.tail_pages as u64, row)
+        });
         let (eligible, _) =
             self.spill_eligible_nvme(&key, parent, row, outbound.prefill_saved_ns);
-        if !eligible {
+        let budget_exhausted =
+            eligible && self.daily_write_budget_exhausted_for(estimated_write_bytes);
+        if !eligible || budget_exhausted {
             let indexed = match self.disk.reserve_capture(
                 key,
                 parent,
@@ -1070,13 +1221,12 @@ impl CompositeStore {
             if vote_allowed {
                 self.record_dram_only_descendant(key, parent, &kept);
             }
-            let skipped_write_bytes = packed_write_bytes.unwrap_or_else(|| {
-                self.disk
-                    .layout()
-                    .record_bytes_for(outbound.tail_pages as u64, row)
-            });
-            self.stats.spill_skipped_unprofitable[0] += 1;
-            self.stats.spill_skipped_unprofitable_bytes[0] += skipped_write_bytes;
+            if budget_exhausted {
+                self.daily_budget_dram_only_fallbacks += 1;
+            } else {
+                self.stats.spill_skipped_unprofitable[0] += 1;
+                self.stats.spill_skipped_unprofitable_bytes[0] += estimated_write_bytes;
+            }
             events.push(StoreEvent::Stored {
                 checkpoint,
                 key,
@@ -1204,19 +1354,42 @@ impl CompositeStore {
                     ));
                 }
             }
+            let estimated_bytes = packed.stored_bytes(has_row);
             let id = self.disk.next_job();
             self.staged()?
                 .write_packed(id, header, temporary, path, units, spans, has_row)?;
-            self.jobs.insert(id, DiskJob::Write(key));
+            self.in_flight_disk_write_bytes = self
+                .in_flight_disk_write_bytes
+                .saturating_add(estimated_bytes);
+            self.jobs.insert(
+                id,
+                DiskJob::Write {
+                    key,
+                    estimated_bytes,
+                },
+            );
             return Ok(id);
         }
         let (pages, row) = self.slot_addresses(&key)?;
+        let estimated_bytes = self
+            .disk
+            .layout()
+            .record_bytes_for(pages.len() as u64, row.is_some());
         header.set_replication(self.memory.record(&key).unwrap().replication)?;
         let sums = self.memory.announced_sums(&key).map(|s| (*s).clone());
         let id = self.disk.next_job();
         self.staged()?
             .write_from(id, header, temporary, path, pages, row, sums)?;
-        self.jobs.insert(id, DiskJob::Write(key));
+        self.in_flight_disk_write_bytes = self
+            .in_flight_disk_write_bytes
+            .saturating_add(estimated_bytes);
+        self.jobs.insert(
+            id,
+            DiskJob::Write {
+                key,
+                estimated_bytes,
+            },
+        );
         Ok(id)
     }
 
@@ -1285,10 +1458,17 @@ impl CompositeStore {
     /// does not match an active write or filesystem pressure (`ENOSPC`)
     /// deferred the write without freeing or committing any record.
     fn disk_stored(&mut self, id: JobId, result: Result<u64>, header: Option<Box<Header>>) -> bool {
-        let Some(DiskJob::Write(key)) = self.jobs.get(&id).copied() else {
+        let Some(DiskJob::Write {
+            key,
+            estimated_bytes,
+        }) = self.jobs.get(&id).copied()
+        else {
             return false;
         };
         self.jobs.remove(&id);
+        self.in_flight_disk_write_bytes = self
+            .in_flight_disk_write_bytes
+            .saturating_sub(estimated_bytes);
         let Some(outbound) = self.outbound.remove(&key) else {
             self.parked.remove(&key);
             self.suppressed_fork_votes.remove(&key);
@@ -1325,6 +1505,7 @@ impl CompositeStore {
                 if let Some((_, started)) = outbound.write {
                     self.disk_outbound_rate.observe(bytes, started.elapsed());
                 }
+                self.record_daily_disk_write(bytes);
                 match self.disk.commit_record(key, Ok(bytes), header.map(|h| *h)) {
                     Ok(()) => {
                         let _ = self.memory.mark_durable(&key);
@@ -1400,7 +1581,7 @@ impl CompositeStore {
         let mut writing = 0usize;
         let mut covered = 0usize;
         for job in self.jobs.values() {
-            if let DiskJob::Write(key) = job {
+            if let DiskJob::Write { key, .. } = job {
                 debug_assert!(
                     self.parked.get(key).is_some_and(|parked| parked.writing),
                     "DiskJob::Write must correspond to a writing parked record"
@@ -1466,11 +1647,32 @@ impl CompositeStore {
         if self.backoff_active() || self.disk.has_pending_reclaim(key) {
             return None;
         }
-        let parked = self.parked.get(&key)?;
-        if parked.writing {
+        let parked_reserved = {
+            let parked = self.parked.get(&key)?;
+            if parked.writing {
+                return None;
+            }
+            parked.reserved
+        };
+        let (tail_pages, row) = {
+            let outbound = &self.outbound[&key];
+            let record = self.memory.record(&key)?;
+            (outbound.tail_pages, record.row.is_some())
+        };
+        let estimated_bytes = self.estimated_disk_write_bytes(&key, tail_pages, row);
+        if self.daily_write_budget_exhausted_for(estimated_bytes) {
+            if !parked_reserved {
+                self.parked.remove(&key);
+                if let Some(mut outbound) = self.outbound.remove(&key) {
+                    self.release_parent(&mut outbound);
+                }
+                self.dram_only.insert(key);
+                let _ = self.memory.mark_durable(&key);
+                self.daily_budget_dram_only_fallbacks += 1;
+            }
             return None;
         }
-        if !parked.reserved {
+        if !parked_reserved {
             let (parent, bucket, tail_pages) = {
                 let outbound = &self.outbound[&key];
                 (outbound.parent, outbound.bucket, outbound.tail_pages)
@@ -2509,6 +2711,7 @@ impl HostStore for CompositeStore {
         self.suppressed_fork_votes.clear();
         self.inbound.clear();
         self.jobs.clear();
+        self.in_flight_disk_write_bytes = 0;
         self.stale.clear();
         disk.and(memory)
     }
@@ -10113,6 +10316,163 @@ mod tests {
             "oversize composite record bypassing DRAM must remain eligible under fast disk active_inbound_rate"
         );
         poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp3.key));
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn daily_write_budget_normal_spill_vs_dram_only_fallback() {
+        let directory = temp_dir("daily-write-budget-fallback");
+        let geom = vec![geometry()];
+        let layout = Layout::new(&geom).unwrap();
+        let record_slots = layout.record_slots(2, true);
+        let pool = SlabPool::new(layout.page_record_bytes, record_slots * 2 + 2, record_slots + 1)
+            .unwrap();
+        let (mem_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let (disk_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
+        let disk = DiskStore::new(
+            crate::testing::directory_lock(&directory).unwrap(),
+            IDENTITY,
+            crate::geometry::fingerprint(&geom),
+            1 << 30,
+            geom,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_copier,
+                DiskThread::start("daily-write-budget-test").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+        let single_record_bytes = layout.record_bytes_for(2, true);
+        let t0 = Instant::now();
+        store.set_test_now(Some(t0));
+        store.set_max_write_bytes_per_day(Some(single_record_bytes + 4096));
+
+        let mut ids = Ids::new();
+        let mut events = Vec::new();
+        let h1 = history(2 * PAGE_TOKENS);
+        let cp1 = checkpoint(
+            &mut ids,
+            &h1,
+            2 * PAGE_TOKENS,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        assert_eq!(store.store(&cp1).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.disk.index().contains(&cp1.key));
+        assert!(!store.is_dram_only(&cp1.key));
+        assert!(store.spill(cp1.key).is_some());
+        poll_until(&mut store, &mut events, |s| s.disk.index().complete(&cp1.key));
+        assert!(store.daily_disk_bytes_written() >= single_record_bytes);
+
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        let toks2: Vec<u32> = (0..(2 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(17) + 3)
+            .collect();
+        h2.append(&toks2, &[]).unwrap();
+        let cp2 = checkpoint(
+            &mut ids,
+            &h2,
+            2 * PAGE_TOKENS,
+            None,
+            pages(10..12),
+            2,
+            StateSlotId(2),
+        );
+        let written_before_cp2 = store.daily_disk_bytes_written();
+        assert_eq!(store.store(&cp2).unwrap(), StoreOutcome::Queued);
+        events.clear();
+        poll_until(&mut store, &mut events, |s| s.disk.index().contains(&cp2.key));
+        assert!(store.is_dram_only(&cp2.key));
+        assert!(store.daily_budget_dram_only_fallbacks() >= 1);
+        assert!(!store.disk.index().complete(&cp2.key));
+        assert_eq!(store.daily_disk_bytes_written(), written_before_cp2);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp2.key
+        )));
+
+        // Advance past the rolling 24h window: daily written bytes reset and spills resume.
+        let t_next_day = t0 + DAILY_WRITE_WINDOW + Duration::from_secs(1);
+        store.set_test_now(Some(t_next_day));
+        assert_eq!(store.daily_disk_bytes_written(), 0);
+
+        let mut h3 = PrefixHistory::new(IDENTITY);
+        let toks3: Vec<u32> = (0..(2 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(29) + 11)
+            .collect();
+        h3.append(&toks3, &[]).unwrap();
+        let cp3 = checkpoint(
+            &mut ids,
+            &h3,
+            2 * PAGE_TOKENS,
+            None,
+            pages(20..22),
+            2,
+            StateSlotId(3),
+        );
+        assert_eq!(store.store(&cp3).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.disk.index().contains(&cp3.key));
+        assert!(!store.is_dram_only(&cp3.key));
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn daily_write_budget_zero_routes_all_checkpoints_to_dram_only() {
+        let directory = temp_dir("daily-write-budget-zero");
+        let geom = vec![geometry()];
+        let layout = Layout::new(&geom).unwrap();
+        let record_slots = layout.record_slots(2, true);
+        let pool = SlabPool::new(layout.page_record_bytes, record_slots * 2 + 2, record_slots + 1)
+            .unwrap();
+        let (mem_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let (disk_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
+        let disk = DiskStore::new(
+            crate::testing::directory_lock(&directory).unwrap(),
+            IDENTITY,
+            crate::geometry::fingerprint(&geom),
+            1 << 30,
+            geom,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_copier,
+                DiskThread::start("daily-write-budget-zero").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+        store.set_max_write_bytes_per_day(Some(0));
+
+        let mut ids = Ids::new();
+        let mut events = Vec::new();
+        let h = history(2 * PAGE_TOKENS);
+        let cp = checkpoint(
+            &mut ids,
+            &h,
+            2 * PAGE_TOKENS,
+            None,
+            pages(0..2),
+            2,
+            StateSlotId(1),
+        );
+        assert_eq!(store.store(&cp).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, &mut events, |s| s.disk.index().contains(&cp.key));
+        assert!(store.is_dram_only(&cp.key));
+        assert_eq!(store.daily_disk_bytes_written(), 0);
+        assert!(!store.disk.index().complete(&cp.key));
+        assert!(store.lookup(&h, 0, u64::MAX).is_some_and(|hit| hit.tier == crate::Tier::Dram));
 
         store.close().unwrap();
         drop(store);
