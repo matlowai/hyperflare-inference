@@ -53,7 +53,8 @@ fn prompt_prefill_gpu_and_native_costs() {
                         }, core_parameters: Default::default(), max_new_tokens: budget, reasoning_cut: None, loop_breaker: None, stop_sequences: vec![], stop_strings: vec![],
                         grammar: None, grammar_reasoning: None, ignore_eos: false, logprobs: false, internal_logprobs: false,
                         logprob_token_ids: vec![], prompt_logprobs: scored,
-                        preserve_message_anchor: false,
+                        preserve_message_anchor: false, force_boundary_snapshots: false,
+                        kvlink_checkpoint_id: None,
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);
                     let started = Instant::now();

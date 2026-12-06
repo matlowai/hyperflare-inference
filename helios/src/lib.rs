@@ -15,6 +15,7 @@ pub mod error;
 pub mod execution;
 #[cfg(feature = "grammar")]
 pub mod grammar;
+pub mod kvlink;
 pub mod model;
 pub mod nvml;
 pub mod offload;

@@ -709,6 +709,31 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
     if present(body, "monitor_entropy") {
         options.monitor_entropy = flag(body, "monitor_entropy", false)?;
     }
+    if present(body, "force_boundary_snapshots") {
+        options.force_boundary_snapshots = flag(body, "force_boundary_snapshots", false)?;
+    }
+    if present(body, "message_boundaries") {
+        let items = array(body, "message_boundaries")?;
+        let mut boundaries = Vec::with_capacity(items.len());
+        for item in items {
+            let value = item
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .ok_or("message_boundaries entries must be positive integers")?;
+            boundaries.push(value);
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        options.message_boundaries = Some(boundaries);
+    }
+    if present(body, "kvlink_checkpoint_id") {
+        let handle = field(body, "kvlink_checkpoint_id")?;
+        if handle.trim().is_empty() {
+            return Err("kvlink_checkpoint_id must be a nonempty string".into());
+        }
+        options.kvlink_checkpoint_id = Some(handle.to_owned());
+    }
     if present(body, "chat_template_kwargs") {
         options.template.extend(
             body["chat_template_kwargs"]

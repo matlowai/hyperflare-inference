@@ -711,6 +711,111 @@ pub(super) async fn generate(
     }
 }
 
+async fn read_kv_body(
+    state: &HttpState,
+    request: axum::extract::Request,
+) -> std::result::Result<Value, Response> {
+    let encoding = request
+        .headers()
+        .get(axum::http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("identity")
+        .to_owned();
+    let bytes = match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        axum::body::to_bytes(request.into_body(), state.max_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return Err(error(Protocol::Chat, StatusCode::PAYLOAD_TOO_LARGE, e)),
+        Err(_) => {
+            return Err(error(
+                Protocol::Chat,
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            ));
+        }
+    };
+    decode_body(&bytes, &encoding, state.max_body_bytes)
+        .map_err(|(status, message)| error(Protocol::Chat, status, message))
+}
+
+/// `POST /v1/kv/extract`: prefill and register a 64-aligned VRAM-resident `.kvb` brick.
+pub(super) async fn kv_extract(
+    State(state): State<Arc<HttpState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let body = match read_kv_body(&state, request).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let req: crate::kvlink::KvExtractRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return error(
+                Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                format!("invalid /v1/kv/extract payload: {err}"),
+            );
+        }
+    };
+    match state.model.kv_extract(req, &state.frontend).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
+/// `POST /v1/kv/mount`: GPU-to-GPU MRoPE + GDN state composition of VRAM bricks into a synthetic checkpoint.
+pub(super) async fn kv_mount(
+    State(state): State<Arc<HttpState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let body = match read_kv_body(&state, request).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let req: crate::kvlink::KvMountRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return error(
+                Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                format!("invalid /v1/kv/mount payload: {err}"),
+            );
+        }
+    };
+    match state.model.kv_mount(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
+/// `POST /v1/kv/patch`: Copy-on-write page replacement on a base checkpoint.
+pub(super) async fn kv_patch(
+    State(state): State<Arc<HttpState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let body = match read_kv_body(&state, request).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let req: crate::kvlink::KvPatchRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return error(
+                Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                format!("invalid /v1/kv/patch payload: {err}"),
+            );
+        }
+    };
+    match state.model.kv_patch(req, &state.frontend).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

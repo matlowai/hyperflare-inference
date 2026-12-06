@@ -145,7 +145,24 @@ pub struct SchedulerStats {
     pub checkpoint_anchor_guards: usize,
 }
 
-#[derive(Clone)]
+/// Minimum tail tokens after a synthetic KVLink checkpoint attach before full
+/// DFlash2 multi-draft speculation is enabled immediately without refresh clamping.
+pub const KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD: usize = 16;
+/// Number of initial decode steps clamped to draft depth 1 (width 1) when attaching
+/// to a synthetic KVLink checkpoint with `< KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD` tail tokens.
+pub const KVLINK_DFLASH_REFRESH_STEPS: u8 = 2;
+
+/// Returns how many initial decode steps should clamp speculative proposal width to `1`
+/// so DFlash2's sliding-window FP8 ring refreshes cleanly after a synthetic checkpoint attach.
+pub fn dflash_refresh_steps_for_attach(is_synthetic: bool, tail_tokens: usize) -> u8 {
+    if is_synthetic && tail_tokens < KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD {
+        KVLINK_DFLASH_REFRESH_STEPS
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct RequestSpec {
     pub prompt: Vec<u32>,
     pub message_boundaries: Vec<usize>,
@@ -160,6 +177,13 @@ pub struct RequestSpec {
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction` instead of budgeting its split.
     pub preserve_message_anchor: bool,
+    /// Guarantee a `STATE_ROWS` snapshot at every eligible `message_boundaries` cut,
+    /// bypassing `anchor_split_affordable` (`checkpoint_extra_work_fraction`), subject
+    /// only to free snapshot-slot capacity.
+    pub force_boundary_snapshots: bool,
+    /// Optional synthetic KVLink checkpoint to attach directly at admission, bypassing
+    /// contiguous token-0 prefix hashing.
+    pub synthetic_checkpoint: Option<CheckpointId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -231,6 +255,12 @@ pub struct LiveRequest {
     pub prompt_tokens: usize,
     pub grammar_constrained: bool,
     pub preserve_message_anchor: bool,
+    pub force_boundary_snapshots: bool,
+    /// True when admitted directly against a synthetic KVLink checkpoint rather than
+    /// a contiguous token-0 prefix hash (skips automatic token-0 snapshot publication).
+    pub synthetic_attached: bool,
+    /// Remaining decode steps clamped to proposal width 1 for DFlash2 ring refresh.
+    pub dflash_refresh_steps: u8,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
     execution_limit: u64,
@@ -1563,6 +1593,7 @@ impl RequestScheduler {
         if request.consumed_tokens <= request.prefix_tokens
             || request.error_code.is_some()
             || request.deferred_prefill
+            || request.synthetic_attached
         {
             return Ok(());
         }
@@ -1672,7 +1703,30 @@ impl RequestScheduler {
         }
         let lookup = if spec.prompt_logprobs {
             Lookup::default()
-        } else { self.cache.lookup(&history)? };
+        } else if let Some(cp_id) = spec.synthetic_checkpoint {
+            let node = self.cache.checkpoint(cp_id)?;
+            if !node.ready() {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    "synthetic kvlink checkpoint is not GPU-ready",
+                ));
+            }
+            let consumed = node.prefix().consumed_tokens;
+            if (spec.prompt.len() as u64) < consumed {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    "prompt length is shorter than synthetic kvlink checkpoint",
+                ));
+            }
+            Lookup {
+                checkpoint: Some(cp_id),
+                consumed_tokens: consumed,
+                pages: self.cache.page_chain(cp_id)?,
+                snapshot: Some(node.snapshot()),
+            }
+        } else {
+            self.cache.lookup(&history)?
+        };
         Ok(AdmissionPlan {
             history,
             lookup,
@@ -1904,6 +1958,12 @@ impl RequestScheduler {
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
             preserve_message_anchor: spec.preserve_message_anchor,
+            force_boundary_snapshots: spec.force_boundary_snapshots,
+            synthetic_attached: spec.synthetic_checkpoint.is_some(),
+            dflash_refresh_steps: dflash_refresh_steps_for_attach(
+                spec.synthetic_checkpoint.is_some(),
+                spec.prompt.len().saturating_sub(consumed as usize),
+            ),
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
             error_code: None,
@@ -2515,8 +2575,132 @@ impl RequestScheduler {
         let context = self.limits.max_sequence_tokens - request.scheduled_consumed as usize;
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
-        let proposal = if request.grammar_constrained { 1 } else { width };
+        let proposal = if request.grammar_constrained || request.dflash_refresh_steps > 0 {
+            1
+        } else {
+            width
+        };
         width.min(context).min(output).min(proposal)
+    }
+
+    /// Public helper exposing the scheduler's current speculative width limit for `handle`
+    /// (used to verify DFlash2 short-tail refresh clamping in tests and telemetry).
+    pub fn speculative_limit_for(&self, handle: RequestHandle, width: usize) -> Result<usize> {
+        let request = self.request(handle)?;
+        Ok(self.speculative_tokens(request, width))
+    }
+
+    /// Resolves a synthetic `kvlink_checkpoint_id` handle in the scheduler's checkpoint cache.
+    pub fn lookup_synthetic_checkpoint(&self, handle: &str) -> Result<Option<Lookup>> {
+        self.cache.lookup_synthetic(handle)
+    }
+
+    /// Allocates `pages` physical KV pages and `snapshots` `STATE_ROWS` snapshot slots
+    /// from the scheduler's free lists (evicting unpinned cache entries if needed).
+    pub fn allocate_kvlink_storage(
+        &mut self,
+        pages: usize,
+        snapshots: usize,
+    ) -> Result<(Vec<PageId>, Vec<SnapshotId>)> {
+        self.ensure_resources(pages, snapshots)?;
+        let mut allocated_pages = Vec::with_capacity(pages);
+        for _ in 0..pages {
+            let Some(page) = self.free_pages.pop_first() else {
+                for p in allocated_pages {
+                    self.free_pages.insert(p);
+                }
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Capacity,
+                    "insufficient free KV pages for KVLink mount",
+                ));
+            };
+            allocated_pages.push(page);
+        }
+        let mut allocated_snapshots = Vec::with_capacity(snapshots);
+        for _ in 0..snapshots {
+            let Some(snap) = self.free_snapshots.pop_first() else {
+                for p in allocated_pages {
+                    self.free_pages.insert(p);
+                }
+                for s in allocated_snapshots {
+                    self.free_snapshots.insert(s);
+                }
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Capacity,
+                    "insufficient free STATE_ROWS snapshots for KVLink mount",
+                ));
+            };
+            allocated_snapshots.push(snap);
+        }
+        Ok((allocated_pages, allocated_snapshots))
+    }
+
+    /// Returns unused KVLink storage back to the scheduler's free lists on error rollback.
+    pub fn release_kvlink_storage(&mut self, pages: Vec<PageId>, snapshots: Vec<SnapshotId>) {
+        for page in pages {
+            self.free_pages.insert(page);
+        }
+        for snap in snapshots {
+            self.free_snapshots.insert(snap);
+        }
+    }
+
+    /// Publishes a GPU-synchronized synthetic checkpoint into the scheduler's cache and
+    /// returns its `(CheckpointId, kvlink_checkpoint_id)` handle.
+    pub fn publish_synthetic_checkpoint(
+        &mut self,
+        handle: Option<String>,
+        pages: &[PageId],
+        snapshot: StateSnapshot,
+        core_parameters_digest: [u8; 16],
+    ) -> Result<(CheckpointId, String)> {
+        let epoch = self.cache.new_use_epoch()?;
+        let ready_after = self.completed;
+        self.cache.publish_synthetic_checkpoint(
+            handle,
+            pages,
+            snapshot,
+            core_parameters_digest,
+            ready_after,
+            RetentionRole::Anchor,
+            epoch,
+        )
+    }
+
+    /// Copy-on-write patches `[page_start..page_end)` of `base_id` with `replacement_pages`
+    /// and registers the resulting immutable checkpoint under a fresh synthetic handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn patch_synthetic_checkpoint(
+        &mut self,
+        base_id: CheckpointId,
+        page_start: usize,
+        page_end: usize,
+        replacement_pages: &[PageId],
+        snapshot: StateSnapshot,
+        core_parameters_digest: [u8; 16],
+        handle: Option<String>,
+    ) -> Result<(CheckpointId, String)> {
+        let epoch = self.cache.new_use_epoch()?;
+        let ready_after = self.completed;
+        self.cache.clone_with_replaced_pages_synthetic(
+            base_id,
+            page_start,
+            page_end,
+            replacement_pages,
+            snapshot,
+            core_parameters_digest,
+            ready_after,
+            RetentionRole::Anchor,
+            epoch,
+            handle,
+        )
+    }
+
+    /// Returns the sorted checkpoint cut endpoints planned for `handle` (exposed for
+    /// verifying `force_boundary_snapshots` vs budgeted checkpoint selection).
+    pub fn planned_boundary_cuts(&self, handle: RequestHandle) -> Result<Vec<usize>> {
+        let request = self.request(handle)?;
+        Ok(self.planned_checkpoint_endpoints(request))
     }
 
     /// Records resource use before enqueueing the matching GPU operation.
@@ -2618,7 +2802,8 @@ impl RequestScheduler {
         self.commit_checkpoint_plans(&plan.checkpoint_plans)?;
         self.commit_checkpoint_copies(step)?;
         let non_terminal_prefill = self.is_non_terminal_prefill(step.kind, step.token_capacity);
-        for (handle, pages, next_consumed_ceiling) in needed {
+        for (row, (handle, pages, next_consumed_ceiling)) in needed.into_iter().enumerate() {
+            let lane_kind = step.lane_kind(row);
             let request = self.request_mut(handle)?;
             let allocated: Vec<_> = (0..pages)
                 .map(|_| request.reserved_pages.pop().unwrap())
@@ -2627,6 +2812,13 @@ impl RequestScheduler {
             request.scheduled_consumed = next_consumed_ceiling;
             if non_terminal_prefill {
                 request.deferred_prefill = true;
+            }
+            if matches!(
+                lane_kind,
+                GraphKind::Decode | GraphKind::Speculative | GraphKind::Resume
+            ) && request.dflash_refresh_steps > 0
+            {
+                request.dflash_refresh_steps -= 1;
             }
             request.last_use = fence;
             request.pending += 1;
@@ -3015,6 +3207,7 @@ impl RequestScheduler {
                 if request.consumed_tokens > request.prefix_tokens
                     && request.error_code.is_none()
                     && !request.deferred_prefill
+                    && !request.synthetic_attached
                 {
                     RequestPhase::Snapshot
                 } else {

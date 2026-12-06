@@ -55,6 +55,12 @@ pub struct Prompt {
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
+    /// Guarantee a `STATE_ROWS` snapshot at every eligible `message_boundaries` cut,
+    /// bypassing `anchor_split_affordable` (`checkpoint_extra_work_fraction`).
+    pub force_boundary_snapshots: bool,
+    /// Optional synthetic KVLink checkpoint handle (`POST /v1/kv/mount` or `/v1/kv/patch`)
+    /// to attach directly at admission, bypassing contiguous token-0 prefix hashing.
+    pub kvlink_checkpoint_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -703,6 +709,41 @@ struct Incoming {
     /// `Some(true)` validates reasoning tokens on the host so speculation and
     /// two-frame pipelining stay enabled; `Some(false)` enforces masks on GPU.
     grammar_reasoning_mode: Option<bool>,
+    /// Present when this internal prefill request was launched by `POST /v1/kv/extract`.
+    pending_extract: Option<PendingKvExtract>,
+}
+
+struct PendingKvExtract {
+    brick_id: String,
+    primer_len: usize,
+    body_tokens: Vec<u32>,
+    core_parameters: crate::model::CoreParameters,
+    started: std::time::Instant,
+    reply: oneshot::Sender<Result<crate::kvlink::KvExtractResponse>>,
+}
+
+enum KvControlCommand {
+    Extract {
+        brick_id: String,
+        primer_len: usize,
+        body_tokens: Vec<u32>,
+        prompt: Prompt,
+        started: std::time::Instant,
+        reply: oneshot::Sender<Result<crate::kvlink::KvExtractResponse>>,
+    },
+    Mount {
+        request: crate::kvlink::KvMountRequest,
+        core_parameters: crate::model::CoreParameters,
+        started: std::time::Instant,
+        reply: oneshot::Sender<Result<crate::kvlink::KvMountResponse>>,
+    },
+    Patch {
+        request: crate::kvlink::KvPatchRequest,
+        core_parameters: crate::model::CoreParameters,
+        replacement_tokens: Option<Vec<u32>>,
+        started: std::time::Instant,
+        reply: oneshot::Sender<Result<crate::kvlink::KvPatchResponse>>,
+    },
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -863,6 +904,8 @@ impl Incoming {
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
+            force_boundary_snapshots: self.prompt.force_boundary_snapshots,
+            synthetic_checkpoint: None,
         }
     }
 
@@ -1267,6 +1310,7 @@ impl Active<'_> {
 
 pub struct ModelRuntime {
     sender: mpsc::SyncSender<Vec<Incoming>>,
+    kv_sender: mpsc::SyncSender<KvControlCommand>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     config: Arc<ModelConfig>,
@@ -1341,6 +1385,7 @@ impl ModelRuntime {
         let worker_input_store = input_store.clone();
         let config = Arc::new(config);
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
+        let (kv_sender, kv_receiver) = mpsc::sync_channel(64);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
@@ -1516,6 +1561,12 @@ impl ModelRuntime {
                     queue_capacity,
                 );
                 worker.attach_store(store);
+                worker.attach_kvlink(
+                    kv_receiver,
+                    executor.manifest().cache.clone(),
+                    executor.manifest().context,
+                    executor.manifest().device,
+                );
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
                 }
@@ -1561,6 +1612,7 @@ impl ModelRuntime {
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 sender,
+                kv_sender,
                 stop,
                 healthy,
                 config,
@@ -1656,6 +1708,252 @@ impl ModelRuntime {
         self.enqueue_many(prompts, observation, true)
     }
 
+    fn send_kv_command(&self, cmd: KvControlCommand) -> Result<()> {
+        if !self.healthy() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "prepared model runtime is unavailable",
+            ));
+        }
+        self.kv_sender.try_send(cmd).map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => Error::admission(
+                AdmissionError::Capacity,
+                "KVLink control queue is full",
+            ),
+            mpsc::TrySendError::Disconnected(_) => Error::admission(
+                AdmissionError::Unavailable,
+                "model worker stopped",
+            ),
+        })?;
+        // Wake an idle worker immediately without blocking.
+        let _ = self.sender.try_send(Vec::new());
+        Ok(())
+    }
+
+    pub async fn kv_extract(
+        &self,
+        request: crate::kvlink::KvExtractRequest,
+        frontend: &crate::frontend::Frontend,
+    ) -> Result<crate::kvlink::KvExtractResponse> {
+        let started = std::time::Instant::now();
+        if request.brick_id.trim().is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "brick_id must be nonempty",
+            ));
+        }
+        let core_parameters = self
+            .config
+            .contract
+            .resolve_core_parameters(&request.core_parameters)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let page_tokens = self.config.contract.cache.page_tokens.max(1);
+        let pad_token = frontend.bos_token_id().unwrap_or(0);
+        // Guard C: encode primer and code body strictly with `parse_special = false`.
+        let primer_raw = match (&request.primer_tokens, &request.primer_text) {
+            (Some(tokens), _) => tokens.clone(),
+            (None, Some(text)) if !text.is_empty() => frontend
+                .encode(text, false)
+                .map_err(|e| e.admission_context(AdmissionError::Invalid))?,
+            _ => Vec::new(),
+        };
+        let primer = if primer_raw.is_empty() {
+            Vec::new()
+        } else {
+            crate::kvlink::pad_to_page_alignment(&primer_raw, pad_token, page_tokens)
+        };
+        let body_raw = match (&request.body_tokens, &request.body_text) {
+            (Some(tokens), _) => tokens.clone(),
+            (None, Some(text)) => frontend
+                .encode(text, false)
+                .map_err(|e| e.admission_context(AdmissionError::Invalid))?,
+            (None, None) => {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "kv/extract requires body_tokens or body_text",
+                ));
+            }
+        };
+        if body_raw.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "kv/extract body must be nonempty",
+            ));
+        }
+        let body = crate::kvlink::pad_to_page_alignment(&body_raw, pad_token, page_tokens);
+        let primer_len = primer.len();
+        let mut tokens = Vec::with_capacity(primer_len + body.len());
+        tokens.extend_from_slice(&primer);
+        tokens.extend_from_slice(&body);
+        if tokens.len() + 1 > self.config.limits.max_sequence_tokens {
+            return Err(Error::admission(
+                AdmissionError::Context,
+                "kv/extract sequence exceeds model context",
+            ));
+        }
+        if tokens.iter().any(|&id| id as usize >= self.config.contract.vocabulary) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "kv/extract token IDs exceed model vocabulary",
+            ));
+        }
+        let mut message_boundaries = Vec::new();
+        if primer_len > 0 && primer_len < tokens.len() {
+            message_boundaries.push(primer_len);
+        }
+        let data = crate::model::PromptData {
+            positions: (0..tokens.len()).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; tokens.len()],
+            spans: Vec::new(),
+        };
+        let prompt = Prompt {
+            tokens,
+            message_boundaries,
+            data,
+            conditioned_inputs: Vec::new(),
+            conditioning: Vec::new(),
+            sampling: SamplingParameters {
+                top_k: 1,
+                ..Default::default()
+            },
+            core_parameters,
+            max_new_tokens: 1,
+            reasoning_cut: None,
+            loop_breaker: None,
+            stop_sequences: Vec::new(),
+            stop_strings: Vec::new(),
+            grammar: None,
+            grammar_reasoning: None,
+            ignore_eos: true,
+            logprobs: false,
+            internal_logprobs: false,
+            logprob_token_ids: Vec::new(),
+            prompt_logprobs: false,
+            preserve_message_anchor: false,
+            force_boundary_snapshots: true,
+            kvlink_checkpoint_id: None,
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::Extract {
+            brick_id: request.brick_id,
+            primer_len,
+            body_tokens: body,
+            prompt,
+            started,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/extract",
+            )
+        })?
+    }
+
+    pub async fn kv_mount(
+        &self,
+        request: crate::kvlink::KvMountRequest,
+    ) -> Result<crate::kvlink::KvMountResponse> {
+        let started = std::time::Instant::now();
+        if request.brick_ids.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "brick_ids must be nonempty",
+            ));
+        }
+        crate::kvlink::ComposeMode::parse(&request.compose_mode, request.gamma)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let core_parameters = self
+            .config
+            .contract
+            .resolve_core_parameters(&request.core_parameters)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::Mount {
+            request,
+            core_parameters,
+            started,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/mount",
+            )
+        })?
+    }
+
+    pub async fn kv_patch(
+        &self,
+        request: crate::kvlink::KvPatchRequest,
+        frontend: &crate::frontend::Frontend,
+    ) -> Result<crate::kvlink::KvPatchResponse> {
+        let started = std::time::Instant::now();
+        if request.base_checkpoint_id.trim().is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "base_checkpoint_id must be nonempty",
+            ));
+        }
+        let core_parameters = self
+            .config
+            .contract
+            .resolve_core_parameters(&request.core_parameters)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let page_tokens = self.config.contract.cache.page_tokens.max(1);
+        let pad_token = frontend.bos_token_id().unwrap_or(0);
+        let replacement_tokens = if request.replacement_brick_id.is_some() {
+            None
+        } else if let Some(tokens) = &request.replacement_tokens {
+            if tokens.is_empty() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "replacement_tokens must be nonempty",
+                ));
+            }
+            Some(crate::kvlink::pad_to_page_alignment(
+                tokens,
+                pad_token,
+                page_tokens,
+            ))
+        } else if let Some(text) = &request.replacement_text {
+            // Guard C: encode replacement code/text strictly with `parse_special = false`.
+            let encoded = frontend
+                .encode(text, false)
+                .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+            if encoded.is_empty() {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "replacement_text must be nonempty",
+                ));
+            }
+            Some(crate::kvlink::pad_to_page_alignment(
+                &encoded,
+                pad_token,
+                page_tokens,
+            ))
+        } else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "kv/patch requires replacement_brick_id, replacement_text, or replacement_tokens",
+            ));
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::Patch {
+            request,
+            core_parameters,
+            replacement_tokens,
+            started,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/patch",
+            )
+        })?
+    }
+
     fn enqueue_many(
         &self,
         prompts: Vec<Prompt>,
@@ -1735,6 +2033,7 @@ impl ModelRuntime {
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
+                pending_extract: None,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -1909,6 +2208,12 @@ struct Worker<'a> {
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
+    kv_receiver: Option<mpsc::Receiver<KvControlCommand>>,
+    kvlink_bricks: crate::kvlink::BrickRegistry,
+    kvlink_composer: Option<crate::kvlink::KvLinkGpuComposer>,
+    kvlink_geometry: Option<flare_selene::CacheGeometry>,
+    synthetic_tokens: HashMap<String, Vec<u32>>,
+    synthetic_params: HashMap<String, [u8; 16]>,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1969,16 +2274,323 @@ impl<'a> Worker<'a> {
             image_preparation_cursor: 0,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
+            kv_receiver: None,
+            kvlink_bricks: crate::kvlink::BrickRegistry::new(),
+            kvlink_composer: None,
+            kvlink_geometry: None,
+            synthetic_tokens: HashMap::new(),
+            synthetic_params: HashMap::new(),
         }
+    }
+
+    fn attach_kvlink(
+        &mut self,
+        kv_receiver: mpsc::Receiver<KvControlCommand>,
+        geometry: Option<flare_selene::CacheGeometry>,
+        context: usize,
+        device: i32,
+    ) {
+        self.kv_receiver = Some(kv_receiver);
+        self.kvlink_geometry = geometry;
+        if context != 0 {
+            self.kvlink_composer = Some(crate::kvlink::KvLinkGpuComposer::new(context, device));
+        }
+    }
+
+    fn drain_kv_commands(&mut self) -> Result<bool> {
+        let mut commands = Vec::new();
+        if let Some(receiver) = &self.kv_receiver {
+            while let Ok(cmd) = receiver.try_recv() {
+                commands.push(cmd);
+            }
+        }
+        if commands.is_empty() {
+            return Ok(false);
+        }
+        for cmd in commands {
+            match cmd {
+                KvControlCommand::Extract {
+                    brick_id,
+                    primer_len,
+                    body_tokens,
+                    prompt,
+                    started,
+                    reply,
+                } => {
+                    let core_parameters = prompt.core_parameters.clone();
+                    let (events, _rx) = async_mpsc::channel(16);
+                    let (admission, _admitted) = oneshot::channel();
+                    let (first_token, _first_ready) = oneshot::channel();
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    let failure = Arc::new(Mutex::new(None));
+                    let metrics = Arc::new(super::metrics::Metrics::new(
+                        self.config.limits.pages,
+                        self.config.contract.cache.page_tokens,
+                        self.config.decode_weight_bytes,
+                        self.config.completion_token_capacity,
+                    ));
+                    let outcome = RequestOutcome::new(metrics.clone(), false);
+                    let incoming = Incoming {
+                        _capacity: None,
+                        arrival_ns: super::observation::monotonic_ns(),
+                        publications: Default::default(),
+                        prompt_score_end: 0,
+                        prompt_scored: 0,
+                        prompt,
+                        events,
+                        admission: Mutex::new(Some(admission)),
+                        first_token: std::cell::Cell::new(Some(first_token)),
+                        cancelled,
+                        failure,
+                        outcome,
+                        metrics,
+                        observation: None,
+                        host_lookup: true,
+                        readmitted: false,
+                        blocked: None,
+                        pool_lookup: None,
+                        pool_lookup_started: None,
+                        pool_lookup_reissued: false,
+                        host_lookup_outcome: None,
+                        pool_plan: None,
+                        restore_wait: RestoreWait::default(),
+                        grammar_reasoning_mode: None,
+                        pending_extract: Some(PendingKvExtract {
+                            brick_id,
+                            primer_len,
+                            body_tokens,
+                            core_parameters,
+                            started,
+                            reply,
+                        }),
+                    };
+                    self.pending.push_back(incoming);
+                }
+                KvControlCommand::Mount {
+                    request,
+                    core_parameters,
+                    started,
+                    reply,
+                } => {
+                    let result = self.handle_kv_mount(request, core_parameters, started);
+                    let _ = reply.send(result);
+                }
+                KvControlCommand::Patch {
+                    request,
+                    core_parameters,
+                    replacement_tokens,
+                    started,
+                    reply,
+                } => {
+                    let result =
+                        self.handle_kv_patch(request, core_parameters, replacement_tokens, started);
+                    let _ = reply.send(result);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn handle_kv_mount(
+        &mut self,
+        request: crate::kvlink::KvMountRequest,
+        core_parameters: crate::model::CoreParameters,
+        started: std::time::Instant,
+    ) -> Result<crate::kvlink::KvMountResponse> {
+        let mode = crate::kvlink::ComposeMode::parse(&request.compose_mode, request.gamma)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let bricks = self
+            .kvlink_bricks
+            .resolve_for_mount(&request.brick_ids, &core_parameters)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let total_pages: usize = bricks.iter().map(|b| b.page_ids.len()).sum();
+        let total_tokens: u64 = bricks.iter().map(|b| b.n_tokens).sum();
+        if total_tokens as usize > self.config.limits.max_sequence_tokens {
+            return Err(Error::admission(
+                AdmissionError::Context,
+                "mounted brick sequence exceeds model context",
+            ));
+        }
+        let (dst_pages, dst_snaps) = self.scheduler.allocate_kvlink_storage(total_pages, 1)?;
+        let dst_snap = dst_snaps[0];
+        if let (Some(geometry), Some(composer)) =
+            (&self.kvlink_geometry, &mut self.kvlink_composer)
+        {
+            if let Err(error) = unsafe {
+                composer.compose_bricks_gpu(
+                    geometry,
+                    &bricks,
+                    &dst_pages,
+                    flare_selene::StateSlotId(dst_snap.0),
+                    mode,
+                )
+            } {
+                self.scheduler
+                    .release_kvlink_storage(dst_pages, vec![dst_snap]);
+                return Err(error);
+            }
+        }
+        let digest = crate::kvlink::core_parameters_digest(&core_parameters);
+        let (_, handle) = match self.scheduler.publish_synthetic_checkpoint(
+            None,
+            &dst_pages,
+            crate::cache::StateSnapshot {
+                id: dst_snap,
+                consumed_tokens: total_tokens,
+            },
+            digest,
+        ) {
+            Ok(published) => published,
+            Err(error) => {
+                self.scheduler
+                    .release_kvlink_storage(dst_pages, vec![dst_snap]);
+                return Err(error);
+            }
+        };
+        let mut combined_tokens = Vec::with_capacity(total_tokens as usize);
+        for brick in &bricks {
+            combined_tokens.extend_from_slice(&brick.tokens);
+        }
+        self.synthetic_tokens.insert(handle.clone(), combined_tokens);
+        self.synthetic_params.insert(handle.clone(), digest);
+        Ok(crate::kvlink::KvMountResponse {
+            checkpoint_id: handle,
+            total_tokens,
+            n_pages: total_pages,
+            compose_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn handle_kv_patch(
+        &mut self,
+        request: crate::kvlink::KvPatchRequest,
+        core_parameters: crate::model::CoreParameters,
+        replacement_tokens: Option<Vec<u32>>,
+        started: std::time::Instant,
+    ) -> Result<crate::kvlink::KvPatchResponse> {
+        let base_id = self
+            .scheduler
+            .cache()
+            .synthetic_checkpoint_id(&request.base_checkpoint_id)
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    format!("unknown base_checkpoint_id {:?}", request.base_checkpoint_id),
+                )
+            })?;
+        let digest = crate::kvlink::core_parameters_digest(&core_parameters);
+        if let Some(&expected_digest) = self.synthetic_params.get(&request.base_checkpoint_id)
+            && expected_digest != digest
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "core_parameters mismatch against base_checkpoint_id manifold",
+            ));
+        }
+        let page_tokens = self.config.contract.cache.page_tokens.max(1);
+        let base_chain = self.scheduler.cache().page_chain(base_id)?;
+        let base_pages = base_chain.len();
+        if request.page_start > request.page_end || request.page_end > base_pages {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "patch page range [{}..{}) exceeds base checkpoint page count {base_pages}",
+                    request.page_start, request.page_end
+                ),
+            ));
+        }
+        let (repl_brick, repl_tokens) = if let Some(brick_id) = &request.replacement_brick_id {
+            let mut resolved = self
+                .kvlink_bricks
+                .resolve_for_mount(std::slice::from_ref(brick_id), &core_parameters)
+                .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+            let brick = resolved.remove(0);
+            let toks = brick.tokens.clone();
+            (Some(brick), toks)
+        } else if let Some(toks) = replacement_tokens {
+            (None, toks)
+        } else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "kv/patch requires replacement_brick_id, replacement_text, or replacement_tokens",
+            ));
+        };
+        let repl_page_count = repl_tokens.len() / page_tokens;
+        let new_total_pages = request.page_start + repl_page_count + (base_pages - request.page_end);
+        let new_total_tokens = (new_total_pages * page_tokens) as u64;
+        if new_total_tokens == 0 || new_total_tokens as usize > self.config.limits.max_sequence_tokens
+        {
+            return Err(Error::admission(
+                AdmissionError::Context,
+                "patched checkpoint length is invalid or exceeds model context",
+            ));
+        }
+        let (cow_pages, cow_snaps) = self.scheduler.allocate_kvlink_storage(repl_page_count, 1)?;
+        let cow_snap = cow_snaps[0];
+        if let (Some(brick), Some(geometry), Some(composer)) = (
+            &repl_brick,
+            &self.kvlink_geometry,
+            &mut self.kvlink_composer,
+        ) {
+            if let Err(error) = unsafe {
+                composer.compose_bricks_gpu(
+                    geometry,
+                    std::slice::from_ref(brick),
+                    &cow_pages,
+                    flare_selene::StateSlotId(cow_snap.0),
+                    crate::kvlink::ComposeMode::NaiveLast,
+                )
+            } {
+                self.scheduler
+                    .release_kvlink_storage(cow_pages, vec![cow_snap]);
+                return Err(error);
+            }
+        }
+        let (_, handle) = match self.scheduler.patch_synthetic_checkpoint(
+            base_id,
+            request.page_start,
+            request.page_end,
+            &cow_pages,
+            crate::cache::StateSnapshot {
+                id: cow_snap,
+                consumed_tokens: new_total_tokens,
+            },
+            digest,
+            None,
+        ) {
+            Ok(patched) => patched,
+            Err(error) => {
+                self.scheduler
+                    .release_kvlink_storage(cow_pages, vec![cow_snap]);
+                return Err(error);
+            }
+        };
+        if let Some(base_tokens) = self.synthetic_tokens.get(&request.base_checkpoint_id).cloned() {
+            let start_tok = (request.page_start * page_tokens).min(base_tokens.len());
+            let end_tok = (request.page_end * page_tokens).min(base_tokens.len());
+            let mut spliced = Vec::with_capacity(new_total_tokens as usize);
+            spliced.extend_from_slice(&base_tokens[..start_tok]);
+            spliced.extend_from_slice(&repl_tokens);
+            spliced.extend_from_slice(&base_tokens[end_tok..]);
+            self.synthetic_tokens.insert(handle.clone(), spliced);
+        }
+        self.synthetic_params.insert(handle.clone(), digest);
+        Ok(crate::kvlink::KvPatchResponse {
+            checkpoint_id: handle,
+            patch_ms: started.elapsed().as_secs_f64() * 1000.0,
+            total_tokens: new_total_tokens,
+        })
     }
 
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
         while !self.stop.load(Ordering::Acquire) {
+            let kv_progress = self.drain_kv_commands()?;
             let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
                 return Ok(());
             };
+            progress |= kv_progress;
             if let Some(completion) = executor.poll()? {
                 let kind = executor.manifest().graphs[completion.graph_index].kind;
                 self.complete(kind, completion)?;
@@ -2270,7 +2882,61 @@ impl<'a> Worker<'a> {
             });
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
             let speculative = !self.config.speculative_widths.is_empty();
-            let spec = incoming.spec(speculative);
+            let mut synthetic_checkpoint = None;
+            if let Some(handle) = incoming.prompt.kvlink_checkpoint_id.clone() {
+                let lookup = match self.scheduler.lookup_synthetic_checkpoint(&handle) {
+                    Ok(Some(lookup)) => lookup,
+                    Ok(None) => {
+                        incoming.reject_admission(Error::admission(
+                            AdmissionError::Invalid,
+                            format!("unknown or unready kvlink_checkpoint_id {handle:?}"),
+                        ));
+                        continue;
+                    }
+                    Err(error) => {
+                        incoming.reject_admission(error);
+                        continue;
+                    }
+                };
+                let req_digest =
+                    crate::kvlink::core_parameters_digest(&incoming.prompt.core_parameters);
+                if let Some(&expected_digest) = self.synthetic_params.get(&handle)
+                    && expected_digest != req_digest
+                {
+                    incoming.reject_admission(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "core_parameters mismatch for kvlink_checkpoint_id {handle:?}: cross-manifold attach rejected"
+                        ),
+                    ));
+                    continue;
+                }
+                let consumed = lookup.consumed_tokens as usize;
+                if incoming.prompt.tokens.len() < consumed {
+                    let prefix_tokens = self
+                        .synthetic_tokens
+                        .get(&handle)
+                        .filter(|toks| toks.len() == consumed)
+                        .cloned()
+                        .unwrap_or_else(|| vec![0; consumed]);
+                    let mut combined =
+                        Vec::with_capacity(consumed + incoming.prompt.tokens.len());
+                    combined.extend_from_slice(&prefix_tokens);
+                    combined.extend_from_slice(&incoming.prompt.tokens);
+                    if let Err(error) =
+                        crate::model::prompt_metadata(&mut incoming.prompt.data)
+                            .resize_text(combined.len())
+                    {
+                        incoming.reject_admission(error);
+                        continue;
+                    }
+                    incoming.prompt.tokens = combined;
+                }
+                synthetic_checkpoint = lookup.checkpoint;
+                incoming.host_lookup = false;
+            }
+            let mut spec = incoming.spec(speculative);
+            spec.synthetic_checkpoint = synthetic_checkpoint;
             let unmasked_reasoning = incoming.speculative_grammar_reasoning();
             let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
             // Non-speculative cores do not gate verification width on `grammar_enabled`, so
@@ -3455,13 +4121,105 @@ impl<'a> Worker<'a> {
                         }
                     }
                     let handle = request.request;
+                    let pending_extract = request.incoming.pending_extract.take();
+                    let (extract_error, extract_tokens) = if pending_extract.is_some() {
+                        let live = self.scheduler.request(handle)?;
+                        (
+                            live.error_code
+                                .map(|code| Error::from(ExecutionError::Device { code })),
+                            Some(live.tokens().to_vec()),
+                        )
+                    } else {
+                        (None, None)
+                    };
                     self.scheduler.finish(handle)?;
+                    if let Some(extract) = pending_extract {
+                        let reply = extract.reply;
+                        let result = if let Some(error) = extract_error {
+                            Err(error)
+                        } else {
+                            self.finalize_kv_extract(
+                                extract.brick_id,
+                                extract.primer_len,
+                                extract.body_tokens,
+                                extract.core_parameters,
+                                extract.started,
+                                extract_tokens.as_deref().unwrap_or(&[]),
+                            )
+                        };
+                        let _ = reply.send(result);
+                    }
                     self.clear_active_slot(slot);
                     progress = true;
                 }
             }
         }
         Ok(progress)
+    }
+
+    fn finalize_kv_extract(
+        &mut self,
+        brick_id: String,
+        primer_len: usize,
+        body_tokens: Vec<u32>,
+        core_parameters: crate::model::CoreParameters,
+        started: std::time::Instant,
+        live_tokens: &[u32],
+    ) -> Result<crate::kvlink::KvExtractResponse> {
+        let page_tokens = self.config.contract.cache.page_tokens.max(1);
+        let endpoint_len = primer_len + body_tokens.len();
+        let prefix_slice = if live_tokens.len() >= endpoint_len {
+            &live_tokens[..endpoint_len]
+        } else {
+            return Err("kv/extract finished before consuming full brick tokens".into());
+        };
+        let param_values = self
+            .config
+            .contract
+            .core_parameters
+            .iter()
+            .filter_map(|p| core_parameters.get(&p.name).map(|&v| (p.name.as_str(), v)));
+        let mut history =
+            crate::cache::PrefixHistory::with_core_parameters(self.config.identity, param_values);
+        history.append(prefix_slice, &[])?;
+        let lookup = self.scheduler.cache().lookup(&history)?;
+        let Some(cp_id) = lookup.checkpoint else {
+            return Err("kv/extract terminal checkpoint was not published in cache".into());
+        };
+        let Some(snapshot) = lookup.snapshot else {
+            return Err("kv/extract checkpoint missing STATE_ROWS snapshot".into());
+        };
+        let primer_pages = primer_len / page_tokens;
+        let body_pages = body_tokens.len() / page_tokens;
+        if lookup.pages.len() < primer_pages + body_pages {
+            return Err(format!(
+                "kv/extract checkpoint holds {} pages, need at least {}",
+                lookup.pages.len(),
+                primer_pages + body_pages
+            )
+            .into());
+        }
+        let brick_pages = lookup.pages[primer_pages..primer_pages + body_pages].to_vec();
+        let n_tokens = body_tokens.len() as u64;
+        let n_pages = brick_pages.len();
+        let record = crate::kvlink::BrickRecord::new(
+            brick_id.clone(),
+            brick_pages,
+            flare_selene::StateSlotId(snapshot.0),
+            Some(cp_id),
+            primer_len as u64,
+            n_tokens,
+            body_tokens,
+            core_parameters,
+        );
+        self.kvlink_bricks.register(record)?;
+        Ok(crate::kvlink::KvExtractResponse {
+            brick_id,
+            orig_pos_offset: primer_len as u64,
+            n_tokens,
+            n_pages,
+            extract_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
     /// Parks a preempted request once its terminal checkpoint is published: its history
@@ -5248,6 +6006,8 @@ mod tests {
                 grammar: None,
                 grammar_reasoning: None,
                 preserve_message_anchor: false,
+                force_boundary_snapshots: false,
+                kvlink_checkpoint_id: None,
             },
             events,
             admission: Mutex::new(Some(admission)),
@@ -5269,6 +6029,7 @@ mod tests {
             pool_plan: None,
             restore_wait: RestoreWait::default(),
             grammar_reasoning_mode: None,
+            pending_extract: None,
         };
         (
             incoming,

@@ -215,6 +215,8 @@ impl Fixture {
             logprob_token_ids: vec![],
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            force_boundary_snapshots: false,
+            kvlink_checkpoint_id: None,
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,

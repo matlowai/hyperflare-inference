@@ -565,10 +565,13 @@ impl RequestScheduler {
     }
 
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
-        if self.limits.snapshots == 0 {
+        if self.limits.snapshots == 0 || request.synthetic_attached {
             return None;
         }
         let raw_anchor = request.checkpoint_anchor();
+        if request.force_boundary_snapshots {
+            return Some(raw_anchor);
+        }
         if raw_anchor >= request.prompt_tokens
             || request.prefix_tokens == raw_anchor as u64
             || !self.budget_interior_anchor(request)
@@ -677,7 +680,7 @@ impl RequestScheduler {
         }
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        if self.limits.snapshots == 0 {
+        if self.limits.snapshots == 0 || request.synthetic_attached {
             return (accounting, false, false);
         }
         let raw_anchor = request.checkpoint_anchor();
@@ -712,7 +715,7 @@ impl RequestScheduler {
         // retain best-effort interior anchors under nonzero fractions and fall
         // back to the zero-split prompt end under zero fraction.
         let (anchor, anchor_split_ns) = if raw_anchor < request.prompt_tokens {
-            if !self.budget_interior_anchor(request) {
+            if request.force_boundary_snapshots || !self.budget_interior_anchor(request) {
                 accounting.budgeted_anchor = None;
                 (raw_anchor, 0)
             } else if raw_anchor > start {
@@ -765,6 +768,51 @@ impl RequestScheduler {
                 split_ns: anchor_split_ns,
                 copy_ns: 0,
             });
+        }
+        if request.force_boundary_snapshots {
+            // Snag 2 fix: guarantee a STATE_ROWS snapshot at every eligible intermediate
+            // message boundary regardless of `checkpoint_extra_work_fraction` or unknown
+            // cost telemetry, bounded strictly by free snapshot-slot capacity.
+            let mut candidates: Vec<_> = request
+                .message_boundaries
+                .iter()
+                .copied()
+                .filter(|&end| {
+                    start < end && end < raw_anchor && request.checkpoint_endpoint_eligible(end)
+                })
+                .map(|end| (end, RetentionRole::Message))
+                .collect();
+            if start < request.prompt_tokens && request.prompt_tokens != anchor {
+                candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
+            }
+            for (endpoint, role) in candidates {
+                let rank = RetentionRank {
+                    use_epoch: accounting.demand_epoch,
+                    role,
+                    consumed_tokens: endpoint as u64,
+                };
+                let rows = 1 + accounting
+                    .cuts
+                    .iter()
+                    .filter(|cut| cut.endpoint > start)
+                    .count()
+                    - usize::from(request.anchor_guard.is_some() && start < anchor);
+                if quote_storage
+                    && self
+                        .quote_snapshots_preserving_with_budget(1, rows, 0, rank, None)
+                        .is_none()
+                {
+                    continue;
+                }
+                accounting.cuts.push(Cut {
+                    endpoint,
+                    role,
+                    split_ns: 0,
+                    copy_ns: 0,
+                });
+            }
+            accounting.cuts.sort_unstable_by_key(|cut| cut.endpoint);
+            return (accounting, false, false);
         }
         if fraction == 0.0 {
             return (accounting, false, false);
@@ -885,6 +933,11 @@ impl RequestScheduler {
         }
         accounting.cuts.sort_unstable_by_key(|cut| cut.endpoint);
         (accounting, unknown, budget)
+    }
+
+    pub(super) fn planned_checkpoint_endpoints(&self, request: &LiveRequest) -> Vec<usize> {
+        let (accounting, _, _) = self.checkpoint_selection_uncached(request, true);
+        accounting.cuts.iter().map(|cut| cut.endpoint).collect()
     }
 
     pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {

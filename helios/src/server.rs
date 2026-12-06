@@ -31,7 +31,12 @@ pub(crate) mod token_spans;
 pub use config::Bootstrap;
 pub use dashboard::view;
 pub use metrics::Snapshot;
-pub use inference::LoopBreakerMode;
+pub use inference::{LoopBreakerMode, Options as RequestOptions};
+/// Decodes an OpenAI Chat Completions JSON body into normalized request options
+/// (exposed for offline verification of Phase 1/2 HTTP request options).
+pub fn decode_chat_options(body: Value) -> Result<RequestOptions> {
+    Ok(protocol::decode(protocol::Protocol::Chat, body, false)?.request.options)
+}
 pub use runtime::{
     EntropyTracker, Generation, GenerationEvent, LOOP_BREAKER_CHECK_STRIDE,
     LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW,
@@ -605,6 +610,9 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         .route("/v1/responses", post(http::generate).get(http::no_websocket).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/kv/extract", post(http::kv_extract).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/kv/mount", post(http::kv_mount).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/kv/patch", post(http::kv_patch).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route("/health", get(health))
         .route("/metrics", get(metrics))

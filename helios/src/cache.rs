@@ -10,6 +10,8 @@ mod hash;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use blake2::{Blake2b, Digest, digest::consts::U16};
+
 use crate::Result;
 pub use flare_selene::{CheckpointId, PageId};
 pub use hash::{ConditioningEvent, PrefixHistory, PrefixKey, HASH_BLOCK_TOKENS};
@@ -220,6 +222,8 @@ pub struct PrefixCheckpointCache {
     snapshot_capacity: u32,
     nodes: BTreeMap<CheckpointId, Checkpoint>,
     prefixes: HashMap<PrefixKey, CheckpointId>,
+    synthetic_handles: HashMap<String, CheckpointId>,
+    checkpoint_handles: HashMap<CheckpointId, String>,
     owned_pages: HashSet<PageId>,
     shared_pages: HashMap<PageId, SharedPage>,
     owned_snapshots: HashSet<SnapshotId>,
@@ -257,6 +261,8 @@ impl PrefixCheckpointCache {
             snapshot_capacity,
             nodes: BTreeMap::new(),
             prefixes: HashMap::new(),
+            synthetic_handles: HashMap::new(),
+            checkpoint_handles: HashMap::new(),
             owned_pages: HashSet::new(),
             shared_pages: HashMap::new(),
             owned_snapshots: HashSet::new(),
@@ -614,6 +620,228 @@ impl PrefixCheckpointCache {
         self.shared_pages.get(&page).is_some_and(|s| s.refs > 1)
     }
 
+    fn synthetic_prefix_key(
+        identity: [u8; 32],
+        handle: &str,
+        consumed_tokens: u64,
+        core_parameters_digest: [u8; 16],
+    ) -> PrefixKey {
+        let mut hash = Blake2b::<U16>::new();
+        hash.update(b"kvlink-synthetic-cp-v1");
+        hash.update(identity);
+        hash.update(core_parameters_digest);
+        hash.update(consumed_tokens.to_le_bytes());
+        hash.update((handle.len() as u64).to_le_bytes());
+        hash.update(handle.as_bytes());
+        PrefixKey {
+            consumed_tokens,
+            digest: hash.finalize().into(),
+        }
+    }
+
+    /// Publishes an immutable synthetic checkpoint (for mounted `.kvb` brick chains or
+    /// CoW-patched resident page chains) registered under a `kvlink_checkpoint_id` handle,
+    /// bypassing contiguous token-0 prefix hashing while preserving `Fence` and `SharedPage` safety.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_synthetic_checkpoint(
+        &mut self,
+        handle: Option<String>,
+        pages: &[PageId],
+        snapshot: StateSnapshot,
+        core_parameters_digest: [u8; 16],
+        ready_after: Fence,
+        role: RetentionRole,
+        use_epoch: u64,
+    ) -> Result<(CheckpointId, String)> {
+        let consumed_tokens = snapshot.consumed_tokens;
+        if consumed_tokens == 0
+            || consumed_tokens / self.page_tokens as u64 != pages.len() as u64
+        {
+            return Err(
+                "synthetic checkpoint snapshot consumed-token length must match its page count"
+                    .into(),
+            );
+        }
+        if snapshot.id.0 >= self.snapshot_capacity || self.owned_snapshots.contains(&snapshot.id) {
+            return Err("synthetic checkpoint snapshot is out of capacity or already owned".into());
+        }
+        let mut seen = HashSet::with_capacity(pages.len());
+        let mut newly_owned = Vec::new();
+        let mut shared_existing = Vec::new();
+        for &page in pages {
+            if page.0 >= self.page_capacity || !seen.insert(page) {
+                return Err("synthetic checkpoint pages are out of capacity or duplicated".into());
+            }
+            if self.owned_pages.contains(&page) {
+                shared_existing.push(page);
+            } else {
+                newly_owned.push(page);
+            }
+        }
+        let next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or("checkpoint ID counter exhausted")?;
+        let id = CheckpointId::new(self.next_id);
+        let handle = match handle {
+            Some(h) => {
+                if h.trim().is_empty() {
+                    return Err("synthetic checkpoint handle must be nonempty".into());
+                }
+                if self.synthetic_handles.contains_key(&h) {
+                    return Err(format!("synthetic checkpoint handle {h:?} already exists").into());
+                }
+                h
+            }
+            None => format!("kvlink-cp-{}", id.value()),
+        };
+        let prefix =
+            Self::synthetic_prefix_key(self.identity, &handle, consumed_tokens, core_parameters_digest);
+        let bucket = prefix.digest;
+        let ready = ready_after <= self.completed;
+        for shared_page in shared_existing {
+            let entry = self.shared_pages.entry(shared_page).or_insert(SharedPage {
+                refs: 1,
+                max_fence: Fence(0),
+            });
+            entry.refs += 1;
+        }
+        let node = Checkpoint {
+            id,
+            parent: None,
+            prefix,
+            bucket,
+            tail_pages: pages.to_vec(),
+            snapshot: snapshot.id,
+            ready_after,
+            ready,
+            last_use: ready_after,
+            child_count: 0,
+            only_child: None,
+            direct_pins: 0,
+            pins: 0,
+            accessed: use_epoch,
+            role,
+            reused: false,
+            reused_at_evicted_pages: self.evicted_pages,
+            reused_at_evicted_nodes: self.evicted_checkpoints,
+        };
+        self.next_id = next_id;
+        self.owned_pages.extend(newly_owned);
+        self.owned_snapshots.insert(snapshot.id);
+        self.prefixes.insert(prefix, id);
+        self.synthetic_handles.insert(handle.clone(), id);
+        self.checkpoint_handles.insert(id, handle.clone());
+        self.count(&node);
+        self.nodes.insert(id, node);
+        Ok((id, handle))
+    }
+
+    /// Associates a synthetic `kvlink_checkpoint_id` handle with an existing checkpoint.
+    pub fn register_synthetic_handle(
+        &mut self,
+        id: CheckpointId,
+        handle: Option<String>,
+    ) -> Result<String> {
+        self.checkpoint(id)?;
+        let handle = match handle {
+            Some(h) => {
+                if h.trim().is_empty() {
+                    return Err("synthetic checkpoint handle must be nonempty".into());
+                }
+                if let Some(&existing) = self.synthetic_handles.get(&h)
+                    && existing != id
+                {
+                    return Err(format!("synthetic checkpoint handle {h:?} already exists").into());
+                }
+                h
+            }
+            None => format!("kvlink-cp-{}", id.value()),
+        };
+        if let Some(prev) = self.checkpoint_handles.insert(id, handle.clone())
+            && prev != handle
+        {
+            self.synthetic_handles.remove(&prev);
+        }
+        self.synthetic_handles.insert(handle.clone(), id);
+        Ok(handle)
+    }
+
+    /// Looks up a GPU-ready synthetic checkpoint by its `kvlink_checkpoint_id` handle.
+    pub fn lookup_synthetic(&self, handle: &str) -> Result<Option<Lookup>> {
+        let Some(&id) = self.synthetic_handles.get(handle) else {
+            return Ok(None);
+        };
+        let node = self.checkpoint(id)?;
+        if !node.ready {
+            return Ok(None);
+        }
+        Ok(Some(Lookup {
+            checkpoint: Some(id),
+            consumed_tokens: node.prefix.consumed_tokens,
+            pages: self.page_chain(id)?,
+            snapshot: Some(node.snapshot),
+        }))
+    }
+
+    /// Resolves a synthetic `kvlink_checkpoint_id` handle to its [`CheckpointId`].
+    pub fn synthetic_checkpoint_id(&self, handle: &str) -> Option<CheckpointId> {
+        self.synthetic_handles.get(handle).copied()
+    }
+
+    /// Copy-on-write clone of `source_id` replacing `[p_start..p_end)` with `replacement_pages`
+    /// and registering the resulting immutable checkpoint under a synthetic `kvlink_checkpoint_id`
+    /// handle (supports both prefix-hashed and synthetic base checkpoints).
+    #[allow(clippy::too_many_arguments)]
+    pub fn clone_with_replaced_pages_synthetic(
+        &mut self,
+        source_id: CheckpointId,
+        p_start: usize,
+        p_end: usize,
+        replacement_pages: &[PageId],
+        new_snapshot: StateSnapshot,
+        core_parameters_digest: [u8; 16],
+        ready_after: Fence,
+        role: RetentionRole,
+        use_epoch: u64,
+        handle: Option<String>,
+    ) -> Result<(CheckpointId, String)> {
+        let source_ready = self.checkpoint(source_id)?.ready;
+        if !source_ready {
+            return Err("cannot clone a checkpoint before GPU readiness".into());
+        }
+        let source_chain = self.page_chain(source_id)?;
+        let total_pages = source_chain.len();
+        if p_start > p_end || p_end > total_pages {
+            return Err(format!(
+                "replacement page range [{p_start}..{p_end}) exceeds source chain length {total_pages}"
+            )
+            .into());
+        }
+        for page in replacement_pages {
+            if page.0 >= self.page_capacity || self.owned_pages.contains(page) {
+                return Err(
+                    "replacement pages are out of capacity or already owned (must be CoW pages)"
+                        .into(),
+                );
+            }
+        }
+        let mut new_pages =
+            Vec::with_capacity(p_start + replacement_pages.len() + (total_pages - p_end));
+        new_pages.extend_from_slice(&source_chain[..p_start]);
+        new_pages.extend_from_slice(replacement_pages);
+        new_pages.extend_from_slice(&source_chain[p_end..]);
+        self.publish_synthetic_checkpoint(
+            handle,
+            &new_pages,
+            new_snapshot,
+            core_parameters_digest,
+            ready_after,
+            role,
+            use_epoch,
+        )
+    }
+
     /// Creates a new immutable checkpoint cloning `source_id`'s `PageId` chain with
     /// `[p_start..p_end)` replaced copy-on-write by `replacement_pages`.
     ///
@@ -826,6 +1054,9 @@ impl PrefixCheckpointCache {
             self.demote_expired_reused(page_horizon, node_horizon);
         }
         self.prefixes.remove(&node.prefix);
+        if let Some(handle) = self.checkpoint_handles.remove(&id) {
+            self.synthetic_handles.remove(&handle);
+        }
         if let Some(parent) = node.parent {
             let new_count = {
                 let parent_node = self.nodes.get_mut(&parent).unwrap();
@@ -908,6 +1139,9 @@ impl PrefixCheckpointCache {
             self.demote_expired_reused(page_horizon, node_horizon);
         }
         self.prefixes.remove(&node.prefix);
+        if let Some(handle) = self.checkpoint_handles.remove(&id) {
+            self.synthetic_handles.remove(&handle);
+        }
         let retired = RetiredResources {
             checkpoint: id,
             key: node.prefix,

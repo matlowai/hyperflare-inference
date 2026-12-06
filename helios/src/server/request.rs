@@ -331,6 +331,20 @@ pub(super) fn prepare_validated_inference(
         message_boundaries.sort_unstable();
         message_boundaries.dedup();
     }
+    if let Some(explicit) = &opts.message_boundaries {
+        for &boundary in explicit {
+            if boundary >= tokens.len() {
+                return Err(format!(
+                    "message_boundaries entry {boundary} must be strictly less than prompt length {}",
+                    tokens.len()
+                )
+                .into());
+            }
+            message_boundaries.push(boundary);
+        }
+        message_boundaries.sort_unstable();
+        message_boundaries.dedup();
+    }
     let mut sampling = sampling_parameters(object, &config.sampling_defaults, &config.sampling_ranges)?;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
     let core_parameters = config
@@ -516,6 +530,8 @@ pub(super) fn prepare_validated_inference(
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
             preserve_message_anchor,
+            force_boundary_snapshots: opts.force_boundary_snapshots,
+            kvlink_checkpoint_id: opts.kvlink_checkpoint_id.clone(),
         },
         output,
         rendered_prompt: rendered.text,
