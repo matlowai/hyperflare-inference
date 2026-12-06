@@ -1749,7 +1749,12 @@ impl ModelRuntime {
             .resolve_core_parameters(&request.core_parameters)
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
         let page_tokens = self.config.contract.cache.page_tokens.max(1);
-        let pad_token = frontend.bos_token_id().unwrap_or(0);
+        let pad_token = frontend
+            .encode("\n", false)
+            .ok()
+            .and_then(|toks| toks.last().copied())
+            .or_else(|| frontend.bos_token_id())
+            .unwrap_or(0);
         // Guard C: encode primer and code body strictly with `parse_special = false`.
         let primer_raw = match (&request.primer_tokens, &request.primer_text) {
             (Some(tokens), _) => tokens.clone(),
@@ -1783,9 +1788,13 @@ impl ModelRuntime {
         }
         let body = crate::kvlink::pad_to_page_alignment(&body_raw, pad_token, page_tokens);
         let primer_len = primer.len();
-        let mut tokens = Vec::with_capacity(primer_len + body.len());
+        let endpoint_len = primer_len + body.len();
+        // Append one sentinel `\n` token past `endpoint_len` so `endpoint_len < tokens.len()`
+        // is always an exact 64-token-aligned interior `message_boundaries` snapshot cut!
+        let mut tokens = Vec::with_capacity(endpoint_len + 1);
         tokens.extend_from_slice(&primer);
         tokens.extend_from_slice(&body);
+        tokens.push(pad_token);
         if tokens.len() + 1 > self.config.limits.max_sequence_tokens {
             return Err(Error::admission(
                 AdmissionError::Context,
@@ -1799,9 +1808,10 @@ impl ModelRuntime {
             ));
         }
         let mut message_boundaries = Vec::new();
-        if primer_len > 0 && primer_len < tokens.len() {
+        if primer_len > 0 && primer_len < endpoint_len {
             message_boundaries.push(primer_len);
         }
+        message_boundaries.push(endpoint_len);
         let data = crate::model::PromptData {
             positions: (0..tokens.len()).map(|i| [i as i64; 3]).collect(),
             vision_token_indices: vec![-1; tokens.len()],
