@@ -15,14 +15,18 @@
 //!    Helios's own `Frontend` with strict Guard C (`encode_ordinary` / `parse_special = false`).
 
 use flare_helios::{
+    cache::StateSnapshot,
     frontend::{Asset, Frontend, FrontendAssets},
     kvlink::{
-        BpeValidPagePadder, CODEC_ENCODING_BFLOAT16, CODEC_ENCODING_BYTES,
-        CODEC_ENCODING_FLOAT32_MATRIX_128, ComposeMode, DEFAULT_DECAY_BLEND_GAMMA,
-        KVB2_FP8_MROPE_SHIFT_CUBIN, KvExtractRequest, StateRowKvLinkLayout, compose_gdn_state_host,
+        BpeValidPagePadder, BrickRecord, BrickRegistry, CODEC_ENCODING_BFLOAT16,
+        CODEC_ENCODING_BYTES, CODEC_ENCODING_FLOAT32_MATRIX_128, ComposeMode,
+        DEFAULT_DECAY_BLEND_GAMMA, KVB2_FP8_MROPE_SHIFT_CUBIN, KvEvictRequest, KvEvictResponse,
+        KvExtractRequest, StateRowKvLinkLayout, compose_gdn_state_host,
         compose_state_row_bytes_host, decay_blend_batch_weights, pad_to_page_alignment_bpe_valid,
         validate_cubin_elf,
     },
+    model::VisionCapabilities,
+    scheduler::{RequestScheduler, SchedulerCapabilities, SchedulerLimits},
     server::{
         DeterministicNgramLoopPolicy, LOOP_BREAKER_CHECK_STRIDE, LOOP_BREAKER_MIN_REPS,
         LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW, LoopPolicyContext,
@@ -531,4 +535,190 @@ fn phase3_bpe_valid_page_padder_all_remainders_1_to_63_on_real_warmind_tokenizer
     let exact_64 = &aligned_raw[..64];
     let unchanged = pad_to_page_alignment_bpe_valid(&frontend, exact_64, 64).unwrap();
     assert_eq!(unchanged, exact_64);
+}
+
+fn make_aliased_scheduler(pages: u32, snapshots: u32) -> RequestScheduler {
+    RequestScheduler::new(
+        [0x77; 32],
+        SchedulerLimits {
+            max_active: 2,
+            request_slots: 2,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 256,
+            pages,
+            snapshots,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 1,
+            vocabulary: 32000,
+            page_tokens: 64,
+            vision: VisionCapabilities {
+                feature_slots: 0,
+                features_per_request: 0,
+                max_images: 0,
+                patches_per_feature: 0,
+                patch_capacities: Vec::new(),
+            },
+            draft_pages_per_request: 0,
+            completion_inputs: Vec::new(),
+            speculative_allocations: Vec::new(),
+            state_rows_per_request: None,
+            core_parameters: Vec::new(),
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn phase3_kvlink_storage_prevents_snapshot_page_aliasing_and_eviction_panic() {
+    // Mirrors production unified cache pool where each STATE_ROWS snapshot aliases 3 KV pages.
+    let mut scheduler = make_aliased_scheduler(24, 4);
+    let alias_ranges = [0..3u32, 3..6, 6..9, 9..12];
+    scheduler.share_snapshot_pages(&alias_ranges).unwrap();
+
+    let digest = [0x33u8; 16];
+    let mut handles = Vec::new();
+
+    // 16 rounds of allocate + publish on a 4-snapshot aliased pool forces continuous eviction
+    // and `release_snapshot` calls. Previously panicked at `cache_memory.rs:827: snapshot alias ownership`.
+    for round in 0..16usize {
+        let (pages, snaps) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+        let snap = snaps[0];
+        let aliased = &alias_ranges[snap.0 as usize];
+        for &p in &pages {
+            assert!(
+                !aliased.contains(&p.0),
+                "round {round}: KV page {} aliased snapshot {} backing {:?}",
+                p.0,
+                snap.0,
+                aliased
+            );
+        }
+        let (_cp_id, handle) = scheduler
+            .publish_synthetic_checkpoint(
+                None,
+                &pages,
+                StateSnapshot {
+                    id: snap,
+                    consumed_tokens: 128,
+                },
+                digest,
+            )
+            .unwrap();
+        handles.push(handle);
+    }
+    assert!(
+        scheduler.stats().snapshot_evictions >= 12,
+        "expected >= 12 synthetic checkpoint evictions under pressure, got {}",
+        scheduler.stats().snapshot_evictions
+    );
+
+    // Rollback via `release_kvlink_storage` must cleanly restore free pages, free snapshots,
+    // and `snapshot_backing_pages` without leaking any alias refcount.
+    let (pages, snaps) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    let stats_during = scheduler.stats();
+    scheduler.release_kvlink_storage(pages, snaps);
+    let stats_after = scheduler.stats();
+    assert_eq!(stats_after.free_pages, stats_during.free_pages + 2 + 3);
+    assert_eq!(
+        stats_after.free_snapshots,
+        stats_during.free_snapshots + 1
+    );
+    assert_eq!(
+        stats_after.snapshot_backing_pages,
+        stats_during.snapshot_backing_pages - 3
+    );
+}
+
+#[test]
+fn phase3_kv_evict_removes_by_id_prefix_all_and_unpins_checkpoints() {
+    let mut scheduler = make_aliased_scheduler(32, 4);
+    let alias_ranges = [0..2u32, 2..4, 4..6, 6..8];
+    scheduler.share_snapshot_pages(&alias_ranges).unwrap();
+
+    let mut registry = BrickRegistry::new();
+    let digest = [0x11u8; 16];
+
+    // Pin 4 bricks (filling ALL 4 snapshot slots so further mounts would fail until evicted!).
+    let names = ["tr54_a", "tr54_b", "tr55_a", "keep_me"];
+    for name in names {
+        let (pages, snaps) = scheduler.allocate_kvlink_storage(1, 1).unwrap();
+        let snap = snaps[0];
+        let (cp_id, _) = scheduler
+            .publish_synthetic_checkpoint(
+                None,
+                &pages,
+                StateSnapshot {
+                    id: snap,
+                    consumed_tokens: 64,
+                },
+                digest,
+            )
+            .unwrap();
+        scheduler.pin_checkpoint(cp_id).unwrap();
+        let record = BrickRecord::new(
+            name,
+            pages,
+            scheduler.snapshot_slot(snap),
+            Some(cp_id),
+            0,
+            64,
+            vec![1; 64],
+            Default::default(),
+        );
+        registry.register(record).unwrap();
+    }
+    // All 4 snapshots are pinned -> allocating a 5th snapshot MUST fail with Capacity!
+    assert!(scheduler.allocate_kvlink_storage(1, 1).is_err());
+
+    // 1. Evict by prefix `"tr54_"` -> removes `tr54_a` and `tr54_b` and unpins both!
+    let removed_prefix = registry.evict(&[], Some("tr54_"), false);
+    assert_eq!(removed_prefix.len(), 2);
+    assert_eq!(registry.len(), 2);
+    for brick in removed_prefix {
+        scheduler
+            .unpin_checkpoint(brick.checkpoint_id.unwrap())
+            .unwrap();
+    }
+
+    // Now that 2 checkpoints are unpinned, allocating a new snapshot succeeds via clean eviction!
+    let (new_pages, new_snaps) = scheduler.allocate_kvlink_storage(1, 1).unwrap();
+    scheduler.release_kvlink_storage(new_pages, new_snaps);
+
+    // 2. Evict by explicit `brick_ids` (`tr55_a`).
+    let removed_id = registry.evict(&["tr55_a".to_owned(), "nonexistent".to_owned()], None, false);
+    assert_eq!(removed_id.len(), 1);
+    assert_eq!(removed_id[0].brick_id, "tr55_a");
+    scheduler
+        .unpin_checkpoint(removed_id[0].checkpoint_id.unwrap())
+        .unwrap();
+    assert_eq!(registry.len(), 1);
+
+    // 3. Evict `all: true` -> empties registry and unpins `keep_me`.
+    let removed_all = registry.evict(&[], None, true);
+    assert_eq!(removed_all.len(), 1);
+    assert_eq!(removed_all[0].brick_id, "keep_me");
+    scheduler
+        .unpin_checkpoint(removed_all[0].checkpoint_id.unwrap())
+        .unwrap();
+    assert!(registry.is_empty());
+
+    // 4. Verify `/v1/kv/evict` DTO serde round-trip.
+    let req: KvEvictRequest = serde_json::from_value(json!({
+        "brick_ids": ["b1"],
+        "prefix": "tr54_",
+        "all": false
+    }))
+    .unwrap();
+    assert_eq!(req.brick_ids, vec!["b1"]);
+    assert_eq!(req.prefix.as_deref(), Some("tr54_"));
+    assert!(!req.all);
+    let resp = KvEvictResponse {
+        evicted: 3,
+        remaining: 1,
+    };
+    assert_eq!(
+        serde_json::to_value(&resp).unwrap(),
+        json!({"evicted": 3, "remaining": 1})
+    );
 }

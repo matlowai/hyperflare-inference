@@ -816,6 +816,31 @@ pub(super) async fn kv_patch(
     }
 }
 
+/// `POST /v1/kv/evict`: Evicts registered VRAM bricks and unpins their backing checkpoints.
+pub(super) async fn kv_evict(
+    State(state): State<Arc<HttpState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let body = match read_kv_body(&state, request).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let req: crate::kvlink::KvEvictRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return error(
+                Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                format!("invalid /v1/kv/evict payload: {err}"),
+            );
+        }
+    };
+    match state.model.kv_evict(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

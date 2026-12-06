@@ -833,6 +833,10 @@ enum KvControlCommand {
         started: std::time::Instant,
         reply: oneshot::Sender<Result<crate::kvlink::KvPatchResponse>>,
     },
+    Evict {
+        request: crate::kvlink::KvEvictRequest,
+        reply: oneshot::Sender<Result<crate::kvlink::KvEvictResponse>>,
+    },
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -2061,6 +2065,23 @@ impl ModelRuntime {
         })?
     }
 
+    pub async fn kv_evict(
+        &self,
+        request: crate::kvlink::KvEvictRequest,
+    ) -> Result<crate::kvlink::KvEvictResponse> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::Evict {
+            request,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/evict",
+            )
+        })?
+    }
+
     fn enqueue_many(
         &self,
         prompts: Vec<Prompt>,
@@ -2505,6 +2526,10 @@ impl<'a> Worker<'a> {
                         self.handle_kv_patch(request, core_parameters, replacement_tokens, started);
                     let _ = reply.send(result);
                 }
+                KvControlCommand::Evict { request, reply } => {
+                    let result = self.handle_kv_evict(request);
+                    let _ = reply.send(result);
+                }
             }
         }
         Ok(true)
@@ -2648,7 +2673,17 @@ impl<'a> Worker<'a> {
         }
         let base_snap = self.scheduler.cache().checkpoint(base_id)?.snapshot();
         let base_slot = self.scheduler.snapshot_slot(base_snap);
-        let (cow_pages, cow_snaps) = self.scheduler.allocate_kvlink_storage(repl_page_count, 1)?;
+        // Pin `base_id` across `allocate_kvlink_storage` so eviction cannot retire the base
+        // checkpoint before `patch_pages_gpu` and `patch_synthetic_checkpoint` complete.
+        self.scheduler.pin_checkpoint(base_id)?;
+        let (cow_pages, cow_snaps) = match self.scheduler.allocate_kvlink_storage(repl_page_count, 1)
+        {
+            Ok(storage) => storage,
+            Err(error) => {
+                let _ = self.scheduler.unpin_checkpoint(base_id);
+                return Err(error);
+            }
+        };
         let cow_snap = cow_snaps[0];
         let cow_slot = self.scheduler.snapshot_slot(cow_snap);
         if let (Some(geometry), Some(composer)) =
@@ -2668,10 +2703,11 @@ impl<'a> Worker<'a> {
             } {
                 self.scheduler
                     .release_kvlink_storage(cow_pages, vec![cow_snap]);
+                let _ = self.scheduler.unpin_checkpoint(base_id);
                 return Err(error);
             }
         }
-        let (_, handle) = match self.scheduler.patch_synthetic_checkpoint(
+        let patch_result = self.scheduler.patch_synthetic_checkpoint(
             base_id,
             request.page_start,
             request.page_end,
@@ -2682,7 +2718,9 @@ impl<'a> Worker<'a> {
             },
             digest,
             None,
-        ) {
+        );
+        let _ = self.scheduler.unpin_checkpoint(base_id);
+        let (_, handle) = match patch_result {
             Ok(patched) => patched,
             Err(error) => {
                 self.scheduler
@@ -2704,6 +2742,27 @@ impl<'a> Worker<'a> {
             checkpoint_id: handle,
             patch_ms: started.elapsed().as_secs_f64() * 1000.0,
             total_tokens: new_total_tokens,
+        })
+    }
+
+    fn handle_kv_evict(
+        &mut self,
+        request: crate::kvlink::KvEvictRequest,
+    ) -> Result<crate::kvlink::KvEvictResponse> {
+        let removed = self.kvlink_bricks.evict(
+            &request.brick_ids,
+            request.prefix.as_deref(),
+            request.all,
+        );
+        let evicted = removed.len();
+        for brick in removed {
+            if let Some(cp_id) = brick.checkpoint_id {
+                let _ = self.scheduler.unpin_checkpoint(cp_id);
+            }
+        }
+        Ok(crate::kvlink::KvEvictResponse {
+            evicted,
+            remaining: self.kvlink_bricks.len(),
         })
     }
 
@@ -4351,9 +4410,7 @@ impl<'a> Worker<'a> {
             let _ = self.scheduler.unpin_checkpoint(cp_id);
             return Err(err);
         }
-        if let Some(old_cp) = replaced_cp
-            && old_cp != cp_id
-        {
+        if let Some(old_cp) = replaced_cp {
             let _ = self.scheduler.unpin_checkpoint(old_cp);
         }
         Ok(crate::kvlink::KvExtractResponse {

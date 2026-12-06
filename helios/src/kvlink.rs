@@ -607,6 +607,38 @@ impl BrickRegistry {
         self.bricks.remove(brick_id)
     }
 
+    /// Removes bricks matching `brick_ids`, `prefix`, or `all = true`, returning the
+    /// removed records so callers can unpin their backing checkpoints cleanly.
+    pub fn evict(
+        &mut self,
+        brick_ids: &[String],
+        prefix: Option<&str>,
+        all: bool,
+    ) -> Vec<BrickRecord> {
+        if all {
+            return self.bricks.drain().map(|(_, record)| record).collect();
+        }
+        let mut keys_to_remove: Vec<String> = Vec::new();
+        for id in brick_ids {
+            if self.bricks.contains_key(id) && !keys_to_remove.contains(id) {
+                keys_to_remove.push(id.clone());
+            }
+        }
+        if let Some(pfx) = prefix
+            && !pfx.is_empty()
+        {
+            for key in self.bricks.keys() {
+                if key.starts_with(pfx) && !keys_to_remove.contains(key) {
+                    keys_to_remove.push(key.clone());
+                }
+            }
+        }
+        keys_to_remove
+            .into_iter()
+            .filter_map(|k| self.bricks.remove(&k))
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.bricks.len()
     }
@@ -2020,6 +2052,26 @@ pub struct KvPatchResponse {
     pub checkpoint_id: String,
     pub patch_ms: f64,
     pub total_tokens: u64,
+}
+
+/// Request payload for `POST /v1/kv/evict`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct KvEvictRequest {
+    #[serde(default)]
+    pub brick_ids: Vec<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Response payload for `POST /v1/kv/evict`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct KvEvictResponse {
+    pub evicted: usize,
+    pub remaining: usize,
 }
 
 #[cfg(test)]

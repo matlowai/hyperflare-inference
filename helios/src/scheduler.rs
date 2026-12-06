@@ -2596,18 +2596,64 @@ impl RequestScheduler {
     }
 
     /// Allocates `pages` physical KV pages and `snapshots` `STATE_ROWS` snapshot slots
-    /// from the scheduler's free lists (evicting unpinned cache entries if needed).
+    /// from the scheduler's unified cache pool (evicting unpinned cache entries if needed).
+    ///
+    /// Snapshots are reserved FIRST via [`Self::reserve_snapshot`] so their aliased
+    /// backing pages (`snapshot_pages[snap]`) are removed from `self.free_pages` and
+    /// tracked in `self.page_snapshot_refs` before any KV page is popped, guaranteeing
+    /// zero memory aliasing and clean `release_snapshot` ownership on eviction/rollback.
     pub fn allocate_kvlink_storage(
         &mut self,
         pages: usize,
         snapshots: usize,
     ) -> Result<(Vec<PageId>, Vec<SnapshotId>)> {
-        self.ensure_resources(pages, snapshots)?;
+        let mut allocated_snapshots = Vec::with_capacity(snapshots);
+        if snapshots == 0 {
+            self.ensure_resources(pages, 0)?;
+        } else {
+            for i in 0..snapshots {
+                let remaining_snaps = snapshots - i;
+                if let Err(err) = self.ensure_resources(pages, remaining_snaps) {
+                    for s in allocated_snapshots {
+                        self.release_snapshot(s);
+                    }
+                    return Err(err);
+                }
+                let Some(snap) = self.reserve_snapshot(pages) else {
+                    for s in allocated_snapshots {
+                        self.release_snapshot(s);
+                    }
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Capacity,
+                        "insufficient free STATE_ROWS snapshots for KVLink mount",
+                    ));
+                };
+                allocated_snapshots.push(snap);
+            }
+        }
         let mut allocated_pages = Vec::with_capacity(pages);
-        for _ in 0..pages {
+        // Prefer KV pages outside every `snapshot_pages` alias range first so mounted
+        // KVLink checkpoints never unnecessarily block free `STATE_ROWS` snapshots!
+        if !self.snapshot_pages.is_empty() && pages > 0 {
+            let unaliased: Vec<PageId> = self
+                .free_pages
+                .iter()
+                .copied()
+                .filter(|p| !self.snapshot_pages.iter().any(|r| r.contains(&p.0)))
+                .take(pages)
+                .collect();
+            for page in unaliased {
+                self.free_pages.remove(&page);
+                allocated_pages.push(page);
+            }
+        }
+        while allocated_pages.len() < pages {
             let Some(page) = self.free_pages.pop_first() else {
                 for p in allocated_pages {
                     self.free_pages.insert(p);
+                }
+                for s in allocated_snapshots {
+                    self.release_snapshot(s);
                 }
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
@@ -2616,32 +2662,18 @@ impl RequestScheduler {
             };
             allocated_pages.push(page);
         }
-        let mut allocated_snapshots = Vec::with_capacity(snapshots);
-        for _ in 0..snapshots {
-            let Some(snap) = self.free_snapshots.pop_first() else {
-                for p in allocated_pages {
-                    self.free_pages.insert(p);
-                }
-                for s in allocated_snapshots {
-                    self.free_snapshots.insert(s);
-                }
-                return Err(crate::Error::admission(
-                    crate::AdmissionError::Capacity,
-                    "insufficient free STATE_ROWS snapshots for KVLink mount",
-                ));
-            };
-            allocated_snapshots.push(snap);
-        }
         Ok((allocated_pages, allocated_snapshots))
     }
 
-    /// Returns unused KVLink storage back to the scheduler's free lists on error rollback.
+    /// Returns unused KVLink storage back to the scheduler's free lists on error rollback,
+    /// releasing each snapshot through [`Self::release_snapshot`] to maintain exact
+    /// `page_snapshot_refs` / `snapshot_backing_pages` ownership.
     pub fn release_kvlink_storage(&mut self, pages: Vec<PageId>, snapshots: Vec<SnapshotId>) {
         for page in pages {
             self.free_pages.insert(page);
         }
         for snap in snapshots {
-            self.free_snapshots.insert(snap);
+            self.release_snapshot(snap);
         }
     }
 

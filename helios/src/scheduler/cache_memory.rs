@@ -2859,4 +2859,69 @@ mod tests {
         }
         s.free_pages.extend(held);
     }
+
+    #[test]
+    fn kvlink_storage_respects_snapshot_page_aliasing_and_eviction_ownership() {
+        let mut s = super::super::tests::scheduler(2, 24, 4);
+        let alias_ranges = [0..3u32, 3..6, 6..9, 9..12];
+        s.share_snapshot_pages(&alias_ranges).unwrap();
+
+        // 1. Allocate 1 snapshot + 2 pages, publish synthetic checkpoint, repeat 12 rounds
+        //    under heavy pressure (4 snapshots total) to force repeated eviction + release_snapshot!
+        let digest = [0xABu8; 16];
+        for round in 0..12u64 {
+            let (pages, snaps) = s.allocate_kvlink_storage(2, 1).unwrap();
+            let snap = snaps[0];
+            let aliased = &alias_ranges[snap.0 as usize];
+            for &p in &pages {
+                assert!(
+                    !aliased.contains(&p.0),
+                    "round {round}: KV page {} aliased snapshot {} backing range {:?}",
+                    p.0,
+                    snap.0,
+                    aliased
+                );
+                assert_eq!(
+                    s.page_snapshot_refs[p.0 as usize], 0,
+                    "allocated KV page must have 0 snapshot backing refs"
+                );
+            }
+            for backing_p in aliased.clone() {
+                assert_eq!(
+                    s.page_snapshot_refs[backing_p as usize], 1,
+                    "reserved snapshot backing page must hold refcount 1"
+                );
+                assert!(!s.free_pages.contains(&PageId(backing_p)));
+            }
+            s.publish_synthetic_checkpoint(
+                None,
+                &pages,
+                crate::cache::StateSnapshot {
+                    id: snap,
+                    consumed_tokens: 128,
+                },
+                digest,
+            )
+            .unwrap();
+        }
+
+        // 2. Rollback via release_kvlink_storage restores exact free pages, free snapshots,
+        //    and snapshot_backing_pages counts.
+        let (pages, snaps) = s.allocate_kvlink_storage(2, 1).unwrap();
+        let snap = snaps[0];
+        let aliased = &alias_ranges[snap.0 as usize];
+        let during_free_pages = s.free_pages.len();
+        let during_free_snaps = s.free_snapshots.len();
+        let during_backing = s.stats.snapshot_backing_pages;
+        for backing_p in aliased.clone() {
+            assert_eq!(s.page_snapshot_refs[backing_p as usize], 1);
+        }
+        s.release_kvlink_storage(pages, snaps);
+        assert_eq!(s.free_pages.len(), during_free_pages + 2 + aliased.len());
+        assert_eq!(s.free_snapshots.len(), during_free_snaps + 1);
+        assert_eq!(s.stats.snapshot_backing_pages, during_backing - aliased.len());
+        for backing_p in aliased.clone() {
+            assert_eq!(s.page_snapshot_refs[backing_p as usize], 0);
+        }
+    }
 }
