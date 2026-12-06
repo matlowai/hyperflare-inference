@@ -87,19 +87,23 @@ pub struct LoopBreaker {
     pub output: Option<crate::output::OutputConfig>,
 }
 
-/// Default n-gram length for the online `<think>` repetition detector.
-pub const LOOP_BREAKER_NGRAM: usize = 10;
-/// Minimum occurrences of any n-gram in the trailing window required to trigger.
-pub const LOOP_BREAKER_MIN_REPS: usize = 4;
+/// Default n-gram length for the hardened online `<think>` severe-loop detector.
+pub const LOOP_BREAKER_NGRAM: usize = 24;
+/// Minimum non-overlapping occurrences of any n-gram in the trailing window required to trigger.
+pub const LOOP_BREAKER_MIN_REPS: usize = 6;
 /// Trailing reasoning token window inspected by the repetition detector.
-pub const LOOP_BREAKER_WINDOW: usize = 512;
+pub const LOOP_BREAKER_WINDOW: usize = 1024;
 /// Minimum reasoning tokens generated before running the first loop check.
-pub const LOOP_BREAKER_MIN_TOKENS: usize = 48;
+pub const LOOP_BREAKER_MIN_TOKENS: usize = 8192;
 /// Check cadence (in reasoning tokens) once `LOOP_BREAKER_MIN_TOKENS` is reached.
-pub const LOOP_BREAKER_CHECK_STRIDE: usize = 8;
+pub const LOOP_BREAKER_CHECK_STRIDE: usize = 16;
 
-/// Returns `true` if any contiguous `ngram`-token subsequence occurs at least
-/// `min_reps` times within the trailing `window` tokens of `tokens`.
+/// Returns `true` if any contiguous `ngram`-token subsequence occurs at least `min_reps`
+/// **non-overlapping** times within the trailing `window` tokens of `tokens`.
+///
+/// Tracking `last_end_idx` per n-gram key (`idx >= last_end_idx`, updating `last_end_idx =
+/// idx + ngram`) prevents whitespace, indentation, or single-token runs from self-overlapping
+/// into false positives.
 pub fn has_token_ngram_loop(
     tokens: &[u32],
     ngram: usize,
@@ -111,30 +115,100 @@ pub fn has_token_ngram_loop(
     }
     let start = tokens.len().saturating_sub(window);
     let tail = &tokens[start..];
-    if tail.len() < ngram {
+    if tail.len() < ngram.saturating_mul(min_reps) {
         return false;
     }
-    let mut counts: HashMap<&[u32], usize> = HashMap::with_capacity(tail.len() - ngram + 1);
-    for gram in tail.windows(ngram) {
-        let count = counts.entry(gram).or_insert(0);
-        *count += 1;
-        if *count >= min_reps {
-            return true;
+    let mut state: HashMap<&[u32], (usize, usize)> =
+        HashMap::with_capacity(tail.len() - ngram + 1);
+    for (idx, gram) in tail.windows(ngram).enumerate() {
+        let entry = state.entry(gram).or_insert((0, 0));
+        if idx >= entry.1 {
+            entry.0 += 1;
+            entry.1 = idx + ngram;
+            if entry.0 >= min_reps {
+                return true;
+            }
         }
     }
     false
 }
 
+/// Snapshot of online reasoning telemetry supplied to a [`ReasoningLoopPolicy`].
+#[derive(Clone, Copy, Debug)]
+pub struct LoopPolicyContext<'a> {
+    /// Trailing sliding window of `<think>` tokens (up to `LOOP_BREAKER_WINDOW`).
+    pub window: &'a [u32],
+    /// Total reasoning tokens emitted so far in this request.
+    pub reasoning_tokens: usize,
+    /// Rolling mean truncated Shannon entropy $H_{top20}$ across recent reasoning steps (if tracked).
+    pub rolling_entropy: Option<f32>,
+    /// Peak $H_{top20}$ observed in the reasoning trace so far (if tracked).
+    pub peak_entropy: Option<f32>,
+}
+
+/// Architectural Note (Future Tiny Learned Loop-Detector Micro-Model):
+///
+/// The deterministic n-gram guard (`DeterministicNgramLoopPolicy`, 24-token × 6 non-overlapping
+/// repeats over a 1024-token window after 8192 `<think>` tokens) is strictly a severe-loop
+/// safety net designed to have zero false positives on legitimate code quoting inside `<think>`.
+///
+/// The planned replacement implementing this trait (mirroring `CuratorPolicy`) is a **tiny
+/// learned micro-model** consuming the per-step $H_{top20}$ logit-entropy trajectory alongside
+/// the sliding `<think>` token window to distinguish productive code/symbol re-inspection from
+/// genuine reasoning stalls before hitting verbatim collapse.
+pub trait ReasoningLoopPolicy: Send + Sync {
+    /// Returns `true` when the active `<think>` stream has entered a degenerate loop and should
+    /// trigger the request's configured `LoopBreakerMode` (`soft_nudge` or `nudge_close_think`).
+    fn should_break(&self, ctx: &LoopPolicyContext<'_>) -> bool;
+}
+
+/// Hardened deterministic severe-loop safety net implementing [`ReasoningLoopPolicy`].
+#[derive(Clone, Copy, Debug)]
+pub struct DeterministicNgramLoopPolicy {
+    pub ngram: usize,
+    pub min_reps: usize,
+    pub window: usize,
+    pub min_tokens: usize,
+    pub check_stride: usize,
+}
+
+impl Default for DeterministicNgramLoopPolicy {
+    fn default() -> Self {
+        Self {
+            ngram: LOOP_BREAKER_NGRAM,
+            min_reps: LOOP_BREAKER_MIN_REPS,
+            window: LOOP_BREAKER_WINDOW,
+            min_tokens: LOOP_BREAKER_MIN_TOKENS,
+            check_stride: LOOP_BREAKER_CHECK_STRIDE,
+        }
+    }
+}
+
+impl ReasoningLoopPolicy for DeterministicNgramLoopPolicy {
+    fn should_break(&self, ctx: &LoopPolicyContext<'_>) -> bool {
+        if ctx.reasoning_tokens < self.min_tokens
+            || self.check_stride == 0
+            || ctx.reasoning_tokens % self.check_stride != 0
+        {
+            return false;
+        }
+        has_token_ngram_loop(ctx.window, self.ngram, self.min_reps, self.window)
+    }
+}
+
 /// Lightweight ring-buffer `<think>` repetition detector.
 ///
-/// Inspects the last `LOOP_BREAKER_WINDOW` (512) reasoning tokens every
-/// `LOOP_BREAKER_CHECK_STRIDE` (8) tokens starting at `LOOP_BREAKER_MIN_TOKENS` (48),
-/// firing at most once per request.
+/// Delegates loop classification to [`DeterministicNgramLoopPolicy`] (inspecting the last
+/// `LOOP_BREAKER_WINDOW` = 1024 reasoning tokens every `LOOP_BREAKER_CHECK_STRIDE` = 16 tokens
+/// starting at `LOOP_BREAKER_MIN_TOKENS` = 8192, requiring `LOOP_BREAKER_MIN_REPS` = 6
+/// non-overlapping occurrences of a `LOOP_BREAKER_NGRAM` = 24-token sequence), firing at most
+/// once per request.
 #[derive(Clone, Debug)]
 pub struct ThinkLoopDetector {
     ring: VecDeque<u32>,
     reasoning_tokens: usize,
     triggered: bool,
+    policy: DeterministicNgramLoopPolicy,
 }
 
 impl Default for ThinkLoopDetector {
@@ -145,37 +219,51 @@ impl Default for ThinkLoopDetector {
 
 impl ThinkLoopDetector {
     pub fn new() -> Self {
+        Self::with_policy(DeterministicNgramLoopPolicy::default())
+    }
+
+    pub fn with_policy(policy: DeterministicNgramLoopPolicy) -> Self {
         Self {
-            ring: VecDeque::with_capacity(LOOP_BREAKER_WINDOW),
+            ring: VecDeque::with_capacity(policy.window.max(1)),
             reasoning_tokens: 0,
             triggered: false,
+            policy,
         }
     }
 
     /// Records one token emitted strictly while `reasoning_open()` is true.
-    /// Returns `true` on the single step where a loop is first detected.
+    /// Returns `true` on the single step where a severe loop is first detected.
     pub fn push_reasoning_token(&mut self, token: u32) -> bool {
+        self.push_reasoning_token_with_entropy(token, None, None)
+    }
+
+    /// Records one reasoning token along with optional $H_{top20}$ entropy trajectory telemetry
+    /// for policy evaluation (forwarding through the [`ReasoningLoopPolicy`] seam).
+    pub fn push_reasoning_token_with_entropy(
+        &mut self,
+        token: u32,
+        rolling_entropy: Option<f32>,
+        peak_entropy: Option<f32>,
+    ) -> bool {
         if self.triggered {
             return false;
         }
-        if self.ring.len() == LOOP_BREAKER_WINDOW {
+        let window_cap = self.policy.window.max(1);
+        if self.ring.len() == window_cap {
             self.ring.pop_front();
         }
         self.ring.push_back(token);
         self.reasoning_tokens += 1;
-        if self.reasoning_tokens >= LOOP_BREAKER_MIN_TOKENS
-            && self.reasoning_tokens % LOOP_BREAKER_CHECK_STRIDE == 0
-        {
-            let slice = self.ring.make_contiguous();
-            if has_token_ngram_loop(
-                slice,
-                LOOP_BREAKER_NGRAM,
-                LOOP_BREAKER_MIN_REPS,
-                LOOP_BREAKER_WINDOW,
-            ) {
-                self.triggered = true;
-                return true;
-            }
+        let slice = self.ring.make_contiguous();
+        let ctx = LoopPolicyContext {
+            window: slice,
+            reasoning_tokens: self.reasoning_tokens,
+            rolling_entropy,
+            peak_entropy,
+        };
+        if self.policy.should_break(&ctx) {
+            self.triggered = true;
+            return true;
         }
         false
     }
@@ -1755,23 +1843,18 @@ impl ModelRuntime {
             .and_then(|toks| toks.last().copied())
             .or_else(|| frontend.bos_token_id())
             .unwrap_or(0);
-        // Guard C: encode primer and code body strictly with `parse_special = false`.
-        let primer_raw = match (&request.primer_tokens, &request.primer_text) {
+        // Guard C: encode primer and code body strictly with `encode_ordinary` (`parse_special = false`).
+        let mut primer_raw = match (&request.primer_tokens, &request.primer_text) {
             (Some(tokens), _) => tokens.clone(),
             (None, Some(text)) if !text.is_empty() => frontend
-                .encode(text, false)
+                .encode_ordinary(text)
                 .map_err(|e| e.admission_context(AdmissionError::Invalid))?,
             _ => Vec::new(),
         };
-        let primer = if primer_raw.is_empty() {
-            Vec::new()
-        } else {
-            crate::kvlink::pad_to_page_alignment(&primer_raw, pad_token, page_tokens)
-        };
-        let body_raw = match (&request.body_tokens, &request.body_text) {
+        let mut body_raw = match (&request.body_tokens, &request.body_text) {
             (Some(tokens), _) => tokens.clone(),
             (None, Some(text)) => frontend
-                .encode(text, false)
+                .encode_ordinary(text)
                 .map_err(|e| e.admission_context(AdmissionError::Invalid))?,
             (None, None) => {
                 return Err(Error::admission(
@@ -1786,6 +1869,24 @@ impl ModelRuntime {
                 "kv/extract body must be nonempty",
             ));
         }
+        // Optional native `pos = 0` ChatML framing via Helios's own `Frontend` chat template
+        // (zero external tokenizer copy; Guard C strictly preserved on primer_text & body_text).
+        if let Some(sys) = request.chat_prefix_system.as_deref() {
+            let mut chat_prefix = super::request::render_chat_prefix_for_system(frontend, sys)
+                .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+            if !primer_raw.is_empty() {
+                chat_prefix.extend(primer_raw);
+                primer_raw = chat_prefix;
+            } else {
+                chat_prefix.extend(body_raw);
+                body_raw = chat_prefix;
+            }
+        }
+        let primer = if primer_raw.is_empty() {
+            Vec::new()
+        } else {
+            crate::kvlink::pad_to_page_alignment(&primer_raw, pad_token, page_tokens)
+        };
         let body = crate::kvlink::pad_to_page_alignment(&body_raw, pad_token, page_tokens);
         let primer_len = primer.len();
         let endpoint_len = primer_len + body.len();
@@ -1928,9 +2029,9 @@ impl ModelRuntime {
                 page_tokens,
             ))
         } else if let Some(text) = &request.replacement_text {
-            // Guard C: encode replacement code/text strictly with `parse_special = false`.
+            // Guard C: encode replacement code/text strictly with `encode_ordinary` (`parse_special = false`).
             let encoded = frontend
-                .encode(text, false)
+                .encode_ordinary(text)
                 .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
             if encoded.is_empty() {
                 return Err(Error::admission(
@@ -3775,7 +3876,11 @@ impl<'a> Worker<'a> {
                 } else if !terminating_eos
                     && is_open
                     && request.incoming.prompt.loop_breaker.is_some()
-                    && request.loop_detector.push_reasoning_token(token.token)
+                    && request.loop_detector.push_reasoning_token_with_entropy(
+                        token.token,
+                        (request.entropy.samples > 0).then(|| request.entropy.rolling_mean()),
+                        (request.entropy.samples > 0).then_some(request.entropy.peak),
+                    )
                 {
                     let live = self.scheduler.request(token.request)?;
                     let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
@@ -7196,8 +7301,8 @@ mod tests {
 
     #[test]
     fn token_ngram_loop_detector_zero_fp_and_immediate_catch() {
-        // Clean sequence of 600 unique tokens -> 0 false positives.
-        let clean: Vec<u32> = (1000..1600).collect();
+        // Clean sequence of 1200 unique tokens -> 0 false positives.
+        let clean: Vec<u32> = (1000..2200).collect();
         assert!(!has_token_ngram_loop(
             &clean,
             LOOP_BREAKER_NGRAM,
@@ -7211,35 +7316,45 @@ mod tests {
         assert!(!clean_detector.triggered());
         assert_eq!(clean_detector.window_len(), LOOP_BREAKER_WINDOW);
 
-        // 3 repetitions of a 10-gram -> below threshold (min_reps = 4), must not trigger.
-        let phrase: Vec<u32> = (10..20).collect();
-        let three_reps: Vec<u32> = phrase.iter().copied().cycle().take(30).collect();
+        // Self-overlapping whitespace/constant run of 100 identical tokens has only
+        // floor(100 / 24) = 4 non-overlapping 24-grams (< 6) -> must NOT trigger!
+        let spaces = vec![42u32; 100];
         assert!(!has_token_ngram_loop(
-            &three_reps,
+            &spaces,
             LOOP_BREAKER_NGRAM,
             LOOP_BREAKER_MIN_REPS,
             LOOP_BREAKER_WINDOW,
         ));
 
-        // 4 repetitions of a 10-gram -> immediate catch.
-        let four_reps: Vec<u32> = phrase.iter().copied().cycle().take(40).collect();
+        // 5 non-overlapping reps of a 24-gram -> below min_reps = 6, must not trigger.
+        let phrase: Vec<u32> = (10..34).collect();
+        let five_reps: Vec<u32> = phrase.iter().copied().cycle().take(24 * 5).collect();
+        assert!(!has_token_ngram_loop(
+            &five_reps,
+            LOOP_BREAKER_NGRAM,
+            LOOP_BREAKER_MIN_REPS,
+            LOOP_BREAKER_WINDOW,
+        ));
+
+        // 6 non-overlapping reps of a 24-gram -> immediate catch.
+        let six_reps: Vec<u32> = phrase.iter().copied().cycle().take(24 * 6).collect();
         assert!(has_token_ngram_loop(
-            &four_reps,
+            &six_reps,
             LOOP_BREAKER_NGRAM,
             LOOP_BREAKER_MIN_REPS,
             LOOP_BREAKER_WINDOW,
         ));
 
-        // Detector enforces tok >= 48, check stride 8, and max 1 trigger per request.
+        // Detector enforces tok >= 8192, check stride 16, and max 1 trigger per request.
         let mut detector = ThinkLoopDetector::new();
         let mut triggers = Vec::new();
-        for step in 1..=80usize {
+        for step in 1..=(LOOP_BREAKER_MIN_TOKENS + 64) {
             let tok = phrase[(step - 1) % phrase.len()];
             if detector.push_reasoning_token(tok) {
                 triggers.push(step);
             }
         }
-        assert_eq!(triggers, vec![48]);
+        assert_eq!(triggers, vec![LOOP_BREAKER_MIN_TOKENS]);
         assert!(detector.triggered());
     }
 

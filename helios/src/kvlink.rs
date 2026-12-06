@@ -26,7 +26,14 @@ use crate::{
 /// - `kvb2_shift_compressed_k_mrope`
 /// - `kvb2_compose_gdn_state`
 /// - `kvb2_shift_main_k_fp8_inplace`
+/// - `kvb2_batch_copy_shift_main_k_fp8`
+/// - `kvb2_batch_copy_pages_u128`
+/// - `kvb2_batch_copy_shift_selector_bf16`
+/// - `kvb2_batch_compose_gdn_state`
 pub const KVB2_FP8_MROPE_SHIFT_CUBIN: &[u8] = include_bytes!("kvlink/kvb2_fp8_mrope_shift.cubin");
+
+/// Default reusable GPU descriptor staging buffer size (1 MiB, allocated lazily once).
+pub const KVLINK_STAGING_MIN_BYTES: usize = 1 << 20;
 
 /// Default page alignment (`64` tokens = `16 × kpool(4)` records).
 pub const KVLINK_PAGE_TOKENS: usize = 64;
@@ -46,6 +53,8 @@ pub const QWEN4_COMPRESSED_RECORDS_PER_PAGE: i32 = 16;
 pub const CODEC_ENCODING_BYTES: u32 = 0;
 /// Selene `CodecField.encoding` wire ID for FP32 `(H, 128, 128)` GDN recurrent matrices (`Float32Matrix128`).
 pub const CODEC_ENCODING_FLOAT32_MATRIX_128: u32 = 1;
+/// Selene `CodecField.encoding` wire ID for BF16 tensors (`qsa.{L}.raw_keys`, `last_hidden`, etc.).
+pub const CODEC_ENCODING_BFLOAT16: u32 = 2;
 
 /// ELF machine ID for NVIDIA CUDA cubins (`EM_CUDA`).
 const EM_CUDA: u16 = 190;
@@ -379,12 +388,19 @@ pub struct StateRowKvLinkLayout {
     pub recurrent_spans: Vec<(u64, u64)>,
     /// Exact byte offset of `consumed_tokens: i64` inside `STATE_ROWS` (validated by `RESTORE`).
     pub consumed_tokens_offset: Option<u64>,
+    /// Sorted `(byte_offset, byte_length)` spans of `qsa.{L}.raw_positions` and `qsa.{L}.raw_rope`
+    /// that must be invalidated to `-1i64` (`0xFF` bytes) on 64-token-aligned synthetic checkpoints
+    /// so `RESTORE` never copies stale brick extraction positions into the QSA selector ring.
+    pub qsa_raw_invalidate_spans: Vec<(u64, u64)>,
+    /// Exact byte offsets of `qsa.{L}.raw_anchor` (`[1] i64`) across all QSA layers, stamped to
+    /// `(total_tokens - 1).max(0)` on synthetic checkpoints.
+    pub qsa_raw_anchor_offsets: Vec<u64>,
 }
 
 impl StateRowKvLinkLayout {
-    /// Derives the exact `STATE_ROWS` recurrent spans and `consumed_tokens` offset from a
-    /// rank's [`CacheGeometry`] (populated from `core.allocations` / `codec_fields`) and
-    /// optional [`ModelContract`] (`draft_cursor.state.offset`).
+    /// Derives the exact `STATE_ROWS` recurrent spans, `consumed_tokens` offset, and QSA
+    /// raw selector ring invalidation/anchor offsets from a rank's [`CacheGeometry`] and
+    /// optional [`PreparedContract`] (`draft_cursor.state.offset`).
     pub fn from_geometry_and_contract(
         geometry: &CacheGeometry,
         contract: Option<&PreparedContract>,
@@ -392,23 +408,28 @@ impl StateRowKvLinkLayout {
         let row_name = geometry.row.name.as_str();
         let row_bytes = geometry.row.unit_bytes;
 
-        let mut recurrent_spans: Vec<(u64, u64)> = geometry
+        let mut row_fields: Vec<_> = geometry
             .codec_fields
             .iter()
             .filter(|f| {
                 f.buffer == row_name
-                    && f.encoding == CODEC_ENCODING_FLOAT32_MATRIX_128
                     && f.length > 0
-                    && f.length.is_multiple_of(4)
                     && f.offset
                         .checked_add(f.length)
                         .is_some_and(|end| end <= row_bytes)
             })
+            .collect();
+        row_fields.sort_unstable_by_key(|f| f.offset);
+
+        let recurrent_spans: Vec<(u64, u64)> = row_fields
+            .iter()
+            .filter(|f| {
+                f.encoding == CODEC_ENCODING_FLOAT32_MATRIX_128 && f.length.is_multiple_of(4)
+            })
             .map(|f| (f.offset, f.length))
             .collect();
-        recurrent_spans.sort_unstable_by_key(|&(offset, _)| offset);
 
-        // 1. Authoritative source: `ModelContract` `draft_cursor.state` (`consumed_tokens: i64`).
+        // 1. Authoritative source: `PreparedContract` `draft_cursor.state` (`consumed_tokens: i64`).
         let mut consumed_tokens_offset = contract.and_then(|mc| {
             mc.graphs.iter().find_map(|g| {
                 let cursor = g.draft_cursor.as_ref()?;
@@ -428,12 +449,10 @@ impl StateRowKvLinkLayout {
                 .map(|&(off, len)| off + len)
                 .max()
                 .unwrap_or(0);
-            consumed_tokens_offset = geometry
-                .codec_fields
+            consumed_tokens_offset = row_fields
                 .iter()
                 .filter(|f| {
-                    f.buffer == row_name
-                        && f.encoding == CODEC_ENCODING_BYTES
+                    f.encoding == CODEC_ENCODING_BYTES
                         && f.length == 8
                         && f.offset >= after_gdn
                         && f.offset
@@ -444,9 +463,45 @@ impl StateRowKvLinkLayout {
                 .min();
         }
 
+        // 3. Auto-detect all QSA layers' `(raw_keys, raw_positions, raw_rope, raw_anchor)`
+        //    quadruples emitted after `consumed_tokens`:
+        //      - f[i]   = raw_keys      : BF16 (`encoding == 2`) or Bytes (`0`), len == 32 * raw_pos_len
+        //      - f[i+1] = raw_positions : Bytes (`0`), len = raw_pos_len (>= 8, multiple of 8)
+        //      - f[i+2] = raw_rope      : Bytes (`0`), len == 3 * raw_pos_len
+        //      - f[i+3] = raw_anchor    : Bytes (`0`), len == 8
+        let mut qsa_raw_invalidate_spans = Vec::new();
+        let mut qsa_raw_anchor_offsets = Vec::new();
+        let min_qsa_offset = consumed_tokens_offset.unwrap_or(0);
+        let mut idx = 0usize;
+        while idx + 3 < row_fields.len() {
+            let f_keys = row_fields[idx];
+            let f_pos = row_fields[idx + 1];
+            let f_rope = row_fields[idx + 2];
+            let f_anchor = row_fields[idx + 3];
+            let raw_pos_len = f_pos.length;
+            let keys_ok = matches!(f_keys.encoding, CODEC_ENCODING_BFLOAT16 | CODEC_ENCODING_BYTES)
+                && f_keys.length == raw_pos_len.saturating_mul(32);
+            let pos_ok = f_pos.encoding == CODEC_ENCODING_BYTES
+                && raw_pos_len >= 8
+                && raw_pos_len.is_multiple_of(8);
+            let rope_ok = f_rope.encoding == CODEC_ENCODING_BYTES
+                && f_rope.length == raw_pos_len.saturating_mul(3);
+            let anchor_ok = f_anchor.encoding == CODEC_ENCODING_BYTES && f_anchor.length == 8;
+            if f_keys.offset >= min_qsa_offset && keys_ok && pos_ok && rope_ok && anchor_ok {
+                qsa_raw_invalidate_spans.push((f_pos.offset, f_pos.length));
+                qsa_raw_invalidate_spans.push((f_rope.offset, f_rope.length));
+                qsa_raw_anchor_offsets.push(f_anchor.offset);
+                idx += 4;
+            } else {
+                idx += 1;
+            }
+        }
+
         Self {
             recurrent_spans,
             consumed_tokens_offset,
+            qsa_raw_invalidate_spans,
+            qsa_raw_anchor_offsets,
         }
     }
 }
@@ -562,7 +617,62 @@ pub fn compose_state_row_bytes_host(
         }
         dst_row[start..end].copy_from_slice(&(total_tokens as i64).to_le_bytes());
     }
+
+    // 4. Invalidate QSA raw selector ring positions/rope to `-1i64` (`0xFF`) and stamp
+    //    `raw_anchor = (total_tokens - 1).max(0)` so `RESTORE` never loads stale brick positions.
+    for &(offset, length) in &layout.qsa_raw_invalidate_spans {
+        let start = offset as usize;
+        let end = start + length as usize;
+        if end > row_len {
+            return Err("qsa raw invalidate span exceeds state row bounds".into());
+        }
+        dst_row[start..end].fill(0xFF);
+    }
+    let anchor_val = (total_tokens as i64).saturating_sub(1).max(0);
+    for &anchor_offset in &layout.qsa_raw_anchor_offsets {
+        let start = anchor_offset as usize;
+        let end = start + 8;
+        if end > row_len {
+            return Err("qsa raw anchor offset exceeds state row bounds".into());
+        }
+        dst_row[start..end].copy_from_slice(&anchor_val.to_le_bytes());
+    }
     Ok(())
+}
+
+/// Computes the exact single-pass brick weights matching sequential GDN composition across
+/// `n_bricks` bricks (`acc_0 = B_0`, `acc_k = g * acc_{k-1} + (1 - g) * B_k`):
+/// - `NaiveZero` -> empty vec (`n_bricks = 0` in kernel zeroes all recurrent spans).
+/// - `NaiveLast` -> `[0.0, ..., 0.0, 1.0]` (or empty when `n_bricks == 0`).
+/// - `DecayBlend { gamma }` -> `w[0] = g^(N-1)`, `w[k] = (1 - g) * g^(N-1-k)` for `k >= 1`,
+///   strictly summing to `1.0` for all `N >= 1`.
+pub fn decay_blend_batch_weights(n_bricks: usize, mode: ComposeMode) -> Vec<f32> {
+    if n_bricks == 0 {
+        return Vec::new();
+    }
+    match mode {
+        ComposeMode::NaiveZero => Vec::new(),
+        ComposeMode::NaiveLast => {
+            let mut weights = vec![0.0f32; n_bricks];
+            weights[n_bricks - 1] = 1.0;
+            weights
+        }
+        ComposeMode::DecayBlend { gamma } => {
+            if n_bricks == 1 {
+                return vec![1.0];
+            }
+            let g = gamma.clamp(0.0, 1.0) as f64;
+            let one_minus_g = 1.0 - g;
+            let mut weights = vec![0.0f32; n_bricks];
+            let mut pow = 1.0f64;
+            for k in (1..n_bricks).rev() {
+                weights[k] = (one_minus_g * pow) as f32;
+                pow *= g;
+            }
+            weights[0] = pow as f32;
+            weights
+        }
+    }
 }
 
 /// Kernel arguments for `kvb2_mount_k_mrope_fp8`.
@@ -638,10 +748,31 @@ struct LoadedKvLinkKernels {
     fn_shift_compressed_k_mrope: usize,
     fn_compose_gdn_state: usize,
     fn_shift_main_k_fp8_inplace: usize,
+    fn_batch_copy_shift_main_k_fp8: usize,
+    fn_batch_copy_pages_u128: usize,
+    fn_batch_copy_shift_selector_bf16: usize,
+    fn_batch_compose_gdn_state: usize,
     stream: Stream,
     sync_event: Event,
     d_page_table: Option<DeviceBuffer>,
     d_page_table_cap: usize,
+    d_staging: Option<DeviceBuffer>,
+    d_staging_cap: usize,
+    staging_host: Vec<u8>,
+}
+
+fn pack_staged_bytes<T: Copy>(staging: &mut Vec<u8>, slice: &[T]) -> u64 {
+    let rem = staging.len() % 8;
+    if rem != 0 {
+        staging.resize(staging.len() + (8 - rem), 0);
+    }
+    let offset = staging.len() as u64;
+    let byte_len = std::mem::size_of_val(slice);
+    if byte_len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+        staging.extend_from_slice(bytes);
+    }
+    offset
 }
 
 /// Lazily-initialized SM120 GPU-to-GPU composer executing `kvb2_fp8_mrope_shift.cubin`
@@ -684,16 +815,35 @@ impl KvLinkGpuComposer {
             let fn_shift_main_k_fp8_inplace = module.function(
                 CStr::from_bytes_with_nul(b"kvb2_shift_main_k_fp8_inplace\0").unwrap(),
             )?;
+            let fn_batch_copy_shift_main_k_fp8 = module.function(
+                CStr::from_bytes_with_nul(b"kvb2_batch_copy_shift_main_k_fp8\0").unwrap(),
+            )?;
+            let fn_batch_copy_pages_u128 = module.function(
+                CStr::from_bytes_with_nul(b"kvb2_batch_copy_pages_u128\0").unwrap(),
+            )?;
+            let fn_batch_copy_shift_selector_bf16 = module.function(
+                CStr::from_bytes_with_nul(b"kvb2_batch_copy_shift_selector_bf16\0").unwrap(),
+            )?;
+            let fn_batch_compose_gdn_state = module.function(
+                CStr::from_bytes_with_nul(b"kvb2_batch_compose_gdn_state\0").unwrap(),
+            )?;
             self.loaded = Some(LoadedKvLinkKernels {
                 _module: module,
                 fn_mount_k_mrope_fp8,
                 fn_shift_compressed_k_mrope,
                 fn_compose_gdn_state,
                 fn_shift_main_k_fp8_inplace,
+                fn_batch_copy_shift_main_k_fp8,
+                fn_batch_copy_pages_u128,
+                fn_batch_copy_shift_selector_bf16,
+                fn_batch_compose_gdn_state,
                 stream,
                 sync_event,
                 d_page_table: None,
                 d_page_table_cap: 0,
+                d_staging: None,
+                d_staging_cap: 0,
+                staging_host: Vec::with_capacity(64 * 1024),
             });
         }
         Ok(self.loaded.as_mut().unwrap())
@@ -954,111 +1104,364 @@ impl KvLinkGpuComposer {
         }
     }
 
-    /// Shifts rotary dims of copied destination pages across all `MainKeyFp8` (`kv-*-key`)
-    /// and `SelectorKeyBf16` (`kv-*-selector`) planes when `pos_target != orig_pos_offset`.
+    /// Batched GPU-to-GPU KV page copy + MRoPE shift + `STATE_ROWS` composition +
+    /// `consumed_tokens` stamp using ONE descriptor upload and at most 4 SM120 kernel launches.
     ///
     /// # Safety
-    /// All pages in `dst_pages` must be valid live GPU pages in `geometry`.
-    unsafe fn shift_copied_pages_mrope(
+    /// All plane/row addresses and page/slot indices must be valid live GPU allocations.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dispatch_batched_compose(
         &mut self,
         geometry: &CacheGeometry,
-        dst_pages: &[PageId],
-        pos_target: i64,
-        orig_pos_offset: i64,
+        state_layout: &StateRowKvLinkLayout,
+        src_pages: &[u32],
+        dst_pages: &[u32],
+        delta_pos: &[i64],
+        base_or_last_row_addr: u64,
+        dst_row_addr: u64,
+        gdn_src_row_ptrs: &[u64],
+        gdn_weights: &[f32],
+        run_gdn_kernel: bool,
+        consumed_tokens: i64,
     ) -> Result<()> {
-        let delta = pos_target - orig_pos_offset;
-        if delta == 0 || dst_pages.is_empty() {
-            return Ok(());
+        let n_pages = src_pages.len();
+        if n_pages != dst_pages.len() || n_pages != delta_pos.len() {
+            return Err("batched page descriptor arrays must have equal length".into());
         }
         let page_tokens = i32::try_from(geometry.page_tokens)
             .map_err(|_| "page_tokens exceeds i32")?;
+        let row_bytes = geometry.row.unit_bytes;
+        let row_bytes_usize =
+            usize::try_from(row_bytes).map_err(|_| "STATE_ROWS unit_bytes exceeds usize")?;
+
+        // Group planes by (KvPlaneKind, unit_bytes) — on WARMIND v2 this produces exactly
+        // 3 groups (10 MainKeyFp8 @ 32768B, 10 PositionInvariant @ 32768B, 10 SelectorKeyBf16 @ 4096B).
+        let mut main_k_groups: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut selector_groups: Vec<(u64, Vec<u64>)> = Vec::new();
+        let mut copy_groups: Vec<(u64, Vec<u64>)> = Vec::new();
         for plane in &geometry.planes {
-            match classify_kv_plane(&plane.name) {
-                KvPlaneKind::MainKeyFp8 => {
-                    let bytes_per_head_page =
-                        geometry.page_tokens.saturating_mul(QWEN4_HEAD_DIM as u64);
-                    if bytes_per_head_page == 0
-                        || !plane.unit_bytes.is_multiple_of(bytes_per_head_page)
-                    {
-                        continue;
-                    }
-                    let n_kv_heads = (plane.unit_bytes / bytes_per_head_page) as i32;
-                    if n_kv_heads <= 0 {
-                        continue;
-                    }
-                    for &dst_page in dst_pages {
-                        let page_addr = plane
-                            .address
-                            .checked_add(u64::from(dst_page.0) * plane.unit_bytes)
-                            .ok_or("main_k page address overflow")?;
-                        unsafe {
-                            self.launch_shift_main_k_fp8_inplace(&ShiftMainKFp8Args {
-                                main_k_page: page_addr,
-                                delta_pos: delta,
-                                n_tokens: page_tokens,
-                                n_kv_heads,
-                                head_dim: QWEN4_HEAD_DIM,
-                                rotary_dim: QWEN4_ROTARY_DIM,
-                                rope_theta: QWEN4_ROPE_THETA,
-                                mrope_s0: QWEN4_MROPE_SECTIONS[0],
-                                mrope_s1: QWEN4_MROPE_SECTIONS[1],
-                                mrope_s2: QWEN4_MROPE_SECTIONS[2],
-                            })?;
-                        }
-                    }
-                }
-                KvPlaneKind::SelectorKeyBf16 => {
-                    let recs_per_page = QWEN4_COMPRESSED_RECORDS_PER_PAGE;
-                    let bytes_per_record_slot = (recs_per_page as u64).saturating_mul(2);
-                    if bytes_per_record_slot == 0
-                        || !plane.unit_bytes.is_multiple_of(bytes_per_record_slot)
-                    {
-                        continue;
-                    }
-                    let compressed_head_dim = (plane.unit_bytes / bytes_per_record_slot) as i32;
-                    if compressed_head_dim < QWEN4_ROTARY_DIM {
-                        continue;
-                    }
-                    for &dst_page in dst_pages {
-                        let page_addr = plane
-                            .address
-                            .checked_add(u64::from(dst_page.0) * plane.unit_bytes)
-                            .ok_or("selector page address overflow")?;
-                        unsafe {
-                            self.launch_shift_compressed_k_mrope(&ShiftCompressedKMropeArgs {
-                                src_compressed_k: page_addr,
-                                dst_compressed_k: page_addr,
-                                dst_page_table: 0,
-                                delta_pos_3d: 0,
-                                pos_target,
-                                orig_pos_offset,
-                                n_records: recs_per_page,
-                                records_per_page: recs_per_page,
-                                n_heads: 1,
-                                compressed_head_dim,
-                                rotary_dim: QWEN4_ROTARY_DIM,
-                                rope_theta: QWEN4_ROPE_THETA,
-                                mrope_s0: QWEN4_MROPE_SECTIONS[0],
-                                mrope_s1: QWEN4_MROPE_SECTIONS[1],
-                                mrope_s2: QWEN4_MROPE_SECTIONS[2],
-                            })?;
-                        }
-                    }
-                }
-                KvPlaneKind::PositionInvariant => {}
+            let target = match classify_kv_plane(&plane.name) {
+                KvPlaneKind::MainKeyFp8 => &mut main_k_groups,
+                KvPlaneKind::SelectorKeyBf16 => &mut selector_groups,
+                KvPlaneKind::PositionInvariant => &mut copy_groups,
+            };
+            if let Some((_, ptrs)) = target.iter_mut().find(|(ub, _)| *ub == plane.unit_bytes) {
+                ptrs.push(plane.address);
+            } else {
+                target.push((plane.unit_bytes, vec![plane.address]));
             }
         }
+
+        let span_offsets: Vec<u64> = state_layout
+            .recurrent_spans
+            .iter()
+            .filter(|&&(_, len)| len > 0 && len.is_multiple_of(4))
+            .map(|&(off, _)| off)
+            .collect();
+        let span_n_fp32: Vec<i64> = state_layout
+            .recurrent_spans
+            .iter()
+            .filter(|&&(_, len)| len > 0 && len.is_multiple_of(4))
+            .map(|&(_, len)| (len / 4) as i64)
+            .collect();
+        let max_span_n_fp32 = span_n_fp32.iter().copied().max().unwrap_or(0);
+
+        let loaded = self.ensure_loaded()?;
+        loaded.staging_host.clear();
+
+        let src_pages_off = pack_staged_bytes(&mut loaded.staging_host, src_pages);
+        let dst_pages_off = pack_staged_bytes(&mut loaded.staging_host, dst_pages);
+        let delta_pos_off = pack_staged_bytes(&mut loaded.staging_host, delta_pos);
+
+        let main_k_staged: Vec<(u64, u64, usize)> = main_k_groups
+            .iter()
+            .map(|(ub, ptrs)| (*ub, pack_staged_bytes(&mut loaded.staging_host, ptrs), ptrs.len()))
+            .collect();
+        let copy_staged: Vec<(u64, u64, usize)> = copy_groups
+            .iter()
+            .map(|(ub, ptrs)| (*ub, pack_staged_bytes(&mut loaded.staging_host, ptrs), ptrs.len()))
+            .collect();
+        let selector_staged: Vec<(u64, u64, usize)> = selector_groups
+            .iter()
+            .map(|(ub, ptrs)| (*ub, pack_staged_bytes(&mut loaded.staging_host, ptrs), ptrs.len()))
+            .collect();
+
+        let gdn_src_off = pack_staged_bytes(&mut loaded.staging_host, gdn_src_row_ptrs);
+        let gdn_w_off = pack_staged_bytes(&mut loaded.staging_host, gdn_weights);
+        let span_off_off = pack_staged_bytes(&mut loaded.staging_host, &span_offsets);
+        let span_n_off = pack_staged_bytes(&mut loaded.staging_host, &span_n_fp32);
+        let consumed_stage_off =
+            pack_staged_bytes(&mut loaded.staging_host, std::slice::from_ref(&consumed_tokens));
+        let anchor_val = consumed_tokens.saturating_sub(1).max(0);
+        let anchor_stage_off =
+            pack_staged_bytes(&mut loaded.staging_host, std::slice::from_ref(&anchor_val));
+
+        // Lazily allocate (or grow) the reusable 1 MiB device staging buffer.
+        let required_bytes = loaded.staging_host.len().max(KVLINK_STAGING_MIN_BYTES);
+        if loaded.d_staging.is_none() || loaded.d_staging_cap < loaded.staging_host.len() {
+            loaded.d_staging = Some(loaded.stream.alloc_device(required_bytes)?);
+            loaded.d_staging_cap = required_bytes;
+        }
+        let d_base = loaded.d_staging.as_ref().unwrap().ptr();
+
+        // Single HtoD upload of all page, plane, GDN span, and consumed_tokens descriptors!
+        unsafe {
+            loaded.stream.copy_htod_async(
+                d_base,
+                loaded.staging_host.as_ptr().cast::<c_void>(),
+                loaded.staging_host.len(),
+            )?;
+        }
+
+        let d_src_pages = d_base + src_pages_off;
+        let d_dst_pages = d_base + dst_pages_off;
+        let d_delta_pos = d_base + delta_pos_off;
+        let n_pages_i32 = i32::try_from(n_pages).map_err(|_| "n_pages exceeds i32")?;
+
+        // Launch 1: Batched copy + FP8 MRoPE shift across all `kv-*-key` planes x all pages.
+        if n_pages > 0 {
+            for (unit_bytes, ptrs_off, n_planes) in main_k_staged {
+                let bytes_per_head_page =
+                    geometry.page_tokens.saturating_mul(QWEN4_HEAD_DIM as u64);
+                if bytes_per_head_page == 0 || !unit_bytes.is_multiple_of(bytes_per_head_page) {
+                    continue;
+                }
+                let n_kv_heads = (unit_bytes / bytes_per_head_page) as i32;
+                if n_kv_heads <= 0 {
+                    continue;
+                }
+                let grid_x = u32::try_from(
+                    (n_pages as u64) * geometry.page_tokens * (n_kv_heads as u64),
+                )
+                .map_err(|_| "kvb2_batch_copy_shift_main_k_fp8 grid_x exceeds u32")?;
+                let grid_y = u32::try_from(n_planes)
+                    .map_err(|_| "kvb2_batch_copy_shift_main_k_fp8 grid_y exceeds u32")?;
+                let mut d_planes = d_base + ptrs_off;
+                let mut d_src = d_src_pages;
+                let mut d_dst = d_dst_pages;
+                let mut d_delta = d_delta_pos;
+                let mut n_planes_i32 = n_planes as i32;
+                let mut n_pages_arg = n_pages_i32;
+                let mut ub = unit_bytes;
+                let mut pt = page_tokens;
+                let mut nkh = n_kv_heads;
+                let mut hd = QWEN4_HEAD_DIM;
+                let mut rd = QWEN4_ROTARY_DIM;
+                let mut theta = QWEN4_ROPE_THETA;
+                let mut params: [*mut c_void; 12] = [
+                    (&mut d_planes as *mut u64).cast(),
+                    (&mut d_src as *mut u64).cast(),
+                    (&mut d_dst as *mut u64).cast(),
+                    (&mut d_delta as *mut u64).cast(),
+                    (&mut n_planes_i32 as *mut i32).cast(),
+                    (&mut n_pages_arg as *mut i32).cast(),
+                    (&mut ub as *mut u64).cast(),
+                    (&mut pt as *mut i32).cast(),
+                    (&mut nkh as *mut i32).cast(),
+                    (&mut hd as *mut i32).cast(),
+                    (&mut rd as *mut i32).cast(),
+                    (&mut theta as *mut f32).cast(),
+                ];
+                unsafe {
+                    loaded.stream.launch_2d(
+                        loaded.fn_batch_copy_shift_main_k_fp8,
+                        grid_x,
+                        grid_y,
+                        64,
+                        0,
+                        &mut params,
+                        "kvb2_batch_copy_shift_main_k_fp8",
+                    )?;
+                }
+            }
+
+            // Launch 2: Batched uint4 page copy across all `kv-*-value` / invariant planes.
+            for (unit_bytes, ptrs_off, n_planes) in copy_staged {
+                let grid_x = u32::try_from(n_pages)
+                    .map_err(|_| "kvb2_batch_copy_pages_u128 grid_x exceeds u32")?;
+                let grid_y = u32::try_from(n_planes)
+                    .map_err(|_| "kvb2_batch_copy_pages_u128 grid_y exceeds u32")?;
+                let mut d_planes = d_base + ptrs_off;
+                let mut d_src = d_src_pages;
+                let mut d_dst = d_dst_pages;
+                let mut n_planes_i32 = n_planes as i32;
+                let mut n_pages_arg = n_pages_i32;
+                let mut ub = unit_bytes;
+                let mut params: [*mut c_void; 6] = [
+                    (&mut d_planes as *mut u64).cast(),
+                    (&mut d_src as *mut u64).cast(),
+                    (&mut d_dst as *mut u64).cast(),
+                    (&mut n_planes_i32 as *mut i32).cast(),
+                    (&mut n_pages_arg as *mut i32).cast(),
+                    (&mut ub as *mut u64).cast(),
+                ];
+                unsafe {
+                    loaded.stream.launch_2d(
+                        loaded.fn_batch_copy_pages_u128,
+                        grid_x,
+                        grid_y,
+                        256,
+                        0,
+                        &mut params,
+                        "kvb2_batch_copy_pages_u128",
+                    )?;
+                }
+            }
+
+            // Launch 3: Batched copy + BF16 MRoPE shift across all `kv-*-selector` planes.
+            for (unit_bytes, ptrs_off, n_planes) in selector_staged {
+                let recs_per_page = QWEN4_COMPRESSED_RECORDS_PER_PAGE;
+                let bytes_per_record_slot = (recs_per_page as u64).saturating_mul(2);
+                if bytes_per_record_slot == 0 || !unit_bytes.is_multiple_of(bytes_per_record_slot) {
+                    continue;
+                }
+                let compressed_head_dim = (unit_bytes / bytes_per_record_slot) as i32;
+                if compressed_head_dim < QWEN4_ROTARY_DIM {
+                    continue;
+                }
+                let grid_x = u32::try_from((n_pages as u64) * (recs_per_page as u64))
+                    .map_err(|_| "kvb2_batch_copy_shift_selector_bf16 grid_x exceeds u32")?;
+                let grid_y = u32::try_from(n_planes)
+                    .map_err(|_| "kvb2_batch_copy_shift_selector_bf16 grid_y exceeds u32")?;
+                let mut d_planes = d_base + ptrs_off;
+                let mut d_src = d_src_pages;
+                let mut d_dst = d_dst_pages;
+                let mut d_delta = d_delta_pos;
+                let mut n_planes_i32 = n_planes as i32;
+                let mut n_pages_arg = n_pages_i32;
+                let mut ub = unit_bytes;
+                let mut rpp = recs_per_page;
+                let mut chd = compressed_head_dim;
+                let mut rd = QWEN4_ROTARY_DIM;
+                let mut theta = QWEN4_ROPE_THETA;
+                let mut params: [*mut c_void; 11] = [
+                    (&mut d_planes as *mut u64).cast(),
+                    (&mut d_src as *mut u64).cast(),
+                    (&mut d_dst as *mut u64).cast(),
+                    (&mut d_delta as *mut u64).cast(),
+                    (&mut n_planes_i32 as *mut i32).cast(),
+                    (&mut n_pages_arg as *mut i32).cast(),
+                    (&mut ub as *mut u64).cast(),
+                    (&mut rpp as *mut i32).cast(),
+                    (&mut chd as *mut i32).cast(),
+                    (&mut rd as *mut i32).cast(),
+                    (&mut theta as *mut f32).cast(),
+                ];
+                unsafe {
+                    loaded.stream.launch_2d(
+                        loaded.fn_batch_copy_shift_selector_bf16,
+                        grid_x,
+                        grid_y,
+                        64,
+                        0,
+                        &mut params,
+                        "kvb2_batch_copy_shift_selector_bf16",
+                    )?;
+                }
+            }
+        }
+
+        // Copy full `last_row` / `base_row` metadata once into `dst_row` (preserving
+        // `conv1d`, `ple_*`, `rope_delta`, QSA boundary buffers, and DFlash2 context!).
+        if dst_row_addr != base_or_last_row_addr {
+            unsafe {
+                loaded
+                    .stream
+                    .copy_dtod_async(dst_row_addr, base_or_last_row_addr, row_bytes_usize)?;
+            }
+        }
+
+        // Launch 4: Single-pass batched GDN recurrent state compose across ALL 30 spans x ALL bricks.
+        if run_gdn_kernel && !span_offsets.is_empty() && max_span_n_fp32 > 0 {
+            let blocks_per_span = u32::try_from((max_span_n_fp32 + 255) / 256)
+                .unwrap_or(2048)
+                .min(2048)
+                .max(1);
+            let grid_y = u32::try_from(span_offsets.len())
+                .map_err(|_| "kvb2_batch_compose_gdn_state grid_y exceeds u32")?;
+            let mut dst_ptr = dst_row_addr;
+            let mut d_src_rows = d_base + gdn_src_off;
+            let mut d_weights = d_base + gdn_w_off;
+            let mut n_bricks_i32 = gdn_weights.len() as i32;
+            let mut d_span_offs = d_base + span_off_off;
+            let mut d_span_ns = d_base + span_n_off;
+            let mut n_spans_i32 = span_offsets.len() as i32;
+            let mut params: [*mut c_void; 7] = [
+                (&mut dst_ptr as *mut u64).cast(),
+                (&mut d_src_rows as *mut u64).cast(),
+                (&mut d_weights as *mut u64).cast(),
+                (&mut n_bricks_i32 as *mut i32).cast(),
+                (&mut d_span_offs as *mut u64).cast(),
+                (&mut d_span_ns as *mut u64).cast(),
+                (&mut n_spans_i32 as *mut i32).cast(),
+            ];
+            unsafe {
+                loaded.stream.launch_2d(
+                    loaded.fn_batch_compose_gdn_state,
+                    blocks_per_span,
+                    grid_y,
+                    256,
+                    0,
+                    &mut params,
+                    "kvb2_batch_compose_gdn_state",
+                )?;
+            }
+        }
+
+        // Stamp `consumed_tokens` (`i64`) via DtoD from the already-uploaded staging buffer.
+        if let Some(consumed_offset) = state_layout.consumed_tokens_offset {
+            let consumed_addr = dst_row_addr
+                .checked_add(consumed_offset)
+                .ok_or("consumed_tokens address overflow")?;
+            unsafe {
+                loaded.stream.copy_dtod_async(
+                    consumed_addr,
+                    d_base + consumed_stage_off,
+                    size_of::<i64>(),
+                )?;
+            }
+        }
+
+        // Invalidate QSA raw selector ring positions & rope (`-1i64` == `0xFF` bytes) and stamp
+        // `raw_anchor = (consumed_tokens - 1).max(0)` across all QSA layers so `RESTORE` never
+        // carries stale brick-extraction positions into the resumed sequence.
+        for &(inv_off, inv_len) in &state_layout.qsa_raw_invalidate_spans {
+            let inv_addr = dst_row_addr
+                .checked_add(inv_off)
+                .ok_or("qsa raw invalidate span address overflow")?;
+            let inv_usize =
+                usize::try_from(inv_len).map_err(|_| "qsa raw invalidate span exceeds usize")?;
+            unsafe {
+                loaded.stream.memset_d8_async(inv_addr, 0xFF, inv_usize)?;
+            }
+        }
+        for &anchor_off in &state_layout.qsa_raw_anchor_offsets {
+            let anchor_addr = dst_row_addr
+                .checked_add(anchor_off)
+                .ok_or("qsa raw anchor address overflow")?;
+            unsafe {
+                loaded.stream.copy_dtod_async(
+                    anchor_addr,
+                    d_base + anchor_stage_off,
+                    size_of::<i64>(),
+                )?;
+            }
+        }
+
+        // Explicit stream event sync before returning (retires all GPU copies & kernels
+        // and keeps `loaded.staging_host` live until the HtoD upload is retired).
+        loaded.stream.record(&loaded.sync_event)?;
+        loaded.sync_event.synchronize()?;
         Ok(())
     }
 
     /// Composes `bricks` GPU-to-GPU directly into `dst_pages` and `dst_slot` using
-    /// `geometry` and `state_layout`:
-    /// - Copies all KV planes GPU-to-GPU and shifts rotary dims on both `MainKeyFp8`
-    ///   (`kv-*-key`) and `SelectorKeyBf16` (`kv-*-selector`) when `pos_target != orig_pos_offset`.
-    /// - Copies full `last_row` metadata into `dst_slot`, composes **strictly** over
-    ///   `state_layout.recurrent_spans` (never touching `conv1d`, `ple_*`, `rope_delta`, or
-    ///   QSA/DFlash2 buffers!), stamps `total_tokens as i64` at `consumed_tokens_offset`,
-    ///   and synchronizes the stream event before returning.
+    /// `geometry` and `state_layout` in **<= 4 batched SM120 kernel launches**:
+    /// - 1 launch across all `kv-*-key` planes x all pages (copy + FP8 MRoPE shift)
+    /// - 1 launch across all `kv-*-value` planes x all pages (vectorized uint4 copy)
+    /// - 1 launch across all `kv-*-selector` planes x all pages (copy + BF16 MRoPE shift)
+    /// - 1 `copy_dtod_async` of `last_row` metadata + 1 launch across all GDN `recurrent` spans
+    /// - 8-byte `consumed_tokens` stamp + explicit stream event sync before returning.
     ///
     /// # Safety
     /// `geometry` plane/row addresses and all page/state slot IDs must be valid live
@@ -1084,31 +1487,23 @@ impl KvLinkGpuComposer {
             return Err("compose_bricks_gpu requires at least one brick".into());
         }
 
-        // 1. Copy every KV plane GPU-to-GPU into destination pages, applying in-place MRoPE
-        //    shifts on both `kv-*-key` (FP8) and `kv-*-selector` (BF16) planes when delta != 0.
+        let mut src_pages_flat = Vec::with_capacity(total_pages);
+        let mut dst_pages_flat = Vec::with_capacity(total_pages);
+        let mut delta_pos_flat = Vec::with_capacity(total_pages);
         let mut dst_cursor = 0usize;
         let mut pos_target = 0i64;
         for brick in bricks {
-            let brick_pages = brick.page_ids.len();
-            let dst_slice = &dst_pages[dst_cursor..dst_cursor + brick_pages];
-            unsafe {
-                self.copy_pages_dtod(geometry, &brick.page_ids, dst_slice)?;
-                self.shift_copied_pages_mrope(
-                    geometry,
-                    dst_slice,
-                    pos_target,
-                    brick.orig_pos_offset as i64,
-                )?;
+            let delta = pos_target - brick.orig_pos_offset as i64;
+            for (idx, &src_page) in brick.page_ids.iter().enumerate() {
+                src_pages_flat.push(src_page.0);
+                dst_pages_flat.push(dst_pages[dst_cursor + idx].0);
+                delta_pos_flat.push(delta);
             }
             pos_target += brick.n_tokens as i64;
-            dst_cursor += brick_pages;
+            dst_cursor += brick.page_ids.len();
         }
 
-        // 2. Compose STATE_ROWS into `dst_slot` — copy last brick metadata once, then
-        //    compose STRICTLY over `state_layout.recurrent_spans` (FP32 GDN matrices only!).
         let row_bytes = geometry.row.unit_bytes;
-        let row_bytes_usize =
-            usize::try_from(row_bytes).map_err(|_| "STATE_ROWS unit_bytes exceeds usize")?;
         let dst_row_addr = geometry
             .row
             .address
@@ -1121,108 +1516,49 @@ impl KvLinkGpuComposer {
             .checked_add(u64::from(last_slot.0) * row_bytes)
             .ok_or("last brick state row address overflow")?;
 
-        {
-            let loaded = self.ensure_loaded()?;
-            unsafe {
-                loaded
-                    .stream
-                    .copy_dtod_async(dst_row_addr, last_row_addr, row_bytes_usize)?;
-            }
-        }
-
-        for &(span_offset, span_bytes) in &state_layout.recurrent_spans {
-            if span_bytes == 0 || !span_bytes.is_multiple_of(4) {
-                continue;
-            }
-            let n_fp32 = (span_bytes / 4) as i64;
-            let span_usize = usize::try_from(span_bytes)
-                .map_err(|_| "recurrent span length exceeds usize")?;
-            let dst_span = dst_row_addr
-                .checked_add(span_offset)
-                .ok_or("destination recurrent span address overflow")?;
-            match mode {
-                ComposeMode::NaiveZero => unsafe {
-                    self.launch_compose_gdn_state(&ComposeGdnStateArgs {
-                        dst_recurrent: dst_span,
-                        src_a_recurrent: 0,
-                        src_b_recurrent: 0,
-                        n_elements: n_fp32,
-                        mode: ComposeMode::NaiveZero,
-                        renorm_scale: 1.0,
-                    })?;
-                },
-                ComposeMode::NaiveLast => {
-                    // Already copied verbatim from `last_row_addr` above.
-                }
-                ComposeMode::DecayBlend { gamma } => {
-                    if bricks.len() > 1 {
-                        // Seed ONLY this recurrent span from brick 0 (leaving non-recurrent
-                        // metadata from `last_row` untouched!), then fold bricks 1..N.
-                        let first_span = geometry
+        let (gdn_src_ptrs, gdn_weights, run_gdn_kernel) = match mode {
+            ComposeMode::NaiveZero => (Vec::new(), Vec::new(), true),
+            ComposeMode::NaiveLast => (Vec::new(), Vec::new(), false),
+            ComposeMode::DecayBlend { .. } => {
+                if bricks.len() <= 1 {
+                    (Vec::new(), Vec::new(), false)
+                } else {
+                    let mut ptrs = Vec::with_capacity(bricks.len());
+                    for brick in bricks {
+                        let addr = geometry
                             .row
                             .address
-                            .checked_add(u64::from(bricks[0].state_slot_id.0) * row_bytes)
-                            .and_then(|base| base.checked_add(span_offset))
-                            .ok_or("first brick recurrent span address overflow")?;
-                        {
-                            let loaded = self.ensure_loaded()?;
-                            unsafe {
-                                loaded
-                                    .stream
-                                    .copy_dtod_async(dst_span, first_span, span_usize)?;
-                            }
-                        }
-                        for brick in &bricks[1..] {
-                            let src_b = geometry
-                                .row
-                                .address
-                                .checked_add(u64::from(brick.state_slot_id.0) * row_bytes)
-                                .and_then(|base| base.checked_add(span_offset))
-                                .ok_or("brick recurrent span address overflow")?;
-                            unsafe {
-                                self.launch_compose_gdn_state(&ComposeGdnStateArgs {
-                                    dst_recurrent: dst_span,
-                                    src_a_recurrent: dst_span,
-                                    src_b_recurrent: src_b,
-                                    n_elements: n_fp32,
-                                    mode: ComposeMode::DecayBlend { gamma },
-                                    renorm_scale: 1.0,
-                                })?;
-                            }
-                        }
+                            .checked_add(u64::from(brick.state_slot_id.0) * row_bytes)
+                            .ok_or("brick state row address overflow")?;
+                        ptrs.push(addr);
                     }
+                    let weights = decay_blend_batch_weights(bricks.len(), mode);
+                    (ptrs, weights, true)
                 }
             }
-        }
+        };
 
-        // 3. Stamp `consumed_tokens` (`i64`) at `state_layout.consumed_tokens_offset` so
-        //    Helios's `RESTORE` graph validates `consumed == expected_consumed` bit-for-bit!
-        //    Keep `total_tokens_i64` alive on stack until AFTER `self.synchronize()` completes!
-        let total_tokens_i64 = pos_target;
-        if let Some(consumed_offset) = state_layout.consumed_tokens_offset {
-            let consumed_addr = dst_row_addr
-                .checked_add(consumed_offset)
-                .ok_or("consumed_tokens address overflow")?;
-            let loaded = self.ensure_loaded()?;
-            unsafe {
-                loaded.stream.copy_htod_async(
-                    consumed_addr,
-                    (&total_tokens_i64 as *const i64).cast::<c_void>(),
-                    size_of::<i64>(),
-                )?;
-            }
+        unsafe {
+            self.dispatch_batched_compose(
+                geometry,
+                state_layout,
+                &src_pages_flat,
+                &dst_pages_flat,
+                &delta_pos_flat,
+                last_row_addr,
+                dst_row_addr,
+                &gdn_src_ptrs,
+                &gdn_weights,
+                run_gdn_kernel,
+                pos_target,
+            )
         }
-
-        // 4. Explicit stream event sync before returning (retires all GPU copies, kernels,
-        //    and the stack-backed HtoD `consumed_tokens` stamp before publication).
-        self.synchronize()?;
-        Ok(())
     }
 
-    /// GPU-to-GPU CoW page patch helper for `/v1/kv/patch`: copies `repl_brick` pages into
-    /// `cow_pages`, shifts MRoPE rotary dims to `target_pos_offset`, clones `base_slot`'s
-    /// `STATE_ROWS` into `cow_slot`, stamps `new_total_tokens` at `consumed_tokens_offset`,
-    /// and synchronizes before publication.
+    /// Batched GPU-to-GPU CoW page patch helper for `/v1/kv/patch` (`< 0.5 ms`): copies
+    /// `repl_brick` pages into `cow_pages` with fused MRoPE shifts to `target_pos_offset`,
+    /// clones `base_slot`'s `STATE_ROWS` into `cow_slot`, stamps `new_total_tokens` at
+    /// `consumed_tokens_offset`, and synchronizes before publication.
     ///
     /// # Safety
     /// All pages and state slot IDs must be valid live GPU allocations in `geometry`.
@@ -1238,21 +1574,30 @@ impl KvLinkGpuComposer {
         target_pos_offset: i64,
         new_total_tokens: u64,
     ) -> Result<()> {
+        let mut src_pages_flat = Vec::new();
+        let mut dst_pages_flat = Vec::new();
+        let mut delta_pos_flat = Vec::new();
         if let Some(brick) = repl_brick {
-            unsafe {
-                self.copy_pages_dtod(geometry, &brick.page_ids, cow_pages)?;
-                self.shift_copied_pages_mrope(
-                    geometry,
-                    cow_pages,
-                    target_pos_offset,
-                    brick.orig_pos_offset as i64,
-                )?;
+            if brick.page_ids.len() != cow_pages.len() {
+                return Err(format!(
+                    "patch destination has {} pages, but replacement brick has {}",
+                    cow_pages.len(),
+                    brick.page_ids.len()
+                )
+                .into());
+            }
+            let delta = target_pos_offset - brick.orig_pos_offset as i64;
+            src_pages_flat.reserve(cow_pages.len());
+            dst_pages_flat.reserve(cow_pages.len());
+            delta_pos_flat.reserve(cow_pages.len());
+            for (&src_p, &dst_p) in brick.page_ids.iter().zip(cow_pages.iter()) {
+                src_pages_flat.push(src_p.0);
+                dst_pages_flat.push(dst_p.0);
+                delta_pos_flat.push(delta);
             }
         }
 
         let row_bytes = geometry.row.unit_bytes;
-        let row_bytes_usize =
-            usize::try_from(row_bytes).map_err(|_| "STATE_ROWS unit_bytes exceeds usize")?;
         let base_row_addr = geometry
             .row
             .address
@@ -1263,32 +1608,22 @@ impl KvLinkGpuComposer {
             .address
             .checked_add(u64::from(cow_slot.0) * row_bytes)
             .ok_or("cow state row address overflow")?;
-        {
-            let loaded = self.ensure_loaded()?;
-            unsafe {
-                loaded
-                    .stream
-                    .copy_dtod_async(cow_row_addr, base_row_addr, row_bytes_usize)?;
-            }
-        }
 
-        let total_tokens_i64 = new_total_tokens as i64;
-        if let Some(consumed_offset) = state_layout.consumed_tokens_offset {
-            let consumed_addr = cow_row_addr
-                .checked_add(consumed_offset)
-                .ok_or("consumed_tokens address overflow")?;
-            let loaded = self.ensure_loaded()?;
-            unsafe {
-                loaded.stream.copy_htod_async(
-                    consumed_addr,
-                    (&total_tokens_i64 as *const i64).cast::<c_void>(),
-                    size_of::<i64>(),
-                )?;
-            }
+        unsafe {
+            self.dispatch_batched_compose(
+                geometry,
+                state_layout,
+                &src_pages_flat,
+                &dst_pages_flat,
+                &delta_pos_flat,
+                base_row_addr,
+                cow_row_addr,
+                &[],
+                &[],
+                false,
+                new_total_tokens as i64,
+            )
         }
-
-        self.synchronize()?;
-        Ok(())
     }
 
     /// Uploads a temporary page table onto the device buffer if needed (for external callers).
@@ -1340,6 +1675,12 @@ pub struct KvExtractRequest {
     pub body_tokens: Option<Vec<u32>>,
     #[serde(default)]
     pub body_text: Option<String>,
+    /// Optional ChatML system message rendered via the model's own `Frontend` chat template
+    /// (`<|im_start|>system\n{sys}<|im_end|>\n<|im_start|>user\n`) and prepended at `pos = 0`
+    /// to `primer` (if non-empty) or `body` (if `primer` is empty), keeping `parse_special = false`
+    /// strictly enforced on `primer_text` and `body_text`.
+    #[serde(default)]
+    pub chat_prefix_system: Option<String>,
     #[serde(default)]
     pub core_parameters: CoreParameters,
 }
@@ -1407,4 +1748,221 @@ pub struct KvPatchResponse {
     pub checkpoint_id: String,
     pub patch_ms: f64,
     pub total_tokens: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
+
+    use super::*;
+
+    #[test]
+    fn embedded_sm120_cubin_contains_all_8_kernels() {
+        let info = validate_cubin_elf(KVB2_FP8_MROPE_SHIFT_CUBIN).unwrap();
+        assert_eq!(info.elf_class, 2);
+        assert_eq!(info.elf_data, 1);
+        assert_eq!(info.machine, EM_CUDA);
+        assert!(info.section_count > 0);
+        for symbol in [
+            b"kvb2_mount_k_mrope_fp8".as_slice(),
+            b"kvb2_shift_compressed_k_mrope".as_slice(),
+            b"kvb2_compose_gdn_state".as_slice(),
+            b"kvb2_shift_main_k_fp8_inplace".as_slice(),
+            b"kvb2_batch_copy_shift_main_k_fp8".as_slice(),
+            b"kvb2_batch_copy_pages_u128".as_slice(),
+            b"kvb2_batch_copy_shift_selector_bf16".as_slice(),
+            b"kvb2_batch_compose_gdn_state".as_slice(),
+        ] {
+            assert!(
+                KVB2_FP8_MROPE_SHIFT_CUBIN
+                    .windows(symbol.len())
+                    .any(|w| w == symbol),
+                "embedded cubin missing kernel symbol {}",
+                String::from_utf8_lossy(symbol)
+            );
+        }
+    }
+
+    #[test]
+    fn decay_blend_batch_weights_match_sequential_fold() {
+        let bricks: Vec<[f32; 4]> = vec![
+            [1.0, -2.0, 4.0, 0.5],
+            [3.0, 5.0, -1.0, 2.0],
+            [-4.0, 2.0, 6.0, 1.5],
+            [2.5, -1.5, 3.5, -3.0],
+            [0.25, 8.0, -2.5, 4.0],
+        ];
+        for gamma in [0.0f32, 0.35, DEFAULT_DECAY_BLEND_GAMMA, 1.0] {
+            let mode = ComposeMode::DecayBlend { gamma };
+            for n in 1..=bricks.len() {
+                let weights = decay_blend_batch_weights(n, mode);
+                assert_eq!(weights.len(), n);
+                let weight_sum: f32 = weights.iter().sum();
+                assert!(
+                    (weight_sum - 1.0).abs() < 1e-5,
+                    "gamma={gamma}, n={n}: weights sum={weight_sum}"
+                );
+
+                // Sequential reference fold: acc_0 = B_0, acc_k = g*acc_{k-1} + (1-g)*B_k.
+                let mut seq = bricks[0];
+                for brick in &bricks[1..n] {
+                    let prev = seq;
+                    compose_gdn_state_host(&mut seq, Some(&prev), Some(brick), mode, 1.0);
+                }
+
+                // Single-pass batched linear combination.
+                let mut batched = [0.0f32; 4];
+                for (w, brick) in weights.iter().zip(&bricks[..n]) {
+                    for i in 0..4 {
+                        batched[i] += w * brick[i];
+                    }
+                }
+                for i in 0..4 {
+                    assert!(
+                        (batched[i] - seq[i]).abs() < 1e-4,
+                        "gamma={gamma}, n={n}, elem={i}: batched={} vs seq={}",
+                        batched[i],
+                        seq[i]
+                    );
+                }
+            }
+        }
+        assert!(decay_blend_batch_weights(4, ComposeMode::NaiveZero).is_empty());
+        assert_eq!(
+            decay_blend_batch_weights(3, ComposeMode::NaiveLast),
+            vec![0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn state_row_layout_detects_all_10_qsa_layers_and_invalidates_raw_ring() {
+        // Construct a synthetic qwen38 / WARMIND v2 STATE_ROWS CodecField map with:
+        // - 2 GDN layers (recurrent + conv1d)
+        // - ple_convolution, last_hidden, consumed_tokens (8B), ple_history (16B), rope_delta (8B)
+        // - ALL 10 QSA layers (raw_keys 4096B BF16, raw_positions 128B, raw_rope 384B,
+        //   raw_anchor 8B, boundary_key 256B, boundary_value 256B, boundary_selector 128B)
+        let mut fields = Vec::new();
+        let mut offset = 0u64;
+        let mut push_field = |len: u64, encoding: u32| -> u64 {
+            offset = offset.div_ceil(256) * 256;
+            let start = offset;
+            fields.push(CodecField {
+                buffer: "continuations".into(),
+                offset: start,
+                length: len,
+                encoding,
+            });
+            offset += len;
+            start
+        };
+
+        let gdn0_rec = push_field(64, CODEC_ENCODING_FLOAT32_MATRIX_128);
+        let gdn0_conv = push_field(64, 20);
+        let gdn1_rec = push_field(64, CODEC_ENCODING_FLOAT32_MATRIX_128);
+        let _gdn1_conv = push_field(64, 20);
+        let _ple_conv = push_field(128, 32);
+        let _last_hidden = push_field(64, CODEC_ENCODING_BFLOAT16);
+        let consumed_off = push_field(8, CODEC_ENCODING_BYTES);
+        let _ple_hist = push_field(16, CODEC_ENCODING_BYTES);
+        let rope_delta_off = push_field(8, CODEC_ENCODING_BYTES);
+
+        let mut expected_inv = Vec::new();
+        let mut expected_anchors = Vec::new();
+        for _layer in 0..10 {
+            let _raw_keys = push_field(4096, CODEC_ENCODING_BFLOAT16);
+            let raw_pos = push_field(128, CODEC_ENCODING_BYTES);
+            let raw_rope = push_field(384, CODEC_ENCODING_BYTES);
+            let raw_anchor = push_field(8, CODEC_ENCODING_BYTES);
+            let _b_key = push_field(256, CODEC_ENCODING_BYTES);
+            let _b_val = push_field(256, CODEC_ENCODING_BYTES);
+            let _b_sel = push_field(128, CODEC_ENCODING_BFLOAT16);
+            expected_inv.push((raw_pos, 128));
+            expected_inv.push((raw_rope, 384));
+            expected_anchors.push(raw_anchor);
+        }
+        let row_bytes = offset.div_ceil(256) * 256;
+
+        let geometry = CacheGeometry {
+            page_tokens: 64,
+            page_capacity: 64,
+            row_capacity: 8,
+            row: Plane {
+                name: "continuations".into(),
+                address: 0x1000_0000,
+                unit_bytes: row_bytes,
+            },
+            planes: vec![Plane {
+                name: "kv-3-key".into(),
+                address: 0x2000_0000,
+                unit_bytes: 32768,
+            }],
+            placement: Default::default(),
+            codec_fields: fields,
+            snapshot_pages: Vec::new(),
+        };
+
+        let layout = StateRowKvLinkLayout::from_geometry_and_contract(&geometry, None);
+        assert_eq!(layout.recurrent_spans, vec![(gdn0_rec, 64), (gdn1_rec, 64)]);
+        assert_eq!(layout.consumed_tokens_offset, Some(consumed_off));
+        assert_eq!(layout.qsa_raw_invalidate_spans.len(), 20);
+        assert_eq!(layout.qsa_raw_invalidate_spans, expected_inv);
+        assert_eq!(layout.qsa_raw_anchor_offsets.len(), 10);
+        assert_eq!(layout.qsa_raw_anchor_offsets, expected_anchors);
+
+        // Verify host composition zeroes/blends recurrent spans, preserves conv1d/rope_delta,
+        // stamps consumed_tokens = 33_856, invalidates all 10 QSA raw_positions/raw_rope to -1,
+        // and stamps all 10 QSA raw_anchor fields to 33_855!
+        let mut brick = vec![0x33u8; row_bytes as usize];
+        brick[gdn0_conv as usize..gdn0_conv as usize + 64].fill(0x7A);
+        brick[rope_delta_off as usize..rope_delta_off as usize + 8]
+            .copy_from_slice(&17i64.to_le_bytes());
+        for &anc in &expected_anchors {
+            brick[anc as usize..anc as usize + 8].copy_from_slice(&4095i64.to_le_bytes());
+        }
+
+        let mut dst = vec![0u8; row_bytes as usize];
+        compose_state_row_bytes_host(
+            &mut dst,
+            &[&brick],
+            &layout,
+            ComposeMode::NaiveZero,
+            33_856,
+        )
+        .unwrap();
+        assert!(dst[gdn0_rec as usize..gdn0_rec as usize + 64].iter().all(|&b| b == 0));
+        assert_eq!(
+            &dst[gdn0_conv as usize..gdn0_conv as usize + 64],
+            &[0x7Au8; 64]
+        );
+        assert_eq!(
+            i64::from_le_bytes(
+                dst[consumed_off as usize..consumed_off as usize + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            33_856
+        );
+        assert_eq!(
+            i64::from_le_bytes(
+                dst[rope_delta_off as usize..rope_delta_off as usize + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            17
+        );
+        for &(inv_off, inv_len) in &expected_inv {
+            assert!(
+                dst[inv_off as usize..(inv_off + inv_len) as usize]
+                    .iter()
+                    .all(|&b| b == 0xFF),
+                "expected QSA raw span at {inv_off} to be invalidated to -1 (0xFF)"
+            );
+        }
+        for &anc in &expected_anchors {
+            assert_eq!(
+                i64::from_le_bytes(dst[anc as usize..anc as usize + 8].try_into().unwrap()),
+                33_855
+            );
+        }
+    }
 }

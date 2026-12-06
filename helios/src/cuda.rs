@@ -1198,13 +1198,27 @@ impl Stream {
         args: &mut [*mut c_void],
         label: &str,
     ) -> Result<()> {
+        unsafe { self.launch_2d(func, grid, 1, block, shared_bytes, args, label) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn launch_2d(
+        &self,
+        func: usize,
+        grid_x: u32,
+        grid_y: u32,
+        block_x: u32,
+        shared_bytes: u32,
+        args: &mut [*mut c_void],
+        label: &str,
+    ) -> Result<()> {
         self.driver.check(label, unsafe {
             (self.driver.launch_kernel)(
                 func as Handle,
-                grid,
+                grid_x,
+                grid_y,
                 1,
-                1,
-                block,
+                block_x,
                 1,
                 1,
                 shared_bytes,

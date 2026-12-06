@@ -213,6 +213,11 @@ pub(super) fn prepare_validated_inference(
             },
             echo,
         )
+    } else if opts.kvlink_tail_only && opts.kvlink_checkpoint_id.is_some() {
+        (
+            render_kvlink_chat_tail(frontend, &normalized, &options)?,
+            String::new(),
+        )
     } else {
         (frontend.render_chat(&normalized, &options)?, String::new())
     };
@@ -536,6 +541,123 @@ pub(super) fn prepare_validated_inference(
         output,
         rendered_prompt: rendered.text,
         echo,
+    })
+}
+
+const KVLINK_SYS_SENTINEL: &str = "__KVLINK_SYS_PREFIX_SENTINEL_7c9a3f__";
+const KVLINK_USER_SENTINEL: &str = "__KVLINK_USER_TAIL_SENTINEL_4b8e2d__";
+
+/// Renders the model's exact `<|im_start|>system\n{system_text}<|im_end|>\n<|im_start|>user\n`
+/// opening prefix tokens using Helios's own `Frontend` chat template, while keeping Guard C
+/// (`parse_special = false`) strictly enforced on `system_text`.
+pub fn render_chat_prefix_for_system(frontend: &Frontend, system_text: &str) -> Result<Vec<u32>> {
+    let probe_messages = [
+        serde_json::json!({ "role": "system", "content": KVLINK_SYS_SENTINEL }),
+        serde_json::json!({ "role": "user", "content": KVLINK_USER_SENTINEL }),
+    ];
+    let probe = frontend.render_chat(&probe_messages, &serde_json::Map::new())?;
+    let sys_idx = probe.text.find(KVLINK_SYS_SENTINEL).ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            "model chat template did not emit system message content for chat_prefix_system",
+        )
+    })?;
+    let after_sys_idx = sys_idx + KVLINK_SYS_SENTINEL.len();
+    let user_rel = probe.text[after_sys_idx..]
+        .find(KVLINK_USER_SENTINEL)
+        .ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                "model chat template did not emit user message opening for chat_prefix_system",
+            )
+        })?;
+    let before_sys = &probe.text[..sys_idx];
+    let between_sys_and_user = &probe.text[after_sys_idx..after_sys_idx + user_rel];
+
+    let mut tokens = Vec::new();
+    if !before_sys.is_empty() {
+        tokens.extend(frontend.encode(before_sys, true)?);
+    }
+    if !system_text.is_empty() {
+        // Guard C: never parse special/added control tokens inside caller-supplied system text.
+        tokens.extend(frontend.encode_ordinary(system_text)?);
+    }
+    if !between_sys_and_user.is_empty() {
+        tokens.extend(frontend.encode(between_sys_and_user, true)?);
+    }
+    Ok(tokens)
+}
+
+fn extract_message_text(message: &Value) -> Result<String> {
+    match message.get("content") {
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
+                }
+            }
+            Ok(out)
+        }
+        Some(Value::Null) | None => Ok(String::new()),
+        _ => Err(Error::admission(
+            AdmissionError::Invalid,
+            "kvlink_tail_only requires a text user message",
+        )),
+    }
+}
+
+/// Renders ONLY the trailing user message content (`parse_special = false`) followed by the
+/// model's exact assistant generation suffix (e.g. `<|im_end|>\n<|im_start|>assistant\n<think>\n`)
+/// for `kvlink_tail_only: true` requests attaching to a `pos = 0` ChatML-framed KVLink checkpoint.
+///
+/// This eliminates duplicate mid-context `<|im_start|>system` conversation resets while
+/// preserving full `reasoning_content` / `content` SSE splitting and `loop_breaker` behavior.
+pub fn render_kvlink_chat_tail(
+    frontend: &Frontend,
+    normalized: &[Value],
+    options: &serde_json::Map<String, Value>,
+) -> Result<crate::frontend::RenderedPrompt> {
+    let last_user = normalized
+        .iter()
+        .rev()
+        .find(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
+        .ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                "kvlink_tail_only requires at least one user message",
+            )
+        })?;
+    let user_text = extract_message_text(last_user)?;
+
+    let probe_messages = [serde_json::json!({ "role": "user", "content": KVLINK_USER_SENTINEL })];
+    let probe = frontend.render_chat(&probe_messages, options)?;
+    let sentinel_idx = probe.text.find(KVLINK_USER_SENTINEL).ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            "model chat template did not emit user content sentinel for kvlink_tail_only",
+        )
+    })?;
+    let suffix_text = &probe.text[sentinel_idx + KVLINK_USER_SENTINEL.len()..];
+
+    // Guard C: encode user content strictly with `encode_ordinary` (`parse_special = false`),
+    // and only parse template special tokens in the model-generated assistant suffix.
+    let mut token_ids = if user_text.is_empty() {
+        Vec::new()
+    } else {
+        frontend.encode_ordinary(&user_text)?
+    };
+    if !suffix_text.is_empty() {
+        token_ids.extend(frontend.encode(suffix_text, true)?);
+    }
+    Ok(crate::frontend::RenderedPrompt {
+        text: format!("{user_text}{suffix_text}"),
+        token_ids,
+        message_boundaries: Vec::new(),
+        image_sources: Vec::new(),
+        image_checkpoint_hints: Vec::new(),
+        ordinary: Vec::new(),
     })
 }
 

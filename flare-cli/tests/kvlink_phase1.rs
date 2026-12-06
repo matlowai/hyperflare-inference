@@ -20,9 +20,9 @@ use flare_helios::{
     execution::TokenLogprobs,
     offload::parse_daily_write_gb,
     server::{
-        EntropyTracker, LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW,
-        LoopBreakerMode, ThinkLoopDetector, format_ruled_out_marker, has_token_ngram_loop,
-        rebase_message_boundaries, splice_rebased_prefix_tokens,
+        EntropyTracker, LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM,
+        LOOP_BREAKER_WINDOW, LoopBreakerMode, ThinkLoopDetector, format_ruled_out_marker,
+        has_token_ngram_loop, rebase_message_boundaries, splice_rebased_prefix_tokens,
         splice_rewind_dead_branch_tokens, truncated_shannon_entropy_top20,
     },
 };
@@ -292,7 +292,7 @@ fn helios_ngram_loop_detector_and_mode_parsing() {
     assert!(LoopBreakerMode::parse("bogus").is_err());
 
     // 0 false positives on long non-repeating reasoning sequences.
-    let clean: Vec<u32> = (500..1500).collect();
+    let clean: Vec<u32> = (500..2000).collect();
     assert!(!has_token_ngram_loop(
         &clean,
         LOOP_BREAKER_NGRAM,
@@ -306,37 +306,37 @@ fn helios_ngram_loop_detector_and_mode_parsing() {
     assert!(!clean_det.triggered());
     assert_eq!(clean_det.window_len(), LOOP_BREAKER_WINDOW);
 
-    // 3 reps of 10-gram -> below min_reps=4.
-    let pattern: Vec<u32> = (10..20).collect();
-    let reps3: Vec<u32> = pattern.iter().copied().cycle().take(30).collect();
+    // 5 non-overlapping reps of 24-gram -> below min_reps=6.
+    let pattern: Vec<u32> = (10..34).collect();
+    let reps5: Vec<u32> = pattern.iter().copied().cycle().take(24 * 5).collect();
     assert!(!has_token_ngram_loop(
-        &reps3,
+        &reps5,
         LOOP_BREAKER_NGRAM,
         LOOP_BREAKER_MIN_REPS,
         LOOP_BREAKER_WINDOW,
     ));
 
-    // 4 reps of 10-gram -> immediate catch.
-    let reps4: Vec<u32> = pattern.iter().copied().cycle().take(40).collect();
+    // 6 non-overlapping reps of 24-gram -> immediate catch.
+    let reps6: Vec<u32> = pattern.iter().copied().cycle().take(24 * 6).collect();
     assert!(has_token_ngram_loop(
-        &reps4,
+        &reps6,
         LOOP_BREAKER_NGRAM,
         LOOP_BREAKER_MIN_REPS,
         LOOP_BREAKER_WINDOW,
     ));
 
-    // Ring buffer respects tok >= 48, stride 8, and max 1 trigger per request.
+    // Ring buffer respects tok >= 8192, stride 16, and max 1 trigger per request.
     let mut det = ThinkLoopDetector::new();
     let mut trigger_steps = Vec::new();
-    for step in 1..=96usize {
+    for step in 1..=(LOOP_BREAKER_MIN_TOKENS + 64) {
         let tok = pattern[(step - 1) % pattern.len()];
         if det.push_reasoning_token(tok) {
             trigger_steps.push(step);
         }
     }
-    assert_eq!(trigger_steps, vec![48]);
+    assert_eq!(trigger_steps, vec![LOOP_BREAKER_MIN_TOKENS]);
     assert!(det.triggered());
-    assert_eq!(det.reasoning_tokens(), 48);
+    assert_eq!(det.reasoning_tokens(), LOOP_BREAKER_MIN_TOKENS);
 }
 
 #[test]

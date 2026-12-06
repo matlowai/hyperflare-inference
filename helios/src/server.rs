@@ -32,17 +32,18 @@ pub use config::Bootstrap;
 pub use dashboard::view;
 pub use metrics::Snapshot;
 pub use inference::{LoopBreakerMode, Options as RequestOptions};
+pub use request::{render_chat_prefix_for_system, render_kvlink_chat_tail};
 /// Decodes an OpenAI Chat Completions JSON body into normalized request options
 /// (exposed for offline verification of Phase 1/2 HTTP request options).
 pub fn decode_chat_options(body: Value) -> Result<RequestOptions> {
     Ok(protocol::decode(protocol::Protocol::Chat, body, false)?.request.options)
 }
 pub use runtime::{
-    EntropyTracker, Generation, GenerationEvent, LOOP_BREAKER_CHECK_STRIDE,
-    LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW,
-    LoopBreaker, ModelRuntime, Prompt, RebasedTokens, RewoundTokens, ThinkLoopDetector,
-    format_ruled_out_marker, has_token_ngram_loop, rebase_message_boundaries,
-    splice_rebased_prefix_tokens, splice_rewind_dead_branch_tokens,
+    DeterministicNgramLoopPolicy, EntropyTracker, Generation, GenerationEvent,
+    LOOP_BREAKER_CHECK_STRIDE, LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM,
+    LOOP_BREAKER_WINDOW, LoopBreaker, LoopPolicyContext, ModelRuntime, Prompt, ReasoningLoopPolicy,
+    RebasedTokens, RewoundTokens, ThinkLoopDetector, format_ruled_out_marker, has_token_ngram_loop,
+    rebase_message_boundaries, splice_rebased_prefix_tokens, splice_rewind_dead_branch_tokens,
     truncated_shannon_entropy_top20,
 };
 pub use crate::execution::{PersistentWorkerSnapshot, WorkerState};

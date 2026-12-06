@@ -734,6 +734,9 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         }
         options.kvlink_checkpoint_id = Some(handle.to_owned());
     }
+    if present(body, "kvlink_tail_only") {
+        options.kvlink_tail_only = flag(body, "kvlink_tail_only", false)?;
+    }
     if present(body, "chat_template_kwargs") {
         options.template.extend(
             body["chat_template_kwargs"]

@@ -21,6 +21,14 @@
 //                                        `main_k_cache` (`kv-*-key`) in-place by `delta_pos`
 //                                        (commutes identically with per-layer scalar `k_descale`;
 //                                        NoPE dims [64..255] are untouched).
+//   5. `kvb2_batch_copy_shift_main_k_fp8`     : Batched 1-launch copy + FP8 MRoPE shift across all
+//                                               `kv-*-key` planes x all pages (vectorized uint4 NoPE).
+//   6. `kvb2_batch_copy_pages_u128`           : Batched 1-launch uint4 page copy across all
+//                                               position-invariant planes (`kv-*-value`) x all pages.
+//   7. `kvb2_batch_copy_shift_selector_bf16`  : Batched 1-launch copy + BF16 MRoPE shift across all
+//                                               `kv-*-selector` planes x all pages.
+//   8. `kvb2_batch_compose_gdn_state`         : Batched 1-launch weighted FP32 linear combination
+//                                               across all GDN `recurrent` spans x all bricks.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -392,5 +400,339 @@ extern "C" __global__ void kvb2_shift_main_k_fp8_inplace(
 
         row_ptr[p] = quantize_fp8_e4m3fn(r0, 1.0f);
         row_ptr[p + half_rot] = quantize_fp8_e4m3fn(r1, 1.0f);
+    }
+}
+
+// ============================================================================
+// Kernel 5: kvb2_batch_copy_shift_main_k_fp8
+// ============================================================================
+//
+// Fused 1-launch copy + FP8 E4M3FN MRoPE shift across ALL `kv-*-key` planes x ALL pages.
+//
+// Grid  : dim3(n_pages * page_tokens * n_kv_heads, n_planes)
+// Block : dim3(64)  (Warp 0 rotates rotary dims [0..rotary_dim); Warp 1 copies NoPE via uint4)
+//
+extern "C" __global__ void kvb2_batch_copy_shift_main_k_fp8(
+    const uint64_t* __restrict__ plane_ptrs,
+    const uint32_t* __restrict__ src_pages,
+    const uint32_t* __restrict__ dst_pages,
+    const int64_t* __restrict__ delta_pos,
+    int32_t n_planes,
+    int32_t n_pages,
+    uint64_t unit_bytes,
+    int32_t page_tokens,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rotary_dim,
+    float rope_theta
+) {
+    const int32_t plane_idx = static_cast<int32_t>(blockIdx.y);
+    if (plane_idx >= n_planes) {
+        return;
+    }
+    const int64_t rows_per_page = static_cast<int64_t>(page_tokens) * static_cast<int64_t>(n_kv_heads);
+    const int64_t total_rows = static_cast<int64_t>(n_pages) * rows_per_page;
+    const int64_t row_in_plane = static_cast<int64_t>(blockIdx.x);
+    if (row_in_plane >= total_rows) {
+        return;
+    }
+
+    const int32_t page_idx = static_cast<int32_t>(row_in_plane / rows_per_page);
+    const int32_t row_in_page = static_cast<int32_t>(row_in_plane % rows_per_page);
+    const uint64_t base_addr = plane_ptrs[plane_idx];
+    const uint64_t row_offset = static_cast<uint64_t>(row_in_page) * static_cast<uint64_t>(head_dim);
+    const uint8_t* src_row = reinterpret_cast<const uint8_t*>(
+        base_addr + static_cast<uint64_t>(src_pages[page_idx]) * unit_bytes + row_offset
+    );
+    uint8_t* dst_row = reinterpret_cast<uint8_t*>(
+        base_addr + static_cast<uint64_t>(dst_pages[page_idx]) * unit_bytes + row_offset
+    );
+
+    const int64_t dpos = delta_pos[page_idx];
+    const int tid = static_cast<int>(threadIdx.x);
+
+    if (dpos == 0) {
+        // Fast path: pure vectorized 16B copy of the entire head_dim row.
+        const int n_vecs = head_dim >> 4;
+        const uint4* src_v = reinterpret_cast<const uint4*>(src_row);
+        uint4* dst_v = reinterpret_cast<uint4*>(dst_row);
+        for (int v = tid; v < n_vecs; v += static_cast<int>(blockDim.x)) {
+            dst_v[v] = src_v[v];
+        }
+        const int tail_start = n_vecs << 4;
+        for (int d = tail_start + tid; d < head_dim; d += static_cast<int>(blockDim.x)) {
+            dst_row[d] = src_row[d];
+        }
+        return;
+    }
+
+    const int32_t half_rot = rotary_dim >> 1;
+    const int32_t nope_dim = head_dim - rotary_dim;
+
+    // Partition 2 warps when blockDim.x >= 64 so rotary shift and NoPE uint4 copy overlap.
+    if (blockDim.x >= 64) {
+        if (tid < 32) {
+            for (int p = tid; p < half_rot; p += 32) {
+                const float x0 = __half2float(
+                    __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(src_row[p]), __NV_E4M3)
+                );
+                const float x1 = __half2float(
+                    __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(src_row[p + half_rot]), __NV_E4M3)
+                );
+                const float inv_f = rope_inv_freq(p, rotary_dim, rope_theta);
+                const float angle = static_cast<float>(dpos) * inv_f;
+                float s_val = 0.0f;
+                float c_val = 1.0f;
+                __sincosf(angle, &s_val, &c_val);
+                const float r0 = x0 * c_val - x1 * s_val;
+                const float r1 = x1 * c_val + x0 * s_val;
+                dst_row[p] = quantize_fp8_e4m3fn(r0, 1.0f);
+                dst_row[p + half_rot] = quantize_fp8_e4m3fn(r1, 1.0f);
+            }
+        } else {
+            const int wtid = tid - 32;
+            const int wstride = static_cast<int>(blockDim.x) - 32;
+            const int n_vecs = nope_dim >> 4;
+            const uint4* src_v = reinterpret_cast<const uint4*>(src_row + rotary_dim);
+            uint4* dst_v = reinterpret_cast<uint4*>(dst_row + rotary_dim);
+            for (int v = wtid; v < n_vecs; v += wstride) {
+                dst_v[v] = src_v[v];
+            }
+            const int tail_start = rotary_dim + (n_vecs << 4);
+            for (int d = tail_start + wtid; d < head_dim; d += wstride) {
+                dst_row[d] = src_row[d];
+            }
+        }
+    } else {
+        for (int p = tid; p < half_rot; p += static_cast<int>(blockDim.x)) {
+            const float x0 = __half2float(
+                __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(src_row[p]), __NV_E4M3)
+            );
+            const float x1 = __half2float(
+                __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(src_row[p + half_rot]), __NV_E4M3)
+            );
+            const float inv_f = rope_inv_freq(p, rotary_dim, rope_theta);
+            const float angle = static_cast<float>(dpos) * inv_f;
+            float s_val = 0.0f;
+            float c_val = 1.0f;
+            __sincosf(angle, &s_val, &c_val);
+            const float r0 = x0 * c_val - x1 * s_val;
+            const float r1 = x1 * c_val + x0 * s_val;
+            dst_row[p] = quantize_fp8_e4m3fn(r0, 1.0f);
+            dst_row[p + half_rot] = quantize_fp8_e4m3fn(r1, 1.0f);
+        }
+        for (int d = rotary_dim + tid; d < head_dim; d += static_cast<int>(blockDim.x)) {
+            dst_row[d] = src_row[d];
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 6: kvb2_batch_copy_pages_u128
+// ============================================================================
+//
+// Fused 1-launch vectorized uint4 (16B) page copy across ALL position-invariant planes
+// (`kv-*-value`, etc.) x ALL pages.
+//
+// Grid  : dim3(n_pages, n_planes)
+// Block : dim3(256)
+//
+extern "C" __global__ void kvb2_batch_copy_pages_u128(
+    const uint64_t* __restrict__ plane_ptrs,
+    const uint32_t* __restrict__ src_pages,
+    const uint32_t* __restrict__ dst_pages,
+    int32_t n_planes,
+    int32_t n_pages,
+    uint64_t unit_bytes
+) {
+    const int32_t plane_idx = static_cast<int32_t>(blockIdx.y);
+    const int32_t page_idx = static_cast<int32_t>(blockIdx.x);
+    if (plane_idx >= n_planes || page_idx >= n_pages) {
+        return;
+    }
+
+    const uint64_t base_addr = plane_ptrs[plane_idx];
+    const uint64_t src_addr = base_addr + static_cast<uint64_t>(src_pages[page_idx]) * unit_bytes;
+    const uint64_t dst_addr = base_addr + static_cast<uint64_t>(dst_pages[page_idx]) * unit_bytes;
+    if (src_addr == dst_addr) {
+        return;
+    }
+
+    const uint64_t n_vecs = unit_bytes >> 4;
+    const uint4* src_v = reinterpret_cast<const uint4*>(src_addr);
+    uint4* dst_v = reinterpret_cast<uint4*>(dst_addr);
+    for (uint64_t v = static_cast<uint64_t>(threadIdx.x); v < n_vecs; v += static_cast<uint64_t>(blockDim.x)) {
+        dst_v[v] = src_v[v];
+    }
+    const uint64_t tail_start = n_vecs << 4;
+    if (tail_start < unit_bytes) {
+        const uint8_t* src_b = reinterpret_cast<const uint8_t*>(src_addr);
+        uint8_t* dst_b = reinterpret_cast<uint8_t*>(dst_addr);
+        for (uint64_t i = tail_start + static_cast<uint64_t>(threadIdx.x);
+             i < unit_bytes;
+             i += static_cast<uint64_t>(blockDim.x)) {
+            dst_b[i] = src_b[i];
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 7: kvb2_batch_copy_shift_selector_bf16
+// ============================================================================
+//
+// Fused 1-launch copy + BF16 MRoPE shift across ALL `kv-*-selector` (`compressed_k`) planes
+// x ALL pages (16 records/page, compressed_head_dim=128, rotary_dim=64).
+//
+// Grid  : dim3(n_pages * recs_per_page, n_planes)
+// Block : dim3(64)
+//
+extern "C" __global__ void kvb2_batch_copy_shift_selector_bf16(
+    const uint64_t* __restrict__ plane_ptrs,
+    const uint32_t* __restrict__ src_pages,
+    const uint32_t* __restrict__ dst_pages,
+    const int64_t* __restrict__ delta_pos,
+    int32_t n_planes,
+    int32_t n_pages,
+    uint64_t unit_bytes,
+    int32_t recs_per_page,
+    int32_t compressed_head_dim,
+    int32_t rotary_dim,
+    float rope_theta
+) {
+    const int32_t plane_idx = static_cast<int32_t>(blockIdx.y);
+    if (plane_idx >= n_planes) {
+        return;
+    }
+    const int64_t total_recs = static_cast<int64_t>(n_pages) * static_cast<int64_t>(recs_per_page);
+    const int64_t rec_global = static_cast<int64_t>(blockIdx.x);
+    if (rec_global >= total_recs) {
+        return;
+    }
+
+    const int32_t page_idx = static_cast<int32_t>(rec_global / recs_per_page);
+    const int32_t rec_in_page = static_cast<int32_t>(rec_global % recs_per_page);
+    const uint64_t base_addr = plane_ptrs[plane_idx];
+    const uint64_t row_bytes = static_cast<uint64_t>(compressed_head_dim) * 2ULL;
+    const uint64_t row_offset = static_cast<uint64_t>(rec_in_page) * row_bytes;
+    const __nv_bfloat16* src_row = reinterpret_cast<const __nv_bfloat16*>(
+        base_addr + static_cast<uint64_t>(src_pages[page_idx]) * unit_bytes + row_offset
+    );
+    __nv_bfloat16* dst_row = reinterpret_cast<__nv_bfloat16*>(
+        base_addr + static_cast<uint64_t>(dst_pages[page_idx]) * unit_bytes + row_offset
+    );
+
+    const int64_t dpos = delta_pos[page_idx];
+    const int tid = static_cast<int>(threadIdx.x);
+
+    if (dpos == 0) {
+        const uint64_t n_vecs = row_bytes >> 4;
+        const uint4* src_v = reinterpret_cast<const uint4*>(src_row);
+        uint4* dst_v = reinterpret_cast<uint4*>(dst_row);
+        for (uint64_t v = static_cast<uint64_t>(tid); v < n_vecs; v += static_cast<uint64_t>(blockDim.x)) {
+            dst_v[v] = src_v[v];
+        }
+        return;
+    }
+
+    const int32_t half_rot = rotary_dim >> 1;
+    const uint64_t nope_bytes = static_cast<uint64_t>(compressed_head_dim - rotary_dim) * 2ULL;
+
+    if (blockDim.x >= 64) {
+        if (tid < 32) {
+            for (int p = tid; p < half_rot; p += 32) {
+                const float x0 = __bfloat162float(src_row[p]);
+                const float x1 = __bfloat162float(src_row[p + half_rot]);
+                const float inv_f = rope_inv_freq(p, rotary_dim, rope_theta);
+                const float angle = static_cast<float>(dpos) * inv_f;
+                float s_val = 0.0f;
+                float c_val = 1.0f;
+                __sincosf(angle, &s_val, &c_val);
+                const float r0 = x0 * c_val - x1 * s_val;
+                const float r1 = x1 * c_val + x0 * s_val;
+                dst_row[p] = __float2bfloat16_rn(r0);
+                dst_row[p + half_rot] = __float2bfloat16_rn(r1);
+            }
+        } else {
+            const int wtid = tid - 32;
+            const int wstride = static_cast<int>(blockDim.x) - 32;
+            const uint64_t n_vecs = nope_bytes >> 4;
+            const uint4* src_v = reinterpret_cast<const uint4*>(src_row + rotary_dim);
+            uint4* dst_v = reinterpret_cast<uint4*>(dst_row + rotary_dim);
+            for (uint64_t v = static_cast<uint64_t>(wtid); v < n_vecs; v += static_cast<uint64_t>(wstride)) {
+                dst_v[v] = src_v[v];
+            }
+            const int tail_start = rotary_dim + static_cast<int>((n_vecs << 4) >> 1);
+            for (int d = tail_start + wtid; d < compressed_head_dim; d += wstride) {
+                dst_row[d] = src_row[d];
+            }
+        }
+    } else {
+        for (int p = tid; p < half_rot; p += static_cast<int>(blockDim.x)) {
+            const float x0 = __bfloat162float(src_row[p]);
+            const float x1 = __bfloat162float(src_row[p + half_rot]);
+            const float inv_f = rope_inv_freq(p, rotary_dim, rope_theta);
+            const float angle = static_cast<float>(dpos) * inv_f;
+            float s_val = 0.0f;
+            float c_val = 1.0f;
+            __sincosf(angle, &s_val, &c_val);
+            const float r0 = x0 * c_val - x1 * s_val;
+            const float r1 = x1 * c_val + x0 * s_val;
+            dst_row[p] = __float2bfloat16_rn(r0);
+            dst_row[p + half_rot] = __float2bfloat16_rn(r1);
+        }
+        for (int d = rotary_dim + tid; d < compressed_head_dim; d += static_cast<int>(blockDim.x)) {
+            dst_row[d] = src_row[d];
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 8: kvb2_batch_compose_gdn_state
+// ============================================================================
+//
+// Fused 1-launch weighted FP32 linear combination across ALL GDN recurrent spans x ALL bricks:
+//   dst[span][i] = sum_{b=0}^{n_bricks-1} brick_weights[b] * src[b][span][i]
+// Handles NAIVE_ZERO (`n_bricks == 0`), NAIVE_LAST (`n_bricks == 1, w = [1.0]`), and
+// exact normalized DECAY_BLEND (`w[0] = g^(N-1)`, `w[k] = (1-g)*g^(N-1-k)`).
+//
+// Grid  : dim3(blocks_per_span, n_spans)
+// Block : dim3(256)
+//
+extern "C" __global__ void kvb2_batch_compose_gdn_state(
+    uint64_t dst_row_ptr,
+    const uint64_t* __restrict__ src_row_ptrs,
+    const float* __restrict__ brick_weights,
+    int32_t n_bricks,
+    const uint64_t* __restrict__ span_offsets,
+    const int64_t* __restrict__ span_n_fp32,
+    int32_t n_spans
+) {
+    const int32_t span_idx = static_cast<int32_t>(blockIdx.y);
+    if (span_idx >= n_spans) {
+        return;
+    }
+
+    const uint64_t off = span_offsets[span_idx];
+    const int64_t n_elems = span_n_fp32[span_idx];
+    float* dst = reinterpret_cast<float*>(dst_row_ptr + off);
+
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x)
+                        + static_cast<int64_t>(threadIdx.x);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+
+    if (n_bricks <= 0) {
+        for (int64_t i = tid; i < n_elems; i += stride) {
+            dst[i] = 0.0f;
+        }
+        return;
+    }
+
+    for (int64_t i = tid; i < n_elems; i += stride) {
+        float acc = 0.0f;
+        for (int32_t b = 0; b < n_bricks; ++b) {
+            const float* src = reinterpret_cast<const float*>(src_row_ptrs[b] + off);
+            acc = fmaf(brick_weights[b], src[i], acc);
+        }
+        dst[i] = acc;
     }
 }
