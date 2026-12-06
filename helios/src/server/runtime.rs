@@ -719,6 +719,7 @@ struct PendingKvExtract {
     body_tokens: Vec<u32>,
     core_parameters: crate::model::CoreParameters,
     started: std::time::Instant,
+    _events_rx: async_mpsc::Receiver<GenerationEvent>,
     reply: oneshot::Sender<Result<crate::kvlink::KvExtractResponse>>,
 }
 
@@ -2329,7 +2330,7 @@ impl<'a> Worker<'a> {
                     reply,
                 } => {
                     let core_parameters = prompt.core_parameters.clone();
-                    let (events, _rx) = async_mpsc::channel(16);
+                    let (events, events_rx) = async_mpsc::channel(16);
                     let (admission, _admitted) = oneshot::channel();
                     let (first_token, _first_ready) = oneshot::channel();
                     let cancelled = Arc::new(AtomicBool::new(false));
@@ -2372,6 +2373,7 @@ impl<'a> Worker<'a> {
                             body_tokens,
                             core_parameters,
                             started,
+                            _events_rx: events_rx,
                             reply,
                         }),
                     };
