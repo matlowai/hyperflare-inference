@@ -18,19 +18,22 @@ use flare_selene::{CacheGeometry, CheckpointId, PageId, StateSlotId};
 use crate::{
     Error, ExecutionError, Result,
     cuda::{DeviceBuffer, Event, LoadedModule, Stream},
-    model::CoreParameters,
+    model::{CoreParameters, contract::PreparedContract},
 };
 
 /// Pre-compiled 0-spill SM120 (`sm_120a`) CUDA cubin implementing:
 /// - `kvb2_mount_k_mrope_fp8`
 /// - `kvb2_shift_compressed_k_mrope`
 /// - `kvb2_compose_gdn_state`
+/// - `kvb2_shift_main_k_fp8_inplace`
 pub const KVB2_FP8_MROPE_SHIFT_CUBIN: &[u8] = include_bytes!("kvlink/kvb2_fp8_mrope_shift.cubin");
 
 /// Default page alignment (`64` tokens = `16 × kpool(4)` records).
 pub const KVLINK_PAGE_TOKENS: usize = 64;
 /// Default normalized `DECAY_BLEND` weight `gamma` for GDN `S` composition.
 pub const DEFAULT_DECAY_BLEND_GAMMA: f32 = 0.65;
+/// Default Qwen4 `main_k_cache` head dimension (`256` = `64` rotary + `192` NoPE).
+pub const QWEN4_HEAD_DIM: i32 = 256;
 /// Default Qwen4 partial RoPE rotary dim (`25%` of `head_dim = 256`).
 pub const QWEN4_ROTARY_DIM: i32 = 64;
 /// Default Qwen4 RoPE theta (`1e7`).
@@ -39,6 +42,10 @@ pub const QWEN4_ROPE_THETA: f32 = 1e7;
 pub const QWEN4_MROPE_SECTIONS: [i32; 3] = [11, 11, 10];
 /// Default Qwen4 QSA `compressed_k_cache` records per 64-token page (`64 / 4 = 16`).
 pub const QWEN4_COMPRESSED_RECORDS_PER_PAGE: i32 = 16;
+/// Selene `CodecField.encoding` wire ID for raw opaque byte scalars (`consumed_tokens`, etc.).
+pub const CODEC_ENCODING_BYTES: u32 = 0;
+/// Selene `CodecField.encoding` wire ID for FP32 `(H, 128, 128)` GDN recurrent matrices (`Float32Matrix128`).
+pub const CODEC_ENCODING_FLOAT32_MATRIX_128: u32 = 1;
 
 /// ELF machine ID for NVIDIA CUDA cubins (`EM_CUDA`).
 const EM_CUDA: u16 = 190;
@@ -357,6 +364,207 @@ impl BrickRegistry {
     }
 }
 
+/// Exact byte-layout map of a model's `STATE_ROWS` allocation for safe KVLink composition.
+///
+/// In hybrid GDN+QSA models (e.g. `qwen38` / `WARMIND v2`), each continuation row packs
+/// FP32 `gdn.{L}.recurrent` matrices interleaved with BF16 `gdn.{L}.convolution`,
+/// `ple_convolution`, `last_hidden`, `consumed_tokens` (`i64`, validated by Helios's
+/// `RESTORE` graph!), `ple_history`, `rope_delta`, QSA boundary buffers, and DFlash2 context.
+/// Composing strictly over `recurrent_spans` and stamping `consumed_tokens_offset` ensures
+/// non-recurrent metadata is never corrupted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StateRowKvLinkLayout {
+    /// Sorted `(byte_offset, byte_length)` spans inside `STATE_ROWS` belonging exclusively
+    /// to FP32 `gdn.{L}.recurrent` matrices (`CodecField.encoding == 1`).
+    pub recurrent_spans: Vec<(u64, u64)>,
+    /// Exact byte offset of `consumed_tokens: i64` inside `STATE_ROWS` (validated by `RESTORE`).
+    pub consumed_tokens_offset: Option<u64>,
+}
+
+impl StateRowKvLinkLayout {
+    /// Derives the exact `STATE_ROWS` recurrent spans and `consumed_tokens` offset from a
+    /// rank's [`CacheGeometry`] (populated from `core.allocations` / `codec_fields`) and
+    /// optional [`ModelContract`] (`draft_cursor.state.offset`).
+    pub fn from_geometry_and_contract(
+        geometry: &CacheGeometry,
+        contract: Option<&PreparedContract>,
+    ) -> Self {
+        let row_name = geometry.row.name.as_str();
+        let row_bytes = geometry.row.unit_bytes;
+
+        let mut recurrent_spans: Vec<(u64, u64)> = geometry
+            .codec_fields
+            .iter()
+            .filter(|f| {
+                f.buffer == row_name
+                    && f.encoding == CODEC_ENCODING_FLOAT32_MATRIX_128
+                    && f.length > 0
+                    && f.length.is_multiple_of(4)
+                    && f.offset
+                        .checked_add(f.length)
+                        .is_some_and(|end| end <= row_bytes)
+            })
+            .map(|f| (f.offset, f.length))
+            .collect();
+        recurrent_spans.sort_unstable_by_key(|&(offset, _)| offset);
+
+        // 1. Authoritative source: `ModelContract` `draft_cursor.state` (`consumed_tokens: i64`).
+        let mut consumed_tokens_offset = contract.and_then(|mc| {
+            mc.graphs.iter().find_map(|g| {
+                let cursor = g.draft_cursor.as_ref()?;
+                let offset = u64::try_from(cursor.state.offset).ok()?;
+                let nbytes = u64::try_from(cursor.state.nbytes).ok()?;
+                (nbytes == 8 && offset.checked_add(8).is_some_and(|end| end <= row_bytes))
+                    .then_some(offset)
+            })
+        });
+
+        // 2. Fallback for cores without `draft_cursor`: in `qwen38/state.py`, `consumed_tokens`
+        //    is the first 8-byte `Bytes` (`encoding == 0`) field immediately following the
+        //    GDN recurrent/conv + PLE block.
+        if consumed_tokens_offset.is_none() {
+            let after_gdn = recurrent_spans
+                .iter()
+                .map(|&(off, len)| off + len)
+                .max()
+                .unwrap_or(0);
+            consumed_tokens_offset = geometry
+                .codec_fields
+                .iter()
+                .filter(|f| {
+                    f.buffer == row_name
+                        && f.encoding == CODEC_ENCODING_BYTES
+                        && f.length == 8
+                        && f.offset >= after_gdn
+                        && f.offset
+                            .checked_add(8)
+                            .is_some_and(|end| end <= row_bytes)
+                })
+                .map(|f| f.offset)
+                .min();
+        }
+
+        Self {
+            recurrent_spans,
+            consumed_tokens_offset,
+        }
+    }
+}
+
+/// Classification of a `KV_PAGES` plane for MRoPE position shifting during brick composition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvPlaneKind {
+    /// Main FP8 E4M3FN K cache (`kv-{L}-key`, `main_k_cache`) — shifted in-place on rotary dims `[0..63]`.
+    MainKeyFp8,
+    /// Compressed BF16 selector K cache (`kv-{L}-selector`, `compressed_k_cache`) — shifted in-place on `[0..63]`.
+    SelectorKeyBf16,
+    /// Position-invariant plane (`kv-{L}-value`, `draft-*`, etc.) — verbatim GPU DtoD copy only.
+    PositionInvariant,
+}
+
+/// Classifies a `CacheGeometry` KV plane name (`WARMIND v2`: `kv-{L}-key`, `kv-{L}-value`,
+/// `kv-{L}-selector`; plus generic `main_k` / `compressed_k` names).
+pub fn classify_kv_plane(name: &str) -> KvPlaneKind {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("draft") {
+        return KvPlaneKind::PositionInvariant;
+    }
+    if lower.contains("selector") || lower.contains("compressed_k") {
+        return KvPlaneKind::SelectorKeyBf16;
+    }
+    if lower.contains("value")
+        || lower.contains("main_v")
+        || lower.ends_with("-v")
+        || lower.ends_with("_v")
+    {
+        return KvPlaneKind::PositionInvariant;
+    }
+    if lower.contains("main_k")
+        || lower == "key"
+        || lower.ends_with("-key")
+        || lower.ends_with("_key")
+        || lower.ends_with(".key")
+    {
+        return KvPlaneKind::MainKeyFp8;
+    }
+    KvPlaneKind::PositionInvariant
+}
+
+/// Pure host reference implementation of `STATE_ROWS` composition using [`StateRowKvLinkLayout`].
+/// Copies `brick_rows.last()` metadata verbatim into `dst_row`, composes ONLY `layout.recurrent_spans`
+/// using `mode`, and stamps `total_tokens as i64` at `layout.consumed_tokens_offset`.
+pub fn compose_state_row_bytes_host(
+    dst_row: &mut [u8],
+    brick_rows: &[&[u8]],
+    layout: &StateRowKvLinkLayout,
+    mode: ComposeMode,
+    total_tokens: u64,
+) -> Result<()> {
+    if brick_rows.is_empty() {
+        return Err("compose_state_row_bytes_host requires at least one brick row".into());
+    }
+    let row_len = dst_row.len();
+    if brick_rows.iter().any(|r| r.len() != row_len) {
+        return Err("all brick state rows must match dst_row byte length".into());
+    }
+    // 1. Copy full last-brick row metadata first (`conv1d`, `ple_*`, `rope_delta`, QSA, DFlash2).
+    dst_row.copy_from_slice(brick_rows.last().unwrap());
+
+    // 2. Compose strictly over `layout.recurrent_spans` (FP32 GDN recurrent matrices only!).
+    for &(offset, length) in &layout.recurrent_spans {
+        let start = offset as usize;
+        let end = start + length as usize;
+        if end > row_len || !length.is_multiple_of(4) {
+            return Err("recurrent span exceeds state row bounds or is not 4-byte aligned".into());
+        }
+        let n_elems = (end - start) / 4;
+        let read_f32s = |bytes: &[u8]| -> Vec<f32> {
+            bytes[start..end]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        let mut acc = vec![0.0f32; n_elems];
+        match mode {
+            ComposeMode::NaiveZero => {
+                compose_gdn_state_host(&mut acc, None, None, ComposeMode::NaiveZero, 1.0);
+            }
+            ComposeMode::NaiveLast => {
+                let last = read_f32s(brick_rows.last().unwrap());
+                compose_gdn_state_host(&mut acc, None, Some(&last), ComposeMode::NaiveLast, 1.0);
+            }
+            ComposeMode::DecayBlend { gamma } => {
+                acc = read_f32s(brick_rows[0]);
+                for &brick in &brick_rows[1..] {
+                    let b = read_f32s(brick);
+                    let a_prev = acc.clone();
+                    compose_gdn_state_host(
+                        &mut acc,
+                        Some(&a_prev),
+                        Some(&b),
+                        ComposeMode::DecayBlend { gamma },
+                        1.0,
+                    );
+                }
+            }
+        }
+        for (dst_chunk, &val) in dst_row[start..end].chunks_exact_mut(4).zip(&acc) {
+            dst_chunk.copy_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    // 3. Stamp `consumed_tokens` (`i64`) so Helios's `RESTORE` graph validates exact token count.
+    if let Some(offset) = layout.consumed_tokens_offset {
+        let start = offset as usize;
+        let end = start + 8;
+        if end > row_len {
+            return Err("consumed_tokens_offset exceeds state row bounds".into());
+        }
+        dst_row[start..end].copy_from_slice(&(total_tokens as i64).to_le_bytes());
+    }
+    Ok(())
+}
+
 /// Kernel arguments for `kvb2_mount_k_mrope_fp8`.
 #[derive(Clone, Copy, Debug)]
 pub struct MountKMropeArgs {
@@ -409,11 +617,27 @@ pub struct ComposeGdnStateArgs {
     pub renorm_scale: f32,
 }
 
+/// Kernel arguments for `kvb2_shift_main_k_fp8_inplace`.
+#[derive(Clone, Copy, Debug)]
+pub struct ShiftMainKFp8Args {
+    pub main_k_page: u64,
+    pub delta_pos: i64,
+    pub n_tokens: i32,
+    pub n_kv_heads: i32,
+    pub head_dim: i32,
+    pub rotary_dim: i32,
+    pub rope_theta: f32,
+    pub mrope_s0: i32,
+    pub mrope_s1: i32,
+    pub mrope_s2: i32,
+}
+
 struct LoadedKvLinkKernels {
     _module: LoadedModule,
     fn_mount_k_mrope_fp8: usize,
     fn_shift_compressed_k_mrope: usize,
     fn_compose_gdn_state: usize,
+    fn_shift_main_k_fp8_inplace: usize,
     stream: Stream,
     sync_event: Event,
     d_page_table: Option<DeviceBuffer>,
@@ -457,11 +681,15 @@ impl KvLinkGpuComposer {
             )?;
             let fn_compose_gdn_state =
                 module.function(CStr::from_bytes_with_nul(b"kvb2_compose_gdn_state\0").unwrap())?;
+            let fn_shift_main_k_fp8_inplace = module.function(
+                CStr::from_bytes_with_nul(b"kvb2_shift_main_k_fp8_inplace\0").unwrap(),
+            )?;
             self.loaded = Some(LoadedKvLinkKernels {
                 _module: module,
                 fn_mount_k_mrope_fp8,
                 fn_shift_compressed_k_mrope,
                 fn_compose_gdn_state,
+                fn_shift_main_k_fp8_inplace,
                 stream,
                 sync_event,
                 d_page_table: None,
@@ -674,10 +902,163 @@ impl KvLinkGpuComposer {
         Ok(())
     }
 
+    /// Dispatches `kvb2_shift_main_k_fp8_inplace` on the composer's normal-priority stream.
+    ///
+    /// # Safety
+    /// `args.main_k_page` must be a valid FP8 E4M3FN allocation of at least
+    /// `n_tokens * n_kv_heads * head_dim` bytes in this composer's CUDA context.
+    pub unsafe fn launch_shift_main_k_fp8_inplace(
+        &mut self,
+        args: &ShiftMainKFp8Args,
+    ) -> Result<()> {
+        if args.delta_pos == 0 {
+            return Ok(());
+        }
+        if args.n_tokens <= 0 || args.n_kv_heads <= 0 || args.head_dim < args.rotary_dim {
+            return Err("kvb2_shift_main_k_fp8_inplace requires valid token/head dimensions".into());
+        }
+        let loaded = self.ensure_loaded()?;
+        let total_rows = u32::try_from(i64::from(args.n_tokens) * i64::from(args.n_kv_heads))
+            .map_err(|_| "kvb2_shift_main_k_fp8_inplace grid exceeds u32")?;
+        let mut page_ptr = args.main_k_page;
+        let mut delta_pos = args.delta_pos;
+        let mut n_tokens = args.n_tokens;
+        let mut n_kv_heads = args.n_kv_heads;
+        let mut head_dim = args.head_dim;
+        let mut rotary_dim = args.rotary_dim;
+        let mut rope_theta = args.rope_theta;
+        let mut mrope_s0 = args.mrope_s0;
+        let mut mrope_s1 = args.mrope_s1;
+        let mut mrope_s2 = args.mrope_s2;
+        let mut params: [*mut c_void; 10] = [
+            (&mut page_ptr as *mut u64).cast(),
+            (&mut delta_pos as *mut i64).cast(),
+            (&mut n_tokens as *mut i32).cast(),
+            (&mut n_kv_heads as *mut i32).cast(),
+            (&mut head_dim as *mut i32).cast(),
+            (&mut rotary_dim as *mut i32).cast(),
+            (&mut rope_theta as *mut f32).cast(),
+            (&mut mrope_s0 as *mut i32).cast(),
+            (&mut mrope_s1 as *mut i32).cast(),
+            (&mut mrope_s2 as *mut i32).cast(),
+        ];
+        unsafe {
+            loaded.stream.launch_1d(
+                loaded.fn_shift_main_k_fp8_inplace,
+                total_rows,
+                32,
+                0,
+                &mut params,
+                "kvb2_shift_main_k_fp8_inplace",
+            )
+        }
+    }
+
+    /// Shifts rotary dims of copied destination pages across all `MainKeyFp8` (`kv-*-key`)
+    /// and `SelectorKeyBf16` (`kv-*-selector`) planes when `pos_target != orig_pos_offset`.
+    ///
+    /// # Safety
+    /// All pages in `dst_pages` must be valid live GPU pages in `geometry`.
+    unsafe fn shift_copied_pages_mrope(
+        &mut self,
+        geometry: &CacheGeometry,
+        dst_pages: &[PageId],
+        pos_target: i64,
+        orig_pos_offset: i64,
+    ) -> Result<()> {
+        let delta = pos_target - orig_pos_offset;
+        if delta == 0 || dst_pages.is_empty() {
+            return Ok(());
+        }
+        let page_tokens = i32::try_from(geometry.page_tokens)
+            .map_err(|_| "page_tokens exceeds i32")?;
+        for plane in &geometry.planes {
+            match classify_kv_plane(&plane.name) {
+                KvPlaneKind::MainKeyFp8 => {
+                    let bytes_per_head_page =
+                        geometry.page_tokens.saturating_mul(QWEN4_HEAD_DIM as u64);
+                    if bytes_per_head_page == 0
+                        || !plane.unit_bytes.is_multiple_of(bytes_per_head_page)
+                    {
+                        continue;
+                    }
+                    let n_kv_heads = (plane.unit_bytes / bytes_per_head_page) as i32;
+                    if n_kv_heads <= 0 {
+                        continue;
+                    }
+                    for &dst_page in dst_pages {
+                        let page_addr = plane
+                            .address
+                            .checked_add(u64::from(dst_page.0) * plane.unit_bytes)
+                            .ok_or("main_k page address overflow")?;
+                        unsafe {
+                            self.launch_shift_main_k_fp8_inplace(&ShiftMainKFp8Args {
+                                main_k_page: page_addr,
+                                delta_pos: delta,
+                                n_tokens: page_tokens,
+                                n_kv_heads,
+                                head_dim: QWEN4_HEAD_DIM,
+                                rotary_dim: QWEN4_ROTARY_DIM,
+                                rope_theta: QWEN4_ROPE_THETA,
+                                mrope_s0: QWEN4_MROPE_SECTIONS[0],
+                                mrope_s1: QWEN4_MROPE_SECTIONS[1],
+                                mrope_s2: QWEN4_MROPE_SECTIONS[2],
+                            })?;
+                        }
+                    }
+                }
+                KvPlaneKind::SelectorKeyBf16 => {
+                    let recs_per_page = QWEN4_COMPRESSED_RECORDS_PER_PAGE;
+                    let bytes_per_record_slot = (recs_per_page as u64).saturating_mul(2);
+                    if bytes_per_record_slot == 0
+                        || !plane.unit_bytes.is_multiple_of(bytes_per_record_slot)
+                    {
+                        continue;
+                    }
+                    let compressed_head_dim = (plane.unit_bytes / bytes_per_record_slot) as i32;
+                    if compressed_head_dim < QWEN4_ROTARY_DIM {
+                        continue;
+                    }
+                    for &dst_page in dst_pages {
+                        let page_addr = plane
+                            .address
+                            .checked_add(u64::from(dst_page.0) * plane.unit_bytes)
+                            .ok_or("selector page address overflow")?;
+                        unsafe {
+                            self.launch_shift_compressed_k_mrope(&ShiftCompressedKMropeArgs {
+                                src_compressed_k: page_addr,
+                                dst_compressed_k: page_addr,
+                                dst_page_table: 0,
+                                delta_pos_3d: 0,
+                                pos_target,
+                                orig_pos_offset,
+                                n_records: recs_per_page,
+                                records_per_page: recs_per_page,
+                                n_heads: 1,
+                                compressed_head_dim,
+                                rotary_dim: QWEN4_ROTARY_DIM,
+                                rope_theta: QWEN4_ROPE_THETA,
+                                mrope_s0: QWEN4_MROPE_SECTIONS[0],
+                                mrope_s1: QWEN4_MROPE_SECTIONS[1],
+                                mrope_s2: QWEN4_MROPE_SECTIONS[2],
+                            })?;
+                        }
+                    }
+                }
+                KvPlaneKind::PositionInvariant => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Composes `bricks` GPU-to-GPU directly into `dst_pages` and `dst_slot` using
-    /// `geometry`, executing MRoPE shifts on `compressed_k_cache` planes when a brick's
-    /// target position differs from `orig_pos_offset`, composing `STATE_ROWS` via
-    /// `kvb2_compose_gdn_state`, and performing an explicit event sync before returning.
+    /// `geometry` and `state_layout`:
+    /// - Copies all KV planes GPU-to-GPU and shifts rotary dims on both `MainKeyFp8`
+    ///   (`kv-*-key`) and `SelectorKeyBf16` (`kv-*-selector`) when `pos_target != orig_pos_offset`.
+    /// - Copies full `last_row` metadata into `dst_slot`, composes **strictly** over
+    ///   `state_layout.recurrent_spans` (never touching `conv1d`, `ple_*`, `rope_delta`, or
+    ///   QSA/DFlash2 buffers!), stamps `total_tokens as i64` at `consumed_tokens_offset`,
+    ///   and synchronizes the stream event before returning.
     ///
     /// # Safety
     /// `geometry` plane/row addresses and all page/state slot IDs must be valid live
@@ -685,6 +1066,7 @@ impl KvLinkGpuComposer {
     pub unsafe fn compose_bricks_gpu(
         &mut self,
         geometry: &CacheGeometry,
+        state_layout: &StateRowKvLinkLayout,
         bricks: &[BrickRecord],
         dst_pages: &[PageId],
         dst_slot: StateSlotId,
@@ -702,8 +1084,8 @@ impl KvLinkGpuComposer {
             return Err("compose_bricks_gpu requires at least one brick".into());
         }
 
-        // 1. Copy every KV plane GPU-to-GPU into destination pages, applying in-place
-        //    MRoPE delta shifts on `compressed_k` planes when `pos_target != orig_pos_offset`.
+        // 1. Copy every KV plane GPU-to-GPU into destination pages, applying in-place MRoPE
+        //    shifts on both `kv-*-key` (FP8) and `kv-*-selector` (BF16) planes when delta != 0.
         let mut dst_cursor = 0usize;
         let mut pos_target = 0i64;
         for brick in bricks {
@@ -711,53 +1093,19 @@ impl KvLinkGpuComposer {
             let dst_slice = &dst_pages[dst_cursor..dst_cursor + brick_pages];
             unsafe {
                 self.copy_pages_dtod(geometry, &brick.page_ids, dst_slice)?;
-            }
-            let delta = pos_target - brick.orig_pos_offset as i64;
-            if delta != 0 {
-                // Shift any `compressed_k` plane pages in place on the destination pages.
-                for plane in &geometry.planes {
-                    if !plane.name.contains("compressed_k") {
-                        continue;
-                    }
-                    let recs_per_page = QWEN4_COMPRESSED_RECORDS_PER_PAGE;
-                    // Each BF16 record holds `compressed_head_dim` elements (2 bytes each).
-                    let bytes_per_record = plane.unit_bytes / recs_per_page as u64;
-                    let compressed_head_dim = (bytes_per_record / 2) as i32;
-                    if compressed_head_dim < QWEN4_ROTARY_DIM {
-                        continue;
-                    }
-                    for &dst_page in dst_slice {
-                        let page_addr = plane
-                            .address
-                            .checked_add(u64::from(dst_page.0) * plane.unit_bytes)
-                            .ok_or("compressed_k page address overflow")?;
-                        unsafe {
-                            self.launch_shift_compressed_k_mrope(&ShiftCompressedKMropeArgs {
-                                src_compressed_k: page_addr,
-                                dst_compressed_k: page_addr,
-                                dst_page_table: 0,
-                                delta_pos_3d: 0,
-                                pos_target,
-                                orig_pos_offset: brick.orig_pos_offset as i64,
-                                n_records: recs_per_page,
-                                records_per_page: recs_per_page,
-                                n_heads: 1,
-                                compressed_head_dim,
-                                rotary_dim: QWEN4_ROTARY_DIM,
-                                rope_theta: QWEN4_ROPE_THETA,
-                                mrope_s0: QWEN4_MROPE_SECTIONS[0],
-                                mrope_s1: QWEN4_MROPE_SECTIONS[1],
-                                mrope_s2: QWEN4_MROPE_SECTIONS[2],
-                            })?;
-                        }
-                    }
-                }
+                self.shift_copied_pages_mrope(
+                    geometry,
+                    dst_slice,
+                    pos_target,
+                    brick.orig_pos_offset as i64,
+                )?;
             }
             pos_target += brick.n_tokens as i64;
             dst_cursor += brick_pages;
         }
 
-        // 2. Compose STATE_ROWS into `dst_slot`.
+        // 2. Compose STATE_ROWS into `dst_slot` — copy last brick metadata once, then
+        //    compose STRICTLY over `state_layout.recurrent_spans` (FP32 GDN matrices only!).
         let row_bytes = geometry.row.unit_bytes;
         let row_bytes_usize =
             usize::try_from(row_bytes).map_err(|_| "STATE_ROWS unit_bytes exceeds usize")?;
@@ -773,7 +1121,6 @@ impl KvLinkGpuComposer {
             .checked_add(u64::from(last_slot.0) * row_bytes)
             .ok_or("last brick state row address overflow")?;
 
-        // Copy full row metadata from the last brick first, then compose the FP32 recurrent slice.
         {
             let loaded = self.ensure_loaded()?;
             unsafe {
@@ -783,13 +1130,20 @@ impl KvLinkGpuComposer {
             }
         }
 
-        // Qwen4 GDN recurrent block is FP32 (`4`-byte elements); compose over the aligned FP32 count.
-        let n_fp32 = (row_bytes / 4) as i64;
-        if n_fp32 > 0 {
+        for &(span_offset, span_bytes) in &state_layout.recurrent_spans {
+            if span_bytes == 0 || !span_bytes.is_multiple_of(4) {
+                continue;
+            }
+            let n_fp32 = (span_bytes / 4) as i64;
+            let span_usize = usize::try_from(span_bytes)
+                .map_err(|_| "recurrent span length exceeds usize")?;
+            let dst_span = dst_row_addr
+                .checked_add(span_offset)
+                .ok_or("destination recurrent span address overflow")?;
             match mode {
                 ComposeMode::NaiveZero => unsafe {
                     self.launch_compose_gdn_state(&ComposeGdnStateArgs {
-                        dst_recurrent: dst_row_addr,
+                        dst_recurrent: dst_span,
                         src_a_recurrent: 0,
                         src_b_recurrent: 0,
                         n_elements: n_fp32,
@@ -797,44 +1151,25 @@ impl KvLinkGpuComposer {
                         renorm_scale: 1.0,
                     })?;
                 },
-                ComposeMode::NaiveLast => unsafe {
-                    self.launch_compose_gdn_state(&ComposeGdnStateArgs {
-                        dst_recurrent: dst_row_addr,
-                        src_a_recurrent: 0,
-                        src_b_recurrent: last_row_addr,
-                        n_elements: n_fp32,
-                        mode: ComposeMode::NaiveLast,
-                        renorm_scale: 1.0,
-                    })?;
-                },
+                ComposeMode::NaiveLast => {
+                    // Already copied verbatim from `last_row_addr` above.
+                }
                 ComposeMode::DecayBlend { gamma } => {
-                    if bricks.len() == 1 {
-                        unsafe {
-                            self.launch_compose_gdn_state(&ComposeGdnStateArgs {
-                                dst_recurrent: dst_row_addr,
-                                src_a_recurrent: 0,
-                                src_b_recurrent: last_row_addr,
-                                n_elements: n_fp32,
-                                mode: ComposeMode::NaiveLast,
-                                renorm_scale: 1.0,
-                            })?;
-                        }
-                    } else {
-                        // Seed `dst` from brick 0, then iteratively fold bricks 1..N with
-                        // normalized convex `DECAY_BLEND(gamma)` weights summing to 1.0.
-                        let first_row_addr = geometry
+                    if bricks.len() > 1 {
+                        // Seed ONLY this recurrent span from brick 0 (leaving non-recurrent
+                        // metadata from `last_row` untouched!), then fold bricks 1..N.
+                        let first_span = geometry
                             .row
                             .address
                             .checked_add(u64::from(bricks[0].state_slot_id.0) * row_bytes)
-                            .ok_or("first brick state row address overflow")?;
+                            .and_then(|base| base.checked_add(span_offset))
+                            .ok_or("first brick recurrent span address overflow")?;
                         {
                             let loaded = self.ensure_loaded()?;
                             unsafe {
-                                loaded.stream.copy_dtod_async(
-                                    dst_row_addr,
-                                    first_row_addr,
-                                    row_bytes_usize,
-                                )?;
+                                loaded
+                                    .stream
+                                    .copy_dtod_async(dst_span, first_span, span_usize)?;
                             }
                         }
                         for brick in &bricks[1..] {
@@ -842,11 +1177,12 @@ impl KvLinkGpuComposer {
                                 .row
                                 .address
                                 .checked_add(u64::from(brick.state_slot_id.0) * row_bytes)
-                                .ok_or("brick state row address overflow")?;
+                                .and_then(|base| base.checked_add(span_offset))
+                                .ok_or("brick recurrent span address overflow")?;
                             unsafe {
                                 self.launch_compose_gdn_state(&ComposeGdnStateArgs {
-                                    dst_recurrent: dst_row_addr,
-                                    src_a_recurrent: dst_row_addr,
+                                    dst_recurrent: dst_span,
+                                    src_a_recurrent: dst_span,
                                     src_b_recurrent: src_b,
                                     n_elements: n_fp32,
                                     mode: ComposeMode::DecayBlend { gamma },
@@ -859,7 +1195,98 @@ impl KvLinkGpuComposer {
             }
         }
 
-        // 3. Explicit stream event sync before returning (Guard A: zero race before publish).
+        // 3. Stamp `consumed_tokens` (`i64`) at `state_layout.consumed_tokens_offset` so
+        //    Helios's `RESTORE` graph validates `consumed == expected_consumed` bit-for-bit!
+        //    Keep `total_tokens_i64` alive on stack until AFTER `self.synchronize()` completes!
+        let total_tokens_i64 = pos_target;
+        if let Some(consumed_offset) = state_layout.consumed_tokens_offset {
+            let consumed_addr = dst_row_addr
+                .checked_add(consumed_offset)
+                .ok_or("consumed_tokens address overflow")?;
+            let loaded = self.ensure_loaded()?;
+            unsafe {
+                loaded.stream.copy_htod_async(
+                    consumed_addr,
+                    (&total_tokens_i64 as *const i64).cast::<c_void>(),
+                    size_of::<i64>(),
+                )?;
+            }
+        }
+
+        // 4. Explicit stream event sync before returning (retires all GPU copies, kernels,
+        //    and the stack-backed HtoD `consumed_tokens` stamp before publication).
+        self.synchronize()?;
+        Ok(())
+    }
+
+    /// GPU-to-GPU CoW page patch helper for `/v1/kv/patch`: copies `repl_brick` pages into
+    /// `cow_pages`, shifts MRoPE rotary dims to `target_pos_offset`, clones `base_slot`'s
+    /// `STATE_ROWS` into `cow_slot`, stamps `new_total_tokens` at `consumed_tokens_offset`,
+    /// and synchronizes before publication.
+    ///
+    /// # Safety
+    /// All pages and state slot IDs must be valid live GPU allocations in `geometry`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn patch_pages_gpu(
+        &mut self,
+        geometry: &CacheGeometry,
+        state_layout: &StateRowKvLinkLayout,
+        base_slot: StateSlotId,
+        cow_slot: StateSlotId,
+        repl_brick: Option<&BrickRecord>,
+        cow_pages: &[PageId],
+        target_pos_offset: i64,
+        new_total_tokens: u64,
+    ) -> Result<()> {
+        if let Some(brick) = repl_brick {
+            unsafe {
+                self.copy_pages_dtod(geometry, &brick.page_ids, cow_pages)?;
+                self.shift_copied_pages_mrope(
+                    geometry,
+                    cow_pages,
+                    target_pos_offset,
+                    brick.orig_pos_offset as i64,
+                )?;
+            }
+        }
+
+        let row_bytes = geometry.row.unit_bytes;
+        let row_bytes_usize =
+            usize::try_from(row_bytes).map_err(|_| "STATE_ROWS unit_bytes exceeds usize")?;
+        let base_row_addr = geometry
+            .row
+            .address
+            .checked_add(u64::from(base_slot.0) * row_bytes)
+            .ok_or("base state row address overflow")?;
+        let cow_row_addr = geometry
+            .row
+            .address
+            .checked_add(u64::from(cow_slot.0) * row_bytes)
+            .ok_or("cow state row address overflow")?;
+        {
+            let loaded = self.ensure_loaded()?;
+            unsafe {
+                loaded
+                    .stream
+                    .copy_dtod_async(cow_row_addr, base_row_addr, row_bytes_usize)?;
+            }
+        }
+
+        let total_tokens_i64 = new_total_tokens as i64;
+        if let Some(consumed_offset) = state_layout.consumed_tokens_offset {
+            let consumed_addr = cow_row_addr
+                .checked_add(consumed_offset)
+                .ok_or("consumed_tokens address overflow")?;
+            let loaded = self.ensure_loaded()?;
+            unsafe {
+                loaded.stream.copy_htod_async(
+                    consumed_addr,
+                    (&total_tokens_i64 as *const i64).cast::<c_void>(),
+                    size_of::<i64>(),
+                )?;
+            }
+        }
+
         self.synchronize()?;
         Ok(())
     }

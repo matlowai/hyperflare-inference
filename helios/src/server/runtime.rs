@@ -2212,6 +2212,7 @@ struct Worker<'a> {
     kvlink_bricks: crate::kvlink::BrickRegistry,
     kvlink_composer: Option<crate::kvlink::KvLinkGpuComposer>,
     kvlink_geometry: Option<flare_selene::CacheGeometry>,
+    kvlink_state_layout: crate::kvlink::StateRowKvLinkLayout,
     synthetic_tokens: HashMap<String, Vec<u32>>,
     synthetic_params: HashMap<String, [u8; 16]>,
 }
@@ -2278,6 +2279,7 @@ impl<'a> Worker<'a> {
             kvlink_bricks: crate::kvlink::BrickRegistry::new(),
             kvlink_composer: None,
             kvlink_geometry: None,
+            kvlink_state_layout: crate::kvlink::StateRowKvLinkLayout::default(),
             synthetic_tokens: HashMap::new(),
             synthetic_params: HashMap::new(),
         }
@@ -2291,6 +2293,15 @@ impl<'a> Worker<'a> {
         device: i32,
     ) {
         self.kv_receiver = Some(kv_receiver);
+        self.kvlink_state_layout = geometry
+            .as_ref()
+            .map(|g| {
+                crate::kvlink::StateRowKvLinkLayout::from_geometry_and_contract(
+                    g,
+                    Some(&self.config.contract),
+                )
+            })
+            .unwrap_or_default();
         self.kvlink_geometry = geometry;
         if context != 0 {
             self.kvlink_composer = Some(crate::kvlink::KvLinkGpuComposer::new(context, device));
@@ -2413,15 +2424,17 @@ impl<'a> Worker<'a> {
         }
         let (dst_pages, dst_snaps) = self.scheduler.allocate_kvlink_storage(total_pages, 1)?;
         let dst_snap = dst_snaps[0];
+        let dst_slot = self.scheduler.snapshot_slot(dst_snap);
         if let (Some(geometry), Some(composer)) =
             (&self.kvlink_geometry, &mut self.kvlink_composer)
         {
             if let Err(error) = unsafe {
                 composer.compose_bricks_gpu(
                     geometry,
+                    &self.kvlink_state_layout,
                     &bricks,
                     &dst_pages,
-                    flare_selene::StateSlotId(dst_snap.0),
+                    dst_slot,
                     mode,
                 )
             } {
@@ -2525,20 +2538,24 @@ impl<'a> Worker<'a> {
                 "patched checkpoint length is invalid or exceeds model context",
             ));
         }
+        let base_snap = self.scheduler.cache().checkpoint(base_id)?.snapshot();
+        let base_slot = self.scheduler.snapshot_slot(base_snap);
         let (cow_pages, cow_snaps) = self.scheduler.allocate_kvlink_storage(repl_page_count, 1)?;
         let cow_snap = cow_snaps[0];
-        if let (Some(brick), Some(geometry), Some(composer)) = (
-            &repl_brick,
-            &self.kvlink_geometry,
-            &mut self.kvlink_composer,
-        ) {
+        let cow_slot = self.scheduler.snapshot_slot(cow_snap);
+        if let (Some(geometry), Some(composer)) =
+            (&self.kvlink_geometry, &mut self.kvlink_composer)
+        {
             if let Err(error) = unsafe {
-                composer.compose_bricks_gpu(
+                composer.patch_pages_gpu(
                     geometry,
-                    std::slice::from_ref(brick),
+                    &self.kvlink_state_layout,
+                    base_slot,
+                    cow_slot,
+                    repl_brick.as_ref(),
                     &cow_pages,
-                    flare_selene::StateSlotId(cow_snap.0),
-                    crate::kvlink::ComposeMode::NaiveLast,
+                    (request.page_start * page_tokens) as i64,
+                    new_total_tokens,
                 )
             } {
                 self.scheduler
@@ -4202,17 +4219,31 @@ impl<'a> Worker<'a> {
         let brick_pages = lookup.pages[primer_pages..primer_pages + body_pages].to_vec();
         let n_tokens = body_tokens.len() as u64;
         let n_pages = brick_pages.len();
+        let replaced_cp = self
+            .kvlink_bricks
+            .get(&brick_id)
+            .and_then(|existing| existing.checkpoint_id);
+        let state_slot = self.scheduler.snapshot_slot(snapshot);
         let record = crate::kvlink::BrickRecord::new(
             brick_id.clone(),
             brick_pages,
-            flare_selene::StateSlotId(snapshot.0),
+            state_slot,
             Some(cp_id),
             primer_len as u64,
             n_tokens,
             body_tokens,
             core_parameters,
         );
-        self.kvlink_bricks.register(record)?;
+        self.scheduler.pin_checkpoint(cp_id)?;
+        if let Err(err) = self.kvlink_bricks.register(record) {
+            let _ = self.scheduler.unpin_checkpoint(cp_id);
+            return Err(err);
+        }
+        if let Some(old_cp) = replaced_cp
+            && old_cp != cp_id
+        {
+            let _ = self.scheduler.unpin_checkpoint(old_cp);
+        }
         Ok(crate::kvlink::KvExtractResponse {
             brick_id,
             orig_pos_offset: primer_len as u64,

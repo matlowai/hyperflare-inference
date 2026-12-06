@@ -20,10 +20,12 @@ use flare_helios::{
     cache::{Fence, PageId, RetentionRole, StateSnapshot},
     execution::{GraphDescriptor, GraphKind, SamplingMode},
     kvlink::{
-        BrickRecord, BrickRegistry, ComposeMode, DEFAULT_DECAY_BLEND_GAMMA,
-        KVB2_FP8_MROPE_SHIFT_CUBIN, KVLINK_PAGE_TOKENS, KvExtractRequest, KvExtractResponse,
-        KvMountRequest, KvMountResponse, KvPatchRequest, KvPatchResponse, compose_gdn_state_host,
-        core_parameters_digest, decay_blend_weights, pad_to_page_alignment, validate_cubin_elf,
+        BrickRecord, BrickRegistry, CODEC_ENCODING_BYTES, CODEC_ENCODING_FLOAT32_MATRIX_128,
+        ComposeMode, DEFAULT_DECAY_BLEND_GAMMA, KVB2_FP8_MROPE_SHIFT_CUBIN, KVLINK_PAGE_TOKENS,
+        KvExtractRequest, KvExtractResponse, KvMountRequest, KvMountResponse, KvPatchRequest,
+        KvPatchResponse, KvPlaneKind, StateRowKvLinkLayout, classify_kv_plane,
+        compose_gdn_state_host, compose_state_row_bytes_host, core_parameters_digest,
+        decay_blend_weights, pad_to_page_alignment, validate_cubin_elf,
     },
     model::{CoreParameters, VisionCapabilities},
     scheduler::{
@@ -303,6 +305,7 @@ fn snag3_embedded_sm120_cubin_elf_and_decay_blend_math() {
         b"kvb2_mount_k_mrope_fp8".as_slice(),
         b"kvb2_shift_compressed_k_mrope".as_slice(),
         b"kvb2_compose_gdn_state".as_slice(),
+        b"kvb2_shift_main_k_fp8_inplace".as_slice(),
     ] {
         assert!(
             KVB2_FP8_MROPE_SHIFT_CUBIN
@@ -789,4 +792,236 @@ fn http_kv_control_plane_dtos_and_chat_options_decoding() {
 
     // Verify RetentionRole stays constructible & ordered for synthetic checkpoints.
     assert!(RetentionRole::Anchor > RetentionRole::Message);
+}
+
+#[test]
+fn preflight_state_row_layout_preserves_conv1d_and_stamps_consumed_tokens() {
+    use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
+
+    // Synthetic WARMIND-v2-shaped STATE_ROWS layout:
+    //   [0..64)     gdn.0.recurrent (FP32, encoding=1)
+    //   [64..128)   gdn.0.convolution (BF16, encoding=20)
+    //   [128..192)  gdn.1.recurrent (FP32, encoding=1)
+    //   [192..256)  gdn.1.convolution (BF16, encoding=20)
+    //   [256..320)  ple_convolution (encoding=32)
+    //   [320..352)  last_hidden (BF16, encoding=2)
+    //   [352..360)  consumed_tokens (i64, encoding=0)
+    //   [360..376)  ple_history (2x i64, encoding=0)
+    //   [376..384)  rope_delta (i64, encoding=0)
+    let row_bytes = 512u64;
+    let geometry = CacheGeometry {
+        page_tokens: 64,
+        page_capacity: 64,
+        row_capacity: 16,
+        row: Plane {
+            name: "continuations".into(),
+            address: 0x1000_0000,
+            unit_bytes: row_bytes,
+        },
+        planes: vec![
+            Plane {
+                name: "kv-3-key".into(),
+                address: 0x2000_0000,
+                unit_bytes: 32768,
+            },
+            Plane {
+                name: "kv-3-selector".into(),
+                address: 0x3000_0000,
+                unit_bytes: 4096,
+            },
+            Plane {
+                name: "kv-3-value".into(),
+                address: 0x4000_0000,
+                unit_bytes: 32768,
+            },
+        ],
+        placement: Default::default(),
+        codec_fields: vec![
+            CodecField {
+                buffer: "continuations".into(),
+                offset: 0,
+                length: 64,
+                encoding: CODEC_ENCODING_FLOAT32_MATRIX_128,
+            },
+            CodecField {
+                buffer: "continuations".into(),
+                offset: 64,
+                length: 64,
+                encoding: 20,
+            },
+            CodecField {
+                buffer: "continuations".into(),
+                offset: 128,
+                length: 64,
+                encoding: CODEC_ENCODING_FLOAT32_MATRIX_128,
+            },
+            CodecField {
+                buffer: "continuations".into(),
+                offset: 192,
+                length: 64,
+                encoding: 20,
+            },
+            CodecField {
+                buffer: "continuations".into(),
+                offset: 256,
+                length: 64,
+                encoding: 32,
+            },
+            CodecField {
+                buffer: "continuations".into(),
+                offset: 320,
+                length: 32,
+                encoding: 2,
+            },
+            CodecField {
+                buffer: "continuations".into(),
+                offset: 352,
+                length: 8,
+                encoding: CODEC_ENCODING_BYTES,
+            },
+            CodecField {
+                buffer: "continuations".into(),
+                offset: 360,
+                length: 16,
+                encoding: CODEC_ENCODING_BYTES,
+            },
+            CodecField {
+                buffer: "continuations".into(),
+                offset: 376,
+                length: 8,
+                encoding: CODEC_ENCODING_BYTES,
+            },
+        ],
+        snapshot_pages: Vec::new(),
+    };
+
+    let layout = StateRowKvLinkLayout::from_geometry_and_contract(&geometry, None);
+    assert_eq!(layout.recurrent_spans, vec![(0, 64), (128, 64)]);
+    assert_eq!(layout.consumed_tokens_offset, Some(352));
+
+    // Build two brick state rows with distinct FP32 recurrent values AND non-zero sentinels
+    // in conv1d, ple_convolution, last_hidden, ple_history, and rope_delta.
+    let mut brick0 = vec![0x11u8; row_bytes as usize];
+    let mut brick1 = vec![0xAAu8; row_bytes as usize];
+    for i in 0..16usize {
+        let a0 = (i as f32 + 1.0) * 2.0;
+        let b0 = (i as f32 + 1.0) * 10.0;
+        brick0[i * 4..i * 4 + 4].copy_from_slice(&a0.to_le_bytes());
+        brick1[i * 4..i * 4 + 4].copy_from_slice(&b0.to_le_bytes());
+        let a1 = -(i as f32 + 2.0);
+        let b1 = (i as f32 + 3.0) * 4.0;
+        brick0[128 + i * 4..128 + i * 4 + 4].copy_from_slice(&a1.to_le_bytes());
+        brick1[128 + i * 4..128 + i * 4 + 4].copy_from_slice(&b1.to_le_bytes());
+    }
+    // Distinct sentinels in conv1d, ple, consumed_tokens, ple_history, rope_delta on brick1.
+    brick1[64..128].fill(0x5B); // gdn.0.convolution
+    brick1[192..256].fill(0x6C); // gdn.1.convolution
+    brick1[256..320].fill(0x7D); // ple_convolution
+    brick1[320..352].fill(0x8E); // last_hidden
+    brick1[352..360].copy_from_slice(&128i64.to_le_bytes()); // old brick1 consumed_tokens
+    brick1[360..376].copy_from_slice(&[0x99u8; 16]); // ple_history
+    brick1[376..384].copy_from_slice(&42i64.to_le_bytes()); // rope_delta
+
+    // 1. NAIVE_ZERO must zero ONLY recurrent spans, NEVER touch conv1d/ple/rope_delta,
+    //    and stamp consumed_tokens = 512!
+    let mut dst_zero = vec![0xFFu8; row_bytes as usize];
+    compose_state_row_bytes_host(
+        &mut dst_zero,
+        &[&brick0, &brick1],
+        &layout,
+        ComposeMode::NaiveZero,
+        512,
+    )
+    .unwrap();
+    assert!(dst_zero[0..64].iter().all(|&b| b == 0));
+    assert!(dst_zero[128..192].iter().all(|&b| b == 0));
+    assert_eq!(&dst_zero[64..128], &[0x5Bu8; 64]);
+    assert_eq!(&dst_zero[192..256], &[0x6Cu8; 64]);
+    assert_eq!(&dst_zero[256..320], &[0x7Du8; 64]);
+    assert_eq!(&dst_zero[320..352], &[0x8Eu8; 32]);
+    assert_eq!(
+        i64::from_le_bytes(dst_zero[352..360].try_into().unwrap()),
+        512
+    );
+    assert_eq!(&dst_zero[360..376], &[0x99u8; 16]);
+    assert_eq!(
+        i64::from_le_bytes(dst_zero[376..384].try_into().unwrap()),
+        42
+    );
+
+    // 2. DECAY_BLEND(gamma=0.65) must blend ONLY recurrent spans, preserve conv1d/ple/rope_delta
+    //    from brick1 verbatim, and stamp consumed_tokens = 512!
+    let mut dst_blend = vec![0xFFu8; row_bytes as usize];
+    compose_state_row_bytes_host(
+        &mut dst_blend,
+        &[&brick0, &brick1],
+        &layout,
+        ComposeMode::DecayBlend { gamma: 0.65 },
+        512,
+    )
+    .unwrap();
+    for i in 0..16usize {
+        let got0 = f32::from_le_bytes(dst_blend[i * 4..i * 4 + 4].try_into().unwrap());
+        let exp0 = 0.65 * ((i as f32 + 1.0) * 2.0) + 0.35 * ((i as f32 + 1.0) * 10.0);
+        assert!((got0 - exp0).abs() < 1e-4, "gdn.0[{i}]: {got0} vs {exp0}");
+
+        let got1 = f32::from_le_bytes(
+            dst_blend[128 + i * 4..128 + i * 4 + 4].try_into().unwrap(),
+        );
+        let exp1 = 0.65 * (-(i as f32 + 2.0)) + 0.35 * ((i as f32 + 3.0) * 4.0);
+        assert!((got1 - exp1).abs() < 1e-4, "gdn.1[{i}]: {got1} vs {exp1}");
+    }
+    assert_eq!(&dst_blend[64..128], &[0x5Bu8; 64]);
+    assert_eq!(&dst_blend[192..256], &[0x6Cu8; 64]);
+    assert_eq!(&dst_blend[256..320], &[0x7Du8; 64]);
+    assert_eq!(&dst_blend[320..352], &[0x8Eu8; 32]);
+    assert_eq!(
+        i64::from_le_bytes(dst_blend[352..360].try_into().unwrap()),
+        512
+    );
+    assert_eq!(&dst_blend[360..376], &[0x99u8; 16]);
+    assert_eq!(
+        i64::from_le_bytes(dst_blend[376..384].try_into().unwrap()),
+        42
+    );
+}
+
+#[test]
+fn preflight_warmind_v2_plane_classification_main_k_selector_and_value() {
+    // Exact WARMIND v2 / qwen38 KV_PAGES allocation names:
+    for layer in [3, 7, 11, 15, 19, 23, 27, 31, 35, 39] {
+        assert_eq!(
+            classify_kv_plane(&format!("kv-{layer}-key")),
+            KvPlaneKind::MainKeyFp8
+        );
+        assert_eq!(
+            classify_kv_plane(&format!("kv-{layer}-selector")),
+            KvPlaneKind::SelectorKeyBf16
+        );
+        assert_eq!(
+            classify_kv_plane(&format!("kv-{layer}-value")),
+            KvPlaneKind::PositionInvariant
+        );
+    }
+    // Generic / buffer-view style names + draft exclusions:
+    assert_eq!(
+        classify_kv_plane("cache.3.main_k_cache"),
+        KvPlaneKind::MainKeyFp8
+    );
+    assert_eq!(
+        classify_kv_plane("cache.3.compressed_k_cache"),
+        KvPlaneKind::SelectorKeyBf16
+    );
+    assert_eq!(
+        classify_kv_plane("cache.3.main_v_cache"),
+        KvPlaneKind::PositionInvariant
+    );
+    assert_eq!(
+        classify_kv_plane("draft-key"),
+        KvPlaneKind::PositionInvariant
+    );
+    assert_eq!(
+        classify_kv_plane("draft-selector"),
+        KvPlaneKind::PositionInvariant
+    );
 }

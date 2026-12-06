@@ -17,8 +17,13 @@
 //   3. `kvb2_compose_gdn_state`        : Composes `gdn.{L}.recurrent` (32, 128, 128) FP32 inside
 //                                        `STATE_ROWS`: NAIVE_ZERO (0), NAIVE_LAST (1), or
 //                                        normalized DECAY_BLEND (2, default gamma=0.65).
+//   4. `kvb2_shift_main_k_fp8_inplace` : Rotates FP8 E4M3FN rotary dims [0..63] of paged
+//                                        `main_k_cache` (`kv-*-key`) in-place by `delta_pos`
+//                                        (commutes identically with per-layer scalar `k_descale`;
+//                                        NoPE dims [64..255] are untouched).
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <math.h>
 #include <stdint.h>
@@ -323,5 +328,69 @@ extern "C" __global__ void kvb2_compose_gdn_state(
             const float b = (src_b_recurrent != nullptr) ? src_b_recurrent[i] : 0.0f;
             dst_recurrent[i] = fmaf(w_a, a, w_b * b);
         }
+    }
+}
+
+// ============================================================================
+// Kernel 4: kvb2_shift_main_k_fp8_inplace
+// ============================================================================
+//
+// In-place MRoPE position shift on FP8 E4M3FN `main_k_cache` (`kv-{L}-key`) page data:
+//   - Shape : [n_tokens, n_kv_heads, head_dim] (e.g. [64, 2, 256], 32,768 B/page)
+//   - Rotates rotary dims [0..rotary_dim-1] (`[0..63]`) by `delta_pos = pos_target - orig_pos_offset`
+//     using Qwen4 interleaved partial MRoPE `(11, 11, 10)`, `theta = 1e7`.
+//   - Leaves NoPE dims `[rotary_dim..head_dim-1]` (`[64..255]`) untouched.
+//   - Because 2D orthogonal rotation R(delta) commutes identically with per-layer scalar `k_descale`
+//     (`R(delta) * (k_fp8 * s) / s == R(delta) * k_fp8`), no per-layer `k_descale` lookup is needed.
+//
+// Grid  : dim3(n_tokens * n_kv_heads)
+// Block : dim3(32)   (or any blockDim.x >= 32; strided safely over half_rot)
+//
+extern "C" __global__ void kvb2_shift_main_k_fp8_inplace(
+    uint8_t* __restrict__ main_k_page,
+    int64_t delta_pos,
+    int32_t n_tokens,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rotary_dim,
+    float rope_theta,
+    int32_t mrope_s0,
+    int32_t mrope_s1,
+    int32_t mrope_s2
+) {
+    (void)mrope_s0;
+    (void)mrope_s1;
+    (void)mrope_s2;
+    if (delta_pos == 0) {
+        return;
+    }
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    const int64_t total_rows = static_cast<int64_t>(n_tokens) * static_cast<int64_t>(n_kv_heads);
+    if (row >= total_rows) {
+        return;
+    }
+
+    const int32_t half_rot = rotary_dim >> 1;
+    uint8_t* row_ptr = main_k_page + row * static_cast<int64_t>(head_dim);
+
+    for (int p = static_cast<int>(threadIdx.x); p < half_rot; p += static_cast<int>(blockDim.x)) {
+        const float x0 = __half2float(
+            __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(row_ptr[p]), __NV_E4M3)
+        );
+        const float x1 = __half2float(
+            __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(row_ptr[p + half_rot]), __NV_E4M3)
+        );
+
+        const float inv_f = rope_inv_freq(p, rotary_dim, rope_theta);
+        const float angle = static_cast<float>(delta_pos) * inv_f;
+        float s_val = 0.0f;
+        float c_val = 1.0f;
+        __sincosf(angle, &s_val, &c_val);
+
+        const float r0 = x0 * c_val - x1 * s_val;
+        const float r1 = x1 * c_val + x0 * s_val;
+
+        row_ptr[p] = quantize_fp8_e4m3fn(r0, 1.0f);
+        row_ptr[p + half_rot] = quantize_fp8_e4m3fn(r1, 1.0f);
     }
 }
