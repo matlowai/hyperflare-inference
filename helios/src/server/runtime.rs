@@ -1837,12 +1837,6 @@ impl ModelRuntime {
             .resolve_core_parameters(&request.core_parameters)
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
         let page_tokens = self.config.contract.cache.page_tokens.max(1);
-        let pad_token = frontend
-            .encode("\n", false)
-            .ok()
-            .and_then(|toks| toks.last().copied())
-            .or_else(|| frontend.bos_token_id())
-            .unwrap_or(0);
         // Guard C: encode primer and code body strictly with `encode_ordinary` (`parse_special = false`).
         let mut primer_raw = match (&request.primer_tokens, &request.primer_text) {
             (Some(tokens), _) => tokens.clone(),
@@ -1885,17 +1879,21 @@ impl ModelRuntime {
         let primer = if primer_raw.is_empty() {
             Vec::new()
         } else {
-            crate::kvlink::pad_to_page_alignment(&primer_raw, pad_token, page_tokens)
+            crate::kvlink::BpeValidPagePadder::pad(frontend, &primer_raw, page_tokens)
+                .map_err(|e| e.admission_context(AdmissionError::Invalid))?
         };
-        let body = crate::kvlink::pad_to_page_alignment(&body_raw, pad_token, page_tokens);
+        let body = crate::kvlink::BpeValidPagePadder::pad(frontend, &body_raw, page_tokens)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
         let primer_len = primer.len();
         let endpoint_len = primer_len + body.len();
-        // Append one sentinel `\n` token past `endpoint_len` so `endpoint_len < tokens.len()`
+        let sentinel =
+            crate::kvlink::BpeValidPagePadder::sentinel_token(frontend, body.last().copied());
+        // Append one non-duplicating sentinel token past `endpoint_len` so `endpoint_len < tokens.len()`
         // is always an exact 64-token-aligned interior `message_boundaries` snapshot cut!
         let mut tokens = Vec::with_capacity(endpoint_len + 1);
         tokens.extend_from_slice(&primer);
         tokens.extend_from_slice(&body);
-        tokens.push(pad_token);
+        tokens.push(sentinel);
         if tokens.len() + 1 > self.config.limits.max_sequence_tokens {
             return Err(Error::admission(
                 AdmissionError::Context,
@@ -2013,7 +2011,6 @@ impl ModelRuntime {
             .resolve_core_parameters(&request.core_parameters)
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
         let page_tokens = self.config.contract.cache.page_tokens.max(1);
-        let pad_token = frontend.bos_token_id().unwrap_or(0);
         let replacement_tokens = if request.replacement_brick_id.is_some() {
             None
         } else if let Some(tokens) = &request.replacement_tokens {
@@ -2023,11 +2020,10 @@ impl ModelRuntime {
                     "replacement_tokens must be nonempty",
                 ));
             }
-            Some(crate::kvlink::pad_to_page_alignment(
-                tokens,
-                pad_token,
-                page_tokens,
-            ))
+            Some(
+                crate::kvlink::BpeValidPagePadder::pad(frontend, tokens, page_tokens)
+                    .map_err(|e| e.admission_context(AdmissionError::Invalid))?,
+            )
         } else if let Some(text) = &request.replacement_text {
             // Guard C: encode replacement code/text strictly with `encode_ordinary` (`parse_special = false`).
             let encoded = frontend
@@ -2039,11 +2035,10 @@ impl ModelRuntime {
                     "replacement_text must be nonempty",
                 ));
             }
-            Some(crate::kvlink::pad_to_page_alignment(
-                &encoded,
-                pad_token,
-                page_tokens,
-            ))
+            Some(
+                crate::kvlink::BpeValidPagePadder::pad(frontend, &encoded, page_tokens)
+                    .map_err(|e| e.admission_context(AdmissionError::Invalid))?,
+            )
         } else {
             return Err(Error::admission(
                 AdmissionError::Invalid,

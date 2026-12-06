@@ -17,10 +17,11 @@
 use flare_helios::{
     frontend::{Asset, Frontend, FrontendAssets},
     kvlink::{
-        CODEC_ENCODING_BFLOAT16, CODEC_ENCODING_BYTES, CODEC_ENCODING_FLOAT32_MATRIX_128,
-        ComposeMode, DEFAULT_DECAY_BLEND_GAMMA, KVB2_FP8_MROPE_SHIFT_CUBIN, KvExtractRequest,
-        StateRowKvLinkLayout, compose_gdn_state_host, compose_state_row_bytes_host,
-        decay_blend_batch_weights, validate_cubin_elf,
+        BpeValidPagePadder, CODEC_ENCODING_BFLOAT16, CODEC_ENCODING_BYTES,
+        CODEC_ENCODING_FLOAT32_MATRIX_128, ComposeMode, DEFAULT_DECAY_BLEND_GAMMA,
+        KVB2_FP8_MROPE_SHIFT_CUBIN, KvExtractRequest, StateRowKvLinkLayout, compose_gdn_state_host,
+        compose_state_row_bytes_host, decay_blend_batch_weights, pad_to_page_alignment_bpe_valid,
+        validate_cubin_elf,
     },
     server::{
         DeterministicNgramLoopPolicy, LOOP_BREAKER_CHECK_STRIDE, LOOP_BREAKER_MIN_REPS,
@@ -380,4 +381,154 @@ fn phase3_native_chatml_prefix_and_kvlink_tail_only_framing() {
         rendered.token_ids,
         vec![7, 8, 9, 0, 10, 11, im_end, im_start, 3, think]
     );
+}
+
+fn load_warmind_real_frontend() -> Option<(tempfile::TempDir, Frontend)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let safetensors_path = std::path::Path::new(
+        "/mnt/weights/ai/flare/models/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202/model.safetensors",
+    );
+    if !safetensors_path.exists() {
+        return None;
+    }
+    let mut file = std::fs::File::open(safetensors_path).ok()?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf).ok()?;
+    let header_len = u64::from_le_bytes(len_buf);
+    let mut header_bytes = vec![0u8; header_len as usize];
+    file.read_exact(&mut header_bytes).ok()?;
+    let header: serde_json::Value = serde_json::from_slice(&header_bytes).ok()?;
+    let data_base = 8 + header_len;
+
+    let read_tensor = |file: &mut std::fs::File, name: &str| -> Option<Vec<u8>> {
+        let offsets = header.get(name)?.get("data_offsets")?.as_array()?;
+        let start = offsets[0].as_u64()?;
+        let end = offsets[1].as_u64()?;
+        let mut buf = vec![0u8; (end - start) as usize];
+        file.seek(SeekFrom::Start(data_base + start)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        Some(buf)
+    };
+
+    let tok_bytes = read_tensor(&mut file, "frontend.tokenizer")?;
+    let tpl_bytes = read_tensor(&mut file, "frontend.chat-template")?;
+
+    let dir = tempfile::tempdir().ok()?;
+    let write_asset = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        Asset {
+            path,
+            range: None,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        }
+    };
+    let frontend = Frontend::load(
+        FrontendAssets {
+            tokenizer: write_asset("tokenizer.json", &tok_bytes),
+            tokens: Default::default(),
+            chat_template: Some(write_asset("chat_template.jinja", &tpl_bytes)),
+        },
+        Map::new(),
+    )
+    .ok()?;
+    Some((dir, frontend))
+}
+
+#[test]
+fn phase3_bpe_valid_page_padder_all_remainders_1_to_63_on_real_warmind_tokenizer() {
+    let (_dir, frontend) = load_warmind_real_frontend()
+        .expect("WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202/model.safetensors must be present for real BPE verification");
+
+    let nl_tok = BpeValidPagePadder::single_newline_token(&frontend)
+        .expect("WARMIND tokenizer must encode single newline to one token");
+    assert_eq!(nl_tok, 198, "Qwen4 single-newline token ID should be 198");
+
+    // Verify all 63 remainders (1..64) across 5 realistic code endings:
+    //   1. Ends with single '\n' (`198`) — previously caused `[198, 198]` immediately at seam!
+    //   2. Ends with identifier (`return x`) — no trailing newline.
+    //   3. Ends with double newline (`\n\n`).
+    //   4. Ends with trailing indentation spaces.
+    //   5. Ends with comment marker (`# end`).
+    let endings = [
+        "def compute(x):\n    return x + 1\n",
+        "def compute(x):\n    return x",
+        "def compute(x):\n    return x\n\n",
+        "def compute(x):\n    return x    ",
+        "def compute(x):\n    # end",
+    ];
+
+    for ending in endings {
+        let ending_ids = frontend.encode_ordinary(ending).unwrap();
+        assert!(!ending_ids.is_empty());
+
+        for rem in 1..64usize {
+            // Construct a raw token prefix whose length mod 64 == (64 - rem) and ends with `ending_ids`.
+            let target_raw_len = 128 - rem;
+            let filler_needed = target_raw_len.saturating_sub(ending_ids.len());
+            let filler_text = "x = 1\n".repeat(filler_needed + 4);
+            let mut filler_ids = frontend.encode_ordinary(&filler_text).unwrap();
+            filler_ids.truncate(filler_needed);
+            let mut raw = filler_ids;
+            raw.extend_from_slice(&ending_ids);
+            assert_eq!(raw.len(), target_raw_len);
+            assert_eq!(64 - (raw.len() % 64), rem);
+
+            let padded = pad_to_page_alignment_bpe_valid(&frontend, &raw, 64).unwrap();
+            assert_eq!(padded.len() % 64, 0, "ending={ending:?}, rem={rem}");
+            assert_eq!(
+                padded.len(),
+                raw.len() + rem,
+                "ending={ending:?}, rem={rem}"
+            );
+            assert_eq!(&padded[..raw.len()], raw.as_slice());
+
+            let pad_slice = &padded[raw.len()..];
+            assert_eq!(pad_slice.len(), rem);
+
+            // Invariant 1: ZERO consecutive `[198, 198]` inside pad OR across the body->pad seam!
+            let seam_start = raw.len().saturating_sub(1);
+            assert!(
+                !padded[seam_start..]
+                    .windows(2)
+                    .any(|w| w[0] == nl_tok && w[1] == nl_tok),
+                "found BPE-impossible [198, 198] for ending={ending:?}, rem={rem}: {:?}",
+                &padded[seam_start..]
+            );
+
+            // Invariant 2: Exact standalone BPE round-trip on the appended pad suffix.
+            let pad_decoded = frontend.decode(pad_slice, false).unwrap();
+            let pad_rt = frontend.encode_ordinary(&pad_decoded).unwrap();
+            assert_eq!(
+                pad_rt, pad_slice,
+                "pad suffix failed BPE round-trip for ending={ending:?}, rem={rem}: text={pad_decoded:?}"
+            );
+
+            // Invariant 3: Exact cross-seam BPE round-trip with trailing body tokens.
+            let ctx_start = raw.len().saturating_sub(4);
+            let seam_slice = &padded[ctx_start..];
+            let seam_decoded = frontend.decode(seam_slice, false).unwrap();
+            let seam_rt = frontend.encode_ordinary(&seam_decoded).unwrap();
+            assert_eq!(
+                seam_rt, seam_slice,
+                "body+pad seam failed BPE round-trip for ending={ending:?}, rem={rem}: text={seam_decoded:?}"
+            );
+
+            // Invariant 4: Sentinel token never duplicates [198, 198] after the padded brick.
+            let sentinel = BpeValidPagePadder::sentinel_token(&frontend, padded.last().copied());
+            assert!(
+                !(padded.last().copied() == Some(nl_tok) && sentinel == nl_tok),
+                "sentinel duplicated nl_tok after ending={ending:?}, rem={rem}"
+            );
+        }
+    }
+
+    // Already-aligned sequence (rem == 0) is returned verbatim untouched.
+    let aligned_raw = frontend
+        .encode_ordinary(&"def f(): return 1\n".repeat(32))
+        .unwrap();
+    let exact_64 = &aligned_raw[..64];
+    let unchanged = pad_to_page_alignment_bpe_valid(&frontend, exact_64, 64).unwrap();
+    assert_eq!(unchanged, exact_64);
 }

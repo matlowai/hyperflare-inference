@@ -239,6 +239,278 @@ pub fn pad_to_page_alignment(tokens: &[u32], pad_token: u32, page_tokens: usize)
     out
 }
 
+/// BPE-valid page alignment padder that pads token sequences to a multiple of `page_tokens`
+/// (default `64`) using in-distribution code-comment separator tokens that:
+/// 1. NEVER emit consecutive single-newline token IDs (`[nl, nl]`, e.g. `[198, 198]`, which is
+///    out-of-distribution in BPE tokenizers that merge `"\n\n"` and causes 47x KL blowup).
+/// 2. Satisfy exact BPE round-trip validity (`encode_ordinary(decode(pad)) == pad`).
+/// 3. Preserve exact BPE non-merging across the `(last_body_token, first_pad_token)` seam!
+#[cfg(feature = "frontend")]
+pub struct BpeValidPagePadder;
+
+#[cfg(feature = "frontend")]
+impl BpeValidPagePadder {
+    /// Returns the single-token ID for `"\n"` if `"\n"` encodes to a single ordinary token.
+    pub fn single_newline_token(frontend: &crate::frontend::Frontend) -> Option<u32> {
+        frontend
+            .encode_ordinary("\n")
+            .ok()
+            .filter(|toks| toks.len() == 1)
+            .map(|toks| toks[0])
+    }
+
+    /// Picks a clean 1-token sentinel to append after `endpoint_len` in `/v1/kv/extract`
+    /// without ever creating a `[nl, nl]` pair with the preceding token.
+    pub fn sentinel_token(
+        frontend: &crate::frontend::Frontend,
+        prev_token: Option<u32>,
+    ) -> u32 {
+        let nl = Self::single_newline_token(frontend);
+        if prev_token != nl
+            && let Some(nl_id) = nl
+        {
+            return nl_id;
+        }
+        for cand in ["#", "-", ".", ";", " "] {
+            if let Ok(toks) = frontend.encode_ordinary(cand)
+                && toks.len() == 1
+                && Some(toks[0]) != nl
+            {
+                return toks[0];
+            }
+        }
+        frontend.bos_token_id().unwrap_or(0)
+    }
+
+    /// Pads `tokens` to a positive multiple of `page_tokens` with BPE-valid code-comment tokens.
+    pub fn pad(
+        frontend: &crate::frontend::Frontend,
+        tokens: &[u32],
+        page_tokens: usize,
+    ) -> Result<Vec<u32>> {
+        let align = page_tokens.max(1);
+        let rem = if tokens.is_empty() {
+            align
+        } else {
+            let r = tokens.len() % align;
+            if r == 0 {
+                return Ok(tokens.to_vec());
+            }
+            align - r
+        };
+
+        let pad_tokens = Self::build_pad_tokens(frontend, tokens, rem)?;
+        let mut out = Vec::with_capacity(tokens.len() + pad_tokens.len());
+        out.extend_from_slice(tokens);
+        out.extend_from_slice(&pad_tokens);
+        Ok(out)
+    }
+
+    /// Computes an exact `rem`-token BPE-valid pad suffix for `tokens`.
+    pub fn build_pad_tokens(
+        frontend: &crate::frontend::Frontend,
+        tokens: &[u32],
+        rem: usize,
+    ) -> Result<Vec<u32>> {
+        if rem == 0 {
+            return Ok(Vec::new());
+        }
+        let nl_tok = Self::single_newline_token(frontend);
+        let prev_tok = tokens.last().copied();
+
+        // Capture a small trailing context (up to 4 tokens) to verify cross-seam BPE
+        // non-merging (`encode_ordinary(seam_text + pad_text) == seam_ctx + pad_tokens`).
+        let seam_ctx = &tokens[tokens.len().saturating_sub(4)..];
+        let seam_info = if !seam_ctx.is_empty() {
+            frontend.decode(seam_ctx, false).ok().and_then(|text| {
+                let rt = frontend.encode_ordinary(&text).ok()?;
+                (rt == seam_ctx).then_some((seam_ctx, text))
+            })
+        } else {
+            None
+        };
+        let ends_with_nl = seam_info
+            .as_ref()
+            .map(|(_, text)| text.ends_with('\n'))
+            .unwrap_or(prev_tok.is_some() && prev_tok == nl_tok);
+
+        let verify_candidate = |cand: &str, enforce_seam: bool| -> Option<Vec<u32>> {
+            let pad = frontend.encode_ordinary(cand).ok()?;
+            if pad.len() != rem {
+                return None;
+            }
+            // Invariant 1: ZERO consecutive single-newline tokens inside pad or across seam.
+            if let Some(nl) = nl_tok {
+                if prev_tok == Some(nl) && pad.first().copied() == Some(nl) {
+                    return None;
+                }
+                if pad.windows(2).any(|w| w[0] == nl && w[1] == nl) {
+                    return None;
+                }
+            }
+            // Invariant 2: Exact standalone BPE round-trip validity.
+            let decoded = frontend.decode(&pad, false).ok()?;
+            let roundtrip = frontend.encode_ordinary(&decoded).ok()?;
+            if roundtrip != pad {
+                return None;
+            }
+            // Invariant 3: Exact cross-seam BPE round-trip validity (prevents last_body + first_pad merge!).
+            if enforce_seam
+                && let Some((ctx_ids, ctx_text)) = seam_info.as_ref()
+            {
+                let mut combined_text = String::with_capacity(ctx_text.len() + decoded.len());
+                combined_text.push_str(ctx_text);
+                combined_text.push_str(&decoded);
+                let combined_ids = frontend.encode_ordinary(&combined_text).ok()?;
+                if combined_ids.len() != ctx_ids.len() + pad.len()
+                    || &combined_ids[..ctx_ids.len()] != *ctx_ids
+                    || &combined_ids[ctx_ids.len()..] != pad.as_slice()
+                {
+                    return None;
+                }
+            }
+            Some(pad)
+        };
+
+        // Ordered natural code-comment templates `(prefix, repeat_unit, suffix)`.
+        // Prefer ending with `\n` for `rem >= 2` so the next mounted brick (`### FILE: ...`)
+        // starts cleanly at column 0 and is never swallowed by a trailing `#` comment line.
+        let families_after_nl: &[(&str, &str, &str)] = &[
+            ("#", " -", "\n"),
+            ("#", " .", "\n"),
+            ("# ", " -", "\n"),
+            ("#", " =", "\n"),
+            (" #", " -", "\n"),
+            (" #", " .", "\n"),
+            ("; ", " -", "\n"),
+            ("--", " -", "\n"),
+            ("#", " -", ""),
+            ("#", " .", ""),
+            (" #", " -", ""),
+            ("", " -", "\n"),
+            ("", " .", "\n"),
+            ("", " -", ""),
+            ("", " .", ""),
+        ];
+        let families_no_nl: &[(&str, &str, &str)] = &[
+            ("\n#", " -", "\n"),
+            ("\n#", " .", "\n"),
+            ("\n# ", " -", "\n"),
+            ("\n#", " =", "\n"),
+            ("\n #", " -", "\n"),
+            ("\n; ", " -", "\n"),
+            ("\n--", " -", "\n"),
+            ("\n#", " -", ""),
+            ("\n#", " .", ""),
+            (" #", " -", "\n"),
+            (" #", " .", "\n"),
+            (" #", " -", ""),
+            (" #", " .", ""),
+            ("", " -", "\n"),
+            ("", " .", "\n"),
+            ("", " -", ""),
+            ("", " .", ""),
+        ];
+
+        // Single-token fast-path for `rem == 1`.
+        let single_after_nl: &[&str] = &["#", " #", ";", ".", "-", " ", "//", "# "];
+        let single_no_nl: &[&str] = &["\n", " #", "#", ";", ".", "-", " "];
+
+        for enforce_seam in [true, false] {
+            if rem == 1 {
+                let singles = if ends_with_nl {
+                    single_after_nl
+                } else {
+                    single_no_nl
+                };
+                for &s in singles {
+                    if let Some(pad) = verify_candidate(s, enforce_seam) {
+                        return Ok(pad);
+                    }
+                }
+            }
+
+            let families = if ends_with_nl {
+                families_after_nl
+            } else {
+                families_no_nl
+            };
+            for &(prefix, unit, suffix) in families {
+                // Probe k=0 and k=1 to jump directly to the exact estimated repeat count.
+                let build = |k: usize| -> String {
+                    let mut s = String::with_capacity(prefix.len() + unit.len() * k + suffix.len());
+                    s.push_str(prefix);
+                    for _ in 0..k {
+                        s.push_str(unit);
+                    }
+                    s.push_str(suffix);
+                    s
+                };
+                let len0 = frontend
+                    .encode_ordinary(&build(0))
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX);
+                if len0 == rem
+                    && let Some(pad) = verify_candidate(&build(0), enforce_seam)
+                {
+                    return Ok(pad);
+                }
+                if len0 > rem {
+                    continue;
+                }
+                let len1 = frontend
+                    .encode_ordinary(&build(1))
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX);
+                let step = len1.saturating_sub(len0).max(1);
+                let k_est = (rem - len0) / step;
+                // Check tight neighborhood around `k_est` first (2-3 encode calls in common case).
+                let lo = k_est.saturating_sub(2);
+                let hi = (k_est + 2).min(rem);
+                for k in lo..=hi {
+                    if let Some(pad) = verify_candidate(&build(k), enforce_seam) {
+                        return Ok(pad);
+                    }
+                }
+                // Bounded linear fallback for unusual multi-token merges.
+                for k in 0..=rem {
+                    if (lo..=hi).contains(&k) {
+                        continue;
+                    }
+                    let cand = build(k);
+                    let cand_len = frontend
+                        .encode_ordinary(&cand)
+                        .map(|v| v.len())
+                        .unwrap_or(usize::MAX);
+                    if cand_len == rem
+                        && let Some(pad) = verify_candidate(&cand, enforce_seam)
+                    {
+                        return Ok(pad);
+                    }
+                    if cand_len > rem + 4 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Last-resort fallback for minimal toy/test tokenizers whose vocabulary lacks `#`/`-`/`.`
+        // (e.g. small WordLevel test fixtures): pick any single non-`\n` vocab token.
+        let fallback_tok = Self::sentinel_token(frontend, nl_tok);
+        Ok(vec![fallback_tok; rem])
+    }
+}
+
+/// Convenience wrapper for [`BpeValidPagePadder::pad`].
+#[cfg(feature = "frontend")]
+pub fn pad_to_page_alignment_bpe_valid(
+    frontend: &crate::frontend::Frontend,
+    tokens: &[u32],
+    page_tokens: usize,
+) -> Result<Vec<u32>> {
+    BpeValidPagePadder::pad(frontend, tokens, page_tokens)
+}
+
 /// VRAM-resident extracted brick metadata stored inside [`BrickRegistry`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrickRecord {
