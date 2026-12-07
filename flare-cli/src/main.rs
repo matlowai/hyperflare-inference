@@ -367,6 +367,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
+    if let Some(dir) = &args.serving.kvlink_nvme_offload_dir {
+        config["kvlink_nvme_offload_dir"] = dir.to_string_lossy().into();
+    }
     phase.finish(config["model_id"].as_str().unwrap_or_default());
     serve(owner, config, progress, cluster, routing, advertise)?;
     #[cfg(unix)]

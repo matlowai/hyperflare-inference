@@ -213,7 +213,9 @@ pub(super) fn prepare_validated_inference(
             },
             echo,
         )
-    } else if opts.kvlink_tail_only && opts.kvlink_checkpoint_id.is_some() {
+    } else if opts.kvlink_tail_only
+        && (opts.kvlink_checkpoint_id.is_some() || opts.kvlink_brick_ids.is_some())
+    {
         (
             render_kvlink_chat_tail(frontend, &normalized, &options)?,
             String::new(),
@@ -542,7 +544,8 @@ pub(super) fn prepare_validated_inference(
             prompt_logprobs: opts.prompt_logprobs.is_some(),
             preserve_message_anchor,
             force_boundary_snapshots: opts.force_boundary_snapshots,
-            skip_host_prefix_offload: opts.kvlink_checkpoint_id.is_some(),
+            skip_host_prefix_offload: opts.kvlink_checkpoint_id.is_some()
+                || opts.kvlink_brick_ids.is_some(),
             include_loop_telemetry: opts.include_loop_telemetry,
             loop_telemetry_output,
             kvlink_checkpoint_id: opts.kvlink_checkpoint_id.clone(),

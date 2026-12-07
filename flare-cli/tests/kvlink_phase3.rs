@@ -10,7 +10,7 @@
 //! 3. `StateRowKvLinkLayout` detects all 10 QSA layers' `(raw_positions, raw_rope, raw_anchor)`
 //!    fields and invalidates them (`-1i64` / `(total_tokens - 1).max(0)`) while preserving `conv1d`.
 //! 4. Hardened non-overlapping `ThinkLoopDetector` + `ReasoningLoopPolicy` micro-model seam
-//!    (ignores short code quotes & self-overlapping whitespace; catches 24-tok x 6 loops >= 8192).
+//!    (ignores short code quotes & self-overlapping whitespace; catches 24-tok x 6 loops >= 24576).
 //! 5. Native `pos = 0` ChatML framing (`chat_prefix_system` + `kvlink_tail_only: true`) via
 //!    Helios's own `Frontend` with strict Guard C (`encode_ordinary` / `parse_special = false`).
 
@@ -20,17 +20,19 @@ use flare_helios::{
     execution::{CompletionRecord, ExecutionTiming, GraphDescriptor, GraphKind, SamplingMode},
     frontend::{Asset, Frontend, FrontendAssets},
     kvlink::{
-        BpeValidPagePadder, BrickRecord, BrickRegistry, BrickTier, CODEC_ENCODING_BFLOAT16,
-        CODEC_ENCODING_BYTES, CODEC_ENCODING_FLOAT32_MATRIX_128, ComposeMode,
-        DEFAULT_DECAY_BLEND_GAMMA, DEFAULT_NVME_OFFLOAD_DIR, DEFAULT_NVME_TBW_24H_CAP_BYTES,
-        KVB2_FP8_MROPE_SHIFT_CUBIN, KvArenaStats, KvBrickInfo, KvBricksInventoryResponse,
-        KvEvictRequest, KvEvictResponse, KvExtractRequest, KvOffloadBrickResult, KvOffloadRequest,
-        KvOffloadResponse, KvReloadRequest, KvReloadResponse, MIN_RAM_AVAILABLE_BYTES,
-        OffloadedBrickPayload, RollingTbwTracker, StateRowKvLinkLayout,
-        check_ram_offload_headroom, compose_gdn_state_host, compose_state_row_bytes_host,
-        decay_blend_batch_weights, encode_kvb2_offload_file, hex_digest16,
-        pad_to_page_alignment_bpe_valid, parse_proc_mem_available_bytes, read_kvb2_offload_file,
-        validate_cubin_elf, validate_nvme_offload_dir, write_kvb2_offload_atomic,
+        BpeValidPagePadder, BrickRecord, BrickRegistry, BrickState, BrickTier,
+        CODEC_ENCODING_BFLOAT16, CODEC_ENCODING_BYTES, CODEC_ENCODING_FLOAT32_MATRIX_128,
+        ComposeMode, DEFAULT_DECAY_BLEND_GAMMA, DEFAULT_NVME_OFFLOAD_DIR,
+        DEFAULT_NVME_TBW_24H_CAP_BYTES, EphemeralViewTracker, KVB2_FP8_MROPE_SHIFT_CUBIN,
+        KvArenaStats, KvBrickInfo, KvBricksInventoryResponse, KvEvictRequest, KvEvictResponse,
+        KvExtractRequest, KvOffloadBrickResult, KvOffloadRequest, KvOffloadResponse,
+        KvReloadRequest, KvReloadResponse, MIN_RAM_AVAILABLE_BYTES, OffloadedBrickPayload,
+        RollingTbwTracker, StateRowKvLinkLayout, check_ram_offload_headroom,
+        compose_gdn_state_host, compose_state_row_bytes_host, decay_blend_batch_weights,
+        encode_kvb2_offload_file, gdsf_priority, hex_digest16, pad_to_page_alignment_bpe_valid,
+        parse_proc_mem_available_bytes, read_kvb2_offload_file, select_gdsf_victims,
+        validate_cubin_elf, validate_mount_states, validate_nvme_offload_dir,
+        write_kvb2_offload_atomic,
     },
     model::VisionCapabilities,
     scheduler::{
@@ -267,7 +269,7 @@ fn phase3_hardened_loop_detector_and_policy_seam() {
     assert_eq!(LOOP_BREAKER_NGRAM, 24);
     assert_eq!(LOOP_BREAKER_MIN_REPS, 6);
     assert_eq!(LOOP_BREAKER_WINDOW, 1024);
-    assert_eq!(LOOP_BREAKER_MIN_TOKENS, 8192);
+    assert_eq!(LOOP_BREAKER_MIN_TOKENS, 24_576);
     assert_eq!(LOOP_BREAKER_CHECK_STRIDE, 16);
 
     // Short code quotes (e.g. 12-token symbol repeated 8x at token ~2535) must NEVER trigger!
@@ -292,17 +294,23 @@ fn phase3_hardened_loop_detector_and_policy_seam() {
         LOOP_BREAKER_WINDOW,
     ));
 
-    // Severe degenerate 24-token verbatim loop repeated 6+ times AFTER 8192 reasoning tokens
-    // MUST trigger cleanly via DeterministicNgramLoopPolicy (ReasoningLoopPolicy trait).
+    // Severe degenerate 24-token verbatim loop repeated 6+ times AFTER 24576 reasoning tokens
+    // MUST trigger cleanly via DeterministicNgramLoopPolicy (ReasoningLoopPolicy trait),
+    // while early code-quoting in 8.3k-9.5k (or anywhere < 24576) MUST NOT trigger (Stage 29 fix).
     let loop_phrase: Vec<u32> = (500..524).collect();
     let policy = DeterministicNgramLoopPolicy::default();
     let six_reps: Vec<u32> = loop_phrase.iter().copied().cycle().take(24 * 6).collect();
-    assert!(!policy.should_break(&LoopPolicyContext {
-        window: &six_reps,
-        reasoning_tokens: 4096,
-        rolling_entropy: Some(0.05),
-        peak_entropy: Some(1.4),
-    }));
+    for early_t in [4096usize, 8192, 9500, 16384, 24_560] {
+        assert!(
+            !policy.should_break(&LoopPolicyContext {
+                window: &six_reps,
+                reasoning_tokens: early_t,
+                rolling_entropy: Some(0.05),
+                peak_entropy: Some(1.4),
+            }),
+            "verbatim fallback must NOT trigger below 24576 (t={early_t})"
+        );
+    }
     assert!(policy.should_break(&LoopPolicyContext {
         window: &six_reps,
         reasoning_tokens: LOOP_BREAKER_MIN_TOKENS,
@@ -310,7 +318,7 @@ fn phase3_hardened_loop_detector_and_policy_seam() {
         peak_entropy: Some(1.4),
     }));
 
-    // End-to-end detector triggers strictly once at 8192.
+    // End-to-end detector triggers strictly once at 24576.
     let mut severe = ThinkLoopDetector::new();
     let mut hits = Vec::new();
     for step in 1..=(LOOP_BREAKER_MIN_TOKENS + 64) {
@@ -1269,6 +1277,8 @@ fn phase3_studio_m2_bricks_inventory_and_arena_schema() {
                 aligned_64: true,
                 core_parameters_digest: hex_digest16(&[0xABu8; 16]),
                 immutable: true,
+                state_stripped: false,
+                freq: 3,
                 created_at_ms: 1_700_000_000_000,
                 last_used_ms: 1_700_000_005_000,
             },
@@ -1286,6 +1296,8 @@ fn phase3_studio_m2_bricks_inventory_and_arena_schema() {
                 aligned_64: true,
                 core_parameters_digest: hex_digest16(&[0xCDu8; 16]),
                 immutable: false,
+                state_stripped: true,
+                freq: 1,
                 created_at_ms: 1_700_000_001_000,
                 last_used_ms: 1_700_000_002_000,
             },
@@ -1302,20 +1314,28 @@ fn phase3_studio_m2_bricks_inventory_and_arena_schema() {
         },
         tbw_24h_bytes: 0,
         tbw_24h_cap_bytes: DEFAULT_NVME_TBW_24H_CAP_BYTES,
+        nvme_enabled: false,
+        nvme_dir: None,
     };
     let v = serde_json::to_value(&inv).unwrap();
     assert_eq!(v["bricks"][0]["tier"], "vram");
     assert_eq!(v["bricks"][0]["state_slot_id"], 42);
     assert_eq!(v["bricks"][0]["immutable"], true);
+    assert_eq!(v["bricks"][0]["state_stripped"], false);
+    assert_eq!(v["bricks"][0]["freq"], 3);
     assert_eq!(v["bricks"][0]["created_at_ms"], 1_700_000_000_000u64);
     assert_eq!(v["bricks"][0]["last_used_ms"], 1_700_000_005_000u64);
     assert_eq!(v["bricks"][0]["core_parameters_digest"].as_str().unwrap().len(), 32);
     assert_eq!(v["bricks"][1]["tier"], "ram");
     assert!(v["bricks"][1]["state_slot_id"].is_null());
+    assert_eq!(v["bricks"][1]["state_stripped"], true);
+    assert_eq!(v["bricks"][1]["freq"], 1);
     assert_eq!(v["arena"]["total_pages"], 109_888);
     assert_eq!(v["arena"]["host_cache_bytes"], 20_000_000);
     assert_eq!(v["arena"]["host_cache_cap_bytes"], 4u64 * 1024 * 1024 * 1024);
     assert_eq!(v["tbw_24h_cap_bytes"], 21_474_836_480u64);
+    assert_eq!(v["nvme_enabled"], false);
+    assert!(v["nvme_dir"].is_null());
     let back: KvBricksInventoryResponse = serde_json::from_value(v).unwrap();
     assert_eq!(back, inv);
 }
@@ -1344,6 +1364,7 @@ fn phase3_tiered_offload_ram_nvme_reload_guards_and_409_conflict() {
         state_row_blob: (0..128u32).map(|i| (i * 53 + 7) as u8).collect(),
         plane_unit_bytes: vec![64, 64],
         row_unit_bytes: 128,
+        state_stripped: false,
     };
     let mut offloaded_rec = brick.clone();
     offloaded_rec.tier = BrickTier::Ram;
@@ -1633,4 +1654,252 @@ fn phase3_kvlink_loop_telemetry_option_and_observe_only_sensor() {
         json["reasoning_tokens"],
         LOOP_MICRO_MIN_FIRE_T + 2 * LOOP_MICRO_EVAL_STRIDE
     );
+}
+
+#[test]
+fn phase3b_ssd_off_default_and_nvme_opt_in_contract() {
+    // 1. Default `ServerConfig` has `kvlink_nvme_offload_dir == None` (SSD = OFF by default).
+    let cfg = flare_helios::server::ServerConfig::default();
+    assert!(cfg.kvlink_nvme_offload_dir.is_none());
+
+    // 2. `AdmissionError::Forbidden` exists for HTTP 403 rejection when NVMe offload is disabled.
+    let err = Error::admission(
+        AdmissionError::Forbidden,
+        "KVLink NVMe offload is disabled by default",
+    );
+    assert!(matches!(err, Error::Admission(AdmissionError::Forbidden(_))));
+
+    // 3. `KvBricksInventoryResponse` defaults `nvme_enabled = false`, `nvme_dir = None` when omitted.
+    let minimal_json = json!({
+        "bricks": [],
+        "arena": {
+            "total_pages": 100,
+            "free_pages": 100,
+            "prefix_cached_pages": 0,
+            "snapshot_backing_pages": 0,
+            "kvlink_brick_pages": 0,
+            "kvlink_brick_count": 0,
+            "host_cache_bytes": 0,
+            "host_cache_cap_bytes": 0
+        },
+        "tbw_24h_bytes": 0,
+        "tbw_24h_cap_bytes": DEFAULT_NVME_TBW_24H_CAP_BYTES
+    });
+    let parsed: KvBricksInventoryResponse = serde_json::from_value(minimal_json).unwrap();
+    assert!(!parsed.nvme_enabled);
+    assert!(parsed.nvme_dir.is_none());
+
+    // 4. Opt-in dir validation strictly requires `/mnt/weights/<subdir>`.
+    assert_eq!(
+        validate_nvme_offload_dir("/mnt/weights/ai/kvlink/optane").unwrap(),
+        std::path::PathBuf::from("/mnt/weights/ai/kvlink/optane")
+    );
+    assert!(validate_nvme_offload_dir("/mnt/work/AI/hq").is_err());
+    assert!(validate_nvme_offload_dir("/mnt/vault/cold").is_err());
+}
+
+#[test]
+fn phase3b_state_stripped_offload_and_409_fail_closed_guards() {
+    let params = flare_helios::model::CoreParameters::new();
+    let stripped_brick = BrickRecord::new(
+        "prefix_stripped",
+        vec![flare_selene::PageId(1), flare_selene::PageId(2)],
+        flare_selene::StateSlotId(0),
+        Some(flare_helios::cache::CheckpointId::new(10)),
+        0,
+        128,
+        vec![11u32; 128],
+        params.clone(),
+    )
+    .with_state(BrickState::Stripped)
+    .with_build_ms(25.0);
+    assert!(stripped_brick.state_stripped());
+
+    let present_brick = BrickRecord::new(
+        "tail_present",
+        vec![flare_selene::PageId(3), flare_selene::PageId(4)],
+        flare_selene::StateSlotId(5),
+        Some(flare_helios::cache::CheckpointId::new(11)),
+        128,
+        128,
+        vec![22u32; 128],
+        params.clone(),
+    )
+    .with_build_ms(30.0);
+    assert!(!present_brick.state_stripped());
+
+    // 1. `strip_state: true` decodes cleanly on `KvOffloadRequest` and defaults to `false`.
+    let req_default: KvOffloadRequest =
+        serde_json::from_str(r#"{"brick_ids":["b0"],"target":"ram"}"#).unwrap();
+    assert!(!req_default.strip_state);
+    let req_strip: KvOffloadRequest =
+        serde_json::from_str(r#"{"brick_ids":["b0"],"target":"ram","strip_state":true}"#).unwrap();
+    assert!(req_strip.strip_state);
+
+    // 2. Stripped payload carries 0 state-row bytes and round-trips through `.kvb2` with `state_stripped = true`.
+    let stripped_payload = OffloadedBrickPayload {
+        pages_blob: vec![0xAA; 256],
+        state_row_blob: Vec::new(),
+        plane_unit_bytes: vec![64, 64],
+        row_unit_bytes: 0,
+        state_stripped: true,
+    };
+    assert_eq!(stripped_payload.byte_len(), 256);
+    let tmp_dir = std::env::temp_dir().join(format!("kvb2_strip_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let (file_path, _) =
+        write_kvb2_offload_atomic(&tmp_dir, &stripped_brick, &stripped_payload).unwrap();
+    let (hdr, read_back) = read_kvb2_offload_file(&file_path).unwrap();
+    assert!(hdr.state_stripped);
+    assert!(read_back.state_stripped);
+    assert!(read_back.state_row_blob.is_empty());
+    assert_eq!(read_back, stripped_payload);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 3. `validate_mount_states`:
+    //    - Stripped prefix + Present tail -> ALLOWED under both `NaiveLast` (tail-borrowing!) & `DecayBlend`!
+    let stripped_then_present = vec![stripped_brick.clone(), present_brick.clone()];
+    let present_then_stripped = vec![present_brick.clone(), stripped_brick.clone()];
+    let only_stripped = vec![stripped_brick.clone()];
+    assert!(validate_mount_states(&stripped_then_present, ComposeMode::NaiveLast).is_ok());
+    assert!(
+        validate_mount_states(&stripped_then_present, ComposeMode::DecayBlend { gamma: 0.65 })
+            .is_ok()
+    );
+    //    - Stripped tail under `NaiveLast` -> HTTP 409 Conflict!
+    let err_tail =
+        validate_mount_states(&present_then_stripped, ComposeMode::NaiveLast).unwrap_err();
+    assert!(matches!(err_tail, Error::Admission(AdmissionError::Conflict(_))));
+    //    - Present prefix + Stripped tail under `DecayBlend` -> ALLOWED (renormalizes over Present bricks)!
+    assert!(
+        validate_mount_states(&present_then_stripped, ComposeMode::DecayBlend { gamma: 0.65 })
+            .is_ok()
+    );
+    //    - All-Stripped under `DecayBlend` or `NaiveZero` -> HTTP 409 Conflict!
+    let err_all_decay =
+        validate_mount_states(&only_stripped, ComposeMode::DecayBlend { gamma: 0.65 })
+            .unwrap_err();
+    assert!(matches!(err_all_decay, Error::Admission(AdmissionError::Conflict(_))));
+    let err_all_zero =
+        validate_mount_states(&only_stripped, ComposeMode::NaiveZero).unwrap_err();
+    assert!(matches!(err_all_zero, Error::Admission(AdmissionError::Conflict(_))));
+}
+
+#[test]
+fn phase3b_gdsf_ram_eviction_priority_and_ordering() {
+    let params = flare_helios::model::CoreParameters::new();
+    let make_ram_brick = |id: &str, freq: u64, build_ms: f64, ram_bytes: u64| {
+        let mut r = BrickRecord::new(
+            id,
+            Vec::new(),
+            flare_selene::StateSlotId(0),
+            None,
+            0,
+            64,
+            vec![1u32; 64],
+            params.clone(),
+        )
+        .with_build_ms(build_ms);
+        r.tier = BrickTier::Ram;
+        r.freq = freq;
+        r.ram_bytes = ram_bytes;
+        r
+    };
+
+    // Priority H = clock + freq * build_ms / ram_bytes:
+    // - "cheap_big": freq=1, build=10ms, ram=100MB -> 1e-7 (lowest -> evict 1st)
+    // - "mid":       freq=2, build=20ms, ram=50MB  -> 8e-7 (evict 2nd)
+    // - "hot_small": freq=10, build=50ms, ram=10MB -> 5e-5 (highest -> keep!)
+    let b_cheap = make_ram_brick("cheap_big", 1, 10.0, 100_000_000);
+    let b_mid = make_ram_brick("mid", 2, 20.0, 50_000_000);
+    let b_hot = make_ram_brick("hot_small", 10, 50.0, 10_000_000);
+    let h_cheap = gdsf_priority(0.0, b_cheap.freq, b_cheap.build_ms, b_cheap.ram_bytes);
+    let h_mid = gdsf_priority(0.0, b_mid.freq, b_mid.build_ms, b_mid.ram_bytes);
+    let h_hot = gdsf_priority(0.0, b_hot.freq, b_hot.build_ms, b_hot.ram_bytes);
+    assert!(h_cheap < h_mid);
+    assert!(h_mid < h_hot);
+
+    let candidates = vec![&b_hot, &b_mid, &b_cheap];
+    let (victims, new_clock) = select_gdsf_victims(&candidates, 0.0, 120_000_000);
+    assert_eq!(victims, vec!["cheap_big".to_owned(), "mid".to_owned()]);
+    assert!(new_clock > 0.0);
+    // Hot small brick was spared!
+    assert!(!victims.contains(&"hot_small".to_owned()));
+}
+
+#[test]
+fn phase3b_inline_view_mount_options_and_ephemeral_raii_tracker() {
+    // 1. Inline `kvlink_brick_ids` decodes cleanly; omitted mode/gamma stay `None` (defaulting to `decay_blend` / 0.65 in `http.rs`).
+    let opts = decode_chat_options(json!({
+        "model": "test",
+        "messages": [{"role": "user", "content": "solve"}],
+        "kvlink_brick_ids": ["b0", "b1"]
+    }))
+    .unwrap();
+    assert_eq!(
+        opts.kvlink_brick_ids,
+        Some(vec!["b0".to_owned(), "b1".to_owned()])
+    );
+    assert_eq!(opts.kvlink_compose_mode, None);
+    assert_eq!(opts.kvlink_gamma, None);
+    assert_eq!(DEFAULT_DECAY_BLEND_GAMMA, 0.65);
+
+    // 2. Custom `kvlink_compose_mode` + `kvlink_gamma` decode cleanly.
+    let opts_custom = decode_chat_options(json!({
+        "model": "test",
+        "messages": [{"role": "user", "content": "solve"}],
+        "kvlink_brick_ids": ["b0"],
+        "kvlink_compose_mode": "naive_last",
+        "kvlink_gamma": 0.5
+    }))
+    .unwrap();
+    assert_eq!(
+        opts_custom.kvlink_compose_mode.as_deref(),
+        Some("naive_last")
+    );
+    assert_eq!(opts_custom.kvlink_gamma, Some(0.5));
+
+    // 3. Mutual exclusion with `kvlink_checkpoint_id`, empty array, and invalid compose mode fail closed.
+    assert!(
+        decode_chat_options(json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "solve"}],
+            "kvlink_checkpoint_id": "kvl_abc",
+            "kvlink_brick_ids": ["b0"]
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_chat_options(json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "solve"}],
+            "kvlink_brick_ids": []
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_chat_options(json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "solve"}],
+            "kvlink_brick_ids": ["b0"],
+            "kvlink_compose_mode": "bogus_mode"
+        }))
+        .is_err()
+    );
+
+    // 4. `EphemeralViewTracker` pins on register/acquire and returns CheckpointId for auto-cull strictly when refcount == 0.
+    let mut tracker = EphemeralViewTracker::new();
+    let cp = flare_helios::cache::CheckpointId::new(99);
+    tracker.register("kvl_ephem_1".to_owned(), cp);
+    assert!(tracker.acquire("kvl_ephem_1"));
+    assert!(!tracker.acquire("nonexistent"));
+    assert_eq!(tracker.len(), 1);
+    // First release decrements from 2 -> 1 -> NOT culled yet!
+    assert_eq!(tracker.release("kvl_ephem_1"), None);
+    assert_eq!(tracker.len(), 1);
+    // Second release hits 0 -> returns `Some(cp)` for immediate VRAM reclamation!
+    assert_eq!(tracker.release("kvl_ephem_1"), Some(cp));
+    assert!(tracker.is_empty());
+    // Double release is a safe no-op.
+    assert_eq!(tracker.release("kvl_ephem_1"), None);
 }

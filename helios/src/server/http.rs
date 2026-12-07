@@ -9,6 +9,19 @@ use super::*;
 use futures_util::StreamExt;
 use std::{io::Read, task::Poll};
 
+struct EphemeralViewGuard {
+    model: Arc<ModelRuntime>,
+    checkpoint_id: Option<String>,
+}
+
+impl Drop for EphemeralViewGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.checkpoint_id.take() {
+            self.model.kv_release_view(handle);
+        }
+    }
+}
+
 pub(super) fn error(
     protocol: Protocol,
     status: StatusCode,
@@ -339,6 +352,40 @@ pub(super) async fn generate(
         state.run,
         state.ids.fetch_add(1, Ordering::Relaxed)
     );
+    // Inline View Mount (`kvlink_brick_ids`): atomically compose + pin an ephemeral view
+    // inside the worker right before scheduling, eliminating mount->chat eviction races
+    // and auto-culling the view at `refcount == 0` when `ephemeral_view` drops.
+    let ephemeral_view = if let Some(brick_ids) = decoded.request.options.kvlink_brick_ids.clone() {
+        if !prompts.is_empty() {
+            let mount_req = crate::kvlink::KvMountRequest {
+                brick_ids,
+                compose_mode: decoded
+                    .request
+                    .options
+                    .kvlink_compose_mode
+                    .clone()
+                    .unwrap_or_else(|| "decay_blend".to_owned()),
+                gamma: decoded.request.options.kvlink_gamma,
+                core_parameters: decoded.request.options.core_parameters.clone(),
+            };
+            let mounted = match state.model.kv_mount_ephemeral(mount_req).await {
+                Ok(resp) => resp,
+                Err(e) => return rejection(&state, protocol, &id, "admission", e),
+            };
+            for prompt in &mut prompts {
+                prompt.kvlink_checkpoint_id = Some(mounted.checkpoint_id.clone());
+                prompt.skip_host_prefix_offload = true;
+            }
+            Some(EphemeralViewGuard {
+                model: state.model.clone(),
+                checkpoint_id: Some(mounted.checkpoint_id),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
@@ -398,6 +445,7 @@ pub(super) async fn generate(
         let state = stream_state;
         let _ingress = ingress;
         let _extra = extra;
+        let _ephemeral_view = ephemeral_view;
         let mut decoders: Vec<_> = configs
             .into_iter()
             .map(|config| {

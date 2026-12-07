@@ -83,6 +83,8 @@ pub enum AdmissionError {
     #[error(transparent)]
     Conflict(Failure),
     #[error(transparent)]
+    Forbidden(Failure),
+    #[error(transparent)]
     TooManyRequests(Failure),
     #[error(transparent)]
     InsufficientStorage(Failure),

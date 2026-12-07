@@ -557,18 +557,41 @@ impl BrickTier {
     }
 }
 
-/// Raw GPU KV page + `STATE_ROWS` bytes captured during `/v1/kv/offload` and restored
+/// Typed state-row residency for a `.kvb` brick: either a live GPU `STATE_ROWS` slot or
+/// explicitly `Stripped` (e.g. offloaded with `strip_state=true` to save ~62 MiB/brick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrickState {
+    Present(StateSlotId),
+    Stripped,
+}
+
+impl BrickState {
+    pub fn slot(self) -> Option<StateSlotId> {
+        match self {
+            Self::Present(slot) => Some(slot),
+            Self::Stripped => None,
+        }
+    }
+
+    pub fn is_stripped(self) -> bool {
+        matches!(self, Self::Stripped)
+    }
+}
+
+/// Raw GPU KV page + optional `STATE_ROWS` bytes captured during `/v1/kv/offload` and restored
 /// bit-for-bit during `/v1/kv/reload`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OffloadedBrickPayload {
     /// Concatenated page bytes ordered plane-major: `[plane_0 page_0..n][plane_1 page_0..n]...`.
     pub pages_blob: Vec<u8>,
-    /// Raw `STATE_ROWS` row bytes for the brick's `state_slot_id`.
+    /// Raw `STATE_ROWS` row bytes for the brick's `state_slot_id` (empty when `state_stripped`).
     pub state_row_blob: Vec<u8>,
     /// Per-plane `unit_bytes` snapshot for strict reload geometry verification.
     pub plane_unit_bytes: Vec<u64>,
-    /// `STATE_ROWS` `unit_bytes` snapshot for strict reload geometry verification.
+    /// `STATE_ROWS` `unit_bytes` snapshot (`0` when `state_stripped == true`).
     pub row_unit_bytes: u64,
+    /// True when `STATE_ROWS` was intentionally stripped on offload (`strip_state = true`).
+    pub state_stripped: bool,
 }
 
 impl OffloadedBrickPayload {
@@ -588,6 +611,157 @@ pub struct Kvb2OffloadHeader {
     pub plane_unit_bytes: Vec<u64>,
     pub row_unit_bytes: u64,
     pub immutable: bool,
+    #[serde(default)]
+    pub state_stripped: bool,
+}
+
+/// Computes Greedy-Dual-Size-Frequency (GDSF) priority for a RAM-resident brick:
+/// `H = clock + freq * miss_penalty_ms / bytes`.
+pub fn gdsf_priority(clock: f64, freq: u64, build_ms: f64, bytes: u64) -> f64 {
+    let f = freq.max(1) as f64;
+    let penalty = if build_ms.is_finite() && build_ms > 0.0 {
+        build_ms
+    } else {
+        1.0
+    };
+    let size = bytes.max(1) as f64;
+    clock + (f * penalty) / size
+}
+
+/// Tier-aware GDSF Host RAM eviction policy: selects lowest-priority RAM bricks until
+/// at least `bytes_needed` are freed, returning `(victim_ids, new_clock)`.
+pub fn select_gdsf_victims(
+    ram_bricks: &[&BrickRecord],
+    clock: f64,
+    bytes_needed: u64,
+) -> (Vec<String>, f64) {
+    if bytes_needed == 0 || ram_bricks.is_empty() {
+        return (Vec::new(), clock);
+    }
+    let mut ranked: Vec<(&BrickRecord, f64)> = ram_bricks
+        .iter()
+        .filter(|b| b.tier == BrickTier::Ram && b.ram_bytes > 0)
+        .map(|&b| (b, gdsf_priority(clock, b.freq, b.build_ms, b.ram_bytes)))
+        .collect();
+    ranked.sort_by(|(ba, ha), (bb, hb)| {
+        ha.total_cmp(hb)
+            .then_with(|| ba.last_used_ms.cmp(&bb.last_used_ms))
+            .then_with(|| ba.brick_id.cmp(&bb.brick_id))
+    });
+    let mut victims = Vec::new();
+    let mut freed = 0u64;
+    let mut next_clock = clock;
+    for (brick, h) in ranked {
+        victims.push(brick.brick_id.clone());
+        freed = freed.saturating_add(brick.ram_bytes);
+        if h > next_clock {
+            next_clock = h;
+        }
+        if freed >= bytes_needed {
+            break;
+        }
+    }
+    (victims, next_clock)
+}
+
+/// Refcounted lifecycle tracker for ephemeral inline-mounted KVLink `View` checkpoints
+/// (`/v1/chat/completions` with `kvlink_brick_ids`), guaranteeing automatic unpin & VRAM
+/// reclamation the instant `refcount` drops to `0`.
+#[derive(Clone, Debug, Default)]
+pub struct EphemeralViewTracker {
+    views: HashMap<String, (CheckpointId, usize)>,
+}
+
+impl EphemeralViewTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a newly pinned ephemeral view checkpoint with initial `refcount = 1`.
+    pub fn register(&mut self, handle: String, cp_id: CheckpointId) {
+        self.views
+            .entry(handle)
+            .and_modify(|(_, refs)| *refs += 1)
+            .or_insert((cp_id, 1));
+    }
+
+    /// Increments the refcount of an existing ephemeral view (returns `false` if unknown).
+    pub fn acquire(&mut self, handle: &str) -> bool {
+        if let Some((_, refs)) = self.views.get_mut(handle) {
+            *refs += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Decrements the refcount of `handle`, returning `Some(cp_id)` when `refcount` reaches `0`
+    /// so the caller immediately unpins & reclaims the ephemeral view checkpoint.
+    pub fn release(&mut self, handle: &str) -> Option<CheckpointId> {
+        let remove = match self.views.get_mut(handle) {
+            Some((_, refs)) => {
+                *refs = refs.saturating_sub(1);
+                *refs == 0
+            }
+            None => return None,
+        };
+        if remove {
+            self.views.remove(handle).map(|(cp_id, _)| cp_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.views.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.views.is_empty()
+    }
+}
+
+/// Validates that `bricks` carry sufficient `STATE_ROWS` for `mode`, failing closed with
+/// HTTP `409 Conflict` if a `Stripped` brick is mounted as the tail under `naive_last` or
+/// if all mounted bricks are `Stripped` under `decay_blend`.
+pub fn validate_mount_states(bricks: &[BrickRecord], mode: ComposeMode) -> Result<()> {
+    if bricks.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "brick_ids must be nonempty",
+        ));
+    }
+    match mode {
+        ComposeMode::NaiveLast => {
+            let tail = bricks.last().unwrap();
+            if tail.state_stripped() {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    format!(
+                        "brick {} has stripped STATE_ROWS and cannot be mounted as the tail under naive_last; re-extract or provide a state-bearing tail brick",
+                        tail.brick_id
+                    ),
+                ));
+            }
+        }
+        ComposeMode::DecayBlend { .. } => {
+            if bricks.iter().all(|b| b.state_stripped()) {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "cannot mount all-stripped bricks under decay_blend; at least one brick must retain STATE_ROWS",
+                ));
+            }
+        }
+        ComposeMode::NaiveZero => {
+            if bricks.iter().all(|b| b.state_stripped()) {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "cannot mount all-stripped bricks under naive_zero; at least one brick must retain STATE_ROWS metadata",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Rolling 24-hour SSD write budget tracker for direct KVLink `.kvb2` NVMe offloads.
@@ -784,6 +958,7 @@ pub fn encode_kvb2_offload_file(
         plane_unit_bytes: payload.plane_unit_bytes.clone(),
         row_unit_bytes: payload.row_unit_bytes,
         immutable: record.immutable,
+        state_stripped: payload.state_stripped,
     };
     let header_bytes = serde_json::to_vec(&header)
         .map_err(|e| format!("failed to serialize kvb2 offload header: {e}"))?;
@@ -879,6 +1054,7 @@ pub fn read_kvb2_offload_file(path: &Path) -> Result<(Kvb2OffloadHeader, Offload
         state_row_blob,
         plane_unit_bytes: header.plane_unit_bytes.clone(),
         row_unit_bytes: header.row_unit_bytes,
+        state_stripped: header.state_stripped,
     };
     Ok((header, payload))
 }
@@ -891,6 +1067,7 @@ pub struct BrickRecord {
     pub page_ids: Vec<PageId>,
     pub n_pages: usize,
     pub state_slot_id: StateSlotId,
+    pub state: BrickState,
     pub checkpoint_id: Option<CheckpointId>,
     pub checkpoint_handle: Option<String>,
     /// Starting token position at which this brick was originally prefilled (e.g. primer length).
@@ -901,6 +1078,8 @@ pub struct BrickRecord {
     pub disk_bytes: u64,
     pub nvme_path: Option<PathBuf>,
     pub immutable: bool,
+    pub freq: u64,
+    pub build_ms: f64,
     pub created_at_ms: u64,
     pub last_used_ms: u64,
     pub tokens: Vec<u32>,
@@ -940,6 +1119,7 @@ impl BrickRecord {
             page_ids,
             n_pages,
             state_slot_id,
+            state: BrickState::Present(state_slot_id),
             checkpoint_id,
             checkpoint_handle,
             orig_pos_offset,
@@ -949,6 +1129,8 @@ impl BrickRecord {
             disk_bytes: 0,
             nvme_path: None,
             immutable: false,
+            freq: 1,
+            build_ms: 1.0,
             created_at_ms: now_ms,
             last_used_ms: now_ms,
             tokens,
@@ -958,6 +1140,10 @@ impl BrickRecord {
         }
     }
 
+    pub fn state_stripped(&self) -> bool {
+        self.state.is_stripped()
+    }
+
     pub fn with_vram_bytes(mut self, vram_bytes: u64) -> Self {
         self.vram_bytes = vram_bytes;
         self
@@ -965,6 +1151,23 @@ impl BrickRecord {
 
     pub fn with_immutable(mut self, immutable: bool) -> Self {
         self.immutable = immutable;
+        self
+    }
+
+    pub fn with_build_ms(mut self, build_ms: f64) -> Self {
+        self.build_ms = if build_ms.is_finite() && build_ms > 0.0 {
+            build_ms
+        } else {
+            1.0
+        };
+        self
+    }
+
+    pub fn with_state(mut self, state: BrickState) -> Self {
+        self.state = state;
+        if let BrickState::Present(slot) = state {
+            self.state_slot_id = slot;
+        }
         self
     }
 }
@@ -2252,6 +2455,7 @@ impl KvLinkGpuComposer {
         if bricks.is_empty() {
             return Err("compose_bricks_gpu requires at least one brick".into());
         }
+        validate_mount_states(bricks, mode)?;
 
         let mut src_pages_flat = Vec::with_capacity(total_pages);
         let mut dst_pages_flat = Vec::with_capacity(total_pages);
@@ -2275,30 +2479,53 @@ impl KvLinkGpuComposer {
             .address
             .checked_add(u64::from(dst_slot.0) * row_bytes)
             .ok_or("destination state row address overflow")?;
-        let last_slot = bricks.last().unwrap().state_slot_id;
+        let last_present_slot = bricks
+            .iter()
+            .rev()
+            .find_map(|b| b.state.slot())
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Conflict,
+                    "no brick retains STATE_ROWS for mount",
+                )
+            })?;
         let last_row_addr = geometry
             .row
             .address
-            .checked_add(u64::from(last_slot.0) * row_bytes)
+            .checked_add(u64::from(last_present_slot.0) * row_bytes)
             .ok_or("last brick state row address overflow")?;
 
         let (gdn_src_ptrs, gdn_weights, run_gdn_kernel) = match mode {
             ComposeMode::NaiveZero => (Vec::new(), Vec::new(), true),
             ComposeMode::NaiveLast => (Vec::new(), Vec::new(), false),
             ComposeMode::DecayBlend { .. } => {
-                if bricks.len() <= 1 {
-                    (Vec::new(), Vec::new(), false)
-                } else {
-                    let mut ptrs = Vec::with_capacity(bricks.len());
-                    for brick in bricks {
+                let raw_weights = decay_blend_batch_weights(bricks.len(), mode);
+                let mut ptrs = Vec::with_capacity(bricks.len());
+                let mut weights = Vec::with_capacity(bricks.len());
+                for (brick, &w) in bricks.iter().zip(raw_weights.iter()) {
+                    if let BrickState::Present(slot) = brick.state {
                         let addr = geometry
                             .row
                             .address
-                            .checked_add(u64::from(brick.state_slot_id.0) * row_bytes)
+                            .checked_add(u64::from(slot.0) * row_bytes)
                             .ok_or("brick state row address overflow")?;
                         ptrs.push(addr);
+                        weights.push(w);
                     }
-                    let weights = decay_blend_batch_weights(bricks.len(), mode);
+                }
+                if ptrs.len() <= 1 {
+                    (Vec::new(), Vec::new(), false)
+                } else {
+                    // Only renormalize if any brick was stripped; when all bricks are Present,
+                    // weights remain bit-identical to `decay_blend_batch_weights`.
+                    if ptrs.len() < bricks.len() {
+                        let sum: f32 = weights.iter().sum();
+                        if sum > 0.0 {
+                            for w in &mut weights {
+                                *w /= sum;
+                            }
+                        }
+                    }
                     (ptrs, weights, true)
                 }
             }
@@ -2417,8 +2644,10 @@ impl KvLinkGpuComposer {
         Ok(ptr)
     }
 
-    /// Copies a brick's raw GPU KV pages across all planes + its `STATE_ROWS` slot off GPU
-    /// into host memory via `cuMemcpyDtoHAsync` and synchronizes before returning.
+    /// Copies a brick's raw GPU KV pages across all planes + optionally its `STATE_ROWS` slot
+    /// off GPU into host memory via `cuMemcpyDtoHAsync` and synchronizes before returning.
+    /// When `strip_state == true` (or `state_slot.is_none()`), skips copying `STATE_ROWS`
+    /// (`state_stripped = true`, saving ~62 MiB/brick in Host RAM/NVMe).
     ///
     /// # Safety
     /// All plane/row addresses in `geometry`, `page_ids`, and `state_slot` must be live GPU memory.
@@ -2426,14 +2655,13 @@ impl KvLinkGpuComposer {
         &mut self,
         geometry: &CacheGeometry,
         page_ids: &[PageId],
-        state_slot: StateSlotId,
+        state_slot: Option<StateSlotId>,
+        strip_state: bool,
     ) -> Result<OffloadedBrickPayload> {
         let loaded = self.ensure_loaded()?;
         let (pages_bytes, row_bytes) = brick_geometry_bytes(geometry, page_ids.len());
         let pages_len = usize::try_from(pages_bytes).map_err(|_| "offload pages_bytes exceeds usize")?;
-        let row_len = usize::try_from(row_bytes).map_err(|_| "offload row_bytes exceeds usize")?;
         let mut pages_blob = vec![0u8; pages_len];
-        let mut state_row_blob = vec![0u8; row_len];
         let plane_unit_bytes: Vec<u64> = geometry.planes.iter().map(|p| p.unit_bytes).collect();
 
         let mut cursor = 0usize;
@@ -2455,30 +2683,41 @@ impl KvLinkGpuComposer {
                 cursor += unit_usize;
             }
         }
-        let row_src_addr = geometry
-            .row
-            .address
-            .checked_add((state_slot.0 as u64).saturating_mul(row_bytes))
-            .ok_or("offload STATE_ROWS GPU address overflow")?;
-        unsafe {
-            loaded.stream.copy_dtoh_async(
-                state_row_blob.as_mut_ptr().cast::<c_void>(),
-                row_src_addr,
-                row_len,
-            )?;
-        }
+        let effective_strip = strip_state || state_slot.is_none();
+        let (state_row_blob, stored_row_bytes) = if effective_strip {
+            (Vec::new(), 0u64)
+        } else {
+            let slot = state_slot.unwrap();
+            let row_len =
+                usize::try_from(row_bytes).map_err(|_| "offload row_bytes exceeds usize")?;
+            let mut blob = vec![0u8; row_len];
+            let row_src_addr = geometry
+                .row
+                .address
+                .checked_add((slot.0 as u64).saturating_mul(row_bytes))
+                .ok_or("offload STATE_ROWS GPU address overflow")?;
+            unsafe {
+                loaded.stream.copy_dtoh_async(
+                    blob.as_mut_ptr().cast::<c_void>(),
+                    row_src_addr,
+                    row_len,
+                )?;
+            }
+            (blob, row_bytes)
+        };
         loaded.stream.record(&loaded.sync_event)?;
         loaded.sync_event.synchronize()?;
         Ok(OffloadedBrickPayload {
             pages_blob,
             state_row_blob,
             plane_unit_bytes,
-            row_unit_bytes: row_bytes,
+            row_unit_bytes: stored_row_bytes,
+            state_stripped: effective_strip,
         })
     }
 
-    /// Restores an offloaded brick's raw KV pages + `STATE_ROWS` slot back onto freshly allocated
-    /// GPU pages and state slot via `cuMemcpyHtoDAsync` and synchronizes before returning.
+    /// Restores an offloaded brick's raw KV pages + optional `STATE_ROWS` slot back onto freshly
+    /// allocated GPU pages and state slot via `cuMemcpyHtoDAsync` and synchronizes before returning.
     ///
     /// # Safety
     /// All plane/row addresses in `geometry`, `dst_page_ids`, and `dst_state_slot` must be live GPU memory.
@@ -2487,24 +2726,38 @@ impl KvLinkGpuComposer {
         geometry: &CacheGeometry,
         payload: &OffloadedBrickPayload,
         dst_page_ids: &[PageId],
-        dst_state_slot: StateSlotId,
+        dst_state_slot: Option<StateSlotId>,
     ) -> Result<()> {
         let expected_planes: Vec<u64> = geometry.planes.iter().map(|p| p.unit_bytes).collect();
-        if payload.plane_unit_bytes != expected_planes || payload.row_unit_bytes != geometry.row.unit_bytes {
+        if payload.plane_unit_bytes != expected_planes {
             return Err(Error::admission(
                 AdmissionError::Invalid,
-                "offloaded brick geometry does not match active model CacheGeometry",
+                "offloaded brick plane geometry does not match active model CacheGeometry",
             ));
         }
         let (expected_pages_bytes, expected_row_bytes) =
             brick_geometry_bytes(geometry, dst_page_ids.len());
-        if payload.pages_blob.len() as u64 != expected_pages_bytes
-            || payload.state_row_blob.len() as u64 != expected_row_bytes
-        {
+        if payload.pages_blob.len() as u64 != expected_pages_bytes {
             return Err(Error::admission(
                 AdmissionError::Invalid,
-                "offloaded brick payload byte size does not match target page/row counts",
+                "offloaded brick page payload byte size does not match target page count",
             ));
+        }
+        if !payload.state_stripped {
+            if payload.row_unit_bytes != expected_row_bytes
+                || payload.state_row_blob.len() as u64 != expected_row_bytes
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "offloaded brick STATE_ROWS payload size does not match active model CacheGeometry",
+                ));
+            }
+            if dst_state_slot.is_none() {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "reload of state-bearing brick requires a destination STATE_ROWS slot",
+                ));
+            }
         }
         let loaded = self.ensure_loaded()?;
         let mut cursor = 0usize;
@@ -2526,19 +2779,23 @@ impl KvLinkGpuComposer {
                 cursor += unit_usize;
             }
         }
-        let row_len =
-            usize::try_from(expected_row_bytes).map_err(|_| "reload row_bytes exceeds usize")?;
-        let row_dst_addr = geometry
-            .row
-            .address
-            .checked_add((dst_state_slot.0 as u64).saturating_mul(expected_row_bytes))
-            .ok_or("reload STATE_ROWS GPU address overflow")?;
-        unsafe {
-            loaded.stream.copy_htod_async(
-                row_dst_addr,
-                payload.state_row_blob.as_ptr().cast::<c_void>(),
-                row_len,
-            )?;
+        if !payload.state_stripped
+            && let Some(slot) = dst_state_slot
+        {
+            let row_len =
+                usize::try_from(expected_row_bytes).map_err(|_| "reload row_bytes exceeds usize")?;
+            let row_dst_addr = geometry
+                .row
+                .address
+                .checked_add((slot.0 as u64).saturating_mul(expected_row_bytes))
+                .ok_or("reload STATE_ROWS GPU address overflow")?;
+            unsafe {
+                loaded.stream.copy_htod_async(
+                    row_dst_addr,
+                    payload.state_row_blob.as_ptr().cast::<c_void>(),
+                    row_len,
+                )?;
+            }
         }
         loaded.stream.record(&loaded.sync_event)?;
         loaded.sync_event.synchronize()?;
@@ -2685,6 +2942,10 @@ pub struct KvBrickInfo {
     pub aligned_64: bool,
     pub core_parameters_digest: String,
     pub immutable: bool,
+    #[serde(default)]
+    pub state_stripped: bool,
+    #[serde(default)]
+    pub freq: u64,
     pub created_at_ms: u64,
     pub last_used_ms: u64,
 }
@@ -2711,6 +2972,10 @@ pub struct KvBricksInventoryResponse {
     pub arena: KvArenaStats,
     pub tbw_24h_bytes: u64,
     pub tbw_24h_cap_bytes: u64,
+    #[serde(default)]
+    pub nvme_enabled: bool,
+    #[serde(default)]
+    pub nvme_dir: Option<String>,
 }
 
 /// Request payload for `POST /v1/kv/offload`.
@@ -2723,6 +2988,10 @@ pub struct KvOffloadRequest {
     pub immutable: bool,
     #[serde(default)]
     pub nvme_dir: Option<String>,
+    /// When true, omits `STATE_ROWS` from the offloaded payload (`BrickState::Stripped`),
+    /// saving ~62 MiB/brick in Host RAM / NVMe.
+    #[serde(default)]
+    pub strip_state: bool,
 }
 
 /// Per-brick status entry inside [`KvOffloadResponse`].

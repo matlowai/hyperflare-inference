@@ -24,6 +24,10 @@ use flare_helios::{
 /// The serving option that routes every peer over subnets every rank holds.
 pub const ROCE_SWITCH_ONLY: &str = "--roce-switch-only";
 
+fn parse_kvlink_nvme_offload_dir(raw: &str) -> std::result::Result<PathBuf, String> {
+    flare_helios::kvlink::validate_nvme_offload_dir(raw).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "flare",
@@ -1097,6 +1101,11 @@ pub struct ServingOptions {
     #[arg(long, value_name = "GB", value_parser = parse_daily_write_gb, help_heading = "Prefix cache options")]
     pub prefix_cache_disk_max_write_gb_per_day: Option<u64>,
 
+    /// Opt-in directory under `/mnt/weights` for immutable KVLink `.kvb2` NVMe brick offload
+    /// (disabled by default to guarantee 0 B/day consumer SSD wear).
+    #[arg(long, value_name = "DIR", value_parser = parse_kvlink_nvme_offload_dir, help_heading = "Prefix cache options")]
+    pub kvlink_nvme_offload_dir: Option<PathBuf>,
+
     /// Drain DRAM to local disk or the pool at shutdown. Use 90s or 2m to limit the drain, or off to disable it [default: prefix_cache.drain_on_shutdown, else off].
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "on",
         value_name = "DURATION|on|off", value_parser = parse_drain_on_shutdown, help_heading = "Prefix cache options")]
@@ -1297,6 +1306,12 @@ impl ServingOptions {
                 (bytes as f64 / (1u64 << 30) as f64).to_string()
             };
             options.extend(["--prefix-cache-disk-max-write-gb-per-day".into(), value]);
+        }
+        if let Some(directory) = &self.kvlink_nvme_offload_dir {
+            options.extend([
+                "--kvlink-nvme-offload-dir".into(),
+                directory.display().to_string(),
+            ]);
         }
         if let Some(timeout) = self.prefix_cache_drain_on_shutdown {
             let value = match timeout {

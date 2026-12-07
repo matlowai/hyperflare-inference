@@ -328,9 +328,20 @@ impl Bootstrap {
                 .filter(|v| v.is_finite() && *v > 0.0)
                 .ok_or("adaptive verification alpha must be finite and greater than zero")?;
         }
+        let kvlink_nvme_offload_dir = object
+            .get("kvlink_nvme_offload_dir")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                let raw = value
+                    .as_str()
+                    .ok_or("server configuration kvlink_nvme_offload_dir must be a string")?;
+                crate::kvlink::validate_nvme_offload_dir(raw)
+            })
+            .transpose()?;
         let server = ServerConfig {
             log_to_stderr: true,
             scheduling_policy,
+            kvlink_nvme_offload_dir,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()

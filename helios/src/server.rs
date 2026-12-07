@@ -150,6 +150,8 @@ pub struct ServerConfig {
     /// Setting that raises request or page capacity, appended to capacity rejections.
     pub capacity_hint: String,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
+    /// Opt-in NVMe offload directory for KVLink immutable `.kvb2` bricks (default `None` = SSD OFF).
+    pub kvlink_nvme_offload_dir: Option<std::path::PathBuf>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -166,6 +168,7 @@ impl Default for ServerConfig {
             context_hint: String::new(),
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
+            kvlink_nvme_offload_dir: None,
         }
     }
 }
@@ -319,7 +322,7 @@ impl Server {
         // their owners until drain. This server propagates that obligation to the
         // model worker and reports uncertain drain through StartFailure or close.
         let model = Arc::new(unsafe {
-            ModelRuntime::start_retaining_drain(
+            ModelRuntime::start_retaining_drain_with_kvlink(
                 manifest,
                 model,
                 config.queue_capacity,
@@ -328,6 +331,7 @@ impl Server {
                 peers,
                 config.scheduling_policy,
                 config.log_to_stderr,
+                config.kvlink_nvme_offload_dir.clone(),
             )?
         });
         let state = Arc::new(HttpState {
@@ -772,6 +776,7 @@ fn status(failure: &Error) -> StatusCode {
             StatusCode::SERVICE_UNAVAILABLE
         }
         Error::Admission(AdmissionError::Conflict(_)) => StatusCode::CONFLICT,
+        Error::Admission(AdmissionError::Forbidden(_)) => StatusCode::FORBIDDEN,
         Error::Admission(AdmissionError::TooManyRequests(_)) => StatusCode::TOO_MANY_REQUESTS,
         Error::Admission(AdmissionError::InsufficientStorage(_)) => {
             StatusCode::INSUFFICIENT_STORAGE
@@ -790,6 +795,7 @@ fn error_code(failure: &Error) -> &'static str {
         Error::Admission(AdmissionError::Grammar(_)) => "invalid_grammar",
         Error::Admission(AdmissionError::Image(_)) => "invalid_image",
         Error::Admission(AdmissionError::Conflict(_)) => "conflict",
+        Error::Admission(AdmissionError::Forbidden(_)) => "forbidden",
         Error::Admission(AdmissionError::TooManyRequests(_)) => "rate_limit_exceeded",
         Error::Admission(AdmissionError::InsufficientStorage(_)) => "insufficient_storage",
         Error::Admission(AdmissionError::Invalid(_)) => "invalid_request",

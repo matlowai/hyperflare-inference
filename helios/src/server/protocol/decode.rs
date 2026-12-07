@@ -737,6 +737,42 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         }
         options.kvlink_checkpoint_id = Some(handle.to_owned());
     }
+    if present(body, "kvlink_brick_ids") {
+        let items = array(body, "kvlink_brick_ids")?;
+        if items.is_empty() {
+            return Err("kvlink_brick_ids must be a nonempty array of brick IDs".into());
+        }
+        let mut ids = Vec::with_capacity(items.len());
+        for item in items {
+            let s = item
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("kvlink_brick_ids entries must be nonempty strings")?;
+            ids.push(s.to_owned());
+        }
+        if options.kvlink_checkpoint_id.is_some() {
+            return Err("kvlink_brick_ids and kvlink_checkpoint_id are mutually exclusive".into());
+        }
+        options.kvlink_brick_ids = Some(ids);
+    }
+    if present(body, "kvlink_compose_mode") {
+        let mode = field(body, "kvlink_compose_mode")?;
+        options.kvlink_compose_mode = Some(mode.to_owned());
+    }
+    if present(body, "kvlink_gamma") {
+        let g = body["kvlink_gamma"]
+            .as_f64()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .ok_or("kvlink_gamma must be a finite float in [0.0, 1.0]")?;
+        options.kvlink_gamma = Some(g as f32);
+    }
+    if options.kvlink_compose_mode.is_some() || options.kvlink_gamma.is_some() {
+        let mode_str = options
+            .kvlink_compose_mode
+            .as_deref()
+            .unwrap_or("decay_blend");
+        crate::kvlink::ComposeMode::parse(mode_str, options.kvlink_gamma)?;
+    }
     if present(body, "kvlink_tail_only") {
         options.kvlink_tail_only = flag(body, "kvlink_tail_only", false)?;
     }

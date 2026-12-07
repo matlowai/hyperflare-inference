@@ -325,7 +325,8 @@ fn helios_ngram_loop_detector_and_mode_parsing() {
         LOOP_BREAKER_WINDOW,
     ));
 
-    // Ring buffer respects tok >= 8192, stride 16, and max 1 trigger per request.
+    // Ring buffer respects tok >= 24576 (Stage 29), stride 16, and max 1 trigger per request.
+    assert_eq!(LOOP_BREAKER_MIN_TOKENS, 24_576);
     let mut det = ThinkLoopDetector::new();
     let mut trigger_steps = Vec::new();
     for step in 1..=(LOOP_BREAKER_MIN_TOKENS + 64) {
