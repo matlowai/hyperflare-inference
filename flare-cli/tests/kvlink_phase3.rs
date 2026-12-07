@@ -29,9 +29,12 @@ use flare_helios::{
     scheduler::{RequestScheduler, SchedulerCapabilities, SchedulerLimits},
     server::{
         DeterministicNgramLoopPolicy, LOOP_BREAKER_CHECK_STRIDE, LOOP_BREAKER_MIN_REPS,
-        LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW, LoopPolicyContext,
-        ReasoningLoopPolicy, ThinkLoopDetector, decode_chat_options, has_token_ngram_loop,
-        render_chat_prefix_for_system, render_kvlink_chat_tail,
+        LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW, LOOP_MICRO_CONSEC_K,
+        LOOP_MICRO_EVAL_STRIDE, LOOP_MICRO_FEATURE_DIM, LOOP_MICRO_MIN_FIRE_T,
+        LOOP_MICRO_THRESHOLD, LearnedMicroLoopPolicy, LoopPolicyContext, ReasoningLoopPolicy,
+        ThinkLoopDetector, compute_logprob_step_stats, decode_chat_options, extract_loop_features,
+        has_token_ngram_loop, render_chat_prefix_for_system, render_kvlink_chat_tail,
+        score_loop_micro_mlp,
     },
 };
 use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
@@ -768,4 +771,299 @@ fn phase3_unaliased_page_ranges_o_pages_for_low_high_and_interleaved_aliases() {
         vec![5, 6, 7, 10, 11, 12, 13, 16]
     );
     interleaved.release_kvlink_storage(pages, snaps);
+}
+
+#[test]
+fn phase3_learned_micro_mlp_golden_python_parity_and_latency() {
+    // 1. Validate `compute_logprob_step_stats` parity with `harvest_think_entropy_traces.py`.
+    let lp2 = -std::f32::consts::LN_2;
+    let rec = flare_helios::execution::TokenLogprobs {
+        token: 42,
+        logprob: lp2,
+        top: vec![(42, lp2), (99, lp2)],
+    };
+    let (h, clp, t1p, gap) = compute_logprob_step_stats(&rec);
+    assert!((h - std::f32::consts::LN_2).abs() < 1e-5);
+    assert!((clp - lp2).abs() < 1e-6);
+    assert!((t1p - 0.5).abs() < 1e-5);
+    assert!(gap.abs() < 1e-5);
+
+    // 2. Inline synthetic separation check (always runs even without external files).
+    let prod_toks: Vec<u32> = (2000..4048).collect();
+    let f_prod = extract_loop_features(
+        &prod_toks,
+        &vec![0.45f32; 2048],
+        &vec![-0.35f32; 2048],
+        &vec![0.75f32; 2048],
+        &vec![1.2f32; 2048],
+        4096,
+        2.2,
+    );
+    let p_prod = score_loop_micro_mlp(&f_prod);
+    assert!(p_prod < 0.1, "productive synthetic stream prob={p_prod}");
+
+    // 3. Exact Python-to-Rust parity across ALL 4 real golden SWE-bench vectors (< 1e-4 on all 24 features + p!).
+    let path = std::path::Path::new(
+        "/mnt/weights/ai/kvlink/traces/flare_h20_swebench_train54_disjoint/rust_parity_golden_vectors.json",
+    );
+    assert!(
+        path.exists(),
+        "golden parity vectors JSON missing at {}",
+        path.display()
+    );
+    let vectors: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(vectors.len(), 4);
+
+    let mut max_feat_err = 0.0f32;
+    let mut max_prob_err = 0.0f32;
+    let mut bench_input = None;
+
+    for v in &vectors {
+        let run_id = v["run_id"].as_str().unwrap();
+        let t = v["t"].as_u64().unwrap() as usize;
+        let peak_h20 = v["peak_h20"].as_f64().unwrap() as f32;
+        let toks: Vec<u32> = v["tok_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u32)
+            .collect();
+        let to_f32 = |arr: &serde_json::Value| -> Vec<f32> {
+            arr.as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap() as f32)
+                .collect()
+        };
+        let h20 = to_f32(&v["h20"]);
+        let clp = to_f32(&v["chosen_lp"]);
+        let t1p = to_f32(&v["top1_p"]);
+        let gap = to_f32(&v["top1_gap"]);
+        let py_f = to_f32(&v["expected_features"]);
+        let py_p = v["expected_prob"].as_f64().unwrap() as f32;
+
+        let rust_f = extract_loop_features(&toks, &h20, &clp, &t1p, &gap, t, peak_h20);
+        for i in 0..LOOP_MICRO_FEATURE_DIM {
+            let diff = (rust_f[i] - py_f[i]).abs();
+            max_feat_err = max_feat_err.max(diff);
+            assert!(
+                diff < 1e-4,
+                "{run_id} feature[{i}] mismatch: rust={} py={} diff={diff}",
+                rust_f[i],
+                py_f[i]
+            );
+        }
+        let rust_p = score_loop_micro_mlp(&rust_f);
+        let p_diff = (rust_p - py_p).abs();
+        max_prob_err = max_prob_err.max(p_diff);
+        assert!(
+            p_diff < 1e-4,
+            "{run_id} prob mismatch: rust={rust_p} py={py_p} diff={p_diff}"
+        );
+        eprintln!(
+            "[golden parity] {run_id} (t={t}): rust_p={rust_p:.6} py_p={py_p:.6} p_diff={p_diff:.2e}"
+        );
+        if bench_input.is_none() {
+            bench_input = Some((toks, h20, clp, t1p, gap, t, peak_h20));
+        }
+    }
+
+    // 4. Micro-benchmark extract_loop_features + score_loop_micro_mlp latency.
+    let (toks, h20, clp, t1p, gap, t, peak_h20) = bench_input.unwrap();
+    let iters = 200usize;
+    let start = std::time::Instant::now();
+    let mut sink = 0.0f32;
+    for _ in 0..iters {
+        let f = extract_loop_features(&toks, &h20, &clp, &t1p, &gap, t, peak_h20);
+        sink += score_loop_micro_mlp(&f);
+    }
+    let avg_us = start.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    assert!(sink.is_finite());
+    eprintln!(
+        "[golden parity summary] max_feat_err={max_feat_err:.2e} max_prob_err={max_prob_err:.2e} avg_eval_us={avg_us:.1}"
+    );
+}
+
+#[test]
+fn phase3_learned_micro_loop_hysteresis_reset_and_verbatim_fallback() {
+    assert_eq!(LOOP_MICRO_MIN_FIRE_T, 12_288);
+    assert_eq!(LOOP_MICRO_EVAL_STRIDE, 128);
+    assert!((LOOP_MICRO_THRESHOLD - 0.90).abs() < 1e-6);
+    assert_eq!(LOOP_MICRO_CONSEC_K, 12);
+
+    // 1. Verify consecutive hysteresis (`11` hits does NOT fire; dip `< 0.90` resets streak to `0`;
+    //    `12`th consecutive hit FIRES with source = "learned_micro_mlp")!
+    // Disable deterministic verbatim net by setting min_tokens very high so ONLY micro-MLP fires.
+    let det_disabled = DeterministicNgramLoopPolicy {
+        min_tokens: 1_000_000,
+        ..DeterministicNgramLoopPolicy::default()
+    };
+    let mut detector = ThinkLoopDetector::with_policies(
+        det_disabled,
+        LearnedMicroLoopPolicy::default(),
+    );
+
+    // Realistic in-distribution productive reasoning stream (matching real Qwen4 SWE-bench stats:
+    // ~600-token active vocab -> uniq1_512~0.55, uniq1_2048~0.29, h20_mean~0.42, h20_std~0.33,
+    // top1p~0.86, gap~5.1, peak_h20=2.6) vs late 256-token paraphrase orbit (`p >= 0.90`, zero
+    // verbatim 24-gram repeats — the exact failure mode `LearnedMicroLoopPolicy` was trained on!).
+    let peak_stats = (2.6f32, -1.2f32, 0.40f32, 0.25f32);
+    let prod_stats_lo = (0.10f32, -0.05f32, 0.95f32, 7.0f32);
+    let prod_stats_hi = (0.75f32, -0.60f32, 0.78f32, 3.2f32);
+    let spiral_stats_lo = (0.04f32, -0.02f32, 0.98f32, 8.0f32);
+    let spiral_stats_hi = (0.72f32, -0.58f32, 0.78f32, 3.2f32);
+    let mut prod_lcg: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_prod = |is_first: bool, step_idx: usize| -> (u32, (f32, f32, f32, f32)) {
+        prod_lcg = prod_lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let tok = 1000 + ((prod_lcg >> 33) as u32 % 600);
+        let st = if is_first {
+            peak_stats
+        } else if step_idx % 2 == 0 {
+            prod_stats_lo
+        } else {
+            prod_stats_hi
+        };
+        (tok, st)
+    };
+    // 256-token paraphrase orbit: recurring 10-token thought anchors + shared 220-token orbit
+    // vocab with paraphrased middles (no verbatim 24-gram repeats, high block-to-block Jaccard).
+    let mut spiral_lcg: u64 = 0x517C_C1B7_2722_0A95;
+    let mut next_paraphrase_spiral = |step_idx: usize| -> (u32, (f32, f32, f32, f32)) {
+        let pos_in_block = step_idx % 256;
+        let tok = if pos_in_block < 12 {
+            // Recurring 12-token reasoning anchor ("Wait, let me double check...")
+            20 + pos_in_block as u32
+        } else if (64..76).contains(&pos_in_block) {
+            40 + (pos_in_block - 64) as u32
+        } else if (128..140).contains(&pos_in_block) {
+            60 + (pos_in_block - 128) as u32
+        } else if (192..204).contains(&pos_in_block) {
+            80 + (pos_in_block - 192) as u32
+        } else {
+            spiral_lcg = spiral_lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            100 + ((spiral_lcg >> 33) as u32 % 220)
+        };
+        let st = if step_idx % 2 == 0 {
+            spiral_stats_lo
+        } else {
+            spiral_stats_hi
+        };
+        (tok, st)
+    };
+
+    // Feed 46,000 realistic productive tokens first (spanning 263 stride evaluations >= 12288)
+    // to prove 0 false positives on a long productive trace, and position `t` into the late
+    // spiral regime (`t >= 48,000` once the 2048-token ring fills) where the real 196-run MLP
+    // fires (`p >= 0.90`).
+    let mut step = 0usize;
+    for i in 0..46_000 {
+        step += 1;
+        let (tok, st) = next_prod(i == 0, step);
+        assert!(
+            !detector.push_reasoning_token_with_telemetry(tok, Some(st)),
+            "productive trace must never trigger (step={step}, last_p={})",
+            detector.last_micro_prob()
+        );
+    }
+    assert!(!detector.triggered());
+    assert_eq!(detector.micro_consec_hits(), 0);
+
+    // 1a. Enter a paraphrase orbit until `micro_consec_hits` reaches 1, then immediately switch
+    //     back to realistic productive reasoning for 2048 tokens. While the 2048-token window
+    //     drains the spiral, hits stay < 12 (never triggering), and as soon as `p` dips
+    //     below `0.90`, `micro_consec_hits` MUST reset cleanly back to `0`!
+    let mut reached_mid_streak = false;
+    for _ in 0..4_000 {
+        step += 1;
+        let (tok, st) = next_paraphrase_spiral(step);
+        assert!(
+            !detector.push_reasoning_token_with_telemetry(tok, Some(st)),
+            "must not trigger during mid-streak ramp (step={step}, hits={})",
+            detector.micro_consec_hits()
+        );
+        if detector.micro_consec_hits() == 1 {
+            reached_mid_streak = true;
+            break;
+        }
+    }
+    assert!(
+        reached_mid_streak,
+        "expected spiral to accumulate mid-streak hits (step={step}, hits={}, last_p={})",
+        detector.micro_consec_hits(),
+        detector.last_micro_prob()
+    );
+    assert!(!detector.triggered());
+    assert!(detector.last_micro_prob() >= LOOP_MICRO_THRESHOLD);
+
+    // Switch back to productive reasoning for 2048 tokens -> streak must dip `< 0.90` and reset to 0.
+    for _ in 0..2048 {
+        step += 1;
+        let (tok, st) = next_prod(false, step);
+        assert!(
+            !detector.push_reasoning_token_with_telemetry(tok, Some(st)),
+            "recovery to productive reasoning must not trigger (step={step}, hits={}, last_p={})",
+            detector.micro_consec_hits(),
+            detector.last_micro_prob()
+        );
+    }
+    assert!(!detector.triggered());
+    assert_eq!(
+        detector.micro_consec_hits(),
+        0,
+        "a dip < 0.90 must reset consecutive hit streak back to 0 (last_p={})",
+        detector.last_micro_prob()
+    );
+    assert!(detector.last_micro_prob() < LOOP_MICRO_THRESHOLD);
+
+    // 1b. Now resume paraphrase spiral from streak=0: verify that 11 consecutive hits does NOT
+    //     fire, and the exact 12th consecutive hit (`+128` tokens later) FIRES with
+    //     `source = "learned_micro_mlp"`!
+    let mut eleventh_step = None;
+    let mut fired_at = None;
+    for _ in 0..6_000 {
+        step += 1;
+        let (tok, st) = next_paraphrase_spiral(step);
+        let fired = detector.push_reasoning_token_with_telemetry(tok, Some(st));
+        if fired {
+            fired_at = Some(step);
+            break;
+        }
+        if detector.micro_consec_hits() == LOOP_MICRO_CONSEC_K - 1 && eleventh_step.is_none() {
+            assert!(!detector.triggered());
+            assert!(detector.last_micro_prob() >= LOOP_MICRO_THRESHOLD);
+            eleventh_step = Some(step);
+        }
+    }
+    let eleventh_step = eleventh_step.expect("expected to observe 11 consecutive non-firing hits");
+    assert_eq!(
+        fired_at,
+        Some(eleventh_step + LOOP_MICRO_EVAL_STRIDE),
+        "expected LearnedMicroLoopPolicy to fire on the exact 12th consecutive hit"
+    );
+    assert!(detector.triggered());
+    assert_eq!(detector.micro_consec_hits(), LOOP_MICRO_CONSEC_K);
+    assert_eq!(detector.last_trigger_source(), Some("learned_micro_mlp"));
+    assert!(detector.last_micro_prob() >= LOOP_MICRO_THRESHOLD);
+
+    // Further tokens after trigger must never re-fire (max 1 trigger per request).
+    assert!(!detector.push_reasoning_token_with_telemetry(10, Some(spiral_stats_lo)));
+
+    // 2. Severe verbatim `24×6` loop MUST still trigger via `DeterministicNgramLoopPolicy`
+    //    even when `stats = None` (e.g. core without logprobs)!
+    let mut det_fallback = ThinkLoopDetector::new();
+    let verbatim24: Vec<u32> = (10..34).collect();
+    let mut fallback_step = None;
+    for s in 1..=(LOOP_BREAKER_MIN_TOKENS + 64) {
+        let tok = verbatim24[(s - 1) % verbatim24.len()];
+        if det_fallback.push_reasoning_token_with_telemetry(tok, None) {
+            fallback_step = Some(s);
+            break;
+        }
+    }
+    assert_eq!(fallback_step, Some(LOOP_BREAKER_MIN_TOKENS));
+    assert_eq!(
+        det_fallback.last_trigger_source(),
+        Some("deterministic_ngram")
+    );
 }

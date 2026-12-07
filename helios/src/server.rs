@@ -18,6 +18,7 @@ mod models;
 mod observation;
 pub(crate) mod output;
 mod logprobs;
+pub mod loop_policy;
 mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
@@ -38,6 +39,11 @@ pub use request::{render_chat_prefix_for_system, render_kvlink_chat_tail};
 pub fn decode_chat_options(body: Value) -> Result<RequestOptions> {
     Ok(protocol::decode(protocol::Protocol::Chat, body, false)?.request.options)
 }
+pub use loop_policy::{
+    LOOP_MICRO_CONSEC_K, LOOP_MICRO_EVAL_STRIDE, LOOP_MICRO_FEATURE_DIM, LOOP_MICRO_MIN_FIRE_T,
+    LOOP_MICRO_THRESHOLD, LOOP_MICRO_WINDOW, LearnedMicroLoopPolicy, compute_logprob_step_stats,
+    extract_loop_features, max_nonoverlap_reps, pack_ngrams, score_loop_micro_mlp,
+};
 pub use runtime::{
     DeterministicNgramLoopPolicy, EntropyTracker, Generation, GenerationEvent,
     LOOP_BREAKER_CHECK_STRIDE, LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM,

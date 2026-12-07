@@ -196,19 +196,32 @@ impl ReasoningLoopPolicy for DeterministicNgramLoopPolicy {
     }
 }
 
-/// Lightweight ring-buffer `<think>` repetition detector.
+/// Lightweight ring-buffer `<think>` repetition & spiral detector.
 ///
-/// Delegates loop classification to [`DeterministicNgramLoopPolicy`] (inspecting the last
-/// `LOOP_BREAKER_WINDOW` = 1024 reasoning tokens every `LOOP_BREAKER_CHECK_STRIDE` = 16 tokens
-/// starting at `LOOP_BREAKER_MIN_TOKENS` = 8192, requiring `LOOP_BREAKER_MIN_REPS` = 6
-/// non-overlapping occurrences of a `LOOP_BREAKER_NGRAM` = 24-token sequence), firing at most
-/// once per request.
+/// Combines two complementary policies behind the [`ReasoningLoopPolicy`] seam, firing at most
+/// once per request:
+/// 1. [`DeterministicNgramLoopPolicy`] (`24×6` non-overlapping repeats over the trailing `1024`
+///    tokens after `8192` tokens, stride `16`) — hard verbatim safety net active even when
+///    logprobs are unavailable.
+/// 2. [`super::loop_policy::LearnedMicroLoopPolicy`] (`5.25 KB` `24->32->16->1` tokenizer-agnostic
+///    MLP over the trailing `2048`-token window + `(H_top20, chosen_lp, top1_p, top1_gap)`
+///    telemetry, evaluated every `128` tokens starting at `12288`, requiring `12` consecutive
+///    hits >= `0.90`).
 #[derive(Clone, Debug)]
 pub struct ThinkLoopDetector {
     ring: VecDeque<u32>,
+    h20: VecDeque<f32>,
+    chosen_lp: VecDeque<f32>,
+    top1_p: VecDeque<f32>,
+    top1_gap: VecDeque<f32>,
+    peak_h20: f32,
     reasoning_tokens: usize,
     triggered: bool,
     policy: DeterministicNgramLoopPolicy,
+    micro_policy: super::loop_policy::LearnedMicroLoopPolicy,
+    micro_consec_hits: usize,
+    last_trigger_source: Option<&'static str>,
+    last_micro_prob: f32,
 }
 
 impl Default for ThinkLoopDetector {
@@ -219,26 +232,49 @@ impl Default for ThinkLoopDetector {
 
 impl ThinkLoopDetector {
     pub fn new() -> Self {
-        Self::with_policy(DeterministicNgramLoopPolicy::default())
+        Self::with_policies(
+            DeterministicNgramLoopPolicy::default(),
+            super::loop_policy::LearnedMicroLoopPolicy::default(),
+        )
     }
 
     pub fn with_policy(policy: DeterministicNgramLoopPolicy) -> Self {
+        Self::with_policies(policy, super::loop_policy::LearnedMicroLoopPolicy::default())
+    }
+
+    pub fn with_policies(
+        policy: DeterministicNgramLoopPolicy,
+        micro_policy: super::loop_policy::LearnedMicroLoopPolicy,
+    ) -> Self {
+        let cap = policy
+            .window
+            .max(super::loop_policy::LOOP_MICRO_WINDOW)
+            .max(1);
         Self {
-            ring: VecDeque::with_capacity(policy.window.max(1)),
+            ring: VecDeque::with_capacity(cap),
+            h20: VecDeque::with_capacity(super::loop_policy::LOOP_MICRO_WINDOW),
+            chosen_lp: VecDeque::with_capacity(super::loop_policy::LOOP_MICRO_WINDOW),
+            top1_p: VecDeque::with_capacity(super::loop_policy::LOOP_MICRO_WINDOW),
+            top1_gap: VecDeque::with_capacity(super::loop_policy::LOOP_MICRO_WINDOW),
+            peak_h20: 0.0,
             reasoning_tokens: 0,
             triggered: false,
             policy,
+            micro_policy,
+            micro_consec_hits: 0,
+            last_trigger_source: None,
+            last_micro_prob: 0.0,
         }
     }
 
     /// Records one token emitted strictly while `reasoning_open()` is true.
     /// Returns `true` on the single step where a severe loop is first detected.
     pub fn push_reasoning_token(&mut self, token: u32) -> bool {
-        self.push_reasoning_token_with_entropy(token, None, None)
+        self.push_reasoning_token_with_telemetry(token, None)
     }
 
-    /// Records one reasoning token along with optional $H_{top20}$ entropy trajectory telemetry
-    /// for policy evaluation (forwarding through the [`ReasoningLoopPolicy`] seam).
+    /// Records one reasoning token along with optional summary $H_{top20}$ entropy telemetry
+    /// (preserves backward compatibility with callers without full 4-tuple step stats).
     pub fn push_reasoning_token_with_entropy(
         &mut self,
         token: u32,
@@ -248,22 +284,114 @@ impl ThinkLoopDetector {
         if self.triggered {
             return false;
         }
-        let window_cap = self.policy.window.max(1);
-        if self.ring.len() == window_cap {
+        let ring_cap = self
+            .policy
+            .window
+            .max(super::loop_policy::LOOP_MICRO_WINDOW)
+            .max(1);
+        if self.ring.len() == ring_cap {
             self.ring.pop_front();
         }
         self.ring.push_back(token);
         self.reasoning_tokens += 1;
         let slice = self.ring.make_contiguous();
+        let det_start = slice.len().saturating_sub(self.policy.window);
         let ctx = LoopPolicyContext {
-            window: slice,
+            window: &slice[det_start..],
             reasoning_tokens: self.reasoning_tokens,
             rolling_entropy,
             peak_entropy,
         };
         if self.policy.should_break(&ctx) {
             self.triggered = true;
+            self.last_trigger_source = Some("deterministic_ngram");
             return true;
+        }
+        false
+    }
+
+    /// Records one reasoning token together with optional per-step logprob stats
+    /// `(h20, chosen_lp, top1_p, top1_gap)` from `compute_logprob_step_stats`, evaluating both
+    /// the deterministic `24×6` verbatim safety net and the embedded `LearnedMicroLoopPolicy`.
+    pub fn push_reasoning_token_with_telemetry(
+        &mut self,
+        token: u32,
+        stats: Option<(f32, f32, f32, f32)>,
+    ) -> bool {
+        if self.triggered {
+            return false;
+        }
+        let ring_cap = self
+            .policy
+            .window
+            .max(super::loop_policy::LOOP_MICRO_WINDOW)
+            .max(1);
+        if self.ring.len() == ring_cap {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(token);
+
+        let micro_cap = super::loop_policy::LOOP_MICRO_WINDOW;
+        if let Some((h, clp, t1p, gap)) = stats {
+            if self.h20.len() == micro_cap {
+                self.h20.pop_front();
+                self.chosen_lp.pop_front();
+                self.top1_p.pop_front();
+                self.top1_gap.pop_front();
+            }
+            self.h20.push_back(h);
+            self.chosen_lp.push_back(clp);
+            self.top1_p.push_back(t1p);
+            self.top1_gap.push_back(gap);
+            if h.is_finite() && h > self.peak_h20 {
+                self.peak_h20 = h;
+            }
+        }
+        self.reasoning_tokens += 1;
+
+        let ring_slice = self.ring.make_contiguous();
+        let det_start = ring_slice.len().saturating_sub(self.policy.window);
+        let ctx = LoopPolicyContext {
+            window: &ring_slice[det_start..],
+            reasoning_tokens: self.reasoning_tokens,
+            rolling_entropy: None,
+            peak_entropy: (self.peak_h20 > 0.0).then_some(self.peak_h20),
+        };
+        if self.policy.should_break(&ctx) {
+            self.triggered = true;
+            self.last_trigger_source = Some("deterministic_ngram");
+            return true;
+        }
+
+        if stats.is_some()
+            && self.micro_policy.should_evaluate(self.reasoning_tokens)
+            && self.h20.len() == ring_slice.len().min(micro_cap)
+        {
+            let tok_start = ring_slice.len().saturating_sub(micro_cap);
+            let h20_slice = self.h20.make_contiguous();
+            let clp_slice = self.chosen_lp.make_contiguous();
+            let t1p_slice = self.top1_p.make_contiguous();
+            let gap_slice = self.top1_gap.make_contiguous();
+            let (prob, is_hit) = self.micro_policy.evaluate_window(
+                &ring_slice[tok_start..],
+                h20_slice,
+                clp_slice,
+                t1p_slice,
+                gap_slice,
+                self.reasoning_tokens,
+                self.peak_h20,
+            );
+            self.last_micro_prob = prob;
+            if is_hit {
+                self.micro_consec_hits += 1;
+                if self.micro_consec_hits >= self.micro_policy.consec_k.max(1) {
+                    self.triggered = true;
+                    self.last_trigger_source = Some("learned_micro_mlp");
+                    return true;
+                }
+            } else {
+                self.micro_consec_hits = 0;
+            }
         }
         false
     }
@@ -277,7 +405,23 @@ impl ThinkLoopDetector {
     }
 
     pub fn window_len(&self) -> usize {
+        self.ring.len().min(self.policy.window)
+    }
+
+    pub fn telemetry_window_len(&self) -> usize {
         self.ring.len()
+    }
+
+    pub fn micro_consec_hits(&self) -> usize {
+        self.micro_consec_hits
+    }
+
+    pub fn last_trigger_source(&self) -> Option<&'static str> {
+        self.last_trigger_source
+    }
+
+    pub fn last_micro_prob(&self) -> f32 {
+        self.last_micro_prob
     }
 }
 
@@ -3707,8 +3851,10 @@ impl<'a> Worker<'a> {
                 } else {
                     None
                 };
-                if let Some(ref value) = raw_logprob {
-                    let h = truncated_shannon_entropy_top20(value);
+                let step_stats = raw_logprob
+                    .as_ref()
+                    .map(super::loop_policy::compute_logprob_step_stats);
+                if let Some((h, _, _, _)) = step_stats {
                     request.entropy.observe(h);
                 }
                 // Strip logprobs from HTTP output whenever the client did not request them.
@@ -3930,12 +4076,19 @@ impl<'a> Worker<'a> {
                 } else if !terminating_eos
                     && is_open
                     && request.incoming.prompt.loop_breaker.is_some()
-                    && request.loop_detector.push_reasoning_token_with_entropy(
-                        token.token,
-                        (request.entropy.samples > 0).then(|| request.entropy.rolling_mean()),
-                        (request.entropy.samples > 0).then_some(request.entropy.peak),
-                    )
+                    && request
+                        .loop_detector
+                        .push_reasoning_token_with_telemetry(token.token, step_stats)
                 {
+                    eprintln!(
+                        "[kvlink] loop_breaker fired: source={} reasoning_tokens={} prob={:.4}",
+                        request
+                            .loop_detector
+                            .last_trigger_source()
+                            .unwrap_or("unknown"),
+                        request.loop_detector.reasoning_tokens(),
+                        request.loop_detector.last_micro_prob(),
+                    );
                     let live = self.scheduler.request(token.request)?;
                     let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
                     let emitted = live.generated_tokens.saturating_sub(skipped);
