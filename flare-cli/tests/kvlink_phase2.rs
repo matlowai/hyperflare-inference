@@ -160,6 +160,7 @@ fn snag2_force_boundary_snapshots_bypasses_work_budget() {
             growable_output: true,
             preserve_message_anchor: false,
             force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
         })
         .unwrap();
@@ -180,6 +181,7 @@ fn snag2_force_boundary_snapshots_bypasses_work_budget() {
             growable_output: true,
             preserve_message_anchor: false,
             force_boundary_snapshots: true,
+            skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
         })
         .unwrap();
@@ -440,6 +442,7 @@ fn snag1_synthetic_checkpoint_publish_patch_and_scheduler_attach() {
             growable_output: true,
             preserve_message_anchor: false,
             force_boundary_snapshots: false,
+            skip_host_prefix_offload: true,
             synthetic_checkpoint: Some(patched_id),
         })
         .unwrap();
@@ -495,6 +498,7 @@ fn snag4_dflash2_short_tail_refresh_clamp_on_synthetic_attach() {
             growable_output: true,
             preserve_message_anchor: false,
             force_boundary_snapshots: false,
+            skip_host_prefix_offload: true,
             synthetic_checkpoint: Some(cp_id),
         })
         .unwrap();
@@ -520,6 +524,7 @@ fn snag4_dflash2_short_tail_refresh_clamp_on_synthetic_attach() {
             growable_output: true,
             preserve_message_anchor: false,
             force_boundary_snapshots: false,
+            skip_host_prefix_offload: true,
             synthetic_checkpoint: Some(cp_id),
         })
         .unwrap();
@@ -560,6 +565,7 @@ fn snag4_dflash2_short_tail_refresh_clamp_on_synthetic_attach() {
             growable_output: true,
             preserve_message_anchor: false,
             force_boundary_snapshots: false,
+            skip_host_prefix_offload: true,
             synthetic_checkpoint: Some(cp2),
         })
         .unwrap();

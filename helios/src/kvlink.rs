@@ -8,15 +8,18 @@
 //! `BrickRegistry` with `core_parameters` manifold isolation, and `/v1/kv/*` DTOs.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::{CStr, c_void},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use blake2::{Blake2b, Digest, digest::consts::U16};
 use flare_selene::{CacheGeometry, CheckpointId, PageId, StateSlotId};
 
 use crate::{
-    Error, ExecutionError, Result,
+    AdmissionError, Error, ExecutionError, Result,
     cuda::{DeviceBuffer, Event, LoadedModule, Stream},
     model::{CoreParameters, contract::PreparedContract},
 };
@@ -58,6 +61,18 @@ pub const CODEC_ENCODING_BFLOAT16: u32 = 2;
 
 /// ELF machine ID for NVIDIA CUDA cubins (`EM_CUDA`).
 const EM_CUDA: u16 = 190;
+/// Magic header for atomic self-describing `.kvb2` offloaded brick files on NVMe.
+pub const KVB2_OFFLOAD_MAGIC: &[u8; 8] = b"KVB2OFFL";
+/// Binary container format version for `.kvb2` offloaded brick files.
+pub const KVB2_OFFLOAD_VERSION: u32 = 1;
+/// Default NVMe directory for immutable offloaded `.kvb2` bricks (strictly under `/mnt/weights`).
+pub const DEFAULT_NVME_OFFLOAD_DIR: &str = "/mnt/weights/ai/kvlink/offload_bricks";
+/// Default rolling 24h SSD write cap (`20 GiB`) when Selene disk cache cap is not configured.
+pub const DEFAULT_NVME_TBW_24H_CAP_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+/// Minimum host `MemAvailable` floor (`14 GiB`) enforced before accepting RAM brick offloads.
+pub const MIN_RAM_AVAILABLE_BYTES: u64 = 14 * 1024 * 1024 * 1024;
+const TBW_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+static OFFLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Parsed summary of an embedded NVIDIA CUDA ELF cubin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -511,20 +526,395 @@ pub fn pad_to_page_alignment_bpe_valid(
     BpeValidPagePadder::pad(frontend, tokens, page_tokens)
 }
 
-/// VRAM-resident extracted brick metadata stored inside [`BrickRegistry`].
+/// Residency tier of a registered `.kvb` brick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrickTier {
+    #[default]
+    Vram,
+    Ram,
+    Nvme,
+}
+
+impl BrickTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vram => "vram",
+            Self::Ram => "ram",
+            Self::Nvme => "nvme",
+        }
+    }
+
+    pub fn parse_offload_target(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "ram" => Ok(Self::Ram),
+            "nvme" => Ok(Self::Nvme),
+            _ => Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("unsupported offload target {value:?}: expected \"ram\" or \"nvme\""),
+            )),
+        }
+    }
+}
+
+/// Raw GPU KV page + `STATE_ROWS` bytes captured during `/v1/kv/offload` and restored
+/// bit-for-bit during `/v1/kv/reload`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffloadedBrickPayload {
+    /// Concatenated page bytes ordered plane-major: `[plane_0 page_0..n][plane_1 page_0..n]...`.
+    pub pages_blob: Vec<u8>,
+    /// Raw `STATE_ROWS` row bytes for the brick's `state_slot_id`.
+    pub state_row_blob: Vec<u8>,
+    /// Per-plane `unit_bytes` snapshot for strict reload geometry verification.
+    pub plane_unit_bytes: Vec<u64>,
+    /// `STATE_ROWS` `unit_bytes` snapshot for strict reload geometry verification.
+    pub row_unit_bytes: u64,
+}
+
+impl OffloadedBrickPayload {
+    pub fn byte_len(&self) -> u64 {
+        (self.pages_blob.len() + self.state_row_blob.len()) as u64
+    }
+}
+
+/// Self-describing header embedded at the front of atomic `.kvb2` offloaded NVMe files.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Kvb2OffloadHeader {
+    pub brick_id: String,
+    pub n_tokens: u64,
+    pub n_pages: usize,
+    pub orig_pos_offset: u64,
+    pub core_parameters_digest: String,
+    pub plane_unit_bytes: Vec<u64>,
+    pub row_unit_bytes: u64,
+    pub immutable: bool,
+}
+
+/// Rolling 24-hour SSD write budget tracker for direct KVLink `.kvb2` NVMe offloads.
+#[derive(Clone, Debug, Default)]
+pub struct RollingTbwTracker {
+    writes: VecDeque<(Instant, u64)>,
+    total_24h: u64,
+}
+
+impl RollingTbwTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn prune(&mut self, now: Instant) {
+        while let Some(&(ts, bytes)) = self.writes.front() {
+            if now.saturating_duration_since(ts) >= TBW_WINDOW {
+                self.writes.pop_front();
+                self.total_24h = self.total_24h.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn bytes_24h(&mut self) -> u64 {
+        self.prune(Instant::now());
+        self.total_24h
+    }
+
+    pub fn record(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.prune(now);
+        self.writes.push_back((now, bytes));
+        self.total_24h = self.total_24h.saturating_add(bytes);
+    }
+
+    pub fn check_budget(
+        &mut self,
+        selene_written_24h: u64,
+        additional_bytes: u64,
+        cap_bytes: u64,
+    ) -> Result<()> {
+        let used = selene_written_24h.saturating_add(self.bytes_24h());
+        let projected = used.saturating_add(additional_bytes);
+        if cap_bytes == 0 || used >= cap_bytes || projected > cap_bytes {
+            return Err(Error::admission(
+                AdmissionError::TooManyRequests,
+                format!(
+                    "nvme offload rejected: 24h SSD TBW cap would be exceeded (used={} B, additional={} B, cap={} B)",
+                    used, additional_bytes, cap_bytes
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Formats a 16-byte blake2b digest as 32 lowercase hex characters.
+pub fn hex_digest16(digest: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Computes `(pages_bytes, state_row_bytes)` for `n_pages` under `geometry`.
+pub fn brick_geometry_bytes(geometry: &CacheGeometry, n_pages: usize) -> (u64, u64) {
+    let per_page: u64 = geometry.planes.iter().map(|p| p.unit_bytes).sum();
+    let pages_bytes = per_page.saturating_mul(n_pages as u64);
+    let row_bytes = geometry.row.unit_bytes;
+    (pages_bytes, row_bytes)
+}
+
+/// Parses `MemAvailable:` (in bytes) from Linux `/proc/meminfo` text.
+pub fn parse_proc_mem_available_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+/// Reads live `MemAvailable` in bytes from `/proc/meminfo`.
+pub fn read_proc_mem_available_bytes() -> Result<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo")
+        .map_err(|e| format!("failed to read /proc/meminfo: {e}"))?;
+    parse_proc_mem_available_bytes(&text)
+        .ok_or_else(|| "MemAvailable not found in /proc/meminfo".into())
+}
+
+/// Enforces the `MemAvailable >= 14 GiB` safety floor before allocating host RAM for offloaded bricks.
+pub fn check_ram_offload_headroom(
+    mem_available_bytes: u64,
+    offload_bytes: u64,
+    min_floor_bytes: u64,
+) -> Result<()> {
+    let remaining = mem_available_bytes.saturating_sub(offload_bytes);
+    if remaining < min_floor_bytes {
+        return Err(Error::admission(
+            AdmissionError::InsufficientStorage,
+            format!(
+                "ram offload rejected: MemAvailable ({} MiB) minus offload ({} MiB) would drop below {} MiB safety floor",
+                mem_available_bytes / (1024 * 1024),
+                offload_bytes / (1024 * 1024),
+                min_floor_bytes / (1024 * 1024),
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that an NVMe offload directory is an absolute path strictly under `/mnt/weights`
+/// (rejecting `/mnt/work`, `/mnt/vault`, relative paths, or `..` traversal).
+pub fn validate_nvme_offload_dir(dir: &str) -> Result<PathBuf> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "nvme_dir must be nonempty",
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("nvme_dir {trimmed:?} must be an absolute path under /mnt/weights"),
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("nvme_dir {trimmed:?} must not contain '..' path traversal"),
+                ));
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if !normalized.starts_with("/mnt/weights") || normalized == Path::new("/mnt/weights") {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!(
+                "nvme_dir {trimmed:?} must reside strictly inside a subdirectory of /mnt/weights (never /mnt/work or /mnt/vault)"
+            ),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Generates a collision-free, path-safe filename `<sanitized>_<hash8>.kvb2` for `brick_id`.
+pub fn sanitize_brick_filename(brick_id: &str) -> String {
+    let mut safe: String = brick_id
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        safe = "brick".to_owned();
+    }
+    let mut hasher = Blake2b::<U16>::new();
+    hasher.update(brick_id.as_bytes());
+    let digest: [u8; 16] = hasher.finalize().into();
+    format!("{safe}_{}.kvb2", &hex_digest16(&digest)[..8])
+}
+
+/// Serializes `(record, payload)` into the self-describing `KVB2OFFL` binary container format.
+pub fn encode_kvb2_offload_file(
+    record: &BrickRecord,
+    payload: &OffloadedBrickPayload,
+) -> Result<Vec<u8>> {
+    let header = Kvb2OffloadHeader {
+        brick_id: record.brick_id.clone(),
+        n_tokens: record.n_tokens,
+        n_pages: record.n_pages,
+        orig_pos_offset: record.orig_pos_offset,
+        core_parameters_digest: hex_digest16(&record.core_parameters_digest),
+        plane_unit_bytes: payload.plane_unit_bytes.clone(),
+        row_unit_bytes: payload.row_unit_bytes,
+        immutable: record.immutable,
+    };
+    let header_bytes = serde_json::to_vec(&header)
+        .map_err(|e| format!("failed to serialize kvb2 offload header: {e}"))?;
+    let header_len = u32::try_from(header_bytes.len())
+        .map_err(|_| "kvb2 offload header exceeds u32::MAX")?;
+    let total_len = 8 + 4 + 4 + header_bytes.len() + 8 + payload.pages_blob.len() + 8 + payload.state_row_blob.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(KVB2_OFFLOAD_MAGIC);
+    out.extend_from_slice(&KVB2_OFFLOAD_VERSION.to_le_bytes());
+    out.extend_from_slice(&header_len.to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&(payload.pages_blob.len() as u64).to_le_bytes());
+    out.extend_from_slice(&payload.pages_blob);
+    out.extend_from_slice(&(payload.state_row_blob.len() as u64).to_le_bytes());
+    out.extend_from_slice(&payload.state_row_blob);
+    Ok(out)
+}
+
+/// Atomically writes a `.kvb2` offloaded brick file (`tmp -> rename`) inside `dir`.
+pub fn write_kvb2_offload_atomic(
+    dir: &Path,
+    record: &BrickRecord,
+    payload: &OffloadedBrickPayload,
+) -> Result<(PathBuf, u64)> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create nvme offload directory {}: {e}", dir.display()))?;
+    let encoded = encode_kvb2_offload_file(record, payload)?;
+    let bytes_written = encoded.len() as u64;
+    let filename = sanitize_brick_filename(&record.brick_id);
+    let final_path = dir.join(&filename);
+    let seq = OFFLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{filename}.tmp.{}.{seq}", std::process::id()));
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("failed to create tmp offload file {}: {e}", tmp_path.display()))?;
+        file.write_all(&encoded)
+            .map_err(|e| format!("failed to write tmp offload file {}: {e}", tmp_path.display()))?;
+        file.sync_data()
+            .map_err(|e| format!("failed to sync tmp offload file {}: {e}", tmp_path.display()))?;
+    }
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "failed to atomically rename {} -> {}: {e}",
+            tmp_path.display(),
+            final_path.display()
+        )
+    })?;
+    Ok((final_path, bytes_written))
+}
+
+/// Reads and validates a `KVB2OFFL` binary container from disk.
+pub fn read_kvb2_offload_file(path: &Path) -> Result<(Kvb2OffloadHeader, OffloadedBrickPayload)> {
+    let data = std::fs::read(path)
+        .map_err(|e| format!("failed to read offloaded brick {}: {e}", path.display()))?;
+    if data.len() < 16 || &data[..8] != KVB2_OFFLOAD_MAGIC {
+        return Err(format!("invalid KVB2OFFL magic in {}", path.display()).into());
+    }
+    let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    if version != KVB2_OFFLOAD_VERSION {
+        return Err(format!("unsupported KVB2OFFL version {version} in {}", path.display()).into());
+    }
+    let header_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+    let mut cur = 16usize;
+    if cur.checked_add(header_len).is_none_or(|end| end > data.len()) {
+        return Err(format!("truncated KVB2OFFL header in {}", path.display()).into());
+    }
+    let header: Kvb2OffloadHeader = serde_json::from_slice(&data[cur..cur + header_len])
+        .map_err(|e| format!("corrupt KVB2OFFL header JSON in {}: {e}", path.display()))?;
+    cur += header_len;
+    if cur + 8 > data.len() {
+        return Err(format!("truncated KVB2OFFL pages length in {}", path.display()).into());
+    }
+    let pages_len = u64::from_le_bytes(data[cur..cur + 8].try_into().unwrap()) as usize;
+    cur += 8;
+    if cur.checked_add(pages_len).is_none_or(|end| end > data.len()) {
+        return Err(format!("truncated KVB2OFFL pages blob in {}", path.display()).into());
+    }
+    let pages_blob = data[cur..cur + pages_len].to_vec();
+    cur += pages_len;
+    if cur + 8 > data.len() {
+        return Err(format!("truncated KVB2OFFL state_row length in {}", path.display()).into());
+    }
+    let row_len = u64::from_le_bytes(data[cur..cur + 8].try_into().unwrap()) as usize;
+    cur += 8;
+    if cur.checked_add(row_len).is_none_or(|end| end != data.len()) {
+        return Err(format!("truncated or trailing bytes in KVB2OFFL {}", path.display()).into());
+    }
+    let state_row_blob = data[cur..cur + row_len].to_vec();
+    let payload = OffloadedBrickPayload {
+        pages_blob,
+        state_row_blob,
+        plane_unit_bytes: header.plane_unit_bytes.clone(),
+        row_unit_bytes: header.row_unit_bytes,
+    };
+    Ok((header, payload))
+}
+
+/// Extracted `.kvb` brick metadata stored inside [`BrickRegistry`] across VRAM, RAM, and NVMe tiers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrickRecord {
     pub brick_id: String,
+    pub tier: BrickTier,
     pub page_ids: Vec<PageId>,
+    pub n_pages: usize,
     pub state_slot_id: StateSlotId,
     pub checkpoint_id: Option<CheckpointId>,
+    pub checkpoint_handle: Option<String>,
     /// Starting token position at which this brick was originally prefilled (e.g. primer length).
     pub orig_pos_offset: u64,
     pub n_tokens: u64,
+    pub vram_bytes: u64,
+    pub ram_bytes: u64,
+    pub disk_bytes: u64,
+    pub nvme_path: Option<PathBuf>,
+    pub immutable: bool,
+    pub created_at_ms: u64,
+    pub last_used_ms: u64,
     pub tokens: Vec<u32>,
     pub core_parameters: CoreParameters,
     pub core_parameters_digest: [u8; 16],
     pub aligned_64: bool,
+}
+
+/// Current Unix epoch timestamp in milliseconds.
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 impl BrickRecord {
@@ -541,25 +931,50 @@ impl BrickRecord {
     ) -> Self {
         let digest = core_parameters_digest(&core_parameters);
         let aligned_64 = n_tokens > 0 && n_tokens.is_multiple_of(KVLINK_PAGE_TOKENS as u64);
+        let n_pages = page_ids.len();
+        let checkpoint_handle = checkpoint_id.map(|cp| format!("cp-{}", cp.value()));
+        let now_ms = unix_now_ms();
         Self {
             brick_id: brick_id.into(),
+            tier: BrickTier::Vram,
             page_ids,
+            n_pages,
             state_slot_id,
             checkpoint_id,
+            checkpoint_handle,
             orig_pos_offset,
             n_tokens,
+            vram_bytes: 0,
+            ram_bytes: 0,
+            disk_bytes: 0,
+            nvme_path: None,
+            immutable: false,
+            created_at_ms: now_ms,
+            last_used_ms: now_ms,
             tokens,
             core_parameters,
             core_parameters_digest: digest,
             aligned_64,
         }
     }
+
+    pub fn with_vram_bytes(mut self, vram_bytes: u64) -> Self {
+        self.vram_bytes = vram_bytes;
+        self
+    }
+
+    pub fn with_immutable(mut self, immutable: bool) -> Self {
+        self.immutable = immutable;
+        self
+    }
 }
 
-/// VRAM-resident registry of extracted `.kvb` bricks with strict `core_parameters` isolation.
+/// Multi-tier registry of extracted `.kvb` bricks with strict `core_parameters` isolation
+/// and RAM offload payload ownership.
 #[derive(Clone, Debug, Default)]
 pub struct BrickRegistry {
     bricks: HashMap<String, BrickRecord>,
+    ram_payloads: HashMap<String, OffloadedBrickPayload>,
 }
 
 impl BrickRegistry {
@@ -582,7 +997,9 @@ impl BrickRegistry {
             .into());
         }
         let expected_pages = (record.n_tokens / KVLINK_PAGE_TOKENS as u64) as usize;
-        if record.page_ids.len() != expected_pages {
+        if record.n_pages != expected_pages
+            || (record.tier == BrickTier::Vram && record.page_ids.len() != expected_pages)
+        {
             return Err(format!(
                 "brick {:?} holds {} pages for {} tokens (expected {expected_pages})",
                 record.brick_id,
@@ -595,6 +1012,9 @@ impl BrickRegistry {
         if record.core_parameters_digest != expected_digest {
             return Err("brick core_parameters_digest does not match core_parameters".into());
         }
+        if record.tier == BrickTier::Vram {
+            self.ram_payloads.remove(&record.brick_id);
+        }
         self.bricks.insert(record.brick_id.clone(), record);
         Ok(())
     }
@@ -603,7 +1023,28 @@ impl BrickRegistry {
         self.bricks.get(brick_id)
     }
 
+    pub fn get_mut(&mut self, brick_id: &str) -> Option<&mut BrickRecord> {
+        self.bricks.get_mut(brick_id)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &BrickRecord> {
+        self.bricks.values()
+    }
+
+    pub fn set_ram_payload(&mut self, brick_id: String, payload: OffloadedBrickPayload) {
+        self.ram_payloads.insert(brick_id, payload);
+    }
+
+    pub fn get_ram_payload(&self, brick_id: &str) -> Option<&OffloadedBrickPayload> {
+        self.ram_payloads.get(brick_id)
+    }
+
+    pub fn take_ram_payload(&mut self, brick_id: &str) -> Option<OffloadedBrickPayload> {
+        self.ram_payloads.remove(brick_id)
+    }
+
     pub fn remove(&mut self, brick_id: &str) -> Option<BrickRecord> {
+        self.ram_payloads.remove(brick_id);
         self.bricks.remove(brick_id)
     }
 
@@ -616,6 +1057,7 @@ impl BrickRegistry {
         all: bool,
     ) -> Vec<BrickRecord> {
         if all {
+            self.ram_payloads.clear();
             return self.bricks.drain().map(|(_, record)| record).collect();
         }
         let mut keys_to_remove: Vec<String> = Vec::new();
@@ -635,7 +1077,10 @@ impl BrickRegistry {
         }
         keys_to_remove
             .into_iter()
-            .filter_map(|k| self.bricks.remove(&k))
+            .filter_map(|k| {
+                self.ram_payloads.remove(&k);
+                self.bricks.remove(&k)
+            })
             .collect()
     }
 
@@ -647,29 +1092,46 @@ impl BrickRegistry {
         self.bricks.is_empty()
     }
 
-    /// Resolves `brick_ids` for a mount operation, strictly rejecting missing bricks or
-    /// any brick whose `core_parameters` (e.g. `steering_scale`) differs from `expected_params`.
+    /// Resolves `brick_ids` for a mount operation, strictly rejecting missing bricks,
+    /// offloaded (non-VRAM) bricks with HTTP 409 Conflict, or any brick whose
+    /// `core_parameters` (e.g. `steering_scale`) differs from `expected_params`.
     pub fn resolve_for_mount(
         &self,
         brick_ids: &[String],
         expected_params: &CoreParameters,
     ) -> Result<Vec<BrickRecord>> {
         if brick_ids.is_empty() {
-            return Err("brick_ids must be nonempty".into());
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "brick_ids must be nonempty",
+            ));
         }
         let expected_digest = core_parameters_digest(expected_params);
         let mut resolved = Vec::with_capacity(brick_ids.len());
         for id in brick_ids {
-            let brick = self
-                .bricks
-                .get(id)
-                .ok_or_else(|| format!("unknown brick_id {id:?} in BrickRegistry"))?;
-            if brick.core_parameters_digest != expected_digest {
-                return Err(format!(
-                    "core_parameters mismatch for brick {:?}: cross-manifold mount rejected (expected {:?}, brick has {:?})",
-                    id, expected_params, brick.core_parameters
+            let brick = self.bricks.get(id).ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    format!("unknown brick_id {id:?} in BrickRegistry"),
                 )
-                .into());
+            })?;
+            if brick.tier != BrickTier::Vram {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    format!(
+                        "brick {id} is offloaded to {}; call /v1/kv/reload first",
+                        brick.tier.as_str()
+                    ),
+                ));
+            }
+            if brick.core_parameters_digest != expected_digest {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!(
+                        "core_parameters mismatch for brick {:?}: cross-manifold mount rejected (expected {:?}, brick has {:?})",
+                        id, expected_params, brick.core_parameters
+                    ),
+                ));
             }
             resolved.push(brick.clone());
         }
@@ -1955,6 +2417,134 @@ impl KvLinkGpuComposer {
         Ok(ptr)
     }
 
+    /// Copies a brick's raw GPU KV pages across all planes + its `STATE_ROWS` slot off GPU
+    /// into host memory via `cuMemcpyDtoHAsync` and synchronizes before returning.
+    ///
+    /// # Safety
+    /// All plane/row addresses in `geometry`, `page_ids`, and `state_slot` must be live GPU memory.
+    pub unsafe fn offload_brick_gpu(
+        &mut self,
+        geometry: &CacheGeometry,
+        page_ids: &[PageId],
+        state_slot: StateSlotId,
+    ) -> Result<OffloadedBrickPayload> {
+        let loaded = self.ensure_loaded()?;
+        let (pages_bytes, row_bytes) = brick_geometry_bytes(geometry, page_ids.len());
+        let pages_len = usize::try_from(pages_bytes).map_err(|_| "offload pages_bytes exceeds usize")?;
+        let row_len = usize::try_from(row_bytes).map_err(|_| "offload row_bytes exceeds usize")?;
+        let mut pages_blob = vec![0u8; pages_len];
+        let mut state_row_blob = vec![0u8; row_len];
+        let plane_unit_bytes: Vec<u64> = geometry.planes.iter().map(|p| p.unit_bytes).collect();
+
+        let mut cursor = 0usize;
+        for plane in &geometry.planes {
+            let unit_usize =
+                usize::try_from(plane.unit_bytes).map_err(|_| "plane unit_bytes exceeds usize")?;
+            for &page in page_ids {
+                let src_addr = plane
+                    .address
+                    .checked_add((page.0 as u64).saturating_mul(plane.unit_bytes))
+                    .ok_or("offload page GPU address overflow")?;
+                unsafe {
+                    loaded.stream.copy_dtoh_async(
+                        pages_blob[cursor..cursor + unit_usize].as_mut_ptr().cast::<c_void>(),
+                        src_addr,
+                        unit_usize,
+                    )?;
+                }
+                cursor += unit_usize;
+            }
+        }
+        let row_src_addr = geometry
+            .row
+            .address
+            .checked_add((state_slot.0 as u64).saturating_mul(row_bytes))
+            .ok_or("offload STATE_ROWS GPU address overflow")?;
+        unsafe {
+            loaded.stream.copy_dtoh_async(
+                state_row_blob.as_mut_ptr().cast::<c_void>(),
+                row_src_addr,
+                row_len,
+            )?;
+        }
+        loaded.stream.record(&loaded.sync_event)?;
+        loaded.sync_event.synchronize()?;
+        Ok(OffloadedBrickPayload {
+            pages_blob,
+            state_row_blob,
+            plane_unit_bytes,
+            row_unit_bytes: row_bytes,
+        })
+    }
+
+    /// Restores an offloaded brick's raw KV pages + `STATE_ROWS` slot back onto freshly allocated
+    /// GPU pages and state slot via `cuMemcpyHtoDAsync` and synchronizes before returning.
+    ///
+    /// # Safety
+    /// All plane/row addresses in `geometry`, `dst_page_ids`, and `dst_state_slot` must be live GPU memory.
+    pub unsafe fn reload_brick_gpu(
+        &mut self,
+        geometry: &CacheGeometry,
+        payload: &OffloadedBrickPayload,
+        dst_page_ids: &[PageId],
+        dst_state_slot: StateSlotId,
+    ) -> Result<()> {
+        let expected_planes: Vec<u64> = geometry.planes.iter().map(|p| p.unit_bytes).collect();
+        if payload.plane_unit_bytes != expected_planes || payload.row_unit_bytes != geometry.row.unit_bytes {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "offloaded brick geometry does not match active model CacheGeometry",
+            ));
+        }
+        let (expected_pages_bytes, expected_row_bytes) =
+            brick_geometry_bytes(geometry, dst_page_ids.len());
+        if payload.pages_blob.len() as u64 != expected_pages_bytes
+            || payload.state_row_blob.len() as u64 != expected_row_bytes
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "offloaded brick payload byte size does not match target page/row counts",
+            ));
+        }
+        let loaded = self.ensure_loaded()?;
+        let mut cursor = 0usize;
+        for plane in &geometry.planes {
+            let unit_usize =
+                usize::try_from(plane.unit_bytes).map_err(|_| "plane unit_bytes exceeds usize")?;
+            for &page in dst_page_ids {
+                let dst_addr = plane
+                    .address
+                    .checked_add((page.0 as u64).saturating_mul(plane.unit_bytes))
+                    .ok_or("reload page GPU address overflow")?;
+                unsafe {
+                    loaded.stream.copy_htod_async(
+                        dst_addr,
+                        payload.pages_blob[cursor..cursor + unit_usize].as_ptr().cast::<c_void>(),
+                        unit_usize,
+                    )?;
+                }
+                cursor += unit_usize;
+            }
+        }
+        let row_len =
+            usize::try_from(expected_row_bytes).map_err(|_| "reload row_bytes exceeds usize")?;
+        let row_dst_addr = geometry
+            .row
+            .address
+            .checked_add((dst_state_slot.0 as u64).saturating_mul(expected_row_bytes))
+            .ok_or("reload STATE_ROWS GPU address overflow")?;
+        unsafe {
+            loaded.stream.copy_htod_async(
+                row_dst_addr,
+                payload.state_row_blob.as_ptr().cast::<c_void>(),
+                row_len,
+            )?;
+        }
+        loaded.stream.record(&loaded.sync_event)?;
+        loaded.sync_event.synchronize()?;
+        Ok(())
+    }
+
     pub fn require_context(&self) -> Result<(usize, i32)> {
         if self.context == 0 {
             return Err(Error::execution(
@@ -1985,6 +2575,8 @@ pub struct KvExtractRequest {
     /// strictly enforced on `primer_text` and `body_text`.
     #[serde(default)]
     pub chat_prefix_system: Option<String>,
+    #[serde(default)]
+    pub immutable: bool,
     #[serde(default)]
     pub core_parameters: CoreParameters,
 }
@@ -2064,6 +2656,8 @@ pub struct KvEvictRequest {
     pub prefix: Option<String>,
     #[serde(default)]
     pub all: bool,
+    #[serde(default)]
+    pub delete_files: bool,
 }
 
 /// Response payload for `POST /v1/kv/evict`.
@@ -2072,6 +2666,104 @@ pub struct KvEvictRequest {
 pub struct KvEvictResponse {
     pub evicted: usize,
     pub remaining: usize,
+}
+
+/// Single brick entry returned by `GET /v1/kv/bricks`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct KvBrickInfo {
+    pub brick_id: String,
+    pub tier: BrickTier,
+    pub n_tokens: u64,
+    pub n_pages: usize,
+    pub orig_pos_offset: u64,
+    pub vram_bytes: u64,
+    pub ram_bytes: u64,
+    pub disk_bytes: u64,
+    pub state_slot_id: Option<u32>,
+    pub checkpoint_id: Option<String>,
+    pub aligned_64: bool,
+    pub core_parameters_digest: String,
+    pub immutable: bool,
+    pub created_at_ms: u64,
+    pub last_used_ms: u64,
+}
+
+/// Unified arena + host cache telemetry returned by `GET /v1/kv/bricks`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct KvArenaStats {
+    pub total_pages: usize,
+    pub free_pages: usize,
+    pub prefix_cached_pages: usize,
+    pub snapshot_backing_pages: usize,
+    pub kvlink_brick_pages: usize,
+    pub kvlink_brick_count: usize,
+    pub host_cache_bytes: u64,
+    pub host_cache_cap_bytes: u64,
+}
+
+/// Response payload for `GET /v1/kv/bricks`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct KvBricksInventoryResponse {
+    pub bricks: Vec<KvBrickInfo>,
+    pub arena: KvArenaStats,
+    pub tbw_24h_bytes: u64,
+    pub tbw_24h_cap_bytes: u64,
+}
+
+/// Request payload for `POST /v1/kv/offload`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct KvOffloadRequest {
+    pub brick_ids: Vec<String>,
+    pub target: String,
+    #[serde(default)]
+    pub immutable: bool,
+    #[serde(default)]
+    pub nvme_dir: Option<String>,
+}
+
+/// Per-brick status entry inside [`KvOffloadResponse`].
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct KvOffloadBrickResult {
+    pub brick_id: String,
+    pub status: String,
+    pub tier: BrickTier,
+    pub reason: Option<String>,
+}
+
+/// Response payload for `POST /v1/kv/offload`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct KvOffloadResponse {
+    pub offloaded: Vec<String>,
+    pub target: String,
+    pub reclaimed_vram_bytes: u64,
+    pub reclaimed_pages: usize,
+    pub elapsed_ms: f64,
+    pub results: Vec<KvOffloadBrickResult>,
+    pub tbw_24h_bytes: u64,
+    pub tbw_24h_cap_bytes: u64,
+}
+
+/// Request payload for `POST /v1/kv/reload`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct KvReloadRequest {
+    pub brick_ids: Vec<String>,
+}
+
+/// Response payload for `POST /v1/kv/reload`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct KvReloadResponse {
+    pub reloaded: Vec<String>,
+    pub restored_vram_bytes: u64,
+    pub restored_pages: usize,
+    pub elapsed_ms: f64,
 }
 
 #[cfg(test)]

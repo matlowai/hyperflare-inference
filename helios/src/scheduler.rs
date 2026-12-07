@@ -181,6 +181,9 @@ pub struct RequestSpec {
     /// bypassing `anchor_split_affordable` (`checkpoint_extra_work_fraction`), subject
     /// only to free snapshot-slot capacity.
     pub force_boundary_snapshots: bool,
+    /// Skip offering checkpoints created or reused by this request to the host prefix
+    /// cache (`selene`), avoiding wasted PCIe/DRAM churn for KVLink bricks & mounts.
+    pub skip_host_prefix_offload: bool,
     /// Optional synthetic KVLink checkpoint to attach directly at admission, bypassing
     /// contiguous token-0 prefix hashing.
     pub synthetic_checkpoint: Option<CheckpointId>,
@@ -256,6 +259,8 @@ pub struct LiveRequest {
     pub grammar_constrained: bool,
     pub preserve_message_anchor: bool,
     pub force_boundary_snapshots: bool,
+    /// Skip offering checkpoints created or reused by this request to the host prefix cache.
+    pub skip_host_prefix_offload: bool,
     /// True when admitted directly against a synthetic KVLink checkpoint rather than
     /// a contiguous token-0 prefix hash (skips automatic token-0 snapshot publication).
     pub synthetic_attached: bool,
@@ -726,6 +731,9 @@ pub struct RequestScheduler {
     publications: Vec<CheckpointId>,
     offered_publications: BTreeSet<CheckpointId>,
     pending_reoffers: BTreeSet<CheckpointId>,
+    /// Checkpoints that must never be offered to the host prefix cache (`selene`), e.g.
+    /// KVLink `/v1/kv/extract` bricks and synthetic `/v1/kv/mount` or `/v1/kv/patch` handles.
+    skip_host_offload_checkpoints: BTreeSet<CheckpointId>,
     /// Completion refreshes in retirement order, including repeated keys.
     /// The worker drains them on each host-store service pass.
     reused: Vec<PrefixKey>,
@@ -829,6 +837,7 @@ impl RequestScheduler {
             publications: Vec::new(),
             offered_publications: BTreeSet::new(),
             pending_reoffers: BTreeSet::new(),
+            skip_host_offload_checkpoints: BTreeSet::new(),
             reused: Vec::new(),
             track_evictions: false,
             evictions: Vec::new(),
@@ -1963,6 +1972,8 @@ impl RequestScheduler {
             grammar_constrained: spec.grammar_constrained,
             preserve_message_anchor: spec.preserve_message_anchor,
             force_boundary_snapshots: spec.force_boundary_snapshots,
+            skip_host_prefix_offload: spec.skip_host_prefix_offload
+                || spec.synthetic_checkpoint.is_some(),
             synthetic_attached: spec.synthetic_checkpoint.is_some(),
             dflash_refresh_steps: dflash_refresh_steps_for_attach(
                 spec.synthetic_checkpoint.is_some(),
@@ -2025,6 +2036,8 @@ impl RequestScheduler {
         self.stats.cache_hits += u64::from(hit);
         self.stats.reused_tokens += reused;
         if inbound.is_none()
+            && !spec.skip_host_prefix_offload
+            && spec.synthetic_checkpoint.is_none()
             && let Some(id) = lookup.checkpoint
         {
             self.record_publication(id);
@@ -2203,6 +2216,9 @@ impl RequestScheduler {
     }
 
     pub(crate) fn reoffer_publication(&mut self, id: CheckpointId) {
+        if self.skip_host_offload_checkpoints.contains(&id) {
+            return;
+        }
         if !self.publications.contains(&id) {
             if self.offered_publications.remove(&id) {
                 self.pending_reoffers.insert(id);
@@ -2219,8 +2235,17 @@ impl RequestScheduler {
         }
     }
 
+    /// Marks `id` as KVLink-managed so it is never offered to the host prefix cache (`selene`).
+    pub fn mark_skip_host_offload(&mut self, id: CheckpointId) {
+        self.skip_host_offload_checkpoints.insert(id);
+        self.publications.retain(|&queued| queued != id);
+    }
+
     fn record_publication(&mut self, id: CheckpointId) {
-        if !self.track_publications || !self.offered_publications.insert(id) {
+        if !self.track_publications
+            || self.skip_host_offload_checkpoints.contains(&id)
+            || !self.offered_publications.insert(id)
+        {
             return;
         }
         // Bound queued notifications when the store delays draining them.
@@ -2707,7 +2732,7 @@ impl RequestScheduler {
     ) -> Result<(CheckpointId, String)> {
         let epoch = self.cache.new_use_epoch()?;
         let ready_after = self.completed;
-        self.cache.publish_synthetic_checkpoint(
+        let (id, handle) = self.cache.publish_synthetic_checkpoint(
             handle,
             pages,
             snapshot,
@@ -2715,7 +2740,9 @@ impl RequestScheduler {
             ready_after,
             RetentionRole::Anchor,
             epoch,
-        )
+        )?;
+        self.mark_skip_host_offload(id);
+        Ok((id, handle))
     }
 
     /// Copy-on-write patches `[page_start..page_end)` of `base_id` with `replacement_pages`
@@ -2733,7 +2760,7 @@ impl RequestScheduler {
     ) -> Result<(CheckpointId, String)> {
         let epoch = self.cache.new_use_epoch()?;
         let ready_after = self.completed;
-        self.cache.clone_with_replaced_pages_synthetic(
+        let (id, handle) = self.cache.clone_with_replaced_pages_synthetic(
             base_id,
             page_start,
             page_end,
@@ -2744,7 +2771,75 @@ impl RequestScheduler {
             RetentionRole::Anchor,
             epoch,
             handle,
-        )
+        )?;
+        self.mark_skip_host_offload(id);
+        Ok((id, handle))
+    }
+
+    /// Immediately evicts and reclaims `id`'s KV pages and `STATE_ROWS` snapshot slot if `id`
+    /// is unpinned (`pin_count() == 0`), ready, and either a leaf (`child_count() == 0`) or has
+    /// a single unpinned ready leaf child (e.g., `/v1/kv/extract`'s 1-token sentinel terminal
+    /// checkpoint), evicting that unpinned leaf child first so VRAM + snapshot slots return
+    /// synchronously to the arena on `/v1/kv/evict` and `/v1/kv/offload`.
+    pub fn try_reclaim_unpinned_checkpoint(&mut self, id: CheckpointId) -> Result<(usize, bool)> {
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        let Ok(node) = self.cache.checkpoint(id) else {
+            self.skip_host_offload_checkpoints.remove(&id);
+            return Ok((0, false));
+        };
+        if !node.ready() || node.pin_count() != 0 {
+            return Ok((0, false));
+        }
+        let mut total_reclaimed_pages = 0usize;
+        if node.child_count() == 1
+            && let Some(child_id) = node.only_child()
+            && let Ok(child) = self.cache.checkpoint(child_id)
+            && child.ready()
+            && child.pin_count() == 0
+            && child.child_count() == 0
+        {
+            let retired_child = self.cache.evict_checkpoint(child_id)?;
+            let report = EvictionReport {
+                pages_scheduled: retired_child.pages.len(),
+                snapshots_scheduled: 1,
+                retired: vec![retired_child],
+            };
+            self.record_evictions(&report);
+            self.stats.snapshot_evictions += 1;
+            let update = self.cache.advance_completed(self.completed)?;
+            total_reclaimed_pages += update.reusable.pages.len();
+            self.apply_completion(update);
+        }
+        let Ok(node) = self.cache.checkpoint(id) else {
+            self.skip_host_offload_checkpoints.remove(&id);
+            return Ok((total_reclaimed_pages, true));
+        };
+        if !node.ready() || node.pin_count() != 0 || node.child_count() != 0 {
+            return Ok((total_reclaimed_pages, false));
+        }
+        let retired = self.cache.evict_checkpoint(id)?;
+        let report = EvictionReport {
+            pages_scheduled: retired.pages.len(),
+            snapshots_scheduled: 1,
+            retired: vec![retired],
+        };
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += 1;
+        let update = self.cache.advance_completed(self.completed)?;
+        total_reclaimed_pages += update.reusable.pages.len();
+        self.apply_completion(update);
+        Ok((total_reclaimed_pages, true))
+    }
+
+    /// Total physical KV pages in the scheduler's unified arena.
+    pub fn total_pages(&self) -> usize {
+        self.limits.pages as usize
+    }
+
+    /// Number of physical KV pages currently aliased as backing for reserved `STATE_ROWS` snapshots.
+    pub fn snapshot_backing_pages_count(&self) -> usize {
+        self.page_snapshot_refs.iter().filter(|&&refs| refs > 0).count()
     }
 
     /// Returns the sorted checkpoint cut endpoints planned for `handle` (exposed for
@@ -3412,13 +3507,18 @@ impl RequestScheduler {
             },
             ready_after: request.last_use,
         };
+        let skip_host_offload = request.skip_host_prefix_offload;
         let history = request.history.clone();
         let result = self.cache.publish_with_retention(&history, &proposal, capture.role, request.checkpoints.demand_epoch)?;
         if let PublishResult::Created { id, ready } = result {
             if !ready {
                 return Err("completed boundary copy was not GPU-ready".into());
             }
-            self.record_publication(id);
+            if skip_host_offload {
+                self.mark_skip_host_offload(id);
+            } else {
+                self.record_publication(id);
+            }
             self.cache.pin(id)?;
             if let Some(parent) = self.request(handle)?.prefix {
                 self.cache.unpin(parent)?;
@@ -3433,7 +3533,11 @@ impl RequestScheduler {
             self.stats.snapshot_publications += 1;
         } else {
             if let PublishResult::Existing { id, ready: true } = result {
-                self.reoffer_publication(id);
+                if skip_host_offload {
+                    self.mark_skip_host_offload(id);
+                } else {
+                    self.reoffer_publication(id);
+                }
             }
             self.release_snapshot(capture.snapshot);
             if let PublishResult::Existing { id, ready: true } = result
@@ -3629,11 +3733,16 @@ impl RequestScheduler {
             && request.error_code.is_none()
             && (publish || request.consumed_tokens > request.admission_reused_tokens
                 || request.generated_tokens > 0);
+        let skip_host_offload = request.skip_host_prefix_offload;
         let prefix = request.prefix;
         let result = match &publication {
             Some(proposal) => {
                 let history = request.history.clone();
-                Some(self.cache.publish_with_retention(&history, proposal, RetentionRole::Endpoint, request.checkpoints.demand_epoch)?)
+                let published = self.cache.publish_with_retention(&history, proposal, RetentionRole::Endpoint, request.checkpoints.demand_epoch)?;
+                if skip_host_offload {
+                    self.mark_skip_host_offload(published.id());
+                }
+                Some(published)
             }
             None => None,
         };
@@ -3651,7 +3760,7 @@ impl RequestScheduler {
             if let Some(parent) = parent {
                 self.cache.touch(parent, epoch)?;
             }
-            if self.track_publications {
+            if self.track_publications && !skip_host_offload {
                 if let Some(parent) = parent {
                     self.reused.push(self.cache.checkpoint(parent)?.prefix());
                 }
@@ -3671,12 +3780,13 @@ impl RequestScheduler {
             snapshot = None;
         }
         if let Some(prefix) = request.prefix {
-            if !publish || request.error_code.is_some() {
+            if (!publish || request.error_code.is_some()) && !skip_host_offload {
                 self.record_publication(prefix);
             }
             self.cache.unpin(prefix)?;
         }
         if request.preempted
+            && !skip_host_offload
             && let Some(
                 PublishResult::Created { id, ready: true }
                 | PublishResult::Existing { id, ready: true },

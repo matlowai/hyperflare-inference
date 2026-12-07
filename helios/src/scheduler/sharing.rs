@@ -48,6 +48,7 @@ impl RequestScheduler {
         let mut offered = Vec::with_capacity(report.retired.len());
         for retired in &report.retired {
             self.pending_reoffers.remove(&retired.checkpoint);
+            self.skip_host_offload_checkpoints.remove(&retired.checkpoint);
             offered.push(self.offered_publications.remove(&retired.checkpoint));
             if let Some(heir) = retired.heir {
                 retired_heir.insert(retired.checkpoint, heir);

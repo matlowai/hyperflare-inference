@@ -505,8 +505,14 @@ pub(super) fn prepare_validated_inference(
             }
         }
     };
-    let internal_logprobs = (opts.monitor_entropy || opts.loop_breaker_mode != LoopBreakerMode::Off)
+    let internal_logprobs = (opts.monitor_entropy
+        || opts.include_loop_telemetry
+        || opts.loop_breaker_mode != LoopBreakerMode::Off)
         && config.max_top_logprobs > 0;
+    let loop_telemetry_output = opts
+        .include_loop_telemetry
+        .then(|| output.clone())
+        .flatten();
     let preserve_message_anchor = output
         .as_ref()
         .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
@@ -536,6 +542,9 @@ pub(super) fn prepare_validated_inference(
             prompt_logprobs: opts.prompt_logprobs.is_some(),
             preserve_message_anchor,
             force_boundary_snapshots: opts.force_boundary_snapshots,
+            skip_host_prefix_offload: opts.kvlink_checkpoint_id.is_some(),
+            include_loop_telemetry: opts.include_loop_telemetry,
+            loop_telemetry_output,
             kvlink_checkpoint_id: opts.kvlink_checkpoint_id.clone(),
         },
         output,

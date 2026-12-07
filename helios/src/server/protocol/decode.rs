@@ -706,6 +706,9 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         }
         options.loop_breaker_mode = parsed;
     }
+    if present(body, "include_loop_telemetry") {
+        options.include_loop_telemetry = flag(body, "include_loop_telemetry", false)?;
+    }
     if present(body, "monitor_entropy") {
         options.monitor_entropy = flag(body, "monitor_entropy", false)?;
     }

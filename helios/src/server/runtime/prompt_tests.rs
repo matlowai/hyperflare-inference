@@ -54,6 +54,8 @@ fn prompt_prefill_gpu_and_native_costs() {
                         grammar: None, grammar_reasoning: None, ignore_eos: false, logprobs: false, internal_logprobs: false,
                         logprob_token_ids: vec![], prompt_logprobs: scored,
                         preserve_message_anchor: false, force_boundary_snapshots: false,
+                        skip_host_prefix_offload: false, include_loop_telemetry: false,
+                        loop_telemetry_output: None,
                         kvlink_checkpoint_id: None,
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);

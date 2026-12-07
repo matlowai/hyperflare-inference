@@ -2620,6 +2620,7 @@ impl HostStore for CompositeStore {
             slots_total: memory.slots_total,
             intake_slots: memory.intake_slots,
             memory_bytes: memory.memory_bytes,
+            memory_cap_bytes: memory.memory_cap_bytes,
             disk_records: disk.disk_records,
             disk_bytes: disk.disk_bytes,
             disk_reserved_records: disk.disk_reserved_records,
@@ -2663,6 +2664,8 @@ impl HostStore for CompositeStore {
                     + memory.spill_skipped_unprofitable_bytes[i]
             }),
             progress: disk.progress + memory.progress + self.stats.progress,
+            daily_bytes_written: self.daily_bytes_written,
+            daily_write_budget_bytes: self.max_write_bytes_per_day,
             ..self.stats
         }
     }

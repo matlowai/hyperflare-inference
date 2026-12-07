@@ -15,24 +15,35 @@
 //!    Helios's own `Frontend` with strict Guard C (`encode_ordinary` / `parse_special = false`).
 
 use flare_helios::{
-    cache::StateSnapshot,
+    AdmissionError, Error,
+    cache::{Fence, PrefixHistory, StateSnapshot},
+    execution::{CompletionRecord, ExecutionTiming, GraphDescriptor, GraphKind, SamplingMode},
     frontend::{Asset, Frontend, FrontendAssets},
     kvlink::{
-        BpeValidPagePadder, BrickRecord, BrickRegistry, CODEC_ENCODING_BFLOAT16,
+        BpeValidPagePadder, BrickRecord, BrickRegistry, BrickTier, CODEC_ENCODING_BFLOAT16,
         CODEC_ENCODING_BYTES, CODEC_ENCODING_FLOAT32_MATRIX_128, ComposeMode,
-        DEFAULT_DECAY_BLEND_GAMMA, KVB2_FP8_MROPE_SHIFT_CUBIN, KvEvictRequest, KvEvictResponse,
-        KvExtractRequest, StateRowKvLinkLayout, compose_gdn_state_host,
-        compose_state_row_bytes_host, decay_blend_batch_weights, pad_to_page_alignment_bpe_valid,
-        validate_cubin_elf,
+        DEFAULT_DECAY_BLEND_GAMMA, DEFAULT_NVME_OFFLOAD_DIR, DEFAULT_NVME_TBW_24H_CAP_BYTES,
+        KVB2_FP8_MROPE_SHIFT_CUBIN, KvArenaStats, KvBrickInfo, KvBricksInventoryResponse,
+        KvEvictRequest, KvEvictResponse, KvExtractRequest, KvOffloadBrickResult, KvOffloadRequest,
+        KvOffloadResponse, KvReloadRequest, KvReloadResponse, MIN_RAM_AVAILABLE_BYTES,
+        OffloadedBrickPayload, RollingTbwTracker, StateRowKvLinkLayout,
+        check_ram_offload_headroom, compose_gdn_state_host, compose_state_row_bytes_host,
+        decay_blend_batch_weights, encode_kvb2_offload_file, hex_digest16,
+        pad_to_page_alignment_bpe_valid, parse_proc_mem_available_bytes, read_kvb2_offload_file,
+        validate_cubin_elf, validate_nvme_offload_dir, write_kvb2_offload_atomic,
     },
     model::VisionCapabilities,
-    scheduler::{RequestScheduler, SchedulerCapabilities, SchedulerLimits},
+    scheduler::{
+        PolicyConfig, RequestPhase, RequestScheduler, RequestSpec, SchedulerCapabilities,
+        SchedulerLimits,
+    },
     server::{
         DeterministicNgramLoopPolicy, LOOP_BREAKER_CHECK_STRIDE, LOOP_BREAKER_MIN_REPS,
         LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW, LOOP_MICRO_CONSEC_K,
         LOOP_MICRO_EVAL_STRIDE, LOOP_MICRO_FEATURE_DIM, LOOP_MICRO_MIN_FIRE_T,
-        LOOP_MICRO_THRESHOLD, LearnedMicroLoopPolicy, LoopPolicyContext, ReasoningLoopPolicy,
-        ThinkLoopDetector, compute_logprob_step_stats, decode_chat_options, extract_loop_features,
+        LOOP_MICRO_THRESHOLD, LearnedMicroLoopPolicy, LoopBreakerMode, LoopPolicyContext,
+        LoopTelemetrySnapshot, ReasoningLoopPolicy, ThinkLoopDetector, compute_logprob_step_stats,
+        decode_chat_options, extract_loop_features,
         has_token_ngram_loop, render_chat_prefix_for_system, render_kvlink_chat_tail,
         score_loop_micro_mlp,
     },
@@ -1065,5 +1076,561 @@ fn phase3_learned_micro_loop_hysteresis_reset_and_verbatim_fallback() {
     assert_eq!(
         det_fallback.last_trigger_source(),
         Some("deterministic_ngram")
+    );
+}
+
+fn make_test_scheduler(identity: [u8; 32], pages: u32, snapshots: u32) -> RequestScheduler {
+    let mut scheduler = RequestScheduler::new(
+        identity,
+        SchedulerLimits {
+            request_slots: 4,
+            max_active: 4,
+            pages,
+            snapshots,
+            max_sequence_tokens: 4096,
+            prefill_chunk_size: 256,
+        },
+        SchedulerCapabilities {
+            page_tokens: 64,
+            vocabulary: 4096,
+            completion_token_capacity: 1,
+            draft_pages_per_request: 0,
+            completion_inputs: Vec::new(),
+            speculative_allocations: Vec::new(),
+            state_rows_per_request: Some(1),
+            vision: VisionCapabilities::disabled(),
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    scheduler.prefill_graphs(&[64, 128, 256]).unwrap();
+    let mut graphs = Vec::new();
+    for kind in [
+        GraphKind::Init,
+        GraphKind::Restore,
+        GraphKind::Snapshot,
+        GraphKind::Resume,
+        GraphKind::Decode,
+    ] {
+        graphs.push(GraphDescriptor {
+            name: format!("{kind:?}-1-1"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: 1,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 1000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+            confidence_width: 0,
+        });
+    }
+    for tokens in [64usize, 128, 256] {
+        graphs.push(GraphDescriptor {
+            name: format!("Prefill-{tokens}"),
+            kind: GraphKind::Prefill,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 1,
+            token_capacity: tokens,
+            draft_tokens: 0,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            estimated_duration_ns: 1000,
+            input_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+            confidence_width: 0,
+        });
+    }
+    scheduler.graph_durations(&graphs).unwrap();
+    scheduler.configure_policy(PolicyConfig::default()).unwrap();
+    scheduler
+}
+
+fn drive_request_to_finishing(
+    scheduler: &mut RequestScheduler,
+    handle: flare_helios::scheduler::RequestHandle,
+    fence: &mut u64,
+) {
+    for _ in 0..24 {
+        let Some(plan) = scheduler.plan() else {
+            break;
+        };
+        let f = Fence(*fence);
+        *fence += 1;
+        let mut records = vec![
+            CompletionRecord {
+                generation: 0,
+                submission_sequence: 0,
+                consumed_tokens: 0,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 0,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+            4
+        ];
+        for lane in &plan.lanes {
+            let live = scheduler.request(lane.request).unwrap();
+            let (consumed, generated, tok) = match plan.kind {
+                GraphKind::Prefill => {
+                    let end = lane.start_position as usize + lane.tokens;
+                    let emit = end == live.prompt_tokens;
+                    (
+                        end as i64,
+                        live.generated_tokens as i64 + i64::from(emit),
+                        if emit { 42 } else { -1 },
+                    )
+                }
+                GraphKind::Decode => (
+                    live.consumed_tokens as i64 + 1,
+                    live.generated_tokens as i64 + 1,
+                    42,
+                ),
+                _ => (live.consumed_tokens as i64, live.generated_tokens as i64, -1),
+            };
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: f.0 as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                token_id: tok,
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+        }
+        scheduler.commit(&plan, f).unwrap();
+        scheduler
+            .complete(f, &records, ExecutionTiming::default())
+            .unwrap();
+        if scheduler.request(handle).unwrap().phase == RequestPhase::Finishing {
+            break;
+        }
+    }
+}
+
+#[test]
+fn phase3_studio_m2_bricks_inventory_and_arena_schema() {
+    let mut scheduler = make_test_scheduler([11u8; 32], 128, 8);
+    let alias_ranges: Vec<_> = (0..8u32).map(|s| (s * 4)..((s + 1) * 4)).collect();
+    scheduler.share_snapshot_pages(&alias_ranges).unwrap();
+    assert_eq!(scheduler.total_pages(), 128);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+
+    // Allocate & publish a synthetic brick checkpoint, verify arena accounting, then unpin +
+    // reclaim and confirm pages & snapshot slot immediately return to the arena.
+    let free_before = scheduler.free_page_count();
+    let snaps_before = scheduler.free_snapshot_count();
+    let (pages, snaps) = scheduler.allocate_kvlink_storage(8, 1).unwrap();
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 4);
+    let (cp_id, handle) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &pages,
+            StateSnapshot {
+                id: snaps[0],
+                consumed_tokens: 512,
+            },
+            [0xABu8; 16],
+        )
+        .unwrap();
+    scheduler.pin_checkpoint(cp_id).unwrap();
+    // Pinned checkpoint cannot be reclaimed yet.
+    assert_eq!(scheduler.try_reclaim_unpinned_checkpoint(cp_id).unwrap(), (0, false));
+    scheduler.unpin_checkpoint(cp_id).unwrap();
+    let (reclaimed_pages, evicted) = scheduler.try_reclaim_unpinned_checkpoint(cp_id).unwrap();
+    assert!(evicted);
+    assert_eq!(reclaimed_pages, 8);
+    assert_eq!(scheduler.free_page_count(), free_before);
+    assert_eq!(scheduler.free_snapshot_count(), snaps_before);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+
+    // Verify exact Studio M2 `GET /v1/kv/bricks` JSON schema & field names.
+    let inv = KvBricksInventoryResponse {
+        bricks: vec![
+            KvBrickInfo {
+                brick_id: "repo_b0".to_owned(),
+                tier: BrickTier::Vram,
+                n_tokens: 2048,
+                n_pages: 32,
+                orig_pos_offset: 512,
+                vram_bytes: 38_000_000,
+                ram_bytes: 0,
+                disk_bytes: 0,
+                state_slot_id: Some(42),
+                checkpoint_id: Some(handle.clone()),
+                aligned_64: true,
+                core_parameters_digest: hex_digest16(&[0xABu8; 16]),
+                immutable: true,
+                created_at_ms: 1_700_000_000_000,
+                last_used_ms: 1_700_000_005_000,
+            },
+            KvBrickInfo {
+                brick_id: "repo_b1".to_owned(),
+                tier: BrickTier::Ram,
+                n_tokens: 1024,
+                n_pages: 16,
+                orig_pos_offset: 0,
+                vram_bytes: 0,
+                ram_bytes: 20_000_000,
+                disk_bytes: 0,
+                state_slot_id: None,
+                checkpoint_id: None,
+                aligned_64: true,
+                core_parameters_digest: hex_digest16(&[0xCDu8; 16]),
+                immutable: false,
+                created_at_ms: 1_700_000_001_000,
+                last_used_ms: 1_700_000_002_000,
+            },
+        ],
+        arena: KvArenaStats {
+            total_pages: 109_888,
+            free_pages: 40_000,
+            prefix_cached_pages: 1_000,
+            snapshot_backing_pages: 5_000,
+            kvlink_brick_pages: 32,
+            kvlink_brick_count: 2,
+            host_cache_bytes: 20_000_000,
+            host_cache_cap_bytes: 4 * 1024 * 1024 * 1024,
+        },
+        tbw_24h_bytes: 0,
+        tbw_24h_cap_bytes: DEFAULT_NVME_TBW_24H_CAP_BYTES,
+    };
+    let v = serde_json::to_value(&inv).unwrap();
+    assert_eq!(v["bricks"][0]["tier"], "vram");
+    assert_eq!(v["bricks"][0]["state_slot_id"], 42);
+    assert_eq!(v["bricks"][0]["immutable"], true);
+    assert_eq!(v["bricks"][0]["created_at_ms"], 1_700_000_000_000u64);
+    assert_eq!(v["bricks"][0]["last_used_ms"], 1_700_000_005_000u64);
+    assert_eq!(v["bricks"][0]["core_parameters_digest"].as_str().unwrap().len(), 32);
+    assert_eq!(v["bricks"][1]["tier"], "ram");
+    assert!(v["bricks"][1]["state_slot_id"].is_null());
+    assert_eq!(v["arena"]["total_pages"], 109_888);
+    assert_eq!(v["arena"]["host_cache_bytes"], 20_000_000);
+    assert_eq!(v["arena"]["host_cache_cap_bytes"], 4u64 * 1024 * 1024 * 1024);
+    assert_eq!(v["tbw_24h_cap_bytes"], 21_474_836_480u64);
+    let back: KvBricksInventoryResponse = serde_json::from_value(v).unwrap();
+    assert_eq!(back, inv);
+}
+
+#[test]
+fn phase3_tiered_offload_ram_nvme_reload_guards_and_409_conflict() {
+    let params = flare_helios::model::CoreParameters::new();
+    let mut registry = BrickRegistry::new();
+    let brick = BrickRecord::new(
+        "task0_b0",
+        vec![flare_selene::PageId(10), flare_selene::PageId(11)],
+        flare_selene::StateSlotId(7),
+        Some(flare_helios::cache::CheckpointId::new(1)),
+        64,
+        128,
+        vec![5u32; 128],
+        params.clone(),
+    )
+    .with_vram_bytes(4096)
+    .with_immutable(true);
+    registry.register(brick.clone()).unwrap();
+
+    // 1. RAM offload -> payload stored, mount rejects with HTTP 409 Conflict, reload restores exact bytes!
+    let orig_payload = OffloadedBrickPayload {
+        pages_blob: (0..256u32).map(|i| (i * 37) as u8).collect(),
+        state_row_blob: (0..128u32).map(|i| (i * 53 + 7) as u8).collect(),
+        plane_unit_bytes: vec![64, 64],
+        row_unit_bytes: 128,
+    };
+    let mut offloaded_rec = brick.clone();
+    offloaded_rec.tier = BrickTier::Ram;
+    offloaded_rec.page_ids.clear();
+    offloaded_rec.checkpoint_id = None;
+    offloaded_rec.vram_bytes = 0;
+    offloaded_rec.ram_bytes = orig_payload.byte_len();
+    registry.set_ram_payload("task0_b0".to_owned(), orig_payload.clone());
+    registry.register(offloaded_rec).unwrap();
+
+    let err = registry
+        .resolve_for_mount(&["task0_b0".to_owned()], &params)
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Admission(AdmissionError::Conflict(_))),
+        "expected HTTP 409 Conflict when mounting RAM-offloaded brick, got {err:?}"
+    );
+    assert!(err.to_string().contains("offloaded to ram; call /v1/kv/reload first"));
+
+    let reloaded_payload = registry.take_ram_payload("task0_b0").unwrap();
+    assert_eq!(reloaded_payload, orig_payload);
+
+    // 2. Atomic `.kvb2` NVMe serialization + deserialization byte-exact round-trip!
+    let tmp_dir = std::env::temp_dir().join(format!("kvb2_offload_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let encoded = encode_kvb2_offload_file(&brick, &orig_payload).unwrap();
+    assert_eq!(&encoded[..8], b"KVB2OFFL");
+    let (file_path, bytes_written) =
+        write_kvb2_offload_atomic(&tmp_dir, &brick, &orig_payload).unwrap();
+    assert_eq!(bytes_written, encoded.len() as u64);
+    let (hdr, read_back) = read_kvb2_offload_file(&file_path).unwrap();
+    assert_eq!(hdr.brick_id, "task0_b0");
+    assert_eq!(hdr.n_tokens, 128);
+    assert_eq!(hdr.n_pages, 2);
+    assert_eq!(hdr.orig_pos_offset, 64);
+    assert!(hdr.immutable);
+    assert_eq!(read_back, orig_payload);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 3. NVMe path safety gate: strictly `/mnt/weights/...`, NEVER `/mnt/work`, `/mnt/vault`, or `..`.
+    assert!(validate_nvme_offload_dir(DEFAULT_NVME_OFFLOAD_DIR).is_ok());
+    assert!(validate_nvme_offload_dir("/mnt/work/AI/kvlink").is_err());
+    assert!(validate_nvme_offload_dir("/mnt/vault/bricks").is_err());
+    assert!(validate_nvme_offload_dir("/mnt/weights").is_err());
+    assert!(validate_nvme_offload_dir("/mnt/weights/../work/bad").is_err());
+    assert!(validate_nvme_offload_dir("relative/path").is_err());
+
+    // 4. Host RAM `MemAvailable >= 14 GiB` safety floor (`507 Insufficient Storage`).
+    let sample_meminfo = "MemTotal:       96000000 kB\nMemFree:        10000000 kB\nMemAvailable:   15728640 kB\n";
+    let avail = parse_proc_mem_available_bytes(sample_meminfo).unwrap();
+    assert_eq!(avail, 15 * 1024 * 1024 * 1024);
+    assert!(check_ram_offload_headroom(avail, 512 * 1024 * 1024, MIN_RAM_AVAILABLE_BYTES).is_ok());
+    let oom_err =
+        check_ram_offload_headroom(avail, 2 * 1024 * 1024 * 1024, MIN_RAM_AVAILABLE_BYTES)
+            .unwrap_err();
+    assert!(
+        matches!(oom_err, Error::Admission(AdmissionError::InsufficientStorage(_))),
+        "expected 507 InsufficientStorage, got {oom_err:?}"
+    );
+
+    // 5. Rolling 24h TBW write budget enforcement (`429 Too Many Requests`).
+    let mut tbw = RollingTbwTracker::new();
+    assert!(tbw.check_budget(0, 1024, 2048).is_ok());
+    tbw.record(1024);
+    assert_eq!(tbw.bytes_24h(), 1024);
+    let cap_err = tbw.check_budget(512, 1024, 2048).unwrap_err();
+    assert!(
+        matches!(cap_err, Error::Admission(AdmissionError::TooManyRequests(_))),
+        "expected 429 TooManyRequests when TBW cap exceeded, got {cap_err:?}"
+    );
+
+    // 6. Verify offload/reload DTO schemas (including Studio M2 per-brick `results` + TBW).
+    let off_req: KvOffloadRequest = serde_json::from_str(
+        r#"{"brick_ids":["b0"],"target":"nvme","immutable":false}"#,
+    )
+    .unwrap();
+    assert_eq!(off_req.target, "nvme");
+    assert!(!off_req.immutable);
+    let off_resp = KvOffloadResponse {
+        offloaded: vec!["b0".to_owned()],
+        target: "ram".to_owned(),
+        reclaimed_vram_bytes: 38_000_000,
+        reclaimed_pages: 32,
+        elapsed_ms: 1.25,
+        results: vec![KvOffloadBrickResult {
+            brick_id: "b0".to_owned(),
+            status: "ok".to_owned(),
+            tier: BrickTier::Ram,
+            reason: None,
+        }],
+        tbw_24h_bytes: 0,
+        tbw_24h_cap_bytes: DEFAULT_NVME_TBW_24H_CAP_BYTES,
+    };
+    let off_json = serde_json::to_value(&off_resp).unwrap();
+    assert_eq!(off_json["results"][0]["status"], "ok");
+    assert_eq!(off_json["results"][0]["tier"], "ram");
+    assert!(off_json["results"][0]["reason"].is_null());
+    let rel_req = KvReloadRequest {
+        brick_ids: vec!["b0".to_owned()],
+    };
+    let rel_resp = KvReloadResponse {
+        reloaded: rel_req.brick_ids.clone(),
+        restored_vram_bytes: 38_000_000,
+        restored_pages: 32,
+        elapsed_ms: 0.9,
+    };
+    assert_eq!(serde_json::to_value(&rel_resp).unwrap()["restored_pages"], 32);
+}
+
+#[test]
+fn phase3_hygiene_skip_host_prefix_offload_zero_churn() {
+    let mut scheduler = make_test_scheduler([19u8; 32], 64, 8);
+    scheduler.enable_publications();
+
+    // 1. Synthetic KVLink checkpoint publication must NEVER enqueue a host offload publication.
+    let (pages, snaps) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    let (syn_id, _) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &pages,
+            StateSnapshot {
+                id: snaps[0],
+                consumed_tokens: 128,
+            },
+            [0u8; 16],
+        )
+        .unwrap();
+    assert!(scheduler.take_publications().is_empty());
+
+    // 2. Admitting a request with `synthetic_checkpoint: Some(syn_id)` must also enqueue ZERO host publications.
+    let mut prompt_tokens: Vec<u32> = (1..=129).collect();
+    let syn_req = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_tokens.clone(),
+            message_boundaries: vec![128],
+            max_new_tokens: 1,
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(syn_id),
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    assert!(scheduler.take_publications().is_empty());
+    scheduler.cancel(syn_req).unwrap();
+    assert!(scheduler.take_publications().is_empty());
+
+    // 3. Running a `/v1/kv/extract`-style request (`force_boundary_snapshots = true`,
+    //    `skip_host_prefix_offload = true`) through full prefill + boundary snapshot + finish
+    //    must publish in GPU cache while emitting ZERO host prefix-cache publications!
+    prompt_tokens[0] = 999;
+    let extract_req = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_tokens.clone(),
+            message_boundaries: vec![128],
+            max_new_tokens: 1,
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    let mut fence = 1u64;
+    drive_request_to_finishing(&mut scheduler, extract_req, &mut fence);
+    let mut history = PrefixHistory::new([19u8; 32]);
+    history.append(&prompt_tokens[..128], &[]).unwrap();
+    let lookup = scheduler.cache().lookup(&history).unwrap();
+    assert!(lookup.checkpoint.is_some());
+    assert_eq!(lookup.consumed_tokens, 128);
+    scheduler.finish(extract_req).unwrap();
+    assert!(
+        scheduler.take_publications().is_empty(),
+        "skip_host_prefix_offload=true must produce 0 host prefix-cache publications"
+    );
+    assert!(scheduler.take_reused().is_empty());
+}
+
+#[test]
+fn phase3_hygiene_extract_repeated_cycles_guaranteed_publish() {
+    // Regression test for Bug B: saturate a tiny 4-snapshot pool with higher-rank unpinned
+    // Anchor checkpoints, then run 20 consecutive `/v1/kv/extract` -> pin -> evict -> reclaim
+    // cycles and verify EVERY SINGLE extract publishes its terminal 128-token checkpoint!
+    let mut scheduler = make_test_scheduler([23u8; 32], 64, 4);
+    let alias_ranges: Vec<_> = (0..4u32).map(|s| (s * 2)..((s + 1) * 2)).collect();
+    scheduler.share_snapshot_pages(&alias_ranges).unwrap();
+    scheduler.enable_publications();
+
+    // Pre-fill ALL 4 snapshot slots with unpinned high-epoch Anchor synthetic checkpoints
+    // (simulating 300+ prior extracts/mounts leaving higher-rank unpinned Anchors behind).
+    for i in 0..4u8 {
+        let (pages, snaps) = scheduler.allocate_kvlink_storage(4, 1).unwrap();
+        let _ = scheduler
+            .publish_synthetic_checkpoint(
+                None,
+                &pages,
+                StateSnapshot {
+                    id: snaps[0],
+                    consumed_tokens: 256,
+                },
+                [i; 16],
+            )
+            .unwrap();
+    }
+    assert_eq!(scheduler.free_snapshot_count(), 0);
+
+    let mut fence = 1u64;
+    for cycle in 0..20u32 {
+        let mut prompt: Vec<u32> = (0..129).map(|k| 100 + ((cycle * 131 + k) % 3000)).collect();
+        prompt[0] = 2000 + cycle;
+        let handle = scheduler
+            .admit(RequestSpec {
+                prompt: prompt.clone(),
+                message_boundaries: vec![128],
+                max_new_tokens: 1,
+                force_boundary_snapshots: true,
+                skip_host_prefix_offload: true,
+                ..RequestSpec::default()
+            })
+            .unwrap();
+        drive_request_to_finishing(&mut scheduler, handle, &mut fence);
+        let mut history = PrefixHistory::new([23u8; 32]);
+        history.append(&prompt[..128], &[]).unwrap();
+        let lookup = scheduler.cache().lookup(&history).unwrap();
+        let cp_id = lookup
+            .checkpoint
+            .unwrap_or_else(|| panic!("cycle {cycle}: terminal checkpoint was not published in cache"));
+        assert_eq!(lookup.consumed_tokens, 128);
+        assert_eq!(lookup.pages.len(), 2);
+        // Pin BEFORE `scheduler.finish(handle)` (exact Bug B2 handoff fix).
+        scheduler.pin_checkpoint(cp_id).unwrap();
+        scheduler.finish(handle).unwrap();
+        // Now simulate `/v1/kv/evict`: unpin + immediately reclaim!
+        scheduler.unpin_checkpoint(cp_id).unwrap();
+        let (_, reclaimed) = scheduler.try_reclaim_unpinned_checkpoint(cp_id).unwrap();
+        assert!(reclaimed, "cycle {cycle}: evicted brick checkpoint should reclaim cleanly");
+    }
+    assert!(scheduler.take_publications().is_empty());
+}
+
+#[test]
+fn phase3_kvlink_loop_telemetry_option_and_observe_only_sensor() {
+    // 1. Default `include_loop_telemetry` is false; explicit true decodes cleanly.
+    let default_opts = decode_chat_options(serde_json::json!({
+        "model": "test",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert!(!default_opts.include_loop_telemetry);
+
+    let enabled_opts = decode_chat_options(serde_json::json!({
+        "model": "test",
+        "messages": [{"role": "user", "content": "hi"}],
+        "include_loop_telemetry": true,
+        "loop_breaker_mode": "off"
+    }))
+    .unwrap();
+    assert!(enabled_opts.include_loop_telemetry);
+    assert_eq!(enabled_opts.loop_breaker_mode, LoopBreakerMode::Off);
+
+    // 2. Observe-only sensor (`allow_trigger = false`) evaluates every 128 reasoning tokens
+    //    starting at 12288 and tracks `p_loop` / `peak_p_loop` without ever triggering!
+    let mut detector = ThinkLoopDetector::new();
+    let stats = (0.35f32, -0.25f32, 0.86f32, 5.1f32);
+    let mut eval_steps = Vec::new();
+    for step in 1..=LOOP_MICRO_MIN_FIRE_T + 2 * LOOP_MICRO_EVAL_STRIDE {
+        let (triggered, evaluated) =
+            detector.observe_reasoning_token_with_telemetry((step % 500) as u32 + 100, Some(stats), false);
+        assert!(!triggered, "observe-only mode must never trigger (step={step})");
+        if evaluated {
+            eval_steps.push(step);
+        }
+    }
+    assert_eq!(
+        eval_steps,
+        vec![
+            LOOP_MICRO_MIN_FIRE_T,
+            LOOP_MICRO_MIN_FIRE_T + LOOP_MICRO_EVAL_STRIDE,
+            LOOP_MICRO_MIN_FIRE_T + 2 * LOOP_MICRO_EVAL_STRIDE,
+        ]
+    );
+    let snap: LoopTelemetrySnapshot = detector.telemetry_snapshot(LoopBreakerMode::Off);
+    let json = serde_json::to_value(&snap).unwrap();
+    assert!(json["p_loop"].is_f64());
+    assert!(json["peak_p_loop"].as_f64().unwrap() >= json["p_loop"].as_f64().unwrap());
+    assert_eq!(json["triggered"], false);
+    assert!(json["source"].is_null());
+    assert_eq!(json["mode"], "off");
+    assert_eq!(
+        json["reasoning_tokens"],
+        LOOP_MICRO_MIN_FIRE_T + 2 * LOOP_MICRO_EVAL_STRIDE
     );
 }

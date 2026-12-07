@@ -2865,6 +2865,8 @@ impl Core {
             slots_total: self.pool.slot_count(),
             intake_slots: self.pool.intake_slots(),
             memory_bytes: self.resident_bytes(),
+            memory_cap_bytes: (self.pool.slot_count() as u64)
+                .saturating_mul(self.pool.page_bytes() as u64),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
             ..self.stats

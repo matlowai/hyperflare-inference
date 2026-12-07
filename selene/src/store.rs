@@ -245,6 +245,8 @@ pub struct StoreStats {
     pub slots_total: usize,
     pub intake_slots: usize,
     pub memory_bytes: u64,
+    /// Configured capacity in bytes of the host DRAM prefix-cache pool (`0` when disabled).
+    pub memory_cap_bytes: u64,
     /// Ready indexed checkpoint records on disk.
     pub disk_records: usize,
     /// Logical length in bytes of ready indexed checkpoint records on disk.
@@ -263,6 +265,10 @@ pub struct StoreStats {
     pub spill_skipped_unprofitable: [u64; 2],
     /// Bytes of skipped unprofitable spills, by destination tier `[local_nvme, pool]`.
     pub spill_skipped_unprofitable_bytes: [u64; 2],
+    /// Rolling 24-hour SSD bytes written by the disk prefix cache.
+    pub daily_bytes_written: u64,
+    /// Configured rolling 24-hour SSD write cap in bytes (`None` if uncapped / disk cache disabled).
+    pub daily_write_budget_bytes: Option<u64>,
 }
 
 /// Immediate disposition of a publication; only Queued transfers keep a GPU pin.

@@ -410,6 +410,7 @@ pub(super) async fn generate(
         let mut raw_tokens = Vec::new();
         let mut timestamps = Vec::new();
         let mut reused_total = 0;
+        let mut latest_loop_telemetry: Option<runtime::LoopTelemetrySnapshot> = None;
         // Prompt cached usage reads each prompt's first choice (`step_by(choices)`).
         // Track only representative first choices whose `first_token` is still pending.
         let mut pending_cached: Vec<usize> = if continuous_usage {
@@ -569,6 +570,27 @@ pub(super) async fn generate(
                     }
                     Ok(vec![])
                 }
+                GenerationEvent::LoopTelemetry {
+                    snapshot,
+                    stream_chunk,
+                } => {
+                    latest_loop_telemetry = Some(snapshot.clone());
+                    if stream_chunk && streaming && protocol == Protocol::Chat {
+                        yield Delivery::Frame(Frame {
+                            event: None,
+                            data: json!({
+                                "id": id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": state.response_model,
+                                "choices": [],
+                                "kvlink_loop": snapshot,
+                            }),
+                            done: false,
+                        });
+                    }
+                    Ok(vec![])
+                }
                 GenerationEvent::Finished {
                     generated_tokens,
                     reused_prompt_tokens,
@@ -604,6 +626,17 @@ pub(super) async fn generate(
                                             (ingress_ns, enqueue_ns),
                                             true,
                                         );
+                                    }
+                                }
+                                if let Some(loop_snap) = &latest_loop_telemetry {
+                                    // Attach `kvlink_loop` to the final usage chunk when present,
+                                    // otherwise to the last non-`[DONE]` chunk (the finish_reason chunk).
+                                    if let Some(target_frame) = final_frames
+                                        .iter_mut()
+                                        .rev()
+                                        .find(|frame| !frame.done)
+                                    {
+                                        target_frame.data["kvlink_loop"] = json!(loop_snap);
                                     }
                                 }
                             }
@@ -658,6 +691,9 @@ pub(super) async fn generate(
                 (ingress_ns, enqueue_ns),
                 false,
             );
+            if let Some(loop_snap) = &latest_loop_telemetry {
+                response["kvlink_loop"] = json!(loop_snap);
+            }
         }
         yield Delivery::Complete(response);
     };
@@ -816,7 +852,67 @@ pub(super) async fn kv_patch(
     }
 }
 
-/// `POST /v1/kv/evict`: Evicts registered VRAM bricks and unpins their backing checkpoints.
+/// `GET /v1/kv/bricks`: Returns the multi-tier brick inventory, exact arena page breakdown,
+/// host cache bytes/cap, and rolling 24h SSD TBW usage/cap.
+pub(super) async fn kv_bricks(State(state): State<Arc<HttpState>>) -> Response {
+    match state.model.kv_bricks().await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
+/// `POST /v1/kv/offload`: Offloads VRAM-resident bricks to host RAM (`MemAvailable >= 14 GiB`
+/// guard) or immutable atomic `.kvb2` files on `/mnt/weights` (rolling 24h TBW guard).
+pub(super) async fn kv_offload(
+    State(state): State<Arc<HttpState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let body = match read_kv_body(&state, request).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let req: crate::kvlink::KvOffloadRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return error(
+                Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                format!("invalid /v1/kv/offload payload: {err}"),
+            );
+        }
+    };
+    match state.model.kv_offload(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
+/// `POST /v1/kv/reload`: Reloads RAM- or NVMe-offloaded bricks back into unaliased VRAM pages.
+pub(super) async fn kv_reload(
+    State(state): State<Arc<HttpState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let body = match read_kv_body(&state, request).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let req: crate::kvlink::KvReloadRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return error(
+                Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                format!("invalid /v1/kv/reload payload: {err}"),
+            );
+        }
+    };
+    match state.model.kv_reload(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
+/// `POST /v1/kv/evict`: Evicts registered VRAM, RAM, or NVMe bricks and reclaims VRAM checkpoints.
 pub(super) async fn kv_evict(
     State(state): State<Arc<HttpState>>,
     request: axum::extract::Request,

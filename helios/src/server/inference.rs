@@ -185,6 +185,7 @@ pub struct Options {
     pub output_limit: Option<u64>,
     pub thinking_budget: Option<ThinkingBudget>,
     pub loop_breaker_mode: LoopBreakerMode,
+    pub include_loop_telemetry: bool,
     pub monitor_entropy: bool,
     pub message_boundaries: Option<Vec<usize>>,
     pub force_boundary_snapshots: bool,

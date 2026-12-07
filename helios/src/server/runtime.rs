@@ -58,9 +58,32 @@ pub struct Prompt {
     /// Guarantee a `STATE_ROWS` snapshot at every eligible `message_boundaries` cut,
     /// bypassing `anchor_split_affordable` (`checkpoint_extra_work_fraction`).
     pub force_boundary_snapshots: bool,
+    /// Skip offering checkpoints created or reused by this request to the host prefix
+    /// cache (`selene`), avoiding wasted PCIe/DRAM churn on KVLink bricks & mounts.
+    pub skip_host_prefix_offload: bool,
+    /// Emit live `kvlink_loop` over-thinking sensor telemetry (`p_loop`, `peak_p_loop`,
+    /// `consec_hits`, `triggered`, `source`, `mode`, `reasoning_tokens`) in final response
+    /// JSON and every `128` reasoning tokens in SSE streams.
+    pub include_loop_telemetry: bool,
+    /// Output framing used to track `reasoning_open()` when `include_loop_telemetry` is
+    /// requested with `loop_breaker_mode == "off"`.
+    pub loop_telemetry_output: Option<crate::output::OutputConfig>,
     /// Optional synthetic KVLink checkpoint handle (`POST /v1/kv/mount` or `/v1/kv/patch`)
     /// to attach directly at admission, bypassing contiguous token-0 prefix hashing.
     pub kvlink_checkpoint_id: Option<String>,
+}
+
+/// Live telemetry payload emitted under `"kvlink_loop"` in `/v1/chat/completions` responses
+/// and 128-token streaming SSE chunks.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct LoopTelemetrySnapshot {
+    pub p_loop: f32,
+    pub peak_p_loop: f32,
+    pub consec_hits: usize,
+    pub triggered: bool,
+    pub source: Option<String>,
+    pub mode: String,
+    pub reasoning_tokens: usize,
 }
 
 #[derive(Clone)]
@@ -222,6 +245,7 @@ pub struct ThinkLoopDetector {
     micro_consec_hits: usize,
     last_trigger_source: Option<&'static str>,
     last_micro_prob: f32,
+    peak_micro_prob: f32,
 }
 
 impl Default for ThinkLoopDetector {
@@ -264,6 +288,7 @@ impl ThinkLoopDetector {
             micro_consec_hits: 0,
             last_trigger_source: None,
             last_micro_prob: 0.0,
+            peak_micro_prob: 0.0,
         }
     }
 
@@ -318,8 +343,22 @@ impl ThinkLoopDetector {
         token: u32,
         stats: Option<(f32, f32, f32, f32)>,
     ) -> bool {
+        self.observe_reasoning_token_with_telemetry(token, stats, true)
+            .0
+    }
+
+    /// Records one reasoning token with optional per-step logprob stats and returns
+    /// `(triggered_now, evaluated_micro_mlp)`. When `allow_trigger == false` (observe-only
+    /// sensor mode with `loop_breaker_mode == "off"`), `p_loop`, `peak_p_loop`, and
+    /// `consec_hits` still update every `128` reasoning tokens without triggering a break.
+    pub fn observe_reasoning_token_with_telemetry(
+        &mut self,
+        token: u32,
+        stats: Option<(f32, f32, f32, f32)>,
+        allow_trigger: bool,
+    ) -> (bool, bool) {
         if self.triggered {
-            return false;
+            return (false, false);
         }
         let ring_cap = self
             .policy
@@ -350,17 +389,19 @@ impl ThinkLoopDetector {
         self.reasoning_tokens += 1;
 
         let ring_slice = self.ring.make_contiguous();
-        let det_start = ring_slice.len().saturating_sub(self.policy.window);
-        let ctx = LoopPolicyContext {
-            window: &ring_slice[det_start..],
-            reasoning_tokens: self.reasoning_tokens,
-            rolling_entropy: None,
-            peak_entropy: (self.peak_h20 > 0.0).then_some(self.peak_h20),
-        };
-        if self.policy.should_break(&ctx) {
-            self.triggered = true;
-            self.last_trigger_source = Some("deterministic_ngram");
-            return true;
+        if allow_trigger {
+            let det_start = ring_slice.len().saturating_sub(self.policy.window);
+            let ctx = LoopPolicyContext {
+                window: &ring_slice[det_start..],
+                reasoning_tokens: self.reasoning_tokens,
+                rolling_entropy: None,
+                peak_entropy: (self.peak_h20 > 0.0).then_some(self.peak_h20),
+            };
+            if self.policy.should_break(&ctx) {
+                self.triggered = true;
+                self.last_trigger_source = Some("deterministic_ngram");
+                return (true, false);
+            }
         }
 
         if stats.is_some()
@@ -382,18 +423,22 @@ impl ThinkLoopDetector {
                 self.peak_h20,
             );
             self.last_micro_prob = prob;
+            if prob.is_finite() && prob > self.peak_micro_prob {
+                self.peak_micro_prob = prob;
+            }
             if is_hit {
                 self.micro_consec_hits += 1;
-                if self.micro_consec_hits >= self.micro_policy.consec_k.max(1) {
+                if allow_trigger && self.micro_consec_hits >= self.micro_policy.consec_k.max(1) {
                     self.triggered = true;
                     self.last_trigger_source = Some("learned_micro_mlp");
-                    return true;
+                    return (true, true);
                 }
             } else {
                 self.micro_consec_hits = 0;
             }
+            return (false, true);
         }
-        false
+        (false, false)
     }
 
     pub fn triggered(&self) -> bool {
@@ -422,6 +467,22 @@ impl ThinkLoopDetector {
 
     pub fn last_micro_prob(&self) -> f32 {
         self.last_micro_prob
+    }
+
+    pub fn peak_micro_prob(&self) -> f32 {
+        self.peak_micro_prob
+    }
+
+    pub fn telemetry_snapshot(&self, mode: super::inference::LoopBreakerMode) -> LoopTelemetrySnapshot {
+        LoopTelemetrySnapshot {
+            p_loop: self.last_micro_prob,
+            peak_p_loop: self.peak_micro_prob,
+            consec_hits: self.micro_consec_hits,
+            triggered: self.triggered,
+            source: self.last_trigger_source.map(str::to_owned),
+            mode: mode.as_str().to_owned(),
+            reasoning_tokens: self.reasoning_tokens,
+        }
     }
 }
 
@@ -681,6 +742,10 @@ pub enum GenerationEvent {
     ObservedToken {
         token: u32,
         timestamp_ns: Option<u64>,
+    },
+    LoopTelemetry {
+        snapshot: LoopTelemetrySnapshot,
+        stream_chunk: bool,
     },
     Finished {
         prompt_tokens: usize,
@@ -950,16 +1015,21 @@ struct PendingKvExtract {
     primer_len: usize,
     body_tokens: Vec<u32>,
     core_parameters: crate::model::CoreParameters,
+    immutable: bool,
     started: std::time::Instant,
     _events_rx: async_mpsc::Receiver<GenerationEvent>,
     reply: oneshot::Sender<Result<crate::kvlink::KvExtractResponse>>,
 }
 
 enum KvControlCommand {
+    Bricks {
+        reply: oneshot::Sender<Result<crate::kvlink::KvBricksInventoryResponse>>,
+    },
     Extract {
         brick_id: String,
         primer_len: usize,
         body_tokens: Vec<u32>,
+        immutable: bool,
         prompt: Prompt,
         started: std::time::Instant,
         reply: oneshot::Sender<Result<crate::kvlink::KvExtractResponse>>,
@@ -980,6 +1050,16 @@ enum KvControlCommand {
     Evict {
         request: crate::kvlink::KvEvictRequest,
         reply: oneshot::Sender<Result<crate::kvlink::KvEvictResponse>>,
+    },
+    Offload {
+        request: crate::kvlink::KvOffloadRequest,
+        started: std::time::Instant,
+        reply: oneshot::Sender<Result<crate::kvlink::KvOffloadResponse>>,
+    },
+    Reload {
+        request: crate::kvlink::KvReloadRequest,
+        started: std::time::Instant,
+        reply: oneshot::Sender<Result<crate::kvlink::KvReloadResponse>>,
     },
 }
 
@@ -1142,6 +1222,8 @@ impl Incoming {
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
             force_boundary_snapshots: self.prompt.force_boundary_snapshots,
+            skip_host_prefix_offload: self.prompt.skip_host_prefix_offload
+                || self.prompt.kvlink_checkpoint_id.is_some(),
             synthetic_checkpoint: None,
         }
     }
@@ -2089,6 +2171,9 @@ impl ModelRuntime {
             prompt_logprobs: false,
             preserve_message_anchor: false,
             force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            include_loop_telemetry: false,
+            loop_telemetry_output: None,
             kvlink_checkpoint_id: None,
         };
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -2096,6 +2181,7 @@ impl ModelRuntime {
             brick_id: request.brick_id,
             primer_len,
             body_tokens: body,
+            immutable: request.immutable,
             prompt,
             started,
             reply: reply_tx,
@@ -2222,6 +2308,81 @@ impl ModelRuntime {
             Error::execution(
                 ExecutionError::Worker,
                 "model worker closed before completing kv/evict",
+            )
+        })?
+    }
+
+    pub async fn kv_bricks(&self) -> Result<crate::kvlink::KvBricksInventoryResponse> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::Bricks { reply: reply_tx })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/bricks",
+            )
+        })?
+    }
+
+    pub async fn kv_offload(
+        &self,
+        request: crate::kvlink::KvOffloadRequest,
+    ) -> Result<crate::kvlink::KvOffloadResponse> {
+        let started = std::time::Instant::now();
+        if request.brick_ids.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "brick_ids must be nonempty",
+            ));
+        }
+        let target = crate::kvlink::BrickTier::parse_offload_target(&request.target)?;
+        if target == crate::kvlink::BrickTier::Nvme {
+            if !request.immutable {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "nvme offload requires immutable=true to protect SSD TBW",
+                ));
+            }
+            let dir = request
+                .nvme_dir
+                .as_deref()
+                .unwrap_or(crate::kvlink::DEFAULT_NVME_OFFLOAD_DIR);
+            crate::kvlink::validate_nvme_offload_dir(dir)?;
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::Offload {
+            request,
+            started,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/offload",
+            )
+        })?
+    }
+
+    pub async fn kv_reload(
+        &self,
+        request: crate::kvlink::KvReloadRequest,
+    ) -> Result<crate::kvlink::KvReloadResponse> {
+        let started = std::time::Instant::now();
+        if request.brick_ids.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "brick_ids must be nonempty",
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::Reload {
+            request,
+            started,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/reload",
             )
         })?
     }
@@ -2485,6 +2646,7 @@ struct Worker<'a> {
     kvlink_composer: Option<crate::kvlink::KvLinkGpuComposer>,
     kvlink_geometry: Option<flare_selene::CacheGeometry>,
     kvlink_state_layout: crate::kvlink::StateRowKvLinkLayout,
+    kvlink_tbw: crate::kvlink::RollingTbwTracker,
     synthetic_tokens: HashMap<String, Vec<u32>>,
     synthetic_params: HashMap<String, [u8; 16]>,
 }
@@ -2552,6 +2714,7 @@ impl<'a> Worker<'a> {
             kvlink_composer: None,
             kvlink_geometry: None,
             kvlink_state_layout: crate::kvlink::StateRowKvLinkLayout::default(),
+            kvlink_tbw: crate::kvlink::RollingTbwTracker::new(),
             synthetic_tokens: HashMap::new(),
             synthetic_params: HashMap::new(),
         }
@@ -2592,10 +2755,15 @@ impl<'a> Worker<'a> {
         }
         for cmd in commands {
             match cmd {
+                KvControlCommand::Bricks { reply } => {
+                    let result = Ok(self.handle_kv_bricks());
+                    let _ = reply.send(result);
+                }
                 KvControlCommand::Extract {
                     brick_id,
                     primer_len,
                     body_tokens,
+                    immutable,
                     prompt,
                     started,
                     reply,
@@ -2628,7 +2796,7 @@ impl<'a> Worker<'a> {
                         outcome,
                         metrics,
                         observation: None,
-                        host_lookup: true,
+                        host_lookup: false,
                         readmitted: false,
                         blocked: None,
                         pool_lookup: None,
@@ -2643,6 +2811,7 @@ impl<'a> Worker<'a> {
                             primer_len,
                             body_tokens,
                             core_parameters,
+                            immutable,
                             started,
                             _events_rx: events_rx,
                             reply,
@@ -2674,6 +2843,22 @@ impl<'a> Worker<'a> {
                     let result = self.handle_kv_evict(request);
                     let _ = reply.send(result);
                 }
+                KvControlCommand::Offload {
+                    request,
+                    started,
+                    reply,
+                } => {
+                    let result = self.handle_kv_offload(request, started);
+                    let _ = reply.send(result);
+                }
+                KvControlCommand::Reload {
+                    request,
+                    started,
+                    reply,
+                } => {
+                    let result = self.handle_kv_reload(request, started);
+                    let _ = reply.send(result);
+                }
             }
         }
         Ok(true)
@@ -2689,8 +2874,7 @@ impl<'a> Worker<'a> {
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
         let bricks = self
             .kvlink_bricks
-            .resolve_for_mount(&request.brick_ids, &core_parameters)
-            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+            .resolve_for_mount(&request.brick_ids, &core_parameters)?;
         let total_pages: usize = bricks.iter().map(|b| b.page_ids.len()).sum();
         let total_tokens: u64 = bricks.iter().map(|b| b.n_tokens).sum();
         if total_tokens as usize > self.config.limits.max_sequence_tokens {
@@ -2737,9 +2921,13 @@ impl<'a> Worker<'a> {
                 return Err(error);
             }
         };
+        let now_ms = crate::kvlink::unix_now_ms();
         let mut combined_tokens = Vec::with_capacity(total_tokens as usize);
         for brick in &bricks {
             combined_tokens.extend_from_slice(&brick.tokens);
+            if let Some(rec) = self.kvlink_bricks.get_mut(&brick.brick_id) {
+                rec.last_used_ms = now_ms;
+            }
         }
         self.synthetic_tokens.insert(handle.clone(), combined_tokens);
         self.synthetic_params.insert(handle.clone(), digest);
@@ -2792,10 +2980,12 @@ impl<'a> Worker<'a> {
         let (repl_brick, repl_tokens) = if let Some(brick_id) = &request.replacement_brick_id {
             let mut resolved = self
                 .kvlink_bricks
-                .resolve_for_mount(std::slice::from_ref(brick_id), &core_parameters)
-                .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+                .resolve_for_mount(std::slice::from_ref(brick_id), &core_parameters)?;
             let brick = resolved.remove(0);
             let toks = brick.tokens.clone();
+            if let Some(rec) = self.kvlink_bricks.get_mut(brick_id) {
+                rec.last_used_ms = crate::kvlink::unix_now_ms();
+            }
             (Some(brick), toks)
         } else if let Some(toks) = replacement_tokens {
             (None, toks)
@@ -2902,11 +3092,384 @@ impl<'a> Worker<'a> {
         for brick in removed {
             if let Some(cp_id) = brick.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
+                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+            }
+            if request.delete_files
+                && let Some(path) = brick.nvme_path
+            {
+                let _ = std::fs::remove_file(path);
             }
         }
         Ok(crate::kvlink::KvEvictResponse {
             evicted,
             remaining: self.kvlink_bricks.len(),
+        })
+    }
+
+    fn tbw_snapshot(&mut self) -> (u64, u64) {
+        let (selene_written, selene_cap) = self
+            .store
+            .as_ref()
+            .map(|store| {
+                let st = store.stats();
+                (st.daily_bytes_written, st.daily_write_budget_bytes)
+            })
+            .unwrap_or((0, None));
+        let used = selene_written.saturating_add(self.kvlink_tbw.bytes_24h());
+        let cap = selene_cap.unwrap_or(crate::kvlink::DEFAULT_NVME_TBW_24H_CAP_BYTES);
+        (used, cap)
+    }
+
+    fn handle_kv_bricks(&mut self) -> crate::kvlink::KvBricksInventoryResponse {
+        let mut bricks: Vec<crate::kvlink::KvBrickInfo> = self
+            .kvlink_bricks
+            .iter()
+            .map(|b| crate::kvlink::KvBrickInfo {
+                brick_id: b.brick_id.clone(),
+                tier: b.tier,
+                n_tokens: b.n_tokens,
+                n_pages: b.n_pages,
+                orig_pos_offset: b.orig_pos_offset,
+                vram_bytes: b.vram_bytes,
+                ram_bytes: b.ram_bytes,
+                disk_bytes: b.disk_bytes,
+                state_slot_id: (b.tier == crate::kvlink::BrickTier::Vram)
+                    .then_some(b.state_slot_id.0),
+                checkpoint_id: b.checkpoint_handle.clone(),
+                aligned_64: b.aligned_64,
+                core_parameters_digest: crate::kvlink::hex_digest16(&b.core_parameters_digest),
+                immutable: b.immutable,
+                created_at_ms: b.created_at_ms,
+                last_used_ms: b.last_used_ms,
+            })
+            .collect();
+        bricks.sort_by(|a, b| a.brick_id.cmp(&b.brick_id));
+
+        let sched_stats = self.scheduler.stats();
+        let kvlink_brick_pages: usize = bricks
+            .iter()
+            .filter(|b| b.tier == crate::kvlink::BrickTier::Vram)
+            .map(|b| b.n_pages)
+            .sum();
+        let ram_offload_bytes: u64 = bricks
+            .iter()
+            .filter(|b| b.tier == crate::kvlink::BrickTier::Ram)
+            .map(|b| b.ram_bytes)
+            .sum();
+        let (selene_mem_bytes, selene_mem_cap) = self
+            .store
+            .as_ref()
+            .map(|store| {
+                let st = store.stats();
+                (st.memory_bytes, st.memory_cap_bytes)
+            })
+            .unwrap_or((0, 0));
+        let (tbw_24h_bytes, tbw_24h_cap_bytes) = self.tbw_snapshot();
+
+        crate::kvlink::KvBricksInventoryResponse {
+            arena: crate::kvlink::KvArenaStats {
+                total_pages: self.scheduler.total_pages(),
+                free_pages: sched_stats.free_pages,
+                prefix_cached_pages: sched_stats.cached_pages.saturating_sub(kvlink_brick_pages),
+                snapshot_backing_pages: self.scheduler.snapshot_backing_pages_count(),
+                kvlink_brick_pages,
+                kvlink_brick_count: bricks.len(),
+                host_cache_bytes: selene_mem_bytes.saturating_add(ram_offload_bytes),
+                host_cache_cap_bytes: selene_mem_cap,
+            },
+            bricks,
+            tbw_24h_bytes,
+            tbw_24h_cap_bytes,
+        }
+    }
+
+    fn handle_kv_offload(
+        &mut self,
+        request: crate::kvlink::KvOffloadRequest,
+        started: std::time::Instant,
+    ) -> Result<crate::kvlink::KvOffloadResponse> {
+        let target = crate::kvlink::BrickTier::parse_offload_target(&request.target)?;
+        let nvme_dir = if target == crate::kvlink::BrickTier::Nvme {
+            if !request.immutable {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "nvme offload requires immutable=true to protect SSD TBW",
+                ));
+            }
+            let dir = request
+                .nvme_dir
+                .as_deref()
+                .unwrap_or(crate::kvlink::DEFAULT_NVME_OFFLOAD_DIR);
+            Some(crate::kvlink::validate_nvme_offload_dir(dir)?)
+        } else {
+            None
+        };
+
+        let mut offloaded = Vec::new();
+        let mut results = Vec::with_capacity(request.brick_ids.len());
+        let mut reclaimed_vram_bytes = 0u64;
+        let mut reclaimed_pages = 0usize;
+
+        for brick_id in &request.brick_ids {
+            let Some(snapshot) = self.kvlink_bricks.get(brick_id).cloned() else {
+                results.push(crate::kvlink::KvOffloadBrickResult {
+                    brick_id: brick_id.clone(),
+                    status: "error".to_owned(),
+                    tier: crate::kvlink::BrickTier::Vram,
+                    reason: Some("unknown brick_id".to_owned()),
+                });
+                continue;
+            };
+            if snapshot.tier == target {
+                results.push(crate::kvlink::KvOffloadBrickResult {
+                    brick_id: brick_id.clone(),
+                    status: "skipped".to_owned(),
+                    tier: snapshot.tier,
+                    reason: Some(format!("already offloaded to {}", target.as_str())),
+                });
+                continue;
+            }
+            if snapshot.tier != crate::kvlink::BrickTier::Vram {
+                results.push(crate::kvlink::KvOffloadBrickResult {
+                    brick_id: brick_id.clone(),
+                    status: "skipped".to_owned(),
+                    tier: snapshot.tier,
+                    reason: Some(format!(
+                        "brick is currently in {}, not vram",
+                        snapshot.tier.as_str()
+                    )),
+                });
+                continue;
+            }
+
+            let est_bytes = if let Some(geometry) = &self.kvlink_geometry {
+                let (pb, rb) = crate::kvlink::brick_geometry_bytes(geometry, snapshot.n_pages);
+                pb.saturating_add(rb)
+            } else {
+                snapshot.vram_bytes.max((snapshot.n_pages as u64) * 64)
+            };
+
+            if target == crate::kvlink::BrickTier::Ram {
+                let mem_avail = crate::kvlink::read_proc_mem_available_bytes()?;
+                crate::kvlink::check_ram_offload_headroom(
+                    mem_avail,
+                    est_bytes,
+                    crate::kvlink::MIN_RAM_AVAILABLE_BYTES,
+                )?;
+            } else {
+                let selene_daily = self
+                    .store
+                    .as_ref()
+                    .map(|s| s.stats().daily_bytes_written)
+                    .unwrap_or(0);
+                let cap = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.stats().daily_write_budget_bytes)
+                    .unwrap_or(crate::kvlink::DEFAULT_NVME_TBW_24H_CAP_BYTES);
+                self.kvlink_tbw
+                    .check_budget(selene_daily, est_bytes.saturating_add(4096), cap)?;
+            }
+
+            let payload = if let (Some(geometry), Some(composer)) =
+                (&self.kvlink_geometry, &mut self.kvlink_composer)
+            {
+                unsafe {
+                    composer.offload_brick_gpu(
+                        geometry,
+                        &snapshot.page_ids,
+                        snapshot.state_slot_id,
+                    )?
+                }
+            } else {
+                crate::kvlink::OffloadedBrickPayload {
+                    pages_blob: vec![0u8; snapshot.n_pages * 64],
+                    state_row_blob: vec![0u8; 64],
+                    plane_unit_bytes: vec![64],
+                    row_unit_bytes: 64,
+                }
+            };
+            let payload_bytes = payload.byte_len();
+
+            let mut updated = snapshot.clone();
+            updated.tier = target;
+            updated.immutable |= request.immutable || target == crate::kvlink::BrickTier::Nvme;
+            updated.vram_bytes = 0;
+            updated.page_ids.clear();
+            updated.checkpoint_id = None;
+            updated.checkpoint_handle = None;
+
+            if target == crate::kvlink::BrickTier::Ram {
+                updated.ram_bytes = payload_bytes;
+                updated.disk_bytes = 0;
+                self.kvlink_bricks.set_ram_payload(brick_id.clone(), payload);
+            } else {
+                let dir = nvme_dir.as_ref().unwrap();
+                let (path, bytes_written) =
+                    crate::kvlink::write_kvb2_offload_atomic(dir, &updated, &payload)?;
+                self.kvlink_tbw.record(bytes_written);
+                updated.ram_bytes = 0;
+                updated.disk_bytes = bytes_written;
+                updated.nvme_path = Some(path);
+            }
+
+            if let Some(cp_id) = snapshot.checkpoint_id {
+                let _ = self.scheduler.unpin_checkpoint(cp_id);
+                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+            }
+            self.kvlink_bricks.register(updated)?;
+
+            reclaimed_vram_bytes = reclaimed_vram_bytes
+                .saturating_add(snapshot.vram_bytes.max(payload_bytes));
+            reclaimed_pages = reclaimed_pages.saturating_add(snapshot.n_pages);
+            offloaded.push(brick_id.clone());
+            results.push(crate::kvlink::KvOffloadBrickResult {
+                brick_id: brick_id.clone(),
+                status: "ok".to_owned(),
+                tier: target,
+                reason: None,
+            });
+        }
+
+        let (tbw_24h_bytes, tbw_24h_cap_bytes) = self.tbw_snapshot();
+        Ok(crate::kvlink::KvOffloadResponse {
+            offloaded,
+            target: target.as_str().to_owned(),
+            reclaimed_vram_bytes,
+            reclaimed_pages,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            results,
+            tbw_24h_bytes,
+            tbw_24h_cap_bytes,
+        })
+    }
+
+    fn handle_kv_reload(
+        &mut self,
+        request: crate::kvlink::KvReloadRequest,
+        started: std::time::Instant,
+    ) -> Result<crate::kvlink::KvReloadResponse> {
+        let mut reloaded = Vec::new();
+        let mut restored_vram_bytes = 0u64;
+        let mut restored_pages = 0usize;
+
+        for brick_id in &request.brick_ids {
+            let Some(snapshot) = self.kvlink_bricks.get(brick_id).cloned() else {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("unknown brick_id {brick_id:?}"),
+                ));
+            };
+            if snapshot.tier == crate::kvlink::BrickTier::Vram {
+                if let Some(rec) = self.kvlink_bricks.get_mut(brick_id) {
+                    rec.last_used_ms = crate::kvlink::unix_now_ms();
+                }
+                continue;
+            }
+
+            let payload = match snapshot.tier {
+                crate::kvlink::BrickTier::Ram => self
+                    .kvlink_bricks
+                    .get_ram_payload(brick_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::State,
+                            format!("missing RAM payload for offloaded brick {brick_id:?}"),
+                        )
+                    })?,
+                crate::kvlink::BrickTier::Nvme => {
+                    let path = snapshot.nvme_path.as_ref().ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::State,
+                            format!("missing NVMe file path for offloaded brick {brick_id:?}"),
+                        )
+                    })?;
+                    let (header, payload) = crate::kvlink::read_kvb2_offload_file(path)?;
+                    if header.brick_id != snapshot.brick_id
+                        || header.core_parameters_digest
+                            != crate::kvlink::hex_digest16(&snapshot.core_parameters_digest)
+                    {
+                        return Err(Error::execution(
+                            ExecutionError::State,
+                            format!("NVMe offload header mismatch for brick {brick_id:?}"),
+                        ));
+                    }
+                    payload
+                }
+                crate::kvlink::BrickTier::Vram => unreachable!(),
+            };
+
+            let (dst_pages, dst_snaps) =
+                self.scheduler.allocate_kvlink_storage(snapshot.n_pages, 1)?;
+            let dst_snap = dst_snaps[0];
+            let dst_slot = self.scheduler.snapshot_slot(dst_snap);
+            if let (Some(geometry), Some(composer)) =
+                (&self.kvlink_geometry, &mut self.kvlink_composer)
+            {
+                if let Err(err) = unsafe {
+                    composer.reload_brick_gpu(geometry, &payload, &dst_pages, dst_slot)
+                } {
+                    self.scheduler
+                        .release_kvlink_storage(dst_pages, vec![dst_snap]);
+                    return Err(err);
+                }
+            }
+
+            let consumed_tokens = snapshot.n_tokens;
+            let (cp_id, cp_handle) = match self.scheduler.publish_synthetic_checkpoint(
+                None,
+                &dst_pages,
+                crate::cache::StateSnapshot {
+                    id: dst_snap,
+                    consumed_tokens,
+                },
+                snapshot.core_parameters_digest,
+            ) {
+                Ok(published) => published,
+                Err(err) => {
+                    self.scheduler
+                        .release_kvlink_storage(dst_pages, vec![dst_snap]);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = self.scheduler.pin_checkpoint(cp_id) {
+                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+                return Err(err);
+            }
+
+            let vram_bytes = if let Some(geometry) = &self.kvlink_geometry {
+                let (pb, rb) = crate::kvlink::brick_geometry_bytes(geometry, snapshot.n_pages);
+                pb.saturating_add(rb)
+            } else {
+                payload.byte_len()
+            };
+
+            let mut updated = snapshot.clone();
+            updated.tier = crate::kvlink::BrickTier::Vram;
+            updated.page_ids = dst_pages;
+            updated.state_slot_id = dst_slot;
+            updated.checkpoint_id = Some(cp_id);
+            updated.checkpoint_handle = Some(cp_handle);
+            updated.vram_bytes = vram_bytes;
+            updated.ram_bytes = 0;
+            updated.last_used_ms = crate::kvlink::unix_now_ms();
+            if let Err(err) = self.kvlink_bricks.register(updated) {
+                let _ = self.scheduler.unpin_checkpoint(cp_id);
+                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+                return Err(err);
+            }
+
+            restored_vram_bytes = restored_vram_bytes.saturating_add(vram_bytes);
+            restored_pages = restored_pages.saturating_add(snapshot.n_pages);
+            reloaded.push(brick_id.clone());
+        }
+
+        Ok(crate::kvlink::KvReloadResponse {
+            reloaded,
+            restored_vram_bytes,
+            restored_pages,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
     }
 
@@ -3461,6 +4024,7 @@ impl<'a> Worker<'a> {
                                     .loop_breaker
                                     .as_mut()
                                     .and_then(|lb| lb.output.take())
+                                    .or_else(|| incoming.prompt.loop_telemetry_output.take())
                                     .map(|output| {
                                         super::output::Decoder::new(
                                             self.frontend,
@@ -4075,54 +4639,74 @@ impl<'a> Worker<'a> {
                     }
                 } else if !terminating_eos
                     && is_open
-                    && request.incoming.prompt.loop_breaker.is_some()
-                    && request
-                        .loop_detector
-                        .push_reasoning_token_with_telemetry(token.token, step_stats)
+                    && (request.incoming.prompt.loop_breaker.is_some()
+                        || request.incoming.prompt.include_loop_telemetry)
                 {
-                    eprintln!(
-                        "[kvlink] loop_breaker fired: source={} reasoning_tokens={} prob={:.4}",
-                        request
-                            .loop_detector
-                            .last_trigger_source()
-                            .unwrap_or("unknown"),
-                        request.loop_detector.reasoning_tokens(),
-                        request.loop_detector.last_micro_prob(),
-                    );
-                    let live = self.scheduler.request(token.request)?;
-                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
-                    let emitted = live.generated_tokens.saturating_sub(skipped);
-                    let extra = request
-                        .incoming
-                        .prompt
-                        .reasoning_cut
-                        .as_ref()
-                        .map_or(0, |cut| cut.after);
-                    let remaining = request
-                        .incoming
-                        .prompt
-                        .max_new_tokens
-                        .saturating_sub(emitted)
-                        .saturating_add(extra);
-                    let exact_len = live.prompt_tokens + emitted as usize;
-                    if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
-                        let park = LoopBreakPark {
-                            exact_len,
-                            emitted,
-                            remaining,
-                        };
-                        if skipped == 0
-                            && live.error_code.is_none()
-                            && !live.deferred_prefill()
-                        {
-                            loop_checkpoint_parks.push((
-                                slot,
-                                token.request,
-                                park,
-                                live.pending() > 0,
-                            ));
-                        } else {
-                            loop_breaks.push((slot, token.request, park));
+                    let allow_trigger = request.incoming.prompt.loop_breaker.is_some();
+                    let (triggered_now, evaluated_micro) = request
+                        .loop_detector
+                        .observe_reasoning_token_with_telemetry(
+                            token.token,
+                            step_stats,
+                            allow_trigger,
+                        );
+                    if evaluated_micro && request.incoming.prompt.include_loop_telemetry {
+                        let mode = request
+                            .incoming
+                            .prompt
+                            .loop_breaker
+                            .as_ref()
+                            .map_or(super::inference::LoopBreakerMode::Off, |lb| lb.mode);
+                        request.incoming.emit(GenerationEvent::LoopTelemetry {
+                            snapshot: request.loop_detector.telemetry_snapshot(mode),
+                            stream_chunk: true,
+                        });
+                    }
+                    if triggered_now {
+                        eprintln!(
+                            "[kvlink] loop_breaker fired: source={} reasoning_tokens={} prob={:.4}",
+                            request
+                                .loop_detector
+                                .last_trigger_source()
+                                .unwrap_or("unknown"),
+                            request.loop_detector.reasoning_tokens(),
+                            request.loop_detector.last_micro_prob(),
+                        );
+                        let live = self.scheduler.request(token.request)?;
+                        let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
+                        let emitted = live.generated_tokens.saturating_sub(skipped);
+                        let extra = request
+                            .incoming
+                            .prompt
+                            .reasoning_cut
+                            .as_ref()
+                            .map_or(0, |cut| cut.after);
+                        let remaining = request
+                            .incoming
+                            .prompt
+                            .max_new_tokens
+                            .saturating_sub(emitted)
+                            .saturating_add(extra);
+                        let exact_len = live.prompt_tokens + emitted as usize;
+                        if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
+                            let park = LoopBreakPark {
+                                exact_len,
+                                emitted,
+                                remaining,
+                            };
+                            if skipped == 0
+                                && live.error_code.is_none()
+                                && !live.deferred_prefill()
+                            {
+                                loop_checkpoint_parks.push((
+                                    slot,
+                                    token.request,
+                                    park,
+                                    live.pending() > 0,
+                                ));
+                            } else {
+                                loop_breaks.push((slot, token.request, park));
+                            }
                         }
                     }
                 }
@@ -4428,6 +5012,20 @@ impl<'a> Worker<'a> {
                                 .last_token
                                 .is_some_and(|token| self.config.eos_token_ids.contains(&token));
                         let reason = if user_stop || eos { "stop" } else { "length" };
+                        if request.incoming.prompt.include_loop_telemetry
+                            || request.incoming.prompt.loop_breaker.is_some()
+                        {
+                            let mode = request
+                                .incoming
+                                .prompt
+                                .loop_breaker
+                                .as_ref()
+                                .map_or(super::inference::LoopBreakerMode::Off, |lb| lb.mode);
+                            request.incoming.emit(GenerationEvent::LoopTelemetry {
+                                snapshot: request.loop_detector.telemetry_snapshot(mode),
+                                stream_chunk: false,
+                            });
+                        }
                         request
                             .incoming
                             .emit_finished(GenerationEvent::Finished {
@@ -4473,7 +5071,6 @@ impl<'a> Worker<'a> {
                     } else {
                         (None, None)
                     };
-                    self.scheduler.finish(handle)?;
                     if let Some(extract) = pending_extract {
                         let reply = extract.reply;
                         let result = if let Some(error) = extract_error {
@@ -4484,11 +5081,15 @@ impl<'a> Worker<'a> {
                                 extract.primer_len,
                                 extract.body_tokens,
                                 extract.core_parameters,
+                                extract.immutable,
                                 extract.started,
                                 extract_tokens.as_deref().unwrap_or(&[]),
                             )
                         };
+                        self.scheduler.finish(handle)?;
                         let _ = reply.send(result);
+                    } else {
+                        self.scheduler.finish(handle)?;
                     }
                     self.clear_active_slot(slot);
                     progress = true;
@@ -4498,12 +5099,14 @@ impl<'a> Worker<'a> {
         Ok(progress)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_kv_extract(
         &mut self,
         brick_id: String,
         primer_len: usize,
         body_tokens: Vec<u32>,
         core_parameters: crate::model::CoreParameters,
+        immutable: bool,
         started: std::time::Instant,
         live_tokens: &[u32],
     ) -> Result<crate::kvlink::KvExtractResponse> {
@@ -4527,6 +5130,13 @@ impl<'a> Worker<'a> {
         let Some(cp_id) = lookup.checkpoint else {
             return Err("kv/extract terminal checkpoint was not published in cache".into());
         };
+        if lookup.consumed_tokens < endpoint_len as u64 {
+            return Err(format!(
+                "kv/extract terminal checkpoint published only {} of {} tokens",
+                lookup.consumed_tokens, endpoint_len
+            )
+            .into());
+        }
         let Some(snapshot) = lookup.snapshot else {
             return Err("kv/extract checkpoint missing STATE_ROWS snapshot".into());
         };
@@ -4548,6 +5158,14 @@ impl<'a> Worker<'a> {
             .get(&brick_id)
             .and_then(|existing| existing.checkpoint_id);
         let state_slot = self.scheduler.snapshot_slot(snapshot);
+        let vram_bytes = self
+            .kvlink_geometry
+            .as_ref()
+            .map(|g| {
+                let (pb, rb) = crate::kvlink::brick_geometry_bytes(g, n_pages);
+                pb.saturating_add(rb)
+            })
+            .unwrap_or(0);
         let record = crate::kvlink::BrickRecord::new(
             brick_id.clone(),
             brick_pages,
@@ -4557,14 +5175,20 @@ impl<'a> Worker<'a> {
             n_tokens,
             body_tokens,
             core_parameters,
-        );
+        )
+        .with_vram_bytes(vram_bytes)
+        .with_immutable(immutable);
+        self.scheduler.mark_skip_host_offload(cp_id);
         self.scheduler.pin_checkpoint(cp_id)?;
         if let Err(err) = self.kvlink_bricks.register(record) {
             let _ = self.scheduler.unpin_checkpoint(cp_id);
             return Err(err);
         }
-        if let Some(old_cp) = replaced_cp {
+        if let Some(old_cp) = replaced_cp
+            && old_cp != cp_id
+        {
             let _ = self.scheduler.unpin_checkpoint(old_cp);
+            let _ = self.scheduler.try_reclaim_unpinned_checkpoint(old_cp);
         }
         Ok(crate::kvlink::KvExtractResponse {
             brick_id,
@@ -6360,6 +6984,9 @@ mod tests {
                 grammar_reasoning: None,
                 preserve_message_anchor: false,
                 force_boundary_snapshots: false,
+                skip_host_prefix_offload: false,
+                include_loop_telemetry: false,
+                loop_telemetry_output: None,
                 kvlink_checkpoint_id: None,
             },
             events,

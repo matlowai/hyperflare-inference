@@ -786,22 +786,16 @@ impl RequestScheduler {
                 candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
             }
             for (endpoint, role) in candidates {
-                let rank = RetentionRank {
-                    use_epoch: accounting.demand_epoch,
-                    role,
-                    consumed_tokens: endpoint as u64,
-                };
                 let rows = 1 + accounting
                     .cuts
                     .iter()
                     .filter(|cut| cut.endpoint > start)
                     .count()
                     - usize::from(request.anchor_guard.is_some() && start < anchor);
-                if quote_storage
-                    && self
-                        .quote_snapshots_preserving_with_budget(1, rows, 0, rank, None)
-                        .is_none()
-                {
+                // Forced boundary captures (e.g. `/v1/kv/extract`) are allowed to evict any
+                // unpinned checkpoint regardless of retention rank when snapshot slots are full;
+                // only skip if the entire snapshot capacity is exhausted.
+                if quote_storage && rows > self.limits.snapshots as usize {
                     continue;
                 }
                 accounting.cuts.push(Cut {
@@ -1095,6 +1089,7 @@ impl RequestScheduler {
                     .checkpoint_extra_work_ns
                     .saturating_add(cut.split_ns);
             }
+            let force_boundary = self.request(handle)?.force_boundary_snapshots;
             let mut destination = if cut.role == RetentionRole::Anchor {
                 self.request_mut(handle)?.anchor_guard.take()
             } else {
@@ -1118,6 +1113,16 @@ impl RequestScheduler {
                         }
                         destination = rows.pop();
                     }
+                }
+            }
+            if destination.is_none() && force_boundary {
+                // Unrestricted unpinned eviction fallback for `/v1/kv/extract`: even when the
+                // snapshot pool is full of higher-rank unpinned checkpoints from prior cycles,
+                // evict an unpinned checkpoint to guarantee deterministic brick publication.
+                if let Some(fast) = self.reserve_snapshot_fast(0) {
+                    destination = Some(fast);
+                } else if self.ensure_resources(0, 1).is_ok() {
+                    destination = self.reserve_snapshot(0);
                 }
             }
             if destination.is_none()
@@ -1157,7 +1162,7 @@ impl RequestScheduler {
         handle: RequestHandle,
         capture: ArmedCapture,
     ) -> Result<bool> {
-        if capture.role == RetentionRole::Anchor {
+        if capture.role == RetentionRole::Anchor || self.request(handle)?.force_boundary_snapshots {
             return Ok(true);
         }
         if self.costs.measured_duration(GraphKind::Snapshot, 1).is_none() {

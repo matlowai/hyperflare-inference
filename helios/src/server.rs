@@ -47,9 +47,10 @@ pub use loop_policy::{
 pub use runtime::{
     DeterministicNgramLoopPolicy, EntropyTracker, Generation, GenerationEvent,
     LOOP_BREAKER_CHECK_STRIDE, LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM,
-    LOOP_BREAKER_WINDOW, LoopBreaker, LoopPolicyContext, ModelRuntime, Prompt, ReasoningLoopPolicy,
-    RebasedTokens, RewoundTokens, ThinkLoopDetector, format_ruled_out_marker, has_token_ngram_loop,
-    rebase_message_boundaries, splice_rebased_prefix_tokens, splice_rewind_dead_branch_tokens,
+    LOOP_BREAKER_WINDOW, LoopBreaker, LoopPolicyContext, LoopTelemetrySnapshot, ModelRuntime,
+    Prompt, ReasoningLoopPolicy, RebasedTokens, RewoundTokens, ThinkLoopDetector,
+    format_ruled_out_marker, has_token_ngram_loop, rebase_message_boundaries,
+    splice_rebased_prefix_tokens, splice_rewind_dead_branch_tokens,
     truncated_shannon_entropy_top20,
 };
 pub use crate::execution::{PersistentWorkerSnapshot, WorkerState};
@@ -617,10 +618,13 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         .route("/v1/responses", post(http::generate).get(http::no_websocket).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/kv/bricks", get(http::kv_bricks).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/kv/extract", post(http::kv_extract).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/kv/mount", post(http::kv_mount).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/kv/patch", post(http::kv_patch).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/kv/evict", post(http::kv_evict).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/kv/offload", post(http::kv_offload).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/kv/reload", post(http::kv_reload).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
@@ -767,6 +771,11 @@ fn status(failure: &Error) -> StatusCode {
         Error::Admission(AdmissionError::Capacity(_) | AdmissionError::Unavailable(_)) => {
             StatusCode::SERVICE_UNAVAILABLE
         }
+        Error::Admission(AdmissionError::Conflict(_)) => StatusCode::CONFLICT,
+        Error::Admission(AdmissionError::TooManyRequests(_)) => StatusCode::TOO_MANY_REQUESTS,
+        Error::Admission(AdmissionError::InsufficientStorage(_)) => {
+            StatusCode::INSUFFICIENT_STORAGE
+        }
         Error::Admission(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -780,6 +789,9 @@ fn error_code(failure: &Error) -> &'static str {
         Error::Admission(AdmissionError::Feature(_)) => "unsupported_feature",
         Error::Admission(AdmissionError::Grammar(_)) => "invalid_grammar",
         Error::Admission(AdmissionError::Image(_)) => "invalid_image",
+        Error::Admission(AdmissionError::Conflict(_)) => "conflict",
+        Error::Admission(AdmissionError::TooManyRequests(_)) => "rate_limit_exceeded",
+        Error::Admission(AdmissionError::InsufficientStorage(_)) => "insufficient_storage",
         Error::Admission(AdmissionError::Invalid(_)) => "invalid_request",
         Error::Execution(ExecutionError::Capacity(_)) => "execution_capacity_exceeded",
         _ => "server_error",
