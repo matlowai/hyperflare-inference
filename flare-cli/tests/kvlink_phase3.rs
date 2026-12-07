@@ -722,3 +722,50 @@ fn phase3_kv_evict_removes_by_id_prefix_all_and_unpins_checkpoints() {
         json!({"evicted": 3, "remaining": 1})
     );
 }
+
+#[test]
+fn phase3_unaliased_page_ranges_o_pages_for_low_high_and_interleaved_aliases() {
+    // 1. Low-end aliases (production scale: 110,000 pages, 972 snapshots covering 0..97,200).
+    let mut low = make_aliased_scheduler(110_000, 972);
+    let low_ranges: Vec<std::ops::Range<u32>> = (0..972u32)
+        .map(|i| (i * 100)..((i + 1) * 100))
+        .collect();
+    low.share_snapshot_pages(&low_ranges).unwrap();
+    assert_eq!(low.unaliased_page_ranges(), &[97_200..110_000]);
+    let t0 = std::time::Instant::now();
+    let (pages, snaps) = low.allocate_kvlink_storage(512, 1).unwrap();
+    let elapsed_us = t0.elapsed().as_micros();
+    assert_eq!(pages.len(), 512);
+    assert_eq!(pages[0].0, 97_200);
+    assert_eq!(pages[511].0, 97_711);
+    assert!(
+        elapsed_us < 10_000,
+        "O(pages) allocation on 110k-page pool should stay well under 10ms even in debug, took {elapsed_us}us"
+    );
+    low.release_kvlink_storage(pages, snaps);
+
+    // 2. High-end aliases (12..24 aliased -> unaliased [0..12)).
+    let mut high = make_aliased_scheduler(24, 4);
+    high.share_snapshot_pages(&[12..15, 15..18, 18..21, 21..24])
+        .unwrap();
+    assert_eq!(high.unaliased_page_ranges(), &[0..12]);
+    let (pages, snaps) = high.allocate_kvlink_storage(4, 1).unwrap();
+    assert_eq!(pages.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+    high.release_kvlink_storage(pages, snaps);
+
+    // 3. Interleaved + overlapping aliases -> exact complement gaps [5..8, 10..14, 16..20].
+    let mut interleaved = make_aliased_scheduler(20, 4);
+    interleaved
+        .share_snapshot_pages(&[0..3, 2..5, 8..10, 14..16])
+        .unwrap();
+    assert_eq!(
+        interleaved.unaliased_page_ranges(),
+        &[5..8, 10..14, 16..20]
+    );
+    let (pages, snaps) = interleaved.allocate_kvlink_storage(8, 1).unwrap();
+    assert_eq!(
+        pages.iter().map(|p| p.0).collect::<Vec<_>>(),
+        vec![5, 6, 7, 10, 11, 12, 13, 16]
+    );
+    interleaved.release_kvlink_storage(pages, snaps);
+}

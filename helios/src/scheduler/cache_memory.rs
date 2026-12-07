@@ -268,6 +268,35 @@ fn page_pressure_victim_priority(
     )
 }
 
+fn compute_unaliased_page_ranges(
+    total_pages: u32,
+    snapshot_pages: &[std::ops::Range<u32>],
+) -> Vec<std::ops::Range<u32>> {
+    let mut intervals: Vec<(u32, u32)> = snapshot_pages
+        .iter()
+        .filter(|r| r.start < r.end)
+        .map(|r| (r.start, r.end.min(total_pages)))
+        .collect();
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    intervals.sort_unstable();
+    let mut unaliased = Vec::new();
+    let mut cursor = 0u32;
+    for (start, end) in intervals {
+        if cursor < start {
+            unaliased.push(cursor..start);
+        }
+        if end > cursor {
+            cursor = end;
+        }
+    }
+    if cursor < total_pages {
+        unaliased.push(cursor..total_pages);
+    }
+    unaliased
+}
+
 impl RequestScheduler {
     pub fn share_snapshot_pages(&mut self, ranges: &[std::ops::Range<u32>]) -> Result<()> {
         if self.submitted != Fence(0)
@@ -282,8 +311,14 @@ impl RequestScheduler {
                     .into(),
             );
         }
+        self.unaliased_page_ranges = compute_unaliased_page_ranges(self.limits.pages, ranges);
         self.snapshot_pages = ranges.to_vec();
         Ok(())
+    }
+
+    /// Complement intervals of the union of `snapshot_pages` within `0..limits.pages`.
+    pub fn unaliased_page_ranges(&self) -> &[std::ops::Range<u32>] {
+        &self.unaliased_page_ranges
     }
 
     pub(super) fn available_snapshot(&self, keep_pages: usize) -> Option<SnapshotId> {
@@ -314,6 +349,47 @@ impl RequestScheduler {
 
     pub(super) fn reserve_snapshot(&mut self, keep_pages: usize) -> Option<SnapshotId> {
         let id = self.available_snapshot(keep_pages)?;
+        self.reserve_snapshot_id(id);
+        Some(id)
+    }
+
+    /// O(range_len * log N) fast-path snapshot reservation avoiding the O(total_pages)
+    /// `free_backing()` + prefix-sum rebuild when an unblocked free snapshot is already
+    /// available (falls back to `ensure_resources` + `reserve_snapshot` under pressure).
+    pub(super) fn reserve_snapshot_fast(&mut self, keep_pages: usize) -> Option<SnapshotId> {
+        let free_count = self.free_pages.len();
+        if free_count < keep_pages || self.free_snapshots.is_empty() {
+            return None;
+        }
+        let budget = free_count - keep_pages;
+        // Scan up to 16 free snapshot candidates directly (exact same admissibility predicate
+        // as `select_snapshots`: zero KV-occupied pages in range and `newly_excluded <= budget`).
+        let mut chosen = None;
+        for &id in self.free_snapshots.iter().take(16) {
+            let range = self.snapshot_pages.get(id.0 as usize).cloned().unwrap_or(0..0);
+            let mut blocked = false;
+            let mut newly_excluded = 0usize;
+            for page in range {
+                if self.page_snapshot_refs[page as usize] > 0 {
+                    continue;
+                }
+                if self.free_pages.contains(&PageId(page)) {
+                    newly_excluded += 1;
+                    if newly_excluded > budget {
+                        blocked = true;
+                        break;
+                    }
+                } else {
+                    blocked = true;
+                    break;
+                }
+            }
+            if !blocked {
+                chosen = Some(id);
+                break;
+            }
+        }
+        let id = chosen?;
         self.reserve_snapshot_id(id);
         Some(id)
     }
@@ -2923,5 +2999,25 @@ mod tests {
         for backing_p in aliased.clone() {
             assert_eq!(s.page_snapshot_refs[backing_p as usize], 0);
         }
+    }
+
+    #[test]
+    fn unaliased_page_ranges_cover_low_high_and_interleaved_aliases() {
+        assert_eq!(
+            compute_unaliased_page_ranges(24, &[0..3, 3..6, 6..9, 9..12]),
+            vec![12..24]
+        );
+        assert_eq!(
+            compute_unaliased_page_ranges(24, &[12..15, 15..18, 18..21, 21..24]),
+            vec![0..12]
+        );
+        assert_eq!(
+            compute_unaliased_page_ranges(20, &[0..3, 2..5, 8..10, 14..16]),
+            vec![5..8, 10..14, 16..20]
+        );
+        assert_eq!(
+            compute_unaliased_page_ranges(12, &[0..6, 6..12]),
+            Vec::<std::ops::Range<u32>>::new()
+        );
     }
 }
