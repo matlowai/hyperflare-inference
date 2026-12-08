@@ -1053,24 +1053,30 @@ impl<'a> Worker<'a> {
         &mut self,
         request: crate::kvlink::KvEvictRequest,
     ) -> Result<crate::kvlink::KvEvictResponse> {
-        let removed = self.kvlink.bricks.evict(
+        let removed = crate::kvlink::evict_bricks_with_disk_policy(
+            &mut self.kvlink.bricks,
             &request.brick_ids,
             request.prefix.as_deref(),
             request.all,
+            request.delete_files,
         );
         let evicted = removed.len();
         for brick in removed {
             if let Some(cp_id) = brick.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
-                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+                let (_, reclaimed) = self
+                    .scheduler
+                    .try_reclaim_unpinned_checkpoint(cp_id)
+                    .unwrap_or((0, false));
+                if reclaimed
+                    && let Some(handle) = brick.checkpoint_handle.as_deref()
+                {
+                    self.kvlink.synthetic_tokens.remove(handle);
+                    self.kvlink.synthetic_params.remove(handle);
+                }
             } else if brick.tier == crate::kvlink::BrickTier::Vram && !brick.page_ids.is_empty() {
                 self.scheduler
                     .release_kvlink_storage(brick.page_ids, Vec::new());
-            }
-            if request.delete_files
-                && let Some(path) = brick.nvme_path
-            {
-                let _ = std::fs::remove_file(path);
             }
         }
         Ok(crate::kvlink::KvEvictResponse {
@@ -1327,7 +1333,9 @@ impl<'a> Worker<'a> {
             let mut new_nvme_path: Option<std::path::PathBuf> = None;
             if target == crate::kvlink::BrickTier::Ram {
                 updated.ram_bytes = payload_bytes;
-                updated.disk_bytes = 0;
+                if updated.nvme_path.is_none() {
+                    updated.disk_bytes = 0;
+                }
                 updated.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
                 self.kvlink.bricks.set_ram_payload(brick_id.clone(), payload);
             } else {
@@ -1339,6 +1347,8 @@ impl<'a> Worker<'a> {
                 updated.disk_bytes = bytes_written;
                 new_nvme_path = Some(path.clone());
                 updated.nvme_path = Some(path);
+                updated.nvme_owned = true;
+                updated.kvb3_identity = None;
             }
 
             // Register the updated metadata BEFORE releasing VRAM storage so a registry error
@@ -1424,23 +1434,7 @@ impl<'a> Worker<'a> {
                         )
                     })?,
                 crate::kvlink::BrickTier::Nvme => {
-                    let path = snapshot.nvme_path.as_ref().ok_or_else(|| {
-                        Error::execution(
-                            ExecutionError::State,
-                            format!("missing NVMe file path for offloaded brick {brick_id:?}"),
-                        )
-                    })?;
-                    let (header, payload) = crate::kvlink::read_kvb2_offload_file(path)?;
-                    if header.brick_id != snapshot.brick_id
-                        || header.core_parameters_digest
-                            != crate::kvlink::hex_digest16(&snapshot.core_parameters_digest)
-                    {
-                        return Err(Error::execution(
-                            ExecutionError::State,
-                            format!("NVMe offload header mismatch for brick {brick_id:?}"),
-                        ));
-                    }
-                    payload
+                    crate::kvlink::load_offloaded_brick_from_disk(&snapshot)?
                 }
                 crate::kvlink::BrickTier::Vram => unreachable!(),
             };
@@ -1627,15 +1621,19 @@ impl<'a> Worker<'a> {
         let brick_pages = lookup.pages[primer_pages..primer_pages + body_pages].to_vec();
         let n_tokens = body_tokens.len() as u64;
         let n_pages = brick_pages.len();
-        let (replaced_cp, replaced_raw_pages) = match self.kvlink.bricks.get(&brick_id) {
-            Some(existing) if existing.checkpoint_id.is_some() => (existing.checkpoint_id, Vec::new()),
+        let (replaced_cp, replaced_handle, replaced_raw_pages) = match self.kvlink.bricks.get(&brick_id) {
+            Some(existing) if existing.checkpoint_id.is_some() => (
+                existing.checkpoint_id,
+                existing.checkpoint_handle.clone(),
+                Vec::new(),
+            ),
             Some(existing)
                 if existing.tier == crate::kvlink::BrickTier::Vram
                     && !existing.page_ids.is_empty() =>
             {
-                (None, existing.page_ids.clone())
+                (None, None, existing.page_ids.clone())
             }
-            _ => (None, Vec::new()),
+            _ => (None, None, Vec::new()),
         };
         let state_slot = self.scheduler.snapshot_slot(snapshot);
         let vram_bytes = self
@@ -1664,15 +1662,42 @@ impl<'a> Worker<'a> {
         record.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
         self.scheduler.mark_skip_host_offload(cp_id);
         self.scheduler.pin_checkpoint(cp_id)?;
+        if let Err(err) = crate::kvlink::bind_extracted_brick_synthetic_handle(
+            &mut self.scheduler,
+            &mut self.kvlink.synthetic_tokens,
+            &mut self.kvlink.synthetic_params,
+            &mut record,
+            cp_id,
+            primer_len,
+            lookup.consumed_tokens,
+            endpoint_len,
+        ) {
+            let _ = self.scheduler.unpin_checkpoint(cp_id);
+            return Err(err);
+        }
+        let registered_handle = record.checkpoint_handle.clone();
         if let Err(err) = self.kvlink.bricks.register(record) {
             let _ = self.scheduler.unpin_checkpoint(cp_id);
+            if let Some(h) = registered_handle {
+                self.kvlink.synthetic_tokens.remove(&h);
+                self.kvlink.synthetic_params.remove(&h);
+            }
             return Err(err);
         }
         if let Some(old_cp) = replaced_cp
             && old_cp != cp_id
         {
             let _ = self.scheduler.unpin_checkpoint(old_cp);
-            let _ = self.scheduler.try_reclaim_unpinned_checkpoint(old_cp);
+            let (_, reclaimed) = self
+                .scheduler
+                .try_reclaim_unpinned_checkpoint(old_cp)
+                .unwrap_or((0, false));
+            if reclaimed
+                && let Some(old_h) = replaced_handle
+            {
+                self.kvlink.synthetic_tokens.remove(&old_h);
+                self.kvlink.synthetic_params.remove(&old_h);
+            }
         } else if !replaced_raw_pages.is_empty() {
             self.scheduler
                 .release_kvlink_storage(replaced_raw_pages, Vec::new());

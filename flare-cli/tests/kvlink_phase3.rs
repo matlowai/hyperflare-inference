@@ -29,13 +29,15 @@ use flare_helios::{
         KvExtractRequest, KvOffloadBrickResult, KvOffloadRequest, KvOffloadResponse,
         KvRegisterKvb3Request, KvReloadRequest, KvReloadResponse, Kvb3Identity, Kvb3SectionSpec,
         Kvb3Superblock, KvbSectionKind, MIN_RAM_AVAILABLE_BYTES, OffloadedBrickPayload,
-        RollingTbwTracker, StateRowKvLinkLayout, check_ram_offload_headroom,
-        compose_gdn_state_host, compose_state_row_bytes_host, compute_token_primer_hash, crc32c,
-        decay_blend_batch_weights, encode_flare_kvb3, encode_kvb2_offload_file, encode_kvb3_bytes,
+        RollingTbwTracker, StateRowKvLinkLayout, bind_extracted_brick_synthetic_handle,
+        check_ram_offload_headroom, compose_gdn_state_host, compose_state_row_bytes_host,
+        compute_token_primer_hash, crc32c, decay_blend_batch_weights, encode_flare_kvb3,
+        encode_kvb2_offload_file, encode_kvb3_bytes, evict_bricks_with_disk_policy,
         find_contiguous_idx_k_range, gdsf_priority, hash_identity_tag, hex_digest16,
-        order_sections_idx_k_first, pad_to_page_alignment_bpe_valid, parse_kvb3_bytes,
-        parse_proc_mem_available_bytes, read_kvb2_offload_file, register_kvb3_into_registry,
-        select_gdsf_victims, validate_cubin_elf, validate_mount_states, validate_nvme_offload_dir,
+        load_offloaded_brick_from_disk, order_sections_idx_k_first,
+        pad_to_page_alignment_bpe_valid, parse_kvb3_bytes, parse_proc_mem_available_bytes,
+        read_kvb2_offload_file, register_kvb3_into_registry, select_gdsf_victims,
+        validate_cubin_elf, validate_mount_states, validate_nvme_offload_dir,
         write_kvb2_offload_atomic,
     },
     model::VisionCapabilities,
@@ -3218,4 +3220,392 @@ fn v071_multichunk_kv_extract_with_terminal_prefill_and_pipelining_publishes_ful
         assert!(lookup.snapshot.is_some());
         scheduler.finish(handle).unwrap();
     }
+}
+
+#[test]
+fn audit160_evict_delete_files_never_unlinks_external_kvb3_but_unlinks_owned_kvb2() {
+    let dir = tempfile::tempdir().unwrap();
+    let params = flare_helios::model::CoreParameters::new();
+    let tokens: Vec<u32> = (100..228).collect();
+    let orig_payload = OffloadedBrickPayload {
+        pages_blob: (0..256u32).map(|i| (i * 5 + 3) as u8).collect(),
+        state_row_blob: Vec::new(),
+        plane_unit_bytes: vec![64, 64],
+        row_unit_bytes: 0,
+        state_stripped: true,
+    };
+    let src_brick = BrickRecord::new(
+        "ext_kvb3_brick",
+        vec![flare_selene::PageId(0), flare_selene::PageId(1)],
+        flare_selene::StateSlotId(0),
+        None,
+        64,
+        128,
+        tokens.clone(),
+        params.clone(),
+    )
+    .with_state(BrickState::Stripped);
+
+    let arch = hash_identity_tag(b"arch-audit160");
+    let primer = compute_token_primer_hash("canon:py:v1", "sha", &[1], &[2], 64);
+    let content = hash_identity_tag(b"ext-content");
+    let kvb3_bytes =
+        encode_flare_kvb3(&src_brick, &orig_payload, &[0], arch, primer, content).unwrap();
+    let ext_kvb3_path = dir.path().join("external_library.kvb3");
+    std::fs::write(&ext_kvb3_path, &kvb3_bytes).unwrap();
+
+    let mut registry = BrickRegistry::new();
+    let mut gdsf_clock = 0.0f64;
+    let fake_mem_avail = MIN_RAM_AVAILABLE_BYTES + 16 * 1024 * 1024 * 1024;
+    let req: KvRegisterKvb3Request = serde_json::from_value(json!({
+        "brick_id": "ext_kvb3_brick",
+        "path": ext_kvb3_path.to_str().unwrap(),
+        "primer_hash_hex": hex_digest16(&primer),
+        "state_stripped": true,
+        "snapshot_slots": 0
+    }))
+    .unwrap();
+    register_kvb3_into_registry(
+        &mut registry,
+        &mut gdsf_clock,
+        None,
+        &req,
+        params.clone(),
+        fake_mem_avail,
+    )
+    .unwrap();
+    let ext_rec = registry.get("ext_kvb3_brick").unwrap();
+    assert!(!ext_rec.nvme_owned, "external .kvb3 must have nvme_owned == false");
+    assert!(ext_rec.kvb3_identity.is_some());
+
+    // Also register a Helios-owned KVB2 offload file (`nvme_owned == true`) in the same registry.
+    let mut owned_brick = BrickRecord::new(
+        "owned_kvb2_brick",
+        vec![],
+        flare_selene::StateSlotId(0),
+        None,
+        0,
+        128,
+        tokens,
+        params,
+    )
+    .with_state(BrickState::Stripped);
+    owned_brick.tier = BrickTier::Nvme;
+    owned_brick.n_pages = 2;
+    let (owned_path, bytes_written) =
+        write_kvb2_offload_atomic(dir.path(), &owned_brick, &orig_payload).unwrap();
+    owned_brick.nvme_path = Some(owned_path.clone());
+    owned_brick.disk_bytes = bytes_written;
+    owned_brick.nvme_owned = true;
+    registry.register(owned_brick).unwrap();
+
+    assert!(ext_kvb3_path.exists());
+    assert!(owned_path.exists());
+
+    // Evict ALL bricks with `delete_files = true`:
+    // - External `.kvb3` MUST survive untouched on disk.
+    // - Helios-owned `.kvb2` MUST be unlinked cleanly.
+    let removed = evict_bricks_with_disk_policy(&mut registry, &[], None, true, true);
+    assert_eq!(removed.len(), 2);
+    assert!(registry.is_empty());
+    assert!(
+        ext_kvb3_path.exists(),
+        "POST /v1/kv/evict(delete_files: true) MUST NEVER unlink external .kvb3 files!"
+    );
+    assert_eq!(std::fs::read(&ext_kvb3_path).unwrap(), kvb3_bytes);
+    assert!(
+        !owned_path.exists(),
+        "Helios-owned KVB2 offload file should be unlinked when delete_files == true"
+    );
+}
+
+#[test]
+fn audit160_gdsf_evicted_kvb3_reloads_cleanly_from_nvme_with_byte_exact_planes() {
+    let dir = tempfile::tempdir().unwrap();
+    let params = flare_helios::model::CoreParameters::new();
+    let tokens_a: Vec<u32> = (1000..1128).collect();
+    let tokens_b: Vec<u32> = (2000..2128).collect();
+    let payload_a = OffloadedBrickPayload {
+        pages_blob: (0..512u32).map(|i| (i * 13 + 7) as u8).collect(),
+        state_row_blob: Vec::new(),
+        plane_unit_bytes: vec![128, 128],
+        row_unit_bytes: 0,
+        state_stripped: true,
+    };
+    let payload_b = OffloadedBrickPayload {
+        pages_blob: (0..1024u32).map(|i| (i * 17 + 11) as u8).collect(),
+        state_row_blob: Vec::new(),
+        plane_unit_bytes: vec![256, 256],
+        row_unit_bytes: 0,
+        state_stripped: true,
+    };
+
+    let arch = hash_identity_tag(b"qwen4-arch-reload");
+    let primer_a = compute_token_primer_hash("canon:py:v1", "sha", &[1], &[10], 64);
+    let primer_b = compute_token_primer_hash("canon:py:v1", "sha", &[1], &[20], 64);
+    let make_kvb3 = |id: &str, toks: &[u32], pl: &OffloadedBrickPayload, pr: [u8; 16]| {
+        let src = BrickRecord::new(
+            id,
+            vec![flare_selene::PageId(0), flare_selene::PageId(1)],
+            flare_selene::StateSlotId(0),
+            None,
+            64,
+            128,
+            toks.to_vec(),
+            params.clone(),
+        )
+        .with_state(BrickState::Stripped);
+        let bytes =
+            encode_flare_kvb3(&src, pl, &[0], arch, pr, hash_identity_tag(id.as_bytes())).unwrap();
+        let path = dir.path().join(format!("{id}.kvb3"));
+        std::fs::write(&path, &bytes).unwrap();
+        path
+    };
+    let path_a = make_kvb3("kvb3_victim", &tokens_a, &payload_a, primer_a);
+    let path_b = make_kvb3("kvb3_admit", &tokens_b, &payload_b, primer_b);
+
+    let mut registry = BrickRegistry::new();
+    let mut gdsf_clock = 0.0f64;
+
+    // 1. Register `kvb3_victim` into Host RAM with ample headroom.
+    let req_a: KvRegisterKvb3Request = serde_json::from_value(json!({
+        "brick_id": "kvb3_victim",
+        "path": path_a.to_str().unwrap(),
+        "primer_hash_hex": hex_digest16(&primer_a),
+        "state_stripped": true,
+        "snapshot_slots": 0
+    }))
+    .unwrap();
+    register_kvb3_into_registry(
+        &mut registry,
+        &mut gdsf_clock,
+        None,
+        &req_a,
+        params.clone(),
+        MIN_RAM_AVAILABLE_BYTES + 4096,
+    )
+    .unwrap();
+    assert_eq!(registry.get("kvb3_victim").unwrap().tier, BrickTier::Ram);
+    assert!(registry.get_ram_payload("kvb3_victim").is_some());
+
+    // 2. Register `kvb3_admit` (1024 B) when only 600 B above the 14 GiB floor remain ->
+    //    forces GDSF eviction of `kvb3_victim` (512 B) to `BrickTier::Nvme`!
+    let req_b: KvRegisterKvb3Request = serde_json::from_value(json!({
+        "brick_id": "kvb3_admit",
+        "path": path_b.to_str().unwrap(),
+        "primer_hash_hex": hex_digest16(&primer_b),
+        "state_stripped": true,
+        "snapshot_slots": 0
+    }))
+    .unwrap();
+    register_kvb3_into_registry(
+        &mut registry,
+        &mut gdsf_clock,
+        None,
+        &req_b,
+        params,
+        MIN_RAM_AVAILABLE_BYTES + 600,
+    )
+    .unwrap();
+
+    let demoted = registry.get("kvb3_victim").unwrap().clone();
+    assert_eq!(
+        demoted.tier,
+        BrickTier::Nvme,
+        "GDSF eviction must demote disk-backed .kvb3 brick to BrickTier::Nvme"
+    );
+    assert_eq!(demoted.ram_bytes, 0);
+    assert!(registry.get_ram_payload("kvb3_victim").is_none());
+
+    // 3. Reload the GDSF-demoted `.kvb3` brick via `load_offloaded_brick_from_disk`!
+    let reloaded = load_offloaded_brick_from_disk(&demoted).unwrap();
+    assert_eq!(
+        reloaded, payload_a,
+        "GDSF-evicted .kvb3 brick must reload with byte-exact planes and stripped state"
+    );
+    assert!(reloaded.state_stripped);
+
+    // Verify 0-snapshot-slot VRAM allocation on a real RequestScheduler.
+    let mut scheduler = make_test_scheduler([88u8; 32], 64, 4);
+    let snaps_before = scheduler.stats().free_snapshots;
+    let pages_before = scheduler.stats().free_pages;
+    let (dst_pages, dst_snaps) = scheduler
+        .allocate_kvlink_storage(demoted.n_pages, usize::from(!reloaded.state_stripped))
+        .unwrap();
+    assert_eq!(dst_pages.len(), 2);
+    assert!(dst_snaps.is_empty());
+    assert_eq!(scheduler.stats().free_snapshots, snaps_before);
+    scheduler.release_kvlink_storage(dst_pages, dst_snaps);
+    assert_eq!(scheduler.stats().free_pages, pages_before);
+
+    // 4. Fail-closed identity check: swapping the external `.kvb3` with a different primer_hash
+    //    must be rejected on reload!
+    std::fs::copy(&path_b, &path_a).unwrap();
+    assert!(
+        load_offloaded_brick_from_disk(&demoted).is_err(),
+        "reloading a swapped .kvb3 with mismatched primer_hash must fail closed"
+    );
+}
+
+#[test]
+fn audit160_finalize_kv_extract_synthetic_handle_primer_zero_vs_nonzero() {
+    let mut scheduler = make_test_scheduler([91u8; 32], 128, 8);
+    let mut fence = 1u64;
+    let params = flare_helios::model::CoreParameters::new();
+    let mut synthetic_tokens = std::collections::HashMap::new();
+    let mut synthetic_params = std::collections::HashMap::new();
+
+    // 1. Publish a `primer_len == 0` brick (`128` tokens, sentinel at `129`).
+    let body_zero: Vec<u32> = (10..138).collect();
+    let mut prompt_zero = body_zero.clone();
+    prompt_zero.push(999);
+    let h0 = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_zero,
+            max_new_tokens: 1,
+            message_boundaries: vec![128],
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            ..Default::default()
+        })
+        .unwrap();
+    drive_request_to_finishing(&mut scheduler, h0, &mut fence);
+    let mut hist0 = PrefixHistory::new([91u8; 32]);
+    hist0.append(&body_zero, &[]).unwrap();
+    let lookup0 = scheduler.cache().lookup(&hist0).unwrap();
+    let cp0 = lookup0.checkpoint.unwrap();
+    assert_eq!(lookup0.consumed_tokens, 128);
+    let slot0 = scheduler.snapshot_slot(lookup0.snapshot.unwrap());
+
+    let mut rec_zero = BrickRecord::new(
+        "brick_primer_zero",
+        lookup0.pages.clone(),
+        slot0,
+        Some(cp0),
+        0,
+        128,
+        body_zero.clone(),
+        params.clone(),
+    );
+    scheduler.pin_checkpoint(cp0).unwrap();
+    bind_extracted_brick_synthetic_handle(
+        &mut scheduler,
+        &mut synthetic_tokens,
+        &mut synthetic_params,
+        &mut rec_zero,
+        cp0,
+        0,
+        lookup0.consumed_tokens,
+        128,
+    )
+    .unwrap();
+    scheduler.finish(h0).unwrap();
+
+    // `primer_len == 0` MUST register a resolvable `cp-<N>` handle + tokens/params!
+    let expected_handle = format!("cp-{}", cp0.value());
+    assert_eq!(
+        rec_zero.checkpoint_handle.as_deref(),
+        Some(expected_handle.as_str())
+    );
+    let resolved = scheduler
+        .lookup_synthetic_checkpoint(&expected_handle)
+        .unwrap()
+        .expect("primer_len == 0 handle must resolve in lookup_synthetic_checkpoint");
+    assert_eq!(resolved.checkpoint, Some(cp0));
+    assert_eq!(resolved.consumed_tokens, 128);
+    assert_eq!(synthetic_tokens.get(&expected_handle), Some(&body_zero));
+    assert_eq!(
+        synthetic_params.get(&expected_handle),
+        Some(&rec_zero.core_parameters_digest)
+    );
+
+    // Simulate N=4 concurrent fast-path ephemeral mounts on `cp-<N>`: 0 leaked pins!
+    let mut tracker = EphemeralViewTracker::default();
+    for _ in 0..4 {
+        if tracker.register(expected_handle.clone(), cp0) {
+            scheduler.pin_checkpoint(cp0).unwrap();
+        }
+    }
+    for i in 0..4 {
+        let released = tracker.release(&expected_handle);
+        if i < 3 {
+            assert!(released.is_none());
+        } else {
+            let released_cp = released.unwrap();
+            assert_eq!(released_cp, cp0);
+            scheduler.unpin_checkpoint(released_cp).unwrap();
+            let (_, reclaimed) = scheduler.try_reclaim_unpinned_checkpoint(released_cp).unwrap();
+            assert!(!reclaimed, "brick pin must keep checkpoint alive");
+        }
+    }
+    // Unpinning the brick's own pin must reclaim `cp0` cleanly (proving 0 leaked pins!).
+    scheduler.unpin_checkpoint(cp0).unwrap();
+    let (_, reclaimed) = scheduler.try_reclaim_unpinned_checkpoint(cp0).unwrap();
+    assert!(reclaimed, "0 leaked pins: brick eviction must reclaim cp0 cleanly");
+    assert!(
+        scheduler
+            .lookup_synthetic_checkpoint(&expected_handle)
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Publish a `primer_len > 0` brick (`128` primer + `128` body = `256` tokens).
+    let primer_tokens: Vec<u32> = (500..628).collect();
+    let body_primed: Vec<u32> = (700..828).collect();
+    let mut prompt_primed = primer_tokens.clone();
+    prompt_primed.extend_from_slice(&body_primed);
+    prompt_primed.push(999);
+    let h1 = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_primed.clone(),
+            max_new_tokens: 1,
+            message_boundaries: vec![128, 256],
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            ..Default::default()
+        })
+        .unwrap();
+    drive_request_to_finishing(&mut scheduler, h1, &mut fence);
+    let mut hist1 = PrefixHistory::new([91u8; 32]);
+    hist1.append(&prompt_primed[..256], &[]).unwrap();
+    let lookup1 = scheduler.cache().lookup(&hist1).unwrap();
+    let cp1 = lookup1.checkpoint.unwrap();
+    assert_eq!(lookup1.consumed_tokens, 256);
+    let slot1 = scheduler.snapshot_slot(lookup1.snapshot.unwrap());
+
+    let mut rec_primed = BrickRecord::new(
+        "brick_primer_nonzero",
+        lookup1.pages[2..4].to_vec(),
+        slot1,
+        Some(cp1),
+        128,
+        128,
+        body_primed,
+        params,
+    );
+    // `BrickRecord::new` initially populated `Some("cp-...")`; `bind_extracted_brick_synthetic_handle`
+    // MUST clear it to `None` when `primer_len > 0` because `cp1` spans `primer + body`!
+    bind_extracted_brick_synthetic_handle(
+        &mut scheduler,
+        &mut synthetic_tokens,
+        &mut synthetic_params,
+        &mut rec_primed,
+        cp1,
+        128,
+        lookup1.consumed_tokens,
+        256,
+    )
+    .unwrap();
+    scheduler.finish(h1).unwrap();
+
+    assert_eq!(
+        rec_primed.checkpoint_handle, None,
+        "primer_len > 0 brick must clear checkpoint_handle to None"
+    );
+    assert!(
+        scheduler
+            .lookup_synthetic_checkpoint(&format!("cp-{}", cp1.value()))
+            .unwrap()
+            .is_none()
+    );
 }

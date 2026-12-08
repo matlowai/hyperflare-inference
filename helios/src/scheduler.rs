@@ -2715,6 +2715,15 @@ impl RequestScheduler {
         self.cache.lookup_synthetic(handle)
     }
 
+    /// Associates a synthetic `kvlink_checkpoint_id` handle with an existing checkpoint in cache.
+    pub fn register_synthetic_handle(
+        &mut self,
+        id: CheckpointId,
+        handle: Option<String>,
+    ) -> Result<String> {
+        self.cache.register_synthetic_handle(id, handle)
+    }
+
     /// Allocates `pages` physical KV pages and `snapshots` `STATE_ROWS` snapshot slots
     /// from the scheduler's unified cache pool (evicting unpinned cache entries if needed).
     ///

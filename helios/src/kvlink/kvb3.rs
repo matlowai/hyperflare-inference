@@ -1226,6 +1226,13 @@ pub fn register_kvb3_into_registry(
     record.ram_bytes = ram_bytes;
     record.disk_bytes = kvb3.superblock.file_bytes;
     record.nvme_path = Some(path.to_path_buf());
+    record.nvme_owned = false;
+    record.kvb3_identity = Some(Kvb3Identity {
+        encoding_id: Some(kvb3.superblock.encoding_id),
+        model_arch_id: Some(kvb3.superblock.model_arch_id),
+        primer_hash: Some(kvb3.superblock.primer_hash),
+        params_hash: Some(kvb3.superblock.params_hash),
+    });
     record.stamp_gdsf_h(*ram_gdsf_clock);
 
     // Stage payload + register metadata atomically (roll back payload on registry error).

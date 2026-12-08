@@ -1080,6 +1080,129 @@ pub fn read_kvb2_offload_file(path: &Path) -> Result<(Kvb2OffloadHeader, Offload
     Ok((header, payload))
 }
 
+/// Loads an offloaded brick payload from disk, dispatching cleanly between:
+/// - External read-only KVB3 v3.0 files (`KVB3\0\0\0\0` magic), verifying the brick's saved
+///   `Kvb3Identity` and extracting the Flare offload payload (`0` snapshot slots when stripped).
+/// - Helios-owned `KVB2OFFL` offload files, verifying `brick_id` and `core_parameters_digest`.
+pub fn load_offloaded_brick_from_disk(snapshot: &BrickRecord) -> Result<OffloadedBrickPayload> {
+    use std::io::Read as _;
+    let path = snapshot.nvme_path.as_ref().ok_or_else(|| {
+        Error::execution(
+            ExecutionError::State,
+            format!("missing NVMe file path for offloaded brick {:?}", snapshot.brick_id),
+        )
+    })?;
+    let mut magic = [0u8; 8];
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        Error::execution(
+            ExecutionError::State,
+            format!(
+                "failed to open offloaded brick {:?} at {}: {e}",
+                snapshot.brick_id,
+                path.display()
+            ),
+        )
+    })?;
+    file.read_exact(&mut magic).map_err(|e| {
+        Error::execution(
+            ExecutionError::State,
+            format!(
+                "failed to read magic header for brick {:?} at {}: {e}",
+                snapshot.brick_id,
+                path.display()
+            ),
+        )
+    })?;
+    drop(file);
+
+    if magic == KVB3_MAGIC {
+        let (kvb3, _read_ms) =
+            read_kvb3_file(path, snapshot.kvb3_identity.as_ref(), true, false)?;
+        let (_tokens, n_pages, payload) =
+            extract_flare_offload_payload(&kvb3, snapshot.state_stripped())?;
+        if n_pages != snapshot.n_pages || u64::from(kvb3.superblock.n_tokens) != snapshot.n_tokens {
+            return Err(Error::execution(
+                ExecutionError::State,
+                format!(
+                    "KVB3 reload geometry mismatch for brick {:?}: file=({} tokens, {} pages), expected=({} tokens, {} pages)",
+                    snapshot.brick_id,
+                    kvb3.superblock.n_tokens,
+                    n_pages,
+                    snapshot.n_tokens,
+                    snapshot.n_pages
+                ),
+            ));
+        }
+        return Ok(payload);
+    }
+
+    let (header, payload) = read_kvb2_offload_file(path)?;
+    if header.brick_id != snapshot.brick_id
+        || header.core_parameters_digest != hex_digest16(&snapshot.core_parameters_digest)
+    {
+        return Err(Error::execution(
+            ExecutionError::State,
+            format!("NVMe offload header mismatch for brick {:?}", snapshot.brick_id),
+        ));
+    }
+    Ok(payload)
+}
+
+/// Evicts matching bricks from `registry` and unlinks on-disk files ONLY when
+/// `delete_files == true` AND `brick.nvme_owned == true`.
+///
+/// External `.kvb3` files registered via `POST /v1/kv/register_kvb3` have `nvme_owned == false`
+/// and are NEVER unlinked even when `delete_files == true`.
+pub fn evict_bricks_with_disk_policy(
+    registry: &mut BrickRegistry,
+    brick_ids: &[String],
+    prefix: Option<&str>,
+    all: bool,
+    delete_files: bool,
+) -> Vec<BrickRecord> {
+    let removed = registry.evict(brick_ids, prefix, all);
+    if delete_files {
+        for brick in &removed {
+            if brick.nvme_owned
+                && let Some(path) = brick.nvme_path.as_ref()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    removed
+}
+
+/// Registers (or clears) a brick's synthetic `cp-<N>` checkpoint handle inside `scheduler`
+/// after `/v1/kv/extract` finishes:
+/// - When `primer_len == 0 && lookup_consumed_tokens == endpoint_len as u64`, registers the
+///   handle in `PrefixCheckpointCache` and populates `synthetic_tokens`/`synthetic_params` so
+///   `GET /v1/kv/bricks` exposes a resolvable handle and single-brick `orig_pos_offset == 0`
+///   mounts take the zero-copy fast path.
+/// - When `primer_len > 0` (or `lookup_consumed_tokens != endpoint_len as u64`), clears
+///   `record.checkpoint_handle = None` because `cp_id` spans `primer + body`, never `body` alone.
+pub fn bind_extracted_brick_synthetic_handle(
+    scheduler: &mut crate::scheduler::RequestScheduler,
+    synthetic_tokens: &mut HashMap<String, Vec<u32>>,
+    synthetic_params: &mut HashMap<String, [u8; 16]>,
+    record: &mut BrickRecord,
+    cp_id: CheckpointId,
+    primer_len: usize,
+    lookup_consumed_tokens: u64,
+    endpoint_len: usize,
+) -> Result<()> {
+    if primer_len == 0 && lookup_consumed_tokens == endpoint_len as u64 {
+        let desired = format!("cp-{}", cp_id.value());
+        let handle = scheduler.register_synthetic_handle(cp_id, Some(desired))?;
+        record.checkpoint_handle = Some(handle.clone());
+        synthetic_tokens.insert(handle.clone(), record.tokens.clone());
+        synthetic_params.insert(handle, record.core_parameters_digest);
+    } else {
+        record.checkpoint_handle = None;
+    }
+    Ok(())
+}
+
 /// Extracted `.kvb` brick metadata stored inside [`BrickRegistry`] across VRAM, RAM, and NVMe tiers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrickRecord {
@@ -1098,6 +1221,13 @@ pub struct BrickRecord {
     pub ram_bytes: u64,
     pub disk_bytes: u64,
     pub nvme_path: Option<PathBuf>,
+    /// True ONLY for Helios-owned `.kvb2` offload files written under `--kvlink-nvme-offload-dir`.
+    /// External `.kvb3` files registered via `/v1/kv/register_kvb3` MUST keep `nvme_owned = false`
+    /// so `POST /v1/kv/evict` (`delete_files: true`) never unlinks user-owned `.kvb3` libraries.
+    pub nvme_owned: bool,
+    /// Saved KVB3 fail-closed identity for external `.kvb3` bricks so GDSF-evicted bricks reload
+    /// cleanly with identical identity verification.
+    pub kvb3_identity: Option<Kvb3Identity>,
     pub immutable: bool,
     pub freq: u64,
     pub build_ms: f64,
@@ -1152,6 +1282,8 @@ impl BrickRecord {
             ram_bytes: 0,
             disk_bytes: 0,
             nvme_path: None,
+            nvme_owned: false,
+            kvb3_identity: None,
             immutable: false,
             freq: 1,
             build_ms: 1.0,
