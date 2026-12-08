@@ -567,6 +567,7 @@ pub(super) fn prepare_validated_inference(
             max_new_tokens,
             reasoning_cut,
             loop_breaker,
+            loop_breaker_profile: opts.loop_breaker_profile,
             wait_fork_governor: opts.wait_fork_governor.clone().filter(|cfg| cfg.enabled),
             stop_sequences,
             stop_strings,

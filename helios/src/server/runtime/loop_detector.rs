@@ -26,6 +26,8 @@ pub struct LoopTelemetrySnapshot {
     pub triggered: bool,
     pub source: Option<String>,
     pub mode: String,
+    #[serde(default)]
+    pub profile: String,
     pub reasoning_tokens: usize,
     #[serde(default)]
     pub phase1_nov8_2k: Option<f32>,
@@ -198,9 +200,13 @@ impl Default for ThinkLoopDetector {
 
 impl ThinkLoopDetector {
     pub fn new() -> Self {
+        Self::for_profile(super::super::loop_policy::LoopBreakerProfile::default())
+    }
+
+    pub fn for_profile(profile: super::super::loop_policy::LoopBreakerProfile) -> Self {
         Self::with_policies(
             DeterministicNgramLoopPolicy::default(),
-            super::super::loop_policy::LearnedMicroLoopPolicy::default(),
+            super::super::loop_policy::LearnedMicroLoopPolicy::for_profile(profile),
         )
     }
 
@@ -479,6 +485,10 @@ impl ThinkLoopDetector {
         self.peak_micro_prob
     }
 
+    pub fn profile(&self) -> super::super::loop_policy::LoopBreakerProfile {
+        self.micro_policy.profile
+    }
+
     pub fn telemetry_snapshot(
         &self,
         mode: super::super::inference::LoopBreakerMode,
@@ -490,6 +500,7 @@ impl ThinkLoopDetector {
             triggered: self.triggered,
             source: self.last_trigger_source.map(str::to_owned),
             mode: mode.as_str().to_owned(),
+            profile: self.micro_policy.profile.as_str().to_owned(),
             reasoning_tokens: self.reasoning_tokens,
             phase1_nov8_2k: self.phase1_nov8_2k,
             phase1_h20_2k: self.phase1_h20_2k,

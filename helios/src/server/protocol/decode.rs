@@ -707,6 +707,18 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         }
         options.loop_breaker_mode = parsed;
     }
+    if present(body, "loop_breaker_profile") {
+        let profile = field(body, "loop_breaker_profile").map_err(|_| {
+            crate::Error::from(
+                "loop_breaker_profile must be a string (\"pooled_multilang\", \"python\", \"rust\", \"javascript\", or \"v1\")",
+            )
+        })?;
+        let parsed = super::super::loop_policy::LoopBreakerProfile::parse(profile)?;
+        if protocol == Protocol::Completions {
+            return Err("loop_breaker_profile is not supported by raw Completions".into());
+        }
+        options.loop_breaker_profile = parsed;
+    }
     if present(body, "include_loop_telemetry") {
         options.include_loop_telemetry = flag(body, "include_loop_telemetry", false)?;
     }

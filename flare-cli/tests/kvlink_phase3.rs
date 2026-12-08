@@ -50,12 +50,14 @@ use flare_helios::{
         DEFAULT_WAIT_FORK_MIN_TOKENS, DeterministicNgramLoopPolicy, LOOP_BREAKER_CHECK_STRIDE,
         LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW,
         LOOP_MICRO_CONSEC_K, LOOP_MICRO_EVAL_STRIDE, LOOP_MICRO_FEATURE_DIM,
-        LOOP_MICRO_MIN_FIRE_T, LOOP_MICRO_THRESHOLD, LearnedMicroLoopPolicy, LoopBreakerMode,
-        LoopPolicyContext, LoopTelemetrySnapshot, PHASE1_CHECKPOINT_2K, PHASE1_CHECKPOINT_4K,
-        ReasoningLoopPolicy, ThinkLoopDetector, WaitForkDecision, WaitForkGovernor,
-        WaitForkGovernorConfig, compute_logprob_step_stats, decode_chat_options,
-        extract_loop_features, has_token_ngram_loop, render_chat_prefix_for_system,
-        render_kvlink_chat_tail, score_loop_micro_mlp,
+        LOOP_MICRO_MIN_FIRE_T, LOOP_MICRO_STAGE30_CONSEC_K, LOOP_MICRO_STAGE30_PYTHON_CONSEC_K,
+        LOOP_MICRO_STAGE30_THRESHOLD, LOOP_MICRO_THRESHOLD, LearnedMicroLoopPolicy,
+        LoopBreakerMode, LoopBreakerProfile, LoopPolicyContext, LoopTelemetrySnapshot,
+        PHASE1_CHECKPOINT_2K, PHASE1_CHECKPOINT_4K, ReasoningLoopPolicy, ThinkLoopDetector,
+        WaitForkDecision, WaitForkGovernor, WaitForkGovernorConfig, compute_logprob_step_stats,
+        decode_chat_options, extract_loop_features, has_token_ngram_loop,
+        render_chat_prefix_for_system, render_kvlink_chat_tail, score_loop_micro_mlp,
+        score_loop_micro_mlp_profile,
     },
 };
 use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
@@ -928,7 +930,7 @@ fn phase3_learned_micro_loop_hysteresis_reset_and_verbatim_fallback() {
     };
     let mut detector = ThinkLoopDetector::with_policies(
         det_disabled,
-        LearnedMicroLoopPolicy::default(),
+        LearnedMicroLoopPolicy::for_profile(LoopBreakerProfile::V1),
     );
 
     // Realistic in-distribution productive reasoning stream (matching real Qwen4 SWE-bench stats:
@@ -3608,4 +3610,284 @@ fn audit160_finalize_kv_extract_synthetic_handle_primer_zero_vs_nonzero() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn stage30_multilang_and_specialist_heads_bit_exact_python_parity() {
+    // 1. Deterministic 24-dim feature vectors covering productive reasoning, late paraphrase
+    //    spiral, deep verbatim loop, and high-entropy exploration (exact Python reference
+    //    probabilities computed directly from Stage 30 `weights.json`).
+    let test_vectors: [[f32; LOOP_MICRO_FEATURE_DIM]; 4] = [
+        [
+            3.5849625, 0.1875, 0.42, 0.28, 0.90, 0.96, 0.693, 0.693, 0.693, 0.18, 0.22, 0.01,
+            0.02, 0.25, 0.45, 0.44, 0.46, 0.35, -0.02, 0.18, 0.16, -0.35, 0.86, 5.2,
+        ],
+        [
+            4.5849625, 0.375, 0.16, 0.09, 0.38, 0.42, 2.30, 2.08, 1.79, 0.58, 0.72, 0.35, 0.52,
+            0.03, 0.22, 0.24, 0.38, 0.20, -0.14, 0.09, 0.05, -0.18, 0.93, 6.8,
+        ],
+        [
+            5.0, 0.50, 0.08, 0.04, 0.15, 0.18, 3.0, 2.7, 2.4, 0.85, 0.92, 0.72, 0.84, 0.01, 0.10,
+            0.12, 0.25, 0.10, -0.13, 0.05, 0.02, -0.08, 0.97, 8.5,
+        ],
+        [
+            4.0, 0.25, 0.48, 0.31, 0.92, 0.97, 0.693, 0.693, 0.693, 0.15, 0.19, 0.005, 0.01, 0.30,
+            0.82, 0.78, 0.70, 0.55, 0.08, 0.32, 0.34, -0.68, 0.74, 3.1,
+        ],
+    ];
+    let expected: [(LoopBreakerProfile, [f64; 4]); 4] = [
+        (
+            LoopBreakerProfile::PooledMultilang,
+            [0.07437198, 0.00605402, 0.0004889, 0.00206752],
+        ),
+        (
+            LoopBreakerProfile::Python,
+            [0.00765471, 0.0133054, 0.00174164, 0.00007834],
+        ),
+        (
+            LoopBreakerProfile::Rust,
+            [0.13151999, 0.00447349, 0.0004279, 0.00148034],
+        ),
+        (
+            LoopBreakerProfile::Javascript,
+            [0.01194006, 0.00006265, 0.00000007, 0.00030912],
+        ),
+    ];
+
+    let mut max_err = 0.0f64;
+    for (profile, py_probs) in expected {
+        for (idx, (feat, &py_p)) in test_vectors.iter().zip(py_probs.iter()).enumerate() {
+            let rust_p = f64::from(score_loop_micro_mlp_profile(profile, feat));
+            let err = (rust_p - py_p).abs();
+            max_err = max_err.max(err);
+            assert!(
+                err < 1e-6,
+                "Stage 30 {:?} vector[{idx}] parity mismatch: rust={rust_p:.9} py={py_p:.9} err={err:.2e}",
+                profile
+            );
+        }
+    }
+
+    // 2. Also cross-check live Stage 30 `weights.json` files directly on disk against embedded
+    //    Rust tables across real SWE-bench golden vectors (`max_prob_err < 1e-6`).
+    let pack_entries = [
+        (
+            LoopBreakerProfile::PooledMultilang,
+            "/mnt/weights/ai/kvlink/overnight_2026_12_07/detector_pack/pooled_multilang/model/weights.json",
+        ),
+        (
+            LoopBreakerProfile::Python,
+            "/mnt/weights/ai/kvlink/overnight_2026_12_07/detector_pack/specialist_python_combined/model/weights.json",
+        ),
+        (
+            LoopBreakerProfile::Rust,
+            "/mnt/weights/ai/kvlink/overnight_2026_12_07/detector_pack/specialist_rust/model/weights.json",
+        ),
+        (
+            LoopBreakerProfile::Javascript,
+            "/mnt/weights/ai/kvlink/overnight_2026_12_07/detector_pack/specialist_javascript/model/weights.json",
+        ),
+    ];
+    let golden_path = std::path::Path::new(
+        "/mnt/weights/ai/kvlink/traces/flare_h20_swebench_train54_disjoint/rust_parity_golden_vectors.json",
+    );
+    if golden_path.exists() {
+        let golden_vals: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(golden_path).unwrap()).unwrap();
+        let golden_feats: Vec<[f32; LOOP_MICRO_FEATURE_DIM]> = golden_vals
+            .iter()
+            .map(|v| {
+                let arr = v["expected_features"].as_array().unwrap();
+                let mut f = [0.0f32; LOOP_MICRO_FEATURE_DIM];
+                for (i, x) in arr.iter().enumerate() {
+                    f[i] = x.as_f64().unwrap() as f32;
+                }
+                f
+            })
+            .collect();
+
+        for (profile, wpath) in pack_entries {
+            let p = std::path::Path::new(wpath);
+            if !p.exists() {
+                continue;
+            }
+            let d: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            assert_eq!(d["min_fire_t"].as_u64().unwrap() as usize, profile.min_fire_t());
+            assert_eq!(d["consec_k_at_128"].as_u64().unwrap() as usize, profile.consec_k());
+            assert!(
+                (d["threshold"].as_f64().unwrap() as f32 - profile.threshold()).abs() < 1e-6
+            );
+
+            let mu: Vec<f64> = d["mu"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let sd: Vec<f64> = d["sd"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let w1: Vec<Vec<f64>> = d["w1"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect()).collect();
+            let b1: Vec<f64> = d["b1"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let w2: Vec<Vec<f64>> = d["w2"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect()).collect();
+            let b2: Vec<f64> = d["b2"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let w3: Vec<f64> = d["w3"][0].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let b3 = d["b3"][0].as_f64().unwrap();
+
+            for (g_idx, feat) in golden_feats.iter().enumerate() {
+                let mut x = [0.0f64; 24];
+                for j in 0..24 {
+                    x[j] = (f64::from(feat[j]) - mu[j]) / sd[j];
+                }
+                let mut h1 = [0.0f64; 32];
+                for i in 0..32 {
+                    let mut acc = b1[i];
+                    for j in 0..24 {
+                        acc += w1[i][j] * x[j];
+                    }
+                    h1[i] = acc.max(0.0);
+                }
+                let mut h2 = [0.0f64; 16];
+                for i in 0..16 {
+                    let mut acc = b2[i];
+                    for j in 0..32 {
+                        acc += w2[i][j] * h1[j];
+                    }
+                    h2[i] = acc.max(0.0);
+                }
+                let mut logit = b3;
+                for j in 0..16 {
+                    logit += w3[j] * h2[j];
+                }
+                let ref_p = if logit >= 0.0 {
+                    1.0 / (1.0 + (-logit).exp())
+                } else {
+                    let e = logit.exp();
+                    e / (1.0 + e)
+                };
+                let rust_p = f64::from(score_loop_micro_mlp_profile(profile, feat));
+                let err = (rust_p - ref_p).abs();
+                max_err = max_err.max(err);
+                assert!(
+                    err < 1e-6,
+                    "Stage 30 {:?} golden[{g_idx}] mismatch: rust={rust_p:.9} ref={ref_p:.9} err={err:.2e}",
+                    profile
+                );
+            }
+        }
+    }
+    eprintln!("[stage30 parity summary] max_prob_err={max_err:.2e}");
+}
+
+#[test]
+fn stage30_loop_breaker_profile_parsing_hysteresis_and_telemetry() {
+    // 1. Verify verbatim fallback floor remains strictly 24_576 across all profiles.
+    assert_eq!(LOOP_BREAKER_MIN_TOKENS, 24_576);
+    assert!((LOOP_MICRO_STAGE30_THRESHOLD - 0.65).abs() < 1e-6);
+    assert_eq!(LOOP_MICRO_STAGE30_CONSEC_K, 4);
+    assert_eq!(LOOP_MICRO_STAGE30_PYTHON_CONSEC_K, 6);
+
+    // 2. Verify HTTP decode_chat_options defaults & explicit profile parsing + 400 on invalid.
+    let base_msg = json!([{"role": "user", "content": "hi"}]);
+    let default_opts = decode_chat_options(json!({
+        "model": "qwen4",
+        "messages": base_msg
+    }))
+    .unwrap();
+    assert_eq!(
+        default_opts.loop_breaker_profile,
+        LoopBreakerProfile::PooledMultilang,
+        "omitted loop_breaker_profile must default to pooled_multilang"
+    );
+
+    let cases = [
+        ("pooled_multilang", LoopBreakerProfile::PooledMultilang, "pooled_multilang", 0.65f32, 4usize),
+        ("python", LoopBreakerProfile::Python, "python", 0.65, 6),
+        ("specialist_python_combined", LoopBreakerProfile::Python, "python", 0.65, 6),
+        ("rust", LoopBreakerProfile::Rust, "rust", 0.65, 4),
+        ("specialist_rust", LoopBreakerProfile::Rust, "rust", 0.65, 4),
+        ("javascript", LoopBreakerProfile::Javascript, "javascript", 0.65, 4),
+        ("js", LoopBreakerProfile::Javascript, "javascript", 0.65, 4),
+        ("specialist_javascript", LoopBreakerProfile::Javascript, "javascript", 0.65, 4),
+        ("v1", LoopBreakerProfile::V1, "v1", 0.90, 12),
+    ];
+    for (raw, expected_profile, expected_str, expected_thresh, expected_k) in cases {
+        let opts = decode_chat_options(json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "loop_breaker_profile": raw
+        }))
+        .unwrap();
+        assert_eq!(opts.loop_breaker_profile, expected_profile);
+        assert_eq!(opts.loop_breaker_profile.as_str(), expected_str);
+        assert!((opts.loop_breaker_profile.threshold() - expected_thresh).abs() < 1e-6);
+        assert_eq!(opts.loop_breaker_profile.consec_k(), expected_k);
+        assert_eq!(opts.loop_breaker_profile.min_fire_t(), 12_288);
+
+        let policy = LearnedMicroLoopPolicy::for_profile(expected_profile);
+        assert_eq!(policy.profile, expected_profile);
+        assert!((policy.threshold - expected_thresh).abs() < 1e-6);
+        assert_eq!(policy.consec_k, expected_k);
+        assert_eq!(policy.min_fire_t, 12_288);
+
+        // Verify `profile` field inside `kvlink_loop` telemetry snapshot!
+        let det = ThinkLoopDetector::for_profile(expected_profile);
+        assert_eq!(det.profile(), expected_profile);
+        let snap = det.telemetry_snapshot(LoopBreakerMode::SoftNudge);
+        let snap_json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(snap_json["profile"], expected_str);
+        assert_eq!(snap_json["mode"], "soft_nudge");
+    }
+
+    // Invalid profile strings and non-strings must fail closed (HTTP 400).
+    assert!(
+        decode_chat_options(json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "loop_breaker_profile": "unknown_lang"
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_chat_options(json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "loop_breaker_profile": 42
+        }))
+        .is_err()
+    );
+
+    // 3. Verify `ThinkLoopDetector::new()` defaults to `pooled_multilang` and respects
+    //    per-profile `consec_k` hysteresis (`4` for `pooled_multilang` vs `6` for `python`).
+    assert_eq!(
+        ThinkLoopDetector::new().profile(),
+        LoopBreakerProfile::PooledMultilang
+    );
+    let det_disabled = DeterministicNgramLoopPolicy {
+        min_tokens: 1_000_000,
+        ..DeterministicNgramLoopPolicy::default()
+    };
+    for (profile, expected_k) in [
+        (LoopBreakerProfile::PooledMultilang, 4usize),
+        (LoopBreakerProfile::Python, 6usize),
+    ] {
+        // Use `threshold = 0.0` with the profile's exact `consec_k` so every 128-tok eval
+        // at >= 12288 counts as a hit, proving the exact `consec_k`-th hit fires!
+        let mut policy = LearnedMicroLoopPolicy::for_profile(profile);
+        assert_eq!(policy.consec_k, expected_k);
+        policy.threshold = 0.0;
+        let mut det = ThinkLoopDetector::with_policies(det_disabled, policy);
+        let stats = (0.35f32, -0.25f32, 0.86f32, 5.1f32);
+        let mut fired_step = None;
+        for step in 1..=(LOOP_MICRO_MIN_FIRE_T + expected_k * LOOP_MICRO_EVAL_STRIDE) {
+            if det.push_reasoning_token_with_telemetry((step % 500) as u32 + 100, Some(stats)) {
+                fired_step = Some(step);
+                break;
+            }
+        }
+        assert_eq!(
+            fired_step,
+            Some(LOOP_MICRO_MIN_FIRE_T + (expected_k - 1) * LOOP_MICRO_EVAL_STRIDE),
+            "{profile:?} must fire on exact consec_k={expected_k} evaluation boundary"
+        );
+        assert_eq!(det.micro_consec_hits(), expected_k);
+        assert_eq!(det.last_trigger_source(), Some("learned_micro_mlp"));
+        let snap = det.telemetry_snapshot(LoopBreakerMode::NudgeCloseThink);
+        assert_eq!(snap.profile, profile.as_str());
+        assert!(snap.triggered);
+    }
 }

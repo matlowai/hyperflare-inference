@@ -208,6 +208,7 @@ impl Fixture {
             max_new_tokens: limit,
             reasoning_cut: None,
             loop_breaker: None,
+            loop_breaker_profile: Default::default(),
             wait_fork_governor: None,
             stop_sequences: vec![],
             stop_strings: vec![],

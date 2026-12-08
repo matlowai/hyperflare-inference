@@ -44,6 +44,8 @@ pub struct Prompt {
     pub reasoning_cut: Option<ReasoningCut>,
     /// Optional online `<think>` repetition loop-breaker configuration.
     pub loop_breaker: Option<LoopBreaker>,
+    /// Selected MicroLoop MLP profile (`pooled_multilang` default, `python`, `rust`, `javascript`, `v1`).
+    pub loop_breaker_profile: super::loop_policy::LoopBreakerProfile,
     /// Optional conditional `\n\n -> Wait` paragraph-boundary governor (opt-in, default `None`).
     pub wait_fork_governor: Option<super::loop_policy::WaitForkGovernorConfig>,
     pub stop_sequences: Vec<Vec<u32>>,
@@ -2267,7 +2269,9 @@ impl<'a> Worker<'a> {
                             }),
                         held_logprobs: VecDeque::new(),
                         loop_detector: {
-                            let mut det = ThinkLoopDetector::new();
+                            let mut det = ThinkLoopDetector::for_profile(
+                                incoming.prompt.loop_breaker_profile,
+                            );
                             if let Some(cfg) = incoming
                                 .prompt
                                 .wait_fork_governor
@@ -2989,7 +2993,8 @@ impl<'a> Worker<'a> {
                     }
                     if triggered_now && !wait_fork_replaced {
                         eprintln!(
-                            "[kvlink] loop_breaker fired: source={} reasoning_tokens={} prob={:.4}",
+                            "[kvlink] loop_breaker fired: profile={} source={} reasoning_tokens={} prob={:.4}",
+                            request.loop_detector.profile().as_str(),
                             request
                                 .loop_detector
                                 .last_trigger_source()
@@ -4915,6 +4920,7 @@ mod tests {
                 max_new_tokens: 10,
                 reasoning_cut: None,
                 loop_breaker: None,
+                loop_breaker_profile: Default::default(),
                 wait_fork_governor: None,
                 stop_sequences: vec![],
                 stop_strings: vec![],

@@ -44,10 +44,11 @@ pub fn decode_chat_options(body: Value) -> Result<RequestOptions> {
 pub use loop_policy::{
     DEFAULT_WAIT_FORK_LOGIT_BIAS, DEFAULT_WAIT_FORK_MAX_RAW_PROB, DEFAULT_WAIT_FORK_MIN_TOKENS,
     LOOP_MICRO_CONSEC_K, LOOP_MICRO_EVAL_STRIDE, LOOP_MICRO_FEATURE_DIM, LOOP_MICRO_MIN_FIRE_T,
-    LOOP_MICRO_THRESHOLD, LOOP_MICRO_WINDOW, LearnedMicroLoopPolicy, WaitForkDecision,
-    WaitForkGovernor, WaitForkGovernorConfig, compute_logprob_step_stats,
-    compute_phase1_nov8_and_h20, extract_loop_features, max_nonoverlap_reps, pack_ngrams,
-    score_loop_micro_mlp,
+    LOOP_MICRO_STAGE30_CONSEC_K, LOOP_MICRO_STAGE30_PYTHON_CONSEC_K,
+    LOOP_MICRO_STAGE30_THRESHOLD, LOOP_MICRO_THRESHOLD, LOOP_MICRO_WINDOW, LearnedMicroLoopPolicy,
+    LoopBreakerProfile, WaitForkDecision, WaitForkGovernor, WaitForkGovernorConfig,
+    compute_logprob_step_stats, compute_phase1_nov8_and_h20, extract_loop_features,
+    max_nonoverlap_reps, pack_ngrams, score_loop_micro_mlp, score_loop_micro_mlp_profile,
 };
 pub use runtime::{
     DeterministicNgramLoopPolicy, EntropyTracker, Generation, GenerationEvent,

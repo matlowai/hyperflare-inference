@@ -178,6 +178,8 @@ impl ThinkingBudget {
     }
 }
 
+pub use super::loop_policy::LoopBreakerProfile;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     pub sampling: Sampling,
@@ -188,6 +190,7 @@ pub struct Options {
     pub output_limit: Option<u64>,
     pub thinking_budget: Option<ThinkingBudget>,
     pub loop_breaker_mode: LoopBreakerMode,
+    pub loop_breaker_profile: LoopBreakerProfile,
     pub include_loop_telemetry: bool,
     pub wait_fork_governor: Option<super::loop_policy::WaitForkGovernorConfig>,
     pub monitor_entropy: bool,
