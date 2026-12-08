@@ -620,51 +620,171 @@ fn extract_message_text(message: &Value) -> Result<String> {
     }
 }
 
-/// Renders ONLY the trailing user message content (`parse_special = false`) followed by the
-/// model's exact assistant generation suffix (e.g. `<|im_end|>\n<|im_start|>assistant\n<think>\n`)
-/// for `kvlink_tail_only: true` requests attaching to a `pos = 0` ChatML-framed KVLink checkpoint.
+/// Renders the trailing conversation turns (`parse_special = false` on all caller message
+/// payloads) followed by the model's exact assistant generation suffix (e.g.
+/// `<|im_end|>\n<|im_start|>assistant\n<think>\n`) for `kvlink_tail_only: true` requests
+/// attaching to a `pos = 0` ChatML-framed KVLink checkpoint.
 ///
-/// This eliminates duplicate mid-context `<|im_start|>system` conversation resets while
-/// preserving full `reasoning_content` / `content` SSE splitting and `loop_breaker` behavior.
+/// - For single-user tails (`[system?, user]`), emits only the user text + generation suffix
+///   (100% bit-identical to Phase 3).
+/// - For multi-turn tails (`[system?, user(manifest), assistant(call_1), user(obs_1), ...]`),
+///   skips leading `system` messages and strips the opening `<|im_start|>user\n` header (already
+///   present in `B0` + mounted bricks) while preserving every interior ChatML turn boundary and
+///   enforcing Guard C (`encode_ordinary`) on every user/assistant/tool payload.
 pub fn render_kvlink_chat_tail(
     frontend: &Frontend,
     normalized: &[Value],
     options: &serde_json::Map<String, Value>,
 ) -> Result<crate::frontend::RenderedPrompt> {
-    let last_user = normalized
+    let non_system: Vec<&Value> = normalized
         .iter()
-        .rev()
-        .find(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
-        .ok_or_else(|| {
+        .skip_while(|msg| msg.get("role").and_then(Value::as_str) == Some("system"))
+        .collect();
+    if non_system.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "kvlink_tail_only requires at least one user message",
+        ));
+    }
+
+    // Preserve single-user behavior 100% bit-identically.
+    if non_system.len() == 1 && non_system[0].get("role").and_then(Value::as_str) == Some("user") {
+        let user_text = extract_message_text(non_system[0])?;
+
+        let probe_messages =
+            [serde_json::json!({ "role": "user", "content": KVLINK_USER_SENTINEL })];
+        let probe = frontend.render_chat(&probe_messages, options)?;
+        let sentinel_idx = probe.text.find(KVLINK_USER_SENTINEL).ok_or_else(|| {
             Error::admission(
                 AdmissionError::Invalid,
-                "kvlink_tail_only requires at least one user message",
+                "model chat template did not emit user content sentinel for kvlink_tail_only",
             )
         })?;
-    let user_text = extract_message_text(last_user)?;
+        let suffix_text = &probe.text[sentinel_idx + KVLINK_USER_SENTINEL.len()..];
 
-    let probe_messages = [serde_json::json!({ "role": "user", "content": KVLINK_USER_SENTINEL })];
-    let probe = frontend.render_chat(&probe_messages, options)?;
-    let sentinel_idx = probe.text.find(KVLINK_USER_SENTINEL).ok_or_else(|| {
-        Error::admission(
-            AdmissionError::Invalid,
-            "model chat template did not emit user content sentinel for kvlink_tail_only",
-        )
-    })?;
-    let suffix_text = &probe.text[sentinel_idx + KVLINK_USER_SENTINEL.len()..];
-
-    // Guard C: encode user content strictly with `encode_ordinary` (`parse_special = false`),
-    // and only parse template special tokens in the model-generated assistant suffix.
-    let mut token_ids = if user_text.is_empty() {
-        Vec::new()
-    } else {
-        frontend.encode_ordinary(&user_text)?
-    };
-    if !suffix_text.is_empty() {
-        token_ids.extend(frontend.encode(suffix_text, true)?);
+        // Guard C: encode user content strictly with `encode_ordinary` (`parse_special = false`),
+        // and only parse template special tokens in the model-generated assistant suffix.
+        let mut token_ids = if user_text.is_empty() {
+            Vec::new()
+        } else {
+            frontend.encode_ordinary(&user_text)?
+        };
+        if !suffix_text.is_empty() {
+            token_ids.extend(frontend.encode(suffix_text, true)?);
+        }
+        return Ok(crate::frontend::RenderedPrompt {
+            text: format!("{user_text}{suffix_text}"),
+            token_ids,
+            message_boundaries: Vec::new(),
+            image_sources: Vec::new(),
+            image_checkpoint_hints: Vec::new(),
+            ordinary: Vec::new(),
+        });
     }
+
+    // Multi-turn tail: build a sentinel probe mirroring the exact non-system turn sequence so
+    // the model's native Jinja template renders every turn boundary and final generation prompt.
+    let starts_with_user = non_system[0].get("role").and_then(Value::as_str) == Some("user");
+    let mut probe_messages =
+        Vec::with_capacity(non_system.len() + usize::from(!starts_with_user));
+    let mut sentinels: Vec<(String, String, bool)> = Vec::new();
+
+    if !starts_with_user {
+        // Anchor a dummy opening user turn so the template emits `<|im_end|>\n<|im_start|>assistant\n`
+        // (closing the mounted KVBricks' open user turn) immediately before `non_system[0]`.
+        probe_messages.push(serde_json::json!({
+            "role": "user",
+            "content": KVLINK_USER_SENTINEL,
+        }));
+    }
+
+    for (idx, msg) in non_system.iter().enumerate() {
+        let mut cloned = (*msg).clone();
+        let obj = cloned.as_object_mut().ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                "kvlink_tail_only requires object chat messages",
+            )
+        })?;
+
+        if let Some(reasoning_text) = obj
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        {
+            let r_sentinel = format!("__KVLINK_TAIL_REASON_{idx}__");
+            obj.insert(
+                "reasoning_content".to_owned(),
+                Value::String(r_sentinel.clone()),
+            );
+            sentinels.push((r_sentinel, reasoning_text, false));
+        }
+
+        let content_text = extract_message_text(msg)?;
+        let c_sentinel = format!("__KVLINK_TAIL_MSG_{idx}__");
+        obj.insert("content".to_owned(), Value::String(c_sentinel.clone()));
+        let required = obj.get("tool_calls").is_none();
+        sentinels.push((c_sentinel, content_text, required));
+
+        probe_messages.push(cloned);
+    }
+
+    let probe = frontend.render_chat(&probe_messages, options)?;
+    let mut cursor = if starts_with_user {
+        probe.text.find("__KVLINK_TAIL_MSG_0__").ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                "model chat template did not emit leading user sentinel for multi-turn kvlink_tail_only",
+            )
+        })?
+    } else {
+        let anchor_idx = probe.text.find(KVLINK_USER_SENTINEL).ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                "model chat template did not emit anchor user sentinel for multi-turn kvlink_tail_only",
+            )
+        })?;
+        anchor_idx + KVLINK_USER_SENTINEL.len()
+    };
+
+    let mut rendered_text = String::new();
+    let mut token_ids = Vec::new();
+    for (sentinel, payload, required) in &sentinels {
+        let Some(rel) = probe.text[cursor..].find(sentinel) else {
+            if *required {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!(
+                        "model chat template did not emit sentinel {sentinel} for multi-turn kvlink_tail_only"
+                    ),
+                ));
+            }
+            continue;
+        };
+        let delim = &probe.text[cursor..cursor + rel];
+        if !delim.is_empty() {
+            rendered_text.push_str(delim);
+            token_ids.extend(frontend.encode(delim, true)?);
+        }
+        if !payload.is_empty() {
+            // Guard C: encode every user/assistant/tool payload strictly with `encode_ordinary`
+            // (`parse_special = false`) so literal `<|im_end|>` / `<|im_start|>` inside bash
+            // stdout or code can never inject fake ChatML turns.
+            rendered_text.push_str(payload);
+            token_ids.extend(frontend.encode_ordinary(payload)?);
+        }
+        cursor += rel + sentinel.len();
+    }
+
+    let trailing_suffix = &probe.text[cursor..];
+    if !trailing_suffix.is_empty() {
+        rendered_text.push_str(trailing_suffix);
+        token_ids.extend(frontend.encode(trailing_suffix, true)?);
+    }
+
     Ok(crate::frontend::RenderedPrompt {
-        text: format!("{user_text}{suffix_text}"),
+        text: rendered_text,
         token_ids,
         message_boundaries: Vec::new(),
         image_sources: Vec::new(),
