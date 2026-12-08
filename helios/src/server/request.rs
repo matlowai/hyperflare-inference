@@ -507,12 +507,16 @@ pub(super) fn prepare_validated_inference(
             }
         }
     };
+    let wait_governor_enabled = opts
+        .wait_fork_governor
+        .as_ref()
+        .is_some_and(|cfg| cfg.enabled);
     let internal_logprobs = (opts.monitor_entropy
         || opts.include_loop_telemetry
+        || wait_governor_enabled
         || opts.loop_breaker_mode != LoopBreakerMode::Off)
         && config.max_top_logprobs > 0;
-    let loop_telemetry_output = opts
-        .include_loop_telemetry
+    let loop_telemetry_output = (opts.include_loop_telemetry || wait_governor_enabled)
         .then(|| output.clone())
         .flatten();
     let preserve_message_anchor = output
@@ -530,6 +534,7 @@ pub(super) fn prepare_validated_inference(
             max_new_tokens,
             reasoning_cut,
             loop_breaker,
+            wait_fork_governor: opts.wait_fork_governor.clone().filter(|cfg| cfg.enabled),
             stop_sequences,
             stop_strings,
             grammar,

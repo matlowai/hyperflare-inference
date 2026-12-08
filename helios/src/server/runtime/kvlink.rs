@@ -239,6 +239,7 @@ impl ModelRuntime {
             max_new_tokens: 1,
             reasoning_cut: None,
             loop_breaker: None,
+            wait_fork_governor: None,
             stop_sequences: Vec::new(),
             stop_strings: Vec::new(),
             grammar: None,
@@ -1837,4 +1838,57 @@ impl<'a> Worker<'a> {
         )?;
         Ok(rewound)
     }
+
+    /// Parks an active request after the conditional `\n\n -> Wait` fork governor substituted
+    /// a low-conviction `Wait` token with a biased continuation `replacement`, trimming KV
+    /// history back to `park.exact_len` (before the rejected `Wait`) and appending `replacement`
+    /// for seamless prefix-cache re-admission.
+    pub(super) fn execute_wait_fork_replace(
+        &mut self,
+        slot: usize,
+        park: &WaitForkPark,
+    ) -> Result<()> {
+        let Some(request) = self.active[slot].as_ref() else {
+            return Ok(());
+        };
+        if request.incoming.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let handle = request.request;
+        let live = self.scheduler.request(handle)?;
+        if park.remaining == 0 {
+            let prompt_tokens = request
+                .carried
+                .prompt_tokens
+                .unwrap_or(live.prompt_tokens);
+            let generated_tokens = request.carried.generated_tokens + park.emitted;
+            let reused_prompt_tokens = request
+                .carried
+                .reused_prompt_tokens
+                .unwrap_or(live.reused_prompt_tokens());
+            request.incoming.emit_finished(GenerationEvent::Finished {
+                prompt_tokens,
+                generated_tokens,
+                reused_prompt_tokens,
+                reason: "length",
+                termination: crate::output::Termination::OutputLimit,
+                stop_sequence: None,
+            });
+            self.scheduler.cancel(handle)?;
+            self.clear_active_slot(slot);
+            return Ok(());
+        }
+        let mut tokens = live.tokens()[..park.exact_len].to_vec();
+        tokens.push(park.replacement);
+        self.park_with_tokens(slot, tokens, park.emitted, park.remaining, false, None, false)
+    }
+}
+
+/// Deferred rollback/replacement state when [`super::super::loop_policy::WaitForkGovernor`]
+/// steers a low-conviction newline `Wait` fork onto a biased continuation token.
+pub(super) struct WaitForkPark {
+    pub(super) exact_len: usize,
+    pub(super) emitted: u32,
+    pub(super) remaining: u32,
+    pub(super) replacement: u32,
 }

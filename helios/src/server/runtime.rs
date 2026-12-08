@@ -44,6 +44,8 @@ pub struct Prompt {
     pub reasoning_cut: Option<ReasoningCut>,
     /// Optional online `<think>` repetition loop-breaker configuration.
     pub loop_breaker: Option<LoopBreaker>,
+    /// Optional conditional `\n\n -> Wait` paragraph-boundary governor (opt-in, default `None`).
+    pub wait_fork_governor: Option<super::loop_policy::WaitForkGovernorConfig>,
     pub stop_sequences: Vec<Vec<u32>>,
     pub stop_strings: Vec<String>,
     pub grammar: Option<crate::grammar::RequestGrammar>,
@@ -2226,7 +2228,23 @@ impl<'a> Worker<'a> {
                                     })
                             }),
                         held_logprobs: VecDeque::new(),
-                        loop_detector: ThinkLoopDetector::new(),
+                        loop_detector: {
+                            let mut det = ThinkLoopDetector::new();
+                            if let Some(cfg) = incoming
+                                .prompt
+                                .wait_fork_governor
+                                .clone()
+                                .filter(|c| c.enabled)
+                            {
+                                det.attach_wait_governor(
+                                    super::loop_policy::WaitForkGovernor::from_frontend(
+                                        cfg,
+                                        self.frontend,
+                                    ),
+                                );
+                            }
+                            det
+                        },
                         entropy: EntropyTracker::default(),
                     }
                 }
@@ -2449,6 +2467,7 @@ impl<'a> Worker<'a> {
         let mut checkpoint_parks: Vec<(usize, RequestHandle, GrammarPark, bool)> = Vec::new();
         let mut loop_breaks: Vec<(usize, RequestHandle, LoopBreakPark)> = Vec::new();
         let mut loop_checkpoint_parks: Vec<(usize, RequestHandle, LoopBreakPark, bool)> = Vec::new();
+        let mut wait_fork_replaces: Vec<(usize, RequestHandle, kvlink::WaitForkPark)> = Vec::new();
         let speculative = !self.config.speculative_widths.is_empty();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
@@ -2463,6 +2482,7 @@ impl<'a> Worker<'a> {
                 || loop_checkpoint_parks
                     .iter()
                     .any(|(_, h, _, _)| *h == token.request)
+                || wait_fork_replaces.iter().any(|(_, h, _)| *h == token.request)
             {
                 continue;
             }
@@ -2542,19 +2562,73 @@ impl<'a> Worker<'a> {
                         continue;
                     }
                 }
-                request.incoming.observe_token_with(token.token, || {
+                let was_open = request
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|reasoning| reasoning.reasoning_open());
+                let mut emitted_token = token.token;
+                let mut wait_fork_replaced = false;
+                if was_open && request.loop_detector.has_wait_governor() {
+                    let raw_lp_ref = completion
+                        .logprobs
+                        .as_ref()
+                        .and_then(|v| v[slot][position].as_ref());
+                    if let super::loop_policy::WaitForkDecision::Biased {
+                        replacement: Some(alt),
+                        ..
+                    } = request.loop_detector.evaluate_wait_fork(
+                        token.token,
+                        raw_lp_ref,
+                        was_open,
+                        request.incoming.prompt.sampling.temperature,
+                        request.incoming.prompt.sampling.seed,
+                    ) {
+                        let grammar_ok = speculative_grammar
+                            || request
+                                .incoming
+                                .prompt
+                                .grammar
+                                .as_ref()
+                                .is_none_or(|g| g.allows(alt));
+                        if grammar_ok {
+                            let live = self.scheduler.request(token.request)?;
+                            let skipped_incl_cur =
+                                burst_counts[slot].saturating_sub(position as u32);
+                            let emitted_before =
+                                live.generated_tokens.saturating_sub(skipped_incl_cur);
+                            let exact_len_before = live.prompt_tokens + emitted_before as usize;
+                            let emitted_after = emitted_before.saturating_add(1);
+                            let remaining = request
+                                .incoming
+                                .prompt
+                                .max_new_tokens
+                                .saturating_sub(emitted_after);
+                            if exact_len_before + 1 < self.config.limits.max_sequence_tokens {
+                                emitted_token = alt;
+                                wait_fork_replaced = true;
+                                wait_fork_replaces.push((
+                                    slot,
+                                    token.request,
+                                    kvlink::WaitForkPark {
+                                        exact_len: exact_len_before,
+                                        emitted: emitted_after,
+                                        remaining,
+                                        replacement: alt,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                request.incoming.observe_token_with(emitted_token, || {
                     Ok(match request.carried.reused_prompt_tokens {
                         Some(reused) => reused,
                         None => self.scheduler.request(token.request)?.reused_prompt_tokens(),
                     })
                 })?;
-                request.last_token = Some(token.token);
-                let was_open = request
-                    .reasoning
-                    .as_ref()
-                    .is_some_and(|reasoning| reasoning.reasoning_open());
+                request.last_token = Some(emitted_token);
                 if let Some(reasoning) = &mut request.reasoning {
-                    if let Err(error) = reasoning.push(token.token) {
+                    if let Err(error) = reasoning.push(emitted_token) {
                         // The budget tracker surfaces errors the client decoder would also report.
                         request.incoming.fail(error);
                         stopped.push(token.request);
@@ -2568,7 +2642,7 @@ impl<'a> Worker<'a> {
                 if !speculative_grammar
                     && let Some(grammar) = &mut request.incoming.prompt.grammar
                 {
-                    if let Err(error) = grammar.advance(token.token) {
+                    if let Err(error) = grammar.advance(emitted_token) {
                         request.incoming.fail(
                             ExecutionError::Completion(Failure::caused_by(
                                 format!("grammar advancement failed: {error}"),
@@ -2586,14 +2660,25 @@ impl<'a> Worker<'a> {
                 }
                 let before = request.incoming.publications.get();
                 let terminating_eos = !request.incoming.prompt.ignore_eos
-                    && self.config.eos_token_ids.contains(&token.token);
+                    && self.config.eos_token_ids.contains(&emitted_token);
                 let raw_logprob = if request.incoming.prompt.needs_device_logprobs()
                     && self.config.max_top_logprobs != 0
                     && !terminating_eos
                 {
                     match completion.logprobs.as_mut().and_then(|v| v[slot][position].take()) {
-                        Some(value) if value.token == token.token
-                            && value.top.iter().all(|(id, _)| (*id as usize) < self.config.contract.vocabulary) => Some(value),
+                        Some(mut value) if value.token == token.token
+                            && value.top.iter().all(|(id, _)| (*id as usize) < self.config.contract.vocabulary) =>
+                        {
+                            if wait_fork_replaced {
+                                value.token = emitted_token;
+                                if let Some(&(_, lp)) =
+                                    value.top.iter().find(|&&(id, _)| id == emitted_token)
+                                {
+                                    value.logprob = lp;
+                                }
+                            }
+                            Some(value)
+                        }
                         _ if request.incoming.prompt.logprobs => {
                             request.incoming.fail(Error::execution(
                                 ExecutionError::Completion,
@@ -2619,7 +2704,7 @@ impl<'a> Worker<'a> {
                 } else {
                     None
                 };
-                let stop = match request.emit_output(token.token, &self.config.eos_token_ids, logprob) {
+                let stop = match request.emit_output(emitted_token, &self.config.eos_token_ids, logprob) {
                     Ok(matched) => matched,
                     Err(error) => {
                         request.incoming.fail(error);
@@ -2832,17 +2917,27 @@ impl<'a> Worker<'a> {
                 } else if !terminating_eos
                     && is_open
                     && (request.incoming.prompt.loop_breaker.is_some()
-                        || request.incoming.prompt.include_loop_telemetry)
+                        || request.incoming.prompt.include_loop_telemetry
+                        || request.loop_detector.has_wait_governor())
                 {
                     let allow_trigger = request.incoming.prompt.loop_breaker.is_some();
                     let (triggered_now, evaluated_micro) = request
                         .loop_detector
                         .observe_reasoning_token_with_telemetry(
-                            token.token,
+                            emitted_token,
                             step_stats,
                             allow_trigger,
                         );
-                    if evaluated_micro && request.incoming.prompt.include_loop_telemetry {
+                    request
+                        .loop_detector
+                        .record_wait_governor_token(emitted_token, self.frontend);
+                    let emit_phase1_checkpoint = matches!(
+                        request.loop_detector.reasoning_tokens(),
+                        PHASE1_CHECKPOINT_2K | PHASE1_CHECKPOINT_4K
+                    );
+                    if (evaluated_micro || emit_phase1_checkpoint)
+                        && request.incoming.prompt.include_loop_telemetry
+                    {
                         let mode = request
                             .incoming
                             .prompt
@@ -2854,7 +2949,7 @@ impl<'a> Worker<'a> {
                             stream_chunk: true,
                         });
                     }
-                    if triggered_now {
+                    if triggered_now && !wait_fork_replaced {
                         eprintln!(
                             "[kvlink] loop_breaker fired: source={} reasoning_tokens={} prob={:.4}",
                             request
@@ -2976,6 +3071,15 @@ impl<'a> Worker<'a> {
         }
         for (slot, _, park) in loop_breaks {
             self.execute_loop_break(slot, &park, false)?;
+        }
+        for (slot, handle, park) in wait_fork_replaces {
+            if self.active[slot].as_ref().is_some_and(|a| {
+                a.request == handle
+                    && a.pending_grammar_park.is_none()
+                    && a.pending_loop_break.is_none()
+            }) {
+                self.execute_wait_fork_replace(slot, &park)?;
+            }
         }
         Ok(())
     }
@@ -4773,6 +4877,7 @@ mod tests {
                 max_new_tokens: 10,
                 reasoning_cut: None,
                 loop_breaker: None,
+                wait_fork_governor: None,
                 stop_sequences: vec![],
                 stop_strings: vec![],
                 logprobs: false,

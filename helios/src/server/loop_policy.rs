@@ -428,6 +428,457 @@ impl LearnedMicroLoopPolicy {
 }
 
 // ============================================================================
+// Phase-1 Early-Warning Checkpoint (`t = 2k / 4k`) & Conditional Wait-Fork Governor
+// ============================================================================
+
+/// Default minimum reasoning tokens before activating the conditional `\n\n -> Wait` governor.
+pub const DEFAULT_WAIT_FORK_MIN_TOKENS: usize = 2048;
+/// Default maximum raw softmax probability for suppressing a newline-boundary `Wait` fork
+/// (genuine high-conviction error catches with `p_raw >= 0.80` are spared untouched).
+pub const DEFAULT_WAIT_FORK_MAX_RAW_PROB: f32 = 0.80;
+/// Default additive logit bias applied to low-conviction `\n\n -> Wait` forks.
+pub const DEFAULT_WAIT_FORK_LOGIT_BIAS: f32 = -2.0;
+
+const DEFAULT_WAIT_TARGET_STRINGS: &[&str] = &["Wait", " Wait", "Hold", " Hold", "wait", " wait"];
+const DEFAULT_NEWLINE_STRINGS: &[&str] = &[
+    "\n", "\n\n", "\n\n\n", ".\n", ".\n\n", ":\n", ":\n\n", "?\n", "?\n\n", "!\n", "!\n\n",
+    ";\n", ";\n\n", ")\n", ")\n\n", "]\n", "]\n\n", "}\n", ",\n", " \n", " \n\n", "\r\n",
+];
+
+fn default_wait_min_tokens() -> usize {
+    DEFAULT_WAIT_FORK_MIN_TOKENS
+}
+fn default_wait_max_raw_prob() -> f32 {
+    DEFAULT_WAIT_FORK_MAX_RAW_PROB
+}
+fn default_wait_logit_bias() -> f32 {
+    DEFAULT_WAIT_FORK_LOGIT_BIAS
+}
+
+/// Computes Phase-1 early-warning checkpoint metrics `(nov8, h20_mean_256)` from the trailing
+/// reasoning token window and optional `H_top20` trace using the exact same estimators as
+/// `extract_loop_features` (`uniq8_2048` and `h20_mean_256`).
+pub fn compute_phase1_nov8_and_h20(tok: &[u32], h20: &[f32]) -> (f32, Option<f32>) {
+    let h8 = pack_ngrams(tok, 8);
+    let nov8 = if h8.is_empty() {
+        1.0
+    } else {
+        let uniq: HashSet<u64> = h8.iter().copied().collect();
+        (uniq.len() as f64 / h8.len() as f64) as f32
+    };
+    let h20_mean = if h20.is_empty() {
+        None
+    } else {
+        Some(mean_f64(tail_slice(h20, 256)) as f32)
+    };
+    (nov8, h20_mean)
+}
+
+/// Opt-in request configuration for the conditional `\n\n -> Wait` paragraph-boundary governor.
+///
+/// Default is disabled (`None` on request options, `enabled: false` on `Default`).
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct WaitForkGovernorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_wait_min_tokens")]
+    pub min_tokens: usize,
+    #[serde(default = "default_wait_max_raw_prob")]
+    pub max_raw_prob: f32,
+    #[serde(default = "default_wait_logit_bias")]
+    pub logit_bias: f32,
+    /// Optional custom trigger strings (defaults to `["Wait", " Wait", "Hold", " Hold", "wait", " wait"]`).
+    #[serde(default)]
+    pub target_tokens: Option<Vec<String>>,
+}
+
+impl Default for WaitForkGovernorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_tokens: DEFAULT_WAIT_FORK_MIN_TOKENS,
+            max_raw_prob: DEFAULT_WAIT_FORK_MAX_RAW_PROB,
+            logit_bias: DEFAULT_WAIT_FORK_LOGIT_BIAS,
+            target_tokens: None,
+        }
+    }
+}
+
+impl WaitForkGovernorConfig {
+    pub fn validate(&self) -> crate::Result<()> {
+        if !self.max_raw_prob.is_finite() || !(0.0..=1.0).contains(&self.max_raw_prob) {
+            return Err("wait_fork_governor.max_raw_prob must be a finite float in [0.0, 1.0]".into());
+        }
+        if !self.logit_bias.is_finite() {
+            return Err("wait_fork_governor.logit_bias must be a finite float".into());
+        }
+        if let Some(tokens) = &self.target_tokens {
+            if tokens.is_empty() || tokens.iter().any(|s| s.is_empty()) {
+                return Err(
+                    "wait_fork_governor.target_tokens must be a nonempty array of nonempty strings"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of evaluating a candidate `<think>` token under [`WaitForkGovernor`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WaitForkDecision {
+    /// Gate not triggered (disabled, outside `<think>`, previous token did not end with `\n`,
+    /// `reasoning_tokens < min_tokens`, or candidate is not a target Wait/Hold token).
+    Pass,
+    /// Candidate was a newline-boundary target token with `p_raw >= max_raw_prob`: genuine
+    /// high-conviction error catch spared with `0` bias.
+    SparedHighConfidence { raw_prob: f32 },
+    /// Candidate was a low-conviction (`p_raw < max_raw_prob`) newline-boundary target token;
+    /// `logit_bias` was applied across target tokens in the top-K distribution.
+    Biased {
+        raw_prob: f32,
+        biased_prob: f32,
+        replacement: Option<u32>,
+    },
+}
+
+/// Tokenizer-agnostic runtime state for the conditional `\n\n -> Wait` fork governor.
+///
+/// Helios's compiled `.safetensors` CUDA graphs do not expose a dynamic per-step `logit_bias`
+/// tensor or copy full-vocabulary logits to CPU. Instead, this governor operates cleanly via
+/// Helios's existing GPU top-20 `TokenLogprobs` + `park_with_tokens` rollback seam (zero CUDA
+/// kernel edits, zero overhead on the `>99%` of tokens that are not low-conviction newline
+/// `Wait` forks), while also exposing [`Self::apply_to_logits`] for direct logit-slice callers
+/// and offline testing.
+#[derive(Clone, Debug)]
+pub struct WaitForkGovernor {
+    config: WaitForkGovernorConfig,
+    target_token_ids: HashSet<u32>,
+    newline_token_ids: HashSet<u32>,
+    prev_was_newline: bool,
+    applied: u64,
+    spared_high_conf: u64,
+    replaced: u64,
+}
+
+impl WaitForkGovernor {
+    /// Constructs a governor with explicitly resolved token-ID sets (ideal for unit tests).
+    pub fn new(
+        config: WaitForkGovernorConfig,
+        target_token_ids: HashSet<u32>,
+        newline_token_ids: HashSet<u32>,
+    ) -> Self {
+        Self {
+            config,
+            target_token_ids,
+            newline_token_ids,
+            prev_was_newline: false,
+            applied: 0,
+            spared_high_conf: 0,
+            replaced: 0,
+        }
+    }
+
+    /// Dynamically resolves target (`Wait`/`Hold`) and newline-ending token IDs from the model's
+    /// live [`crate::frontend::Frontend`] tokenizer with zero hardcoded token IDs.
+    pub fn from_frontend(
+        config: WaitForkGovernorConfig,
+        frontend: &crate::frontend::Frontend,
+    ) -> Self {
+        let mut target_token_ids = HashSet::new();
+        let owned_defaults;
+        let targets: &[String] = match &config.target_tokens {
+            Some(custom) => custom.as_slice(),
+            None => {
+                owned_defaults = DEFAULT_WAIT_TARGET_STRINGS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect::<Vec<_>>();
+                &owned_defaults
+            }
+        };
+        for s in targets {
+            if let Ok(ids) = frontend.encode_ordinary(s)
+                && ids.len() == 1
+            {
+                target_token_ids.insert(ids[0]);
+            }
+            if let Some(id) = frontend.tokenizer().token_to_id(s) {
+                target_token_ids.insert(id);
+            }
+        }
+
+        let mut newline_token_ids = HashSet::new();
+        for s in DEFAULT_NEWLINE_STRINGS {
+            if let Ok(ids) = frontend.encode_ordinary(s)
+                && ids.len() == 1
+            {
+                newline_token_ids.insert(ids[0]);
+            }
+            if let Some(id) = frontend.tokenizer().token_to_id(s) {
+                newline_token_ids.insert(id);
+            }
+        }
+
+        Self::new(config, target_token_ids, newline_token_ids)
+    }
+
+    pub fn config(&self) -> &WaitForkGovernorConfig {
+        &self.config
+    }
+
+    pub fn target_token_ids(&self) -> &HashSet<u32> {
+        &self.target_token_ids
+    }
+
+    pub fn newline_token_ids(&self) -> &HashSet<u32> {
+        &self.newline_token_ids
+    }
+
+    pub fn prev_was_newline(&self) -> bool {
+        self.prev_was_newline
+    }
+
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    pub fn spared_high_conf(&self) -> u64 {
+        self.spared_high_conf
+    }
+
+    pub fn replaced(&self) -> u64 {
+        self.replaced
+    }
+
+    /// Updates `prev_was_newline` using the pre-resolved `newline_token_ids` set.
+    pub fn record_emitted_token(&mut self, token: u32) {
+        self.prev_was_newline = self.newline_token_ids.contains(&token);
+    }
+
+    /// Updates `prev_was_newline` using both the pre-resolved set and the O(1) tokenizer
+    /// `token_bytes` table so every vocabulary token ending in `'\n'` (e.g. `".\n\n"`,
+    /// `":\n"`, `")\n"`) is detected across any tokenizer.
+    pub fn record_emitted_token_with_frontend(
+        &mut self,
+        token: u32,
+        frontend: &crate::frontend::Frontend,
+    ) {
+        self.prev_was_newline = self.newline_token_ids.contains(&token)
+            || frontend
+                .token_bytes(token)
+                .ok()
+                .is_some_and(|bytes| bytes.ends_with(b"\n"));
+    }
+
+    /// Directly applies conditional `logit_bias` to a mutable full-vocab logit vector:
+    /// adds `config.logit_bias` to each `tid` in `target_token_ids` ONLY when
+    /// `enabled && in_think && prev_was_newline && reasoning_tokens >= min_tokens`
+    /// and `raw_softmax_prob(tid) < max_raw_prob`.
+    ///
+    /// Returns `true` if at least one target logit was modified.
+    pub fn apply_to_logits(
+        &mut self,
+        logits: &mut [f32],
+        in_think: bool,
+        reasoning_tokens: usize,
+    ) -> bool {
+        if !self.config.enabled
+            || !in_think
+            || !self.prev_was_newline
+            || reasoning_tokens < self.config.min_tokens
+            || self.target_token_ids.is_empty()
+            || logits.is_empty()
+        {
+            return false;
+        }
+        let max_logit = logits
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
+        if !max_logit.is_finite() {
+            return false;
+        }
+        let denom: f64 = logits
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .map(|v| f64::from(v - max_logit).exp())
+            .sum();
+        if !(denom.is_finite() && denom > 0.0) {
+            return false;
+        }
+        let mut any_applied = false;
+        let mut any_spared = false;
+        for &tid in &self.target_token_ids {
+            let idx = tid as usize;
+            if idx >= logits.len() || !logits[idx].is_finite() {
+                continue;
+            }
+            let p_raw = (f64::from(logits[idx] - max_logit).exp() / denom) as f32;
+            if p_raw >= self.config.max_raw_prob {
+                any_spared = true;
+            } else {
+                logits[idx] += self.config.logit_bias;
+                any_applied = true;
+            }
+        }
+        if any_applied {
+            self.applied += 1;
+        } else if any_spared {
+            self.spared_high_conf += 1;
+        }
+        any_applied
+    }
+
+    /// Evaluates a GPU-sampled `<think>` token against its exact top-K `TokenLogprobs`
+    /// distribution, applying conditional `logit_bias` when `in_think && prev_was_newline
+    /// && reasoning_tokens >= min_tokens && target_token_ids.contains(chosen_token)
+    /// && p_raw(chosen_token) < max_raw_prob`.
+    pub fn evaluate_top_logprobs(
+        &mut self,
+        chosen_token: u32,
+        logprobs: Option<&TokenLogprobs>,
+        in_think: bool,
+        reasoning_tokens: usize,
+        temperature: f32,
+        seed: u64,
+    ) -> WaitForkDecision {
+        if !self.config.enabled
+            || !in_think
+            || !self.prev_was_newline
+            || reasoning_tokens < self.config.min_tokens
+            || !self.target_token_ids.contains(&chosen_token)
+        {
+            return WaitForkDecision::Pass;
+        }
+        let Some(lp) = logprobs else {
+            return WaitForkDecision::Pass;
+        };
+        let chosen_raw_lp = if lp.logprob.is_finite() {
+            lp.logprob
+        } else if let Some(&(_, found)) = lp.top.iter().find(|&&(id, _)| id == chosen_token) {
+            found
+        } else {
+            return WaitForkDecision::Pass;
+        };
+        let raw_prob = f64::from(chosen_raw_lp).min(0.0).exp() as f32;
+        if raw_prob >= self.config.max_raw_prob {
+            self.spared_high_conf += 1;
+            return WaitForkDecision::SparedHighConfidence { raw_prob };
+        }
+
+        // Collect unique top-K candidates (ensuring `chosen_token` is present) and add
+        // `config.logit_bias` to every Wait/Hold target token in log-probability space.
+        let mut candidates: Vec<(u32, f64)> = Vec::with_capacity(lp.top.len() + 1);
+        let mut has_chosen = false;
+        for &(tid, raw_lp) in &lp.top {
+            if !raw_lp.is_finite() {
+                continue;
+            }
+            if candidates.iter().any(|&(id, _)| id == tid) {
+                continue;
+            }
+            let bias = if self.target_token_ids.contains(&tid) {
+                f64::from(self.config.logit_bias)
+            } else {
+                0.0
+            };
+            if tid == chosen_token {
+                has_chosen = true;
+            }
+            candidates.push((tid, f64::from(raw_lp) + bias));
+        }
+        if !has_chosen {
+            candidates.push((
+                chosen_token,
+                f64::from(chosen_raw_lp) + f64::from(self.config.logit_bias),
+            ));
+        }
+
+        // Compute unit-temperature biased probability of `chosen_token` for telemetry.
+        let max_adj = candidates
+            .iter()
+            .map(|&(_, v)| v)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let denom_unit: f64 = candidates.iter().map(|&(_, v)| (v - max_adj).exp()).sum();
+        let chosen_adj = candidates
+            .iter()
+            .find(|&&(id, _)| id == chosen_token)
+            .map_or(f64::NEG_INFINITY, |&(_, v)| v);
+        let biased_prob = if denom_unit.is_finite() && denom_unit > 0.0 {
+            ((chosen_adj - max_adj).exp() / denom_unit) as f32
+        } else {
+            raw_prob
+        };
+
+        // Re-sample from the biased top-K distribution (greedy when temperature <= 0).
+        let selected = if !temperature.is_finite() || temperature <= 0.0 || candidates.len() == 1 {
+            candidates
+                .iter()
+                .copied()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(chosen_token, |(id, _)| id)
+        } else {
+            let inv_t = 1.0 / f64::from(temperature);
+            let max_scaled = candidates
+                .iter()
+                .map(|&(_, v)| v * inv_t)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let mut weights = Vec::with_capacity(candidates.len());
+            let mut total = 0.0f64;
+            for &(tid, v) in &candidates {
+                let w = (v * inv_t - max_scaled).exp();
+                total += w;
+                weights.push((tid, w));
+            }
+            if !(total.is_finite() && total > 0.0) {
+                chosen_token
+            } else {
+                let u = splitmix64_unit_f64(
+                    seed ^ (reasoning_tokens as u64).wrapping_mul(NGRAM_HASH_MULT)
+                        ^ u64::from(chosen_token).wrapping_mul(NGRAM_HASH_ADD),
+                );
+                let target = u * total;
+                let mut acc = 0.0f64;
+                let mut pick = weights.last().map_or(chosen_token, |&(id, _)| id);
+                for &(tid, w) in &weights {
+                    acc += w;
+                    if acc >= target {
+                        pick = tid;
+                        break;
+                    }
+                }
+                pick
+            }
+        };
+
+        self.applied += 1;
+        let replacement = if selected != chosen_token {
+            self.replaced += 1;
+            Some(selected)
+        } else {
+            None
+        };
+        WaitForkDecision::Biased {
+            raw_prob,
+            biased_prob,
+            replacement,
+        }
+    }
+}
+
+fn splitmix64_unit_f64(mut x: u64) -> f64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    // Uniform in [0.0, 1.0) using the top 53 bits.
+    ((x >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+}
+
+// ============================================================================
 // Embedded Static FP32 Weights (`loop_micro_mlp_196.json`, 1,345 params, 5.25 KB)
 // ============================================================================
 const MLP_MU: [f32; 24] = [

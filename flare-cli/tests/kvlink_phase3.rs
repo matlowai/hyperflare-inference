@@ -40,14 +40,16 @@ use flare_helios::{
         SchedulerLimits,
     },
     server::{
-        DeterministicNgramLoopPolicy, LOOP_BREAKER_CHECK_STRIDE, LOOP_BREAKER_MIN_REPS,
-        LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW, LOOP_MICRO_CONSEC_K,
-        LOOP_MICRO_EVAL_STRIDE, LOOP_MICRO_FEATURE_DIM, LOOP_MICRO_MIN_FIRE_T,
-        LOOP_MICRO_THRESHOLD, LearnedMicroLoopPolicy, LoopBreakerMode, LoopPolicyContext,
-        LoopTelemetrySnapshot, ReasoningLoopPolicy, ThinkLoopDetector, compute_logprob_step_stats,
-        decode_chat_options, extract_loop_features,
-        has_token_ngram_loop, render_chat_prefix_for_system, render_kvlink_chat_tail,
-        score_loop_micro_mlp,
+        DEFAULT_WAIT_FORK_LOGIT_BIAS, DEFAULT_WAIT_FORK_MAX_RAW_PROB,
+        DEFAULT_WAIT_FORK_MIN_TOKENS, DeterministicNgramLoopPolicy, LOOP_BREAKER_CHECK_STRIDE,
+        LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM, LOOP_BREAKER_WINDOW,
+        LOOP_MICRO_CONSEC_K, LOOP_MICRO_EVAL_STRIDE, LOOP_MICRO_FEATURE_DIM,
+        LOOP_MICRO_MIN_FIRE_T, LOOP_MICRO_THRESHOLD, LearnedMicroLoopPolicy, LoopBreakerMode,
+        LoopPolicyContext, LoopTelemetrySnapshot, PHASE1_CHECKPOINT_2K, PHASE1_CHECKPOINT_4K,
+        ReasoningLoopPolicy, ThinkLoopDetector, WaitForkDecision, WaitForkGovernor,
+        WaitForkGovernorConfig, compute_logprob_step_stats, decode_chat_options,
+        extract_loop_features, has_token_ngram_loop, render_chat_prefix_for_system,
+        render_kvlink_chat_tail, score_loop_micro_mlp,
     },
 };
 use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
@@ -2079,4 +2081,270 @@ fn phase3b_kvlink_tail_only_multiturn_chatml_and_guard_c() {
     );
     assert_eq!(w_asst.token_ids.iter().filter(|&&t| t == w_im_end).count(), 3);
     assert_eq!(w_asst.token_ids.iter().filter(|&&t| t == w_im_start).count(), 3);
+}
+
+#[test]
+fn r1_wait_fork_governor_options_and_conditional_bias_logic() {
+    use std::collections::HashSet;
+    use flare_helios::execution::TokenLogprobs;
+
+    // 1. Default `wait_fork_governor` is `None` (OFF) and has zero effect on existing requests.
+    let default_opts = decode_chat_options(json!({
+        "model": "qwen4",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert!(default_opts.wait_fork_governor.is_none());
+
+    // 2. Opt-in `wait_fork_governor` decodes exact defaults (`min_tokens=2048`, `max_raw_prob=0.80`, `logit_bias=-2.0`).
+    let opt_in = decode_chat_options(json!({
+        "model": "qwen4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "wait_fork_governor": { "enabled": true }
+    }))
+    .unwrap();
+    let cfg = opt_in.wait_fork_governor.expect("wait_fork_governor decoded");
+    assert!(cfg.enabled);
+    assert_eq!(cfg.min_tokens, DEFAULT_WAIT_FORK_MIN_TOKENS);
+    assert_eq!(cfg.min_tokens, 2048);
+    assert!((cfg.max_raw_prob - DEFAULT_WAIT_FORK_MAX_RAW_PROB).abs() < 1e-6);
+    assert!((cfg.logit_bias - DEFAULT_WAIT_FORK_LOGIT_BIAS).abs() < 1e-6);
+    assert!(cfg.target_tokens.is_none());
+
+    // Reject invalid `max_raw_prob` > 1.0 or empty `target_tokens`.
+    assert!(
+        decode_chat_options(json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "wait_fork_governor": { "enabled": true, "max_raw_prob": 1.5 }
+        }))
+        .is_err()
+    );
+    assert!(
+        decode_chat_options(json!({
+            "model": "qwen4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "wait_fork_governor": { "enabled": true, "target_tokens": [] }
+        }))
+        .is_err()
+    );
+
+    // Synthetic token IDs: WAIT=1, ALT=2, NEWLINE=10, WORD=11.
+    let wait_id = 1u32;
+    let alt_id = 2u32;
+    let nl_id = 10u32;
+    let word_id = 11u32;
+    let make_gov = |enabled: bool| {
+        WaitForkGovernor::new(
+            WaitForkGovernorConfig {
+                enabled,
+                min_tokens: 2048,
+                max_raw_prob: 0.80,
+                logit_bias: -2.0,
+                target_tokens: None,
+            },
+            HashSet::from([wait_id]),
+            HashSet::from([nl_id]),
+        )
+    };
+
+    // Build top-K logprobs where p_raw(WAIT)=0.55 (< 0.80), p_raw(ALT)=0.45.
+    let low_conf_lp = TokenLogprobs {
+        token: wait_id,
+        logprob: 0.55f32.ln(),
+        top: vec![(wait_id, 0.55f32.ln()), (alt_id, 0.45f32.ln())],
+    };
+    // Build top-K logprobs where p_raw(WAIT)=0.88 (>= 0.80), p_raw(ALT)=0.12.
+    let high_conf_lp = TokenLogprobs {
+        token: wait_id,
+        logprob: 0.88f32.ln(),
+        top: vec![(wait_id, 0.88f32.ln()), (alt_id, 0.12f32.ln())],
+    };
+
+    // 3. Disabled governor -> Pass, 0 bias, 0 counters.
+    let mut gov_off = make_gov(false);
+    gov_off.record_emitted_token(nl_id);
+    assert_eq!(
+        gov_off.evaluate_top_logprobs(wait_id, Some(&low_conf_lp), true, 3000, 0.0, 42),
+        WaitForkDecision::Pass
+    );
+    assert_eq!(gov_off.applied(), 0);
+    assert_eq!(gov_off.spared_high_conf(), 0);
+
+    // 4. Non-newline previous token -> Pass, 0 bias.
+    let mut gov = make_gov(true);
+    gov.record_emitted_token(word_id);
+    assert_eq!(
+        gov.evaluate_top_logprobs(wait_id, Some(&low_conf_lp), true, 3000, 0.0, 42),
+        WaitForkDecision::Pass
+    );
+    assert_eq!(gov.applied(), 0);
+
+    // 5. Newline but `t < 2048` OR outside `<think>` (`in_think = false`) -> Pass, 0 bias.
+    gov.record_emitted_token(nl_id);
+    assert_eq!(
+        gov.evaluate_top_logprobs(wait_id, Some(&low_conf_lp), true, 2047, 0.0, 42),
+        WaitForkDecision::Pass
+    );
+    assert_eq!(
+        gov.evaluate_top_logprobs(wait_id, Some(&low_conf_lp), false, 3000, 0.0, 42),
+        WaitForkDecision::Pass
+    );
+    assert_eq!(gov.applied(), 0);
+    assert_eq!(gov.spared_high_conf(), 0);
+
+    // 6. Newline + `t >= 2048` + `p_raw(Wait) = 0.55 < 0.80` -> applies `logit_bias = -2.0`
+    //    (`wait_governor_applied == 1`, biased_prob ~ 0.142, steers onto `alt_id`!).
+    match gov.evaluate_top_logprobs(wait_id, Some(&low_conf_lp), true, 2048, 0.0, 42) {
+        WaitForkDecision::Biased {
+            raw_prob,
+            biased_prob,
+            replacement,
+        } => {
+            assert!((raw_prob - 0.55).abs() < 1e-4);
+            assert!(biased_prob < 0.20, "expected biased_prob ~ 0.142, got {biased_prob}");
+            assert_eq!(replacement, Some(alt_id));
+        }
+        other => panic!("expected Biased decision, got {other:?}"),
+    }
+    assert_eq!(gov.applied(), 1);
+    assert_eq!(gov.spared_high_conf(), 0);
+
+    // 7. Newline + `t >= 2048` + `p_raw(Wait) = 0.88 >= 0.80` -> spares genuine error catch!
+    gov.record_emitted_token(nl_id);
+    match gov.evaluate_top_logprobs(wait_id, Some(&high_conf_lp), true, 2500, 0.0, 42) {
+        WaitForkDecision::SparedHighConfidence { raw_prob } => {
+            assert!((raw_prob - 0.88).abs() < 1e-4);
+        }
+        other => panic!("expected SparedHighConfidence, got {other:?}"),
+    }
+    assert_eq!(gov.applied(), 1);
+    assert_eq!(gov.spared_high_conf(), 1);
+
+    // 8. Direct `apply_to_logits` path: modifies Wait logit by -2.0 when p_raw=0.55, spares when p_raw=0.88.
+    let mut gov_logits = make_gov(true);
+    gov_logits.record_emitted_token(nl_id);
+    let mut logits_low = vec![-100.0f32, 0.55f32.ln(), 0.45f32.ln()];
+    assert!(gov_logits.apply_to_logits(&mut logits_low, true, 2048));
+    assert!((logits_low[wait_id as usize] - (0.55f32.ln() - 2.0)).abs() < 1e-5);
+    assert!((logits_low[alt_id as usize] - 0.45f32.ln()).abs() < 1e-5);
+    assert_eq!(gov_logits.applied(), 1);
+
+    let mut logits_high = vec![-100.0f32, 0.88f32.ln(), 0.12f32.ln()];
+    assert!(!gov_logits.apply_to_logits(&mut logits_high, true, 2048));
+    assert!((logits_high[wait_id as usize] - 0.88f32.ln()).abs() < 1e-5);
+    assert_eq!(gov_logits.spared_high_conf(), 1);
+
+    // 9. Tokenizer-agnostic dynamic resolution on REAL WARMIND Qwen4 tokenizer!
+    let (_wdir, warmind) = load_warmind_real_frontend()
+        .expect("WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202/model.safetensors must be present");
+    let mut w_gov = WaitForkGovernor::from_frontend(
+        WaitForkGovernorConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        &warmind,
+    );
+    let wait_tok = warmind.encode_ordinary("Wait").unwrap()[0];
+    let nl2_tok = warmind.encode_ordinary("\n\n").unwrap()[0];
+    assert!(
+        w_gov.target_token_ids().contains(&wait_tok),
+        "dynamic resolver must include Qwen4 'Wait' token {wait_tok}"
+    );
+    assert!(
+        w_gov.newline_token_ids().contains(&nl2_tok),
+        "dynamic resolver must include Qwen4 '\\n\\n' token {nl2_tok}"
+    );
+    w_gov.record_emitted_token_with_frontend(nl2_tok, &warmind);
+    assert!(w_gov.prev_was_newline());
+}
+
+#[test]
+fn r1_phase1_early_warning_telemetry_2k_4k_and_governor_counters() {
+    use std::collections::HashSet;
+    use flare_helios::execution::TokenLogprobs;
+
+    let mut det = ThinkLoopDetector::new();
+    let mut gov = WaitForkGovernor::new(
+        WaitForkGovernorConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        HashSet::from([9999u32]),
+        HashSet::from([8888u32]),
+    );
+    gov.record_emitted_token(8888);
+    let low_lp = TokenLogprobs {
+        token: 9999,
+        logprob: 0.55f32.ln(),
+        top: vec![(9999, 0.55f32.ln()), (7777, 0.45f32.ln())],
+    };
+    let high_lp = TokenLogprobs {
+        token: 9999,
+        logprob: 0.88f32.ln(),
+        top: vec![(9999, 0.88f32.ln()), (7777, 0.12f32.ln())],
+    };
+    assert!(matches!(
+        gov.evaluate_top_logprobs(9999, Some(&low_lp), true, 2048, 0.0, 1),
+        WaitForkDecision::Biased { replacement: Some(7777), .. }
+    ));
+    assert!(matches!(
+        gov.evaluate_top_logprobs(9999, Some(&high_lp), true, 2048, 0.0, 1),
+        WaitForkDecision::SparedHighConfidence { .. }
+    ));
+    det.attach_wait_governor(gov);
+
+    // Before 2048 tokens: Phase-1 checkpoints are `None`.
+    for step in 1..PHASE1_CHECKPOINT_2K {
+        det.observe_reasoning_token_with_telemetry(
+            1000 + step as u32,
+            Some((0.60, -0.30, 0.80, 2.5)),
+            false,
+        );
+    }
+    let snap_before = det.telemetry_snapshot(LoopBreakerMode::Off);
+    assert!(snap_before.phase1_nov8_2k.is_none());
+    assert!(snap_before.phase1_h20_2k.is_none());
+    assert!(snap_before.phase1_nov8_4k.is_none());
+    assert!(snap_before.phase1_h20_4k.is_none());
+
+    // Step 2048: all-unique tokens -> `phase1_nov8_2k == 1.0`, `phase1_h20_2k == 0.60`.
+    det.observe_reasoning_token_with_telemetry(
+        1000 + PHASE1_CHECKPOINT_2K as u32,
+        Some((0.60, -0.30, 0.80, 2.5)),
+        false,
+    );
+    let snap_2k = det.telemetry_snapshot(LoopBreakerMode::Off);
+    assert!((snap_2k.phase1_nov8_2k.unwrap() - 1.0).abs() < 1e-5);
+    assert!((snap_2k.phase1_h20_2k.unwrap() - 0.60).abs() < 1e-5);
+    assert!(snap_2k.phase1_nov8_4k.is_none());
+
+    // Steps 2049..=4096: repetitive 16-token cycle + lower entropy 0.25 -> `phase1_nov8_4k` drops sharply, `phase1_h20_4k == 0.25`.
+    for step in (PHASE1_CHECKPOINT_2K + 1)..=PHASE1_CHECKPOINT_4K {
+        det.observe_reasoning_token_with_telemetry(
+            (step % 16) as u32 + 10,
+            Some((0.25, -0.10, 0.92, 4.0)),
+            false,
+        );
+    }
+    let snap_4k = det.telemetry_snapshot(LoopBreakerMode::Off);
+    assert!((snap_4k.phase1_nov8_2k.unwrap() - 1.0).abs() < 1e-5);
+    assert!((snap_4k.phase1_h20_2k.unwrap() - 0.60).abs() < 1e-5);
+    assert!(
+        snap_4k.phase1_nov8_4k.unwrap() < 0.05,
+        "expected low nov8 at 4k for 16-token repeat, got {:?}",
+        snap_4k.phase1_nov8_4k
+    );
+    assert!((snap_4k.phase1_h20_4k.unwrap() - 0.25).abs() < 1e-5);
+    assert_eq!(snap_4k.wait_governor_applied, 1);
+    assert_eq!(snap_4k.wait_governor_spared_high_conf, 1);
+
+    // JSON serialization exposes exact `kvlink_loop` field names.
+    let v = serde_json::to_value(&snap_4k).unwrap();
+    assert!(v["phase1_nov8_2k"].is_f64());
+    assert!(v["phase1_h20_2k"].is_f64());
+    assert!(v["phase1_nov8_4k"].is_f64());
+    assert!(v["phase1_h20_4k"].is_f64());
+    assert_eq!(v["wait_governor_applied"], 1);
+    assert_eq!(v["wait_governor_spared_high_conf"], 1);
 }

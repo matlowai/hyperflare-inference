@@ -40,17 +40,20 @@ pub fn decode_chat_options(body: Value) -> Result<RequestOptions> {
     Ok(protocol::decode(protocol::Protocol::Chat, body, false)?.request.options)
 }
 pub use loop_policy::{
+    DEFAULT_WAIT_FORK_LOGIT_BIAS, DEFAULT_WAIT_FORK_MAX_RAW_PROB, DEFAULT_WAIT_FORK_MIN_TOKENS,
     LOOP_MICRO_CONSEC_K, LOOP_MICRO_EVAL_STRIDE, LOOP_MICRO_FEATURE_DIM, LOOP_MICRO_MIN_FIRE_T,
-    LOOP_MICRO_THRESHOLD, LOOP_MICRO_WINDOW, LearnedMicroLoopPolicy, compute_logprob_step_stats,
-    extract_loop_features, max_nonoverlap_reps, pack_ngrams, score_loop_micro_mlp,
+    LOOP_MICRO_THRESHOLD, LOOP_MICRO_WINDOW, LearnedMicroLoopPolicy, WaitForkDecision,
+    WaitForkGovernor, WaitForkGovernorConfig, compute_logprob_step_stats,
+    compute_phase1_nov8_and_h20, extract_loop_features, max_nonoverlap_reps, pack_ngrams,
+    score_loop_micro_mlp,
 };
 pub use runtime::{
     DeterministicNgramLoopPolicy, EntropyTracker, Generation, GenerationEvent,
     LOOP_BREAKER_CHECK_STRIDE, LOOP_BREAKER_MIN_REPS, LOOP_BREAKER_MIN_TOKENS, LOOP_BREAKER_NGRAM,
     LOOP_BREAKER_WINDOW, LoopBreaker, LoopPolicyContext, LoopTelemetrySnapshot, ModelRuntime,
-    Prompt, ReasoningLoopPolicy, RebasedTokens, RewoundTokens, ThinkLoopDetector,
-    format_ruled_out_marker, has_token_ngram_loop, rebase_message_boundaries,
-    splice_rebased_prefix_tokens, splice_rewind_dead_branch_tokens,
+    PHASE1_CHECKPOINT_2K, PHASE1_CHECKPOINT_4K, Prompt, ReasoningLoopPolicy, RebasedTokens,
+    RewoundTokens, ThinkLoopDetector, format_ruled_out_marker, has_token_ngram_loop,
+    rebase_message_boundaries, splice_rebased_prefix_tokens, splice_rewind_dead_branch_tokens,
     truncated_shannon_entropy_top20,
 };
 pub use crate::execution::{PersistentWorkerSnapshot, WorkerState};

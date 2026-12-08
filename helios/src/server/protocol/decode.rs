@@ -709,6 +709,16 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
     if present(body, "include_loop_telemetry") {
         options.include_loop_telemetry = flag(body, "include_loop_telemetry", false)?;
     }
+    if present(body, "wait_fork_governor") {
+        if protocol == Protocol::Completions {
+            return Err("wait_fork_governor is not supported by raw Completions".into());
+        }
+        let cfg: super::super::loop_policy::WaitForkGovernorConfig =
+            serde_json::from_value(body["wait_fork_governor"].clone())
+                .map_err(|e| crate::Error::from(format!("invalid wait_fork_governor: {e}")))?;
+        cfg.validate()?;
+        options.wait_fork_governor = Some(cfg);
+    }
     if present(body, "monitor_entropy") {
         options.monitor_entropy = flag(body, "monitor_entropy", false)?;
     }

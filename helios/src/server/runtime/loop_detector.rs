@@ -12,6 +12,10 @@ use std::collections::{HashMap, VecDeque};
 
 use crate::{AdmissionError, Error, Result};
 
+/// Phase-1 early-warning checkpoint token positions (`2k` and `4k` reasoning tokens).
+pub const PHASE1_CHECKPOINT_2K: usize = 2048;
+pub const PHASE1_CHECKPOINT_4K: usize = 4096;
+
 /// Live telemetry payload emitted under `"kvlink_loop"` in `/v1/chat/completions` responses
 /// and 128-token streaming SSE chunks.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -23,6 +27,18 @@ pub struct LoopTelemetrySnapshot {
     pub source: Option<String>,
     pub mode: String,
     pub reasoning_tokens: usize,
+    #[serde(default)]
+    pub phase1_nov8_2k: Option<f32>,
+    #[serde(default)]
+    pub phase1_h20_2k: Option<f32>,
+    #[serde(default)]
+    pub phase1_nov8_4k: Option<f32>,
+    #[serde(default)]
+    pub phase1_h20_4k: Option<f32>,
+    #[serde(default)]
+    pub wait_governor_applied: u64,
+    #[serde(default)]
+    pub wait_governor_spared_high_conf: u64,
 }
 
 /// Configuration for the online `<think>` repetition loop-breaker.
@@ -167,6 +183,11 @@ pub struct ThinkLoopDetector {
     last_trigger_source: Option<&'static str>,
     last_micro_prob: f32,
     peak_micro_prob: f32,
+    phase1_nov8_2k: Option<f32>,
+    phase1_h20_2k: Option<f32>,
+    phase1_nov8_4k: Option<f32>,
+    phase1_h20_4k: Option<f32>,
+    wait_governor: Option<super::super::loop_policy::WaitForkGovernor>,
 }
 
 impl Default for ThinkLoopDetector {
@@ -213,6 +234,50 @@ impl ThinkLoopDetector {
             last_trigger_source: None,
             last_micro_prob: 0.0,
             peak_micro_prob: 0.0,
+            phase1_nov8_2k: None,
+            phase1_h20_2k: None,
+            phase1_nov8_4k: None,
+            phase1_h20_4k: None,
+            wait_governor: None,
+        }
+    }
+
+    pub fn attach_wait_governor(&mut self, governor: super::super::loop_policy::WaitForkGovernor) {
+        self.wait_governor = Some(governor);
+    }
+
+    pub fn has_wait_governor(&self) -> bool {
+        self.wait_governor
+            .as_ref()
+            .is_some_and(|g| g.config().enabled)
+    }
+
+    pub fn wait_governor(&self) -> Option<&super::super::loop_policy::WaitForkGovernor> {
+        self.wait_governor.as_ref()
+    }
+
+    pub fn wait_governor_mut(&mut self) -> Option<&mut super::super::loop_policy::WaitForkGovernor> {
+        self.wait_governor.as_mut()
+    }
+
+    pub fn evaluate_wait_fork(
+        &mut self,
+        chosen_token: u32,
+        logprobs: Option<&crate::execution::TokenLogprobs>,
+        in_think: bool,
+        temperature: f32,
+        seed: u64,
+    ) -> super::super::loop_policy::WaitForkDecision {
+        let t = self.reasoning_tokens;
+        match self.wait_governor.as_mut() {
+            Some(gov) => gov.evaluate_top_logprobs(chosen_token, logprobs, in_think, t, temperature, seed),
+            None => super::super::loop_policy::WaitForkDecision::Pass,
+        }
+    }
+
+    pub fn record_wait_governor_token(&mut self, token: u32, frontend: &crate::frontend::Frontend) {
+        if let Some(gov) = self.wait_governor.as_mut() {
+            gov.record_emitted_token_with_frontend(token, frontend);
         }
     }
 
@@ -313,6 +378,23 @@ impl ThinkLoopDetector {
         self.reasoning_tokens += 1;
 
         let ring_slice = self.ring.make_contiguous();
+        if self.reasoning_tokens == PHASE1_CHECKPOINT_2K
+            || self.reasoning_tokens == PHASE1_CHECKPOINT_4K
+        {
+            let tok_start = ring_slice.len().saturating_sub(micro_cap);
+            let h20_slice = self.h20.make_contiguous();
+            let (nov8, h20_mean) = super::super::loop_policy::compute_phase1_nov8_and_h20(
+                &ring_slice[tok_start..],
+                h20_slice,
+            );
+            if self.reasoning_tokens == PHASE1_CHECKPOINT_2K {
+                self.phase1_nov8_2k = Some(nov8);
+                self.phase1_h20_2k = h20_mean;
+            } else {
+                self.phase1_nov8_4k = Some(nov8);
+                self.phase1_h20_4k = h20_mean;
+            }
+        }
         if allow_trigger {
             let det_start = ring_slice.len().saturating_sub(self.policy.window);
             let ctx = LoopPolicyContext {
@@ -409,6 +491,15 @@ impl ThinkLoopDetector {
             source: self.last_trigger_source.map(str::to_owned),
             mode: mode.as_str().to_owned(),
             reasoning_tokens: self.reasoning_tokens,
+            phase1_nov8_2k: self.phase1_nov8_2k,
+            phase1_h20_2k: self.phase1_h20_2k,
+            phase1_nov8_4k: self.phase1_nov8_4k,
+            phase1_h20_4k: self.phase1_h20_4k,
+            wait_governor_applied: self.wait_governor.as_ref().map_or(0, |g| g.applied()),
+            wait_governor_spared_high_conf: self
+                .wait_governor
+                .as_ref()
+                .map_or(0, |g| g.spared_high_conf()),
         }
     }
 }

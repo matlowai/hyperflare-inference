@@ -208,6 +208,7 @@ impl Fixture {
             max_new_tokens: limit,
             reasoning_cut: None,
             loop_breaker: None,
+            wait_fork_governor: None,
             stop_sequences: vec![],
             stop_strings: vec![],
             logprobs: false,
