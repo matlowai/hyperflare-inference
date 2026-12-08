@@ -40,7 +40,7 @@ if (-not $vcReady) {
 $env:CARGO_HOME = Join-Path $tools 'cargo'
 $env:RUSTUP_HOME = Join-Path $tools 'rustup'
 $env:CARGO_TARGET_DIR = Join-Path $localDev 'target'
-$env:CARGO_BUILD_JOBS = '4'
+if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '4' }
 $env:CMAKE_GENERATOR = 'Ninja'
 $env:PROTOC = Join-Path $tools 'protoc/bin/protoc.exe'
 $bins = @(

@@ -1548,43 +1548,8 @@ fn capture_headroom_decouples_warm_retention_from_disk_streaming_reserve() {
 
 #[cfg(unix)]
 #[test]
-fn cgroup_v2_memory_limit_clamps_host_budget_with_reclaimable_file_cache() {
-    let gib = 1u64 << 30;
-    assert_eq!(
-        super::parse_cgroup_v2_path("0::/user.slice/container.scope\n"),
-        Some("/user.slice/container.scope")
-    );
-    assert_eq!(super::parse_cgroup_v2_path("1:memory:/docker/abc\n"), None);
-
-    // Unbounded cgroup (`max`) preserves host values.
-    assert_eq!(
-        super::clamp_to_cgroup_v2_limit(200 * gib, 256 * gib, "max\n", "1000\n", None),
-        (200 * gib, 256 * gib)
-    );
-
-    // 32 GiB container using 10 GiB (6 GiB anon + 4 GiB reclaimable inactive_file)
-    // exposes 26 GiB available out of 32 GiB total.
-    let stat = format!("anon {}\ninactive_file {}\n", 6 * gib, 4 * gib);
-    assert_eq!(
-        super::clamp_to_cgroup_v2_limit(
-            200 * gib,
-            256 * gib,
-            &format!("{}\n", 32 * gib),
-            &format!("{}\n", 10 * gib),
-            Some(&stat),
-        ),
-        (26 * gib, 32 * gib)
-    );
-
-    // Host pressure tighter than cgroup ceiling keeps the tighter host value.
-    assert_eq!(
-        super::clamp_to_cgroup_v2_limit(
-            8 * gib,
-            256 * gib,
-            &format!("{}\n", 32 * gib),
-            &format!("{}\n", 10 * gib),
-            Some(&stat),
-        ),
-        (8 * gib, 32 * gib)
-    );
+fn host_memory_bytes_reports_positive_bounded_snapshot() {
+    let (available, total) = super::host_memory_bytes().expect("host memory query");
+    assert!(total > 0);
+    assert!(available <= total);
 }

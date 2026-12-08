@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Result,
-    engram::{Index, Plane, Planes, Table},
+    engram::{Index, Plane, PlaneSegment, Planes, Table},
     execution::GraphKind,
 };
 use std::collections::HashSet;
@@ -74,17 +74,38 @@ fn validate_shards(table: &wire::EngramTable, world: usize, has_scales: bool) ->
     if table.weights.is_some()
         || table.scales.is_some()
         || table.request_buffer.is_empty()
-        || table.shards.len() != world
+        || world == 0
+        || table.shards.len() < world
     {
         return Err(invalid("invalid partitioned embedding storage"));
     }
-    let mut end = 0;
-    for (rank, shard) in table.shards.iter().enumerate() {
-        if shard.rank as usize != rank || shard.first_row != end || shard.rows == 0 {
+    let mut end = 0u64;
+    let mut current_rank: Option<u32> = None;
+    let mut rank_has_planes: Option<bool> = None;
+    for shard in &table.shards {
+        let rank_changed = match current_rank {
+            None => {
+                if shard.rank != 0 {
+                    return Err(invalid(
+                        "embedding partitions must cover table rows in rank order",
+                    ));
+                }
+                true
+            }
+            Some(prev) if shard.rank == prev => false,
+            Some(prev) if shard.rank == prev + 1 => true,
+            Some(_) => {
+                return Err(invalid(
+                    "embedding partitions must cover table rows in rank order",
+                ));
+            }
+        };
+        if shard.rank as usize >= world || shard.first_row != end || shard.rows == 0 {
             return Err(invalid(
                 "embedding partitions must cover table rows in rank order",
             ));
         }
+        current_rank = Some(shard.rank);
         end = end
             .checked_add(shard.rows)
             .ok_or_else(|| invalid("embedding partition overflow"))?;
@@ -99,6 +120,17 @@ fn validate_shards(table: &wire::EngramTable, world: usize, has_scales: bool) ->
                 "single-plane embedding partition cannot carry scales",
             ));
         }
+        let shard_has_planes = shard.weights.is_some();
+        if rank_changed {
+            rank_has_planes = Some(shard_has_planes);
+        } else if rank_has_planes != Some(shard_has_planes) {
+            return Err(invalid("missing embedding partition plane"));
+        }
+    }
+    if current_rank.is_none_or(|last| last as usize + 1 != world) {
+        return Err(invalid(
+            "embedding partitions must cover every deployment rank",
+        ));
     }
     if end != table.rows {
         return Err(invalid("embedding partitions must cover all table rows"));
@@ -116,6 +148,35 @@ fn single_plane_geometry(
         .and_then(|width| width.checked_mul(bytes_per_element))
         .ok_or_else(|| invalid(format!("{label} embedding row width overflow")))?;
     Ok((embedding_width, 0, row_bytes, None))
+}
+
+/// Row byte widths `(weight_row_bytes, scale_row_bytes)` for a payload or legacy Engram table
+/// encoding, matching [`decode`]. Legacy pre-encoding tables (`Unspecified`) use `Fp8E4m3E8m0`.
+pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u64, Option<u64>)> {
+    let resolved = if encoding == wire::engram_table::Encoding::Unspecified as i32 {
+        wire::engram_table::Encoding::Fp8E4m3E8m0
+    } else {
+        wire::engram_table::Encoding::try_from(encoding)
+            .map_err(|_| invalid("unknown n-gram encoding"))?
+    };
+    match resolved {
+        wire::engram_table::Encoding::Fp8E4m3E8m0 => Ok((256, Some(8))),
+        wire::engram_table::Encoding::Nvfp4E4m3Global
+            if embedding_width > 0 && embedding_width % 16 == 0 =>
+        {
+            Ok((u64::from(embedding_width / 2), Some(u64::from(embedding_width / 16))))
+        }
+        wire::engram_table::Encoding::Bf16 if embedding_width > 0 => {
+            let row_bytes = u64::from(embedding_width)
+                .checked_mul(2)
+                .ok_or_else(|| invalid("BF16 embedding row width overflow"))?;
+            Ok((row_bytes, None))
+        }
+        wire::engram_table::Encoding::Fp8E4m3Global if embedding_width > 0 => {
+            Ok((u64::from(embedding_width), None))
+        }
+        _ => Err(invalid("invalid n-gram encoding or embedding width")),
+    }
 }
 
 pub(super) fn decode<F: super::payload::Files>(
@@ -251,31 +312,53 @@ pub(super) fn decode<F: super::payload::Files>(
         {
             return Err(invalid("invalid identity Engram geometry"));
         }
-        let (stored_rows, weights, scales) = if table.shards.is_empty() {
-            (table.rows, table.weights.clone(), table.scales.clone())
-        } else {
-            let shard = table
-                .shards
-                .get(rank)
-                .ok_or_else(|| invalid("embedding partition rank is absent"))?;
-            (shard.rows, shard.weights.clone(), shard.scales.clone())
-        };
-        let plane = |span: Option<wire::Span>, row_bytes: usize| -> Result<Plane> {
-            let span = span.ok_or_else(|| invalid("Engram table lacks a payload plane"))?;
-            if stored_rows.checked_mul(row_bytes as u64) != Some(span.nbytes) {
-                return Err(invalid("Engram payload geometry mismatch"));
+        let make_plane = |segments: &[(u64, Option<wire::Span>)], row_bytes: usize| -> Result<Plane> {
+            let mut built = Vec::with_capacity(segments.len());
+            for (stored_rows, span) in segments {
+                let span = span
+                    .as_ref()
+                    .ok_or_else(|| invalid("Engram table lacks a payload plane"))?;
+                if stored_rows.checked_mul(row_bytes as u64) != Some(span.nbytes) {
+                    return Err(invalid("Engram payload geometry mismatch"));
+                }
+                built.push(PlaneSegment {
+                    file: archive.source_index(span)?,
+                    offset: archive.source(span)?.1,
+                    nbytes: usize::try_from(span.nbytes)
+                        .map_err(|_| invalid("Engram plane exceeds host range"))?,
+                });
             }
-            Ok(Plane {
-                file: archive.source_index(&span)?,
-                offset: archive.source(&span)?.1,
-                nbytes: usize::try_from(span.nbytes)
-                    .map_err(|_| invalid("Engram plane exceeds host range"))?,
-                row_bytes,
-            })
+            Plane::from_segments(built, row_bytes)
+        };
+        let (weight_segments, scale_segments): (Vec<_>, Vec<_>) = if table.shards.is_empty() {
+            (
+                vec![(table.rows, table.weights.clone())],
+                vec![(table.rows, table.scales.clone())],
+            )
+        } else {
+            let rank_shards: Vec<_> = table
+                .shards
+                .iter()
+                .filter(|shard| shard.rank as usize == rank)
+                .collect();
+            if rank_shards.is_empty() {
+                return Err(invalid("embedding partition rank is absent"));
+            }
+            let weights = rank_shards
+                .iter()
+                .map(|shard| (shard.rows, shard.weights.clone()))
+                .collect();
+            let scales = rank_shards
+                .iter()
+                .map(|shard| (shard.rows, shard.scales.clone()))
+                .collect();
+            (weights, scales)
         };
         let planes = Planes {
-            weights: plane(weights, row_bytes)?,
-            scales: scale_bytes.map(|bytes| plane(scales, bytes)).transpose()?,
+            weights: make_plane(&weight_segments, row_bytes)?,
+            scales: scale_bytes
+                .map(|bytes| make_plane(&scale_segments, bytes))
+                .transpose()?,
         };
         let compact_heads = (gpu && !table.shards.is_empty() && world > 1 && heads % world == 0)
             .then_some(heads / world);
@@ -1240,5 +1323,118 @@ mod tests {
                 "expected rejection for global_scale={bad_scale}"
             );
         }
+    }
+
+    #[test]
+    fn multi_segment_shards_per_rank_validate_and_decode_for_tp1_and_tp2() {
+        let archive = StubFiles::new();
+        let make_multi = |world: usize, shard_ranks: [u32; 4]| {
+            let heads = if world == 1 { 24u64 } else { 24u64 / world as u64 };
+            let (mut catalog, core) = decode_fixture(world, heads, true, true);
+            let total_rows = catalog.tables[0].rows;
+            let chunk_rows = total_rows / 4;
+            let row_bytes = 256u64;
+            let scale_bytes = 8u64;
+            let table = &mut catalog.tables[0];
+            table.weights = None;
+            table.scales = None;
+            let mut cursor = 0u64;
+            table.shards = shard_ranks
+                .into_iter()
+                .enumerate()
+                .map(|(i, rank)| {
+                    let rows = if i == 3 {
+                        total_rows - cursor
+                    } else {
+                        chunk_rows
+                    };
+                    let shard = wire::EngramTableShard {
+                        rank,
+                        first_row: cursor,
+                        rows,
+                        weights: Some(wire::Span {
+                            offset: cursor * row_bytes,
+                            nbytes: rows * row_bytes,
+                            ..Default::default()
+                        }),
+                        scales: Some(wire::Span {
+                            offset: total_rows * row_bytes + cursor * scale_bytes,
+                            nbytes: rows * scale_bytes,
+                            ..Default::default()
+                        }),
+                    };
+                    cursor += rows;
+                    shard
+                })
+                .collect();
+            (catalog, core)
+        };
+
+        // TP1 with 4 canonical shards all assigned to rank 0 keeps all 24 uncompacted heads.
+        let (tp1_cat, tp1_core) = make_multi(1, [0, 0, 0, 0]);
+        assert!(validate_shards(&tp1_cat.tables[0], 1, true).is_ok());
+        assert!(validate_shards(&tp1_cat.tables[0], 2, true).is_err());
+        let tp1_decoded = decode(tp1_cat.clone(), &archive, &[tp1_core], 0, 1).unwrap();
+        assert_eq!(tp1_decoded.tables[0].heads, 24);
+        assert_eq!(tp1_decoded.tables[0].planes.weights.segments.len(), 4);
+        assert_eq!(
+            tp1_decoded.tables[0].planes.weights.nbytes,
+            tp1_cat.tables[0].rows as usize * 256
+        );
+        assert_eq!(
+            tp1_decoded.tables[0].planes.scales.as_ref().unwrap().segments.len(),
+            4
+        );
+        let tp1_index = wire::ModelIndex {
+            ranks: vec![wire::BundleIndex::default(); 1],
+            engram: Some(tp1_cat),
+            ..Default::default()
+        };
+        let tp1_spans = spans(&tp1_index, Some(0)).unwrap();
+        assert_eq!(tp1_spans.len(), 8);
+
+        // TP2 with 2 canonical shards per rank splits compactly into 12 heads and 2 segments/rank.
+        let (tp2_cat, tp2_core) = make_multi(2, [0, 0, 1, 1]);
+        assert!(validate_shards(&tp2_cat.tables[0], 2, true).is_ok());
+        for rank in 0..2 {
+            let decoded = decode(
+                tp2_cat.clone(),
+                &archive,
+                std::slice::from_ref(&tp2_core),
+                rank,
+                2,
+            )
+            .unwrap();
+            assert_eq!(decoded.tables[0].heads, 12);
+            assert_eq!(decoded.tables[0].partition, Some(rank));
+            assert_eq!(decoded.tables[0].planes.weights.segments.len(), 2);
+            assert_eq!(
+                decoded.tables[0].planes.scales.as_ref().unwrap().segments.len(),
+                2
+            );
+            let tp2_index = wire::ModelIndex {
+                ranks: vec![wire::BundleIndex::default(); 2],
+                engram: Some(tp2_cat.clone()),
+                ..Default::default()
+            };
+            let rank_spans = spans(&tp2_index, Some(rank)).unwrap();
+            assert_eq!(rank_spans.len(), 4);
+            assert!(rank_spans.iter().all(|(owner, _)| *owner == Some(rank)));
+        }
+
+        // Rank-selective copy: omitting both shards of rank 1 succeeds, omitting only one fails.
+        let mut selective = tp2_cat.clone();
+        for idx in [2, 3] {
+            selective.tables[0].shards[idx].weights = None;
+            selective.tables[0].shards[idx].scales = None;
+        }
+        assert!(validate_shards(&selective.tables[0], 2, true).is_ok());
+        assert!(decode(selective.clone(), &archive, std::slice::from_ref(&tp2_core), 0, 2).is_ok());
+        assert!(decode(selective.clone(), &archive, std::slice::from_ref(&tp2_core), 1, 2).is_err());
+
+        let mut partial_missing = tp2_cat;
+        partial_missing.tables[0].shards[3].weights = None;
+        partial_missing.tables[0].shards[3].scales = None;
+        assert!(validate_shards(&partial_missing.tables[0], 2, true).is_err());
     }
 }

@@ -627,6 +627,71 @@ struct MixedContextSlope {
     observed_at_ns: u64,
 }
 
+/// Maximum consecutive active-age cold-seed completions without a usable GPU
+/// timing sample before cold discovery falls back to natural fit (after
+/// yielding once more to any eligible age-priced service lane).
+const MAX_COLD_SEED_MISSES: u8 = 2;
+
+#[derive(Clone, Copy, Default)]
+struct ColdSeedState {
+    backed_off: bool,
+    consecutive_misses: u8,
+}
+
+impl ColdSeedState {
+    fn arm(&mut self) {
+        self.backed_off = true;
+        self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+    }
+
+    fn reset(&mut self) {
+        self.backed_off = false;
+        self.consecutive_misses = 0;
+    }
+
+    fn exhausted(self) -> bool {
+        self.consecutive_misses >= MAX_COLD_SEED_MISSES
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PrefillDiscoveryAvailability {
+    pub has_measured_decode: bool,
+    pub has_measured_ordinary_prefill: bool,
+    pub has_measured_scored_prefill: bool,
+    pub ordinary_cold_seed_backed_off: bool,
+    pub scored_cold_seed_backed_off: bool,
+    pub ordinary_cold_seed_exhausted: bool,
+    pub scored_cold_seed_exhausted: bool,
+    pub yield_backed_off_cold_seed: bool,
+}
+
+impl PrefillDiscoveryAvailability {
+    pub fn has_measured_prefill_peer(self, kind: GraphKind) -> bool {
+        match kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill => self.has_measured_ordinary_prefill,
+            GraphKind::ScoredPrefill => self.has_measured_scored_prefill,
+            _ => false,
+        }
+    }
+
+    pub fn cold_seed_backed_off(self, kind: GraphKind) -> bool {
+        match kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill => self.ordinary_cold_seed_backed_off,
+            GraphKind::ScoredPrefill => self.scored_cold_seed_backed_off,
+            _ => false,
+        }
+    }
+
+    pub fn cold_seed_exhausted(self, kind: GraphKind) -> bool {
+        match kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill => self.ordinary_cold_seed_exhausted,
+            GraphKind::ScoredPrefill => self.scored_cold_seed_exhausted,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ActionCosts {
     entries: Vec<(Key, Estimate)>,
@@ -639,6 +704,11 @@ pub(super) struct ActionCosts {
     prefill_context_slopes: [Vec<(usize, f64, u64)>; 3],
     /// Measured peers for `GraphKind::Mixed`, sorted descending by `prefill`.
     mixed_context_slopes: Vec<MixedContextSlope>,
+    measured_decode_count: usize,
+    measured_ordinary_prefill_count: usize,
+    measured_scored_prefill_count: usize,
+    ordinary_cold_seed: ColdSeedState,
+    scored_cold_seed: ColdSeedState,
     now_ns: u64,
     ttl_ns: u64,
 }
@@ -658,15 +728,24 @@ impl ActionCosts {
             prefill: step.prefill_capacity(),
             packed: step.packed_token_capacity,
         };
-        let estimate = &mut self.entries[self.index[&key]].1;
-        estimate.nanos = nanos;
-        estimate.replays.observe(nanos, false);
-        if let Some(model) = estimate.prefill.as_mut() {
-            model.reset_with_full(nanos);
+        let was_measured = {
+            let estimate = &mut self.entries[self.index[&key]].1;
+            let was = estimate.nanos > 0;
+            estimate.nanos = nanos;
+            estimate.replays.observe(nanos, false);
+            if let Some(model) = estimate.prefill.as_mut() {
+                model.reset_with_full(nanos);
+            }
+            estimate.observed_at_ns = self.now_ns;
+            was
+        };
+        let is_measured = nanos > 0;
+        self.update_measured_counts(key, was_measured, is_measured);
+        if is_measured {
+            self.reset_cold_seed_for(key);
         }
-        estimate.observed_at_ns = self.now_ns;
         self.refresh_packed_durations();
-        if key.kind.is_prefill() || key.kind == GraphKind::Mixed {
+        if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
             self.refresh_prefill_context_slopes();
         }
     }
@@ -691,7 +770,7 @@ impl ActionCosts {
                 Estimate {
                     nanos: 0,
                     replays: ReplayTimes::default(),
-                    prefill: if key.kind.is_prefill() {
+                    prefill: if key.kind.is_prefill() && key.batch == 1 {
                         Some(PrefillCostModel::new(key.tokens))
                     } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
                         Some(PrefillCostModel::new(key.prefill))
@@ -732,6 +811,23 @@ impl ActionCosts {
 
     pub fn duration(&self, kind: GraphKind, batch: usize, tokens: usize) -> Option<u64> {
         self.shape_duration(kind, batch, tokens, 0)
+    }
+
+    pub fn packed_prefill_duration(
+        &self,
+        kind: GraphKind,
+        batch: usize,
+        width: usize,
+        packed: usize,
+    ) -> Option<u64> {
+        self.duration_key(Key {
+            drafts: 0,
+            kind,
+            batch,
+            tokens: width,
+            prefill: 0,
+            packed,
+        })
     }
 
     pub fn prefill_duration(
@@ -822,13 +918,99 @@ impl ActionCosts {
             .map(|predictor| predictor.map_or(0, |p| p.predict(work, start_position)))
     }
 
-    /// Positive duration estimate for an unmeasured pure-prefill capacity derived
-    /// strictly from already-measured GPU durations: first a measured sibling
-    /// (`Prefill` <-> `TerminalPrefill`) at the same capacity, else linear
-    /// interpolation between the nearest measured smaller peer (or the fastest
-    /// measured decode step as a forward-pass floor) and the nearest measured
-    /// strictly larger peer. Returns `None` when no larger measured peer or
-    /// positive floor exists.
+    fn update_measured_counts(&mut self, key: Key, was_measured: bool, is_measured: bool) {
+        if was_measured == is_measured {
+            return;
+        }
+        let counter = match key.kind {
+            GraphKind::Decode | GraphKind::Speculative => &mut self.measured_decode_count,
+            GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                &mut self.measured_ordinary_prefill_count
+            }
+            GraphKind::ScoredPrefill if key.batch == 1 => &mut self.measured_scored_prefill_count,
+            _ => return,
+        };
+        if is_measured {
+            *counter += 1;
+        } else {
+            *counter = counter.saturating_sub(1);
+        }
+    }
+
+    fn reset_cold_seed_for(&mut self, key: Key) {
+        match key.kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                self.ordinary_cold_seed.reset();
+            }
+            GraphKind::ScoredPrefill if key.batch == 1 => {
+                self.scored_cold_seed.reset();
+            }
+            _ => {}
+        }
+    }
+
+    /// Return decode and per-family pure-prefill measurement availability in
+    /// O(1) time from incrementally maintained counts.
+    pub fn prefill_discovery_availability(&self) -> PrefillDiscoveryAvailability {
+        PrefillDiscoveryAvailability {
+            has_measured_decode: self.measured_decode_count > 0,
+            has_measured_ordinary_prefill: self.measured_ordinary_prefill_count > 0,
+            has_measured_scored_prefill: self.measured_scored_prefill_count > 0,
+            ordinary_cold_seed_backed_off: self.ordinary_cold_seed.backed_off,
+            scored_cold_seed_backed_off: self.scored_cold_seed.backed_off,
+            ordinary_cold_seed_exhausted: self.ordinary_cold_seed.exhausted(),
+            scored_cold_seed_exhausted: self.scored_cold_seed.exhausted(),
+            yield_backed_off_cold_seed: false,
+        }
+    }
+
+    /// Arm cold-seed backoff for the family of `kind` after an active-age cold-seed
+    /// prefill completes without producing a positive GPU timing sample.
+    pub fn arm_cold_seed_backoff(&mut self, kind: GraphKind) {
+        match kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                self.ordinary_cold_seed.arm();
+            }
+            GraphKind::ScoredPrefill => {
+                self.scored_cold_seed.arm();
+            }
+            _ => {}
+        }
+    }
+
+    /// Clear any pending cold-seed backoff after a waiting age-priced lane
+    /// (decode, speculative, resume, mixed with decode/speculative/resume, or
+    /// terminal cleanup) completes. Preserves `consecutive_misses` until a
+    /// positive prefill sample arrives so persistently missing timings escalate.
+    pub fn clear_cold_seed_backoff(&mut self) {
+        self.ordinary_cold_seed.backed_off = false;
+        self.scored_cold_seed.backed_off = false;
+    }
+
+    /// Whether any full forward-pass decode graph (`Decode` or `Speculative`,
+    /// excluding LM-head-only `Resume`) has a positive measured duration.
+    #[cfg(test)]
+    pub fn has_measured_decode(&self) -> bool {
+        self.prefill_discovery_availability().has_measured_decode
+    }
+
+    /// Whether any pure-prefill peer of `kind` (`Prefill` / `TerminalPrefill`
+    /// share solo and packed siblings; `ScoredPrefill` is isolated) has a
+    /// positive measured duration.
+    pub fn has_measured_prefill_peer(&self, kind: GraphKind) -> bool {
+        self.prefill_discovery_availability().has_measured_prefill_peer(kind)
+    }
+
+    /// Positive duration estimate for an unmeasured solo pure-prefill capacity
+    /// derived strictly from already-measured GPU durations: first a measured
+    /// solo sibling (`Prefill` <-> `TerminalPrefill`) at the same capacity, else
+    /// a measured equal-capacity peer, else linear interpolation between the
+    /// nearest measured smaller peer (or the fastest measured decode step as a
+    /// forward-pass floor) and the nearest measured strictly larger peer, else
+    /// upward secant extrapolation from two smaller measured anchors (the two
+    /// largest smaller peers, or the decode floor and the largest smaller peer)
+    /// whenever the larger anchor is strictly slower. Returns `None` when no
+    /// valid measured match, bracket, or upward secant exists.
     pub fn interpolated_prefill_duration(
         &self,
         kind: GraphKind,
@@ -847,8 +1029,46 @@ impl ActionCosts {
         {
             return Some(pred.predict(work, start_position).max(1));
         }
-        let mut lo: Option<(usize, bool, u64)> = None;
-        let mut hi: Option<(usize, bool, u64)> = None;
+        self.interpolated_prefill_duration_impl(kind, sibling, capacity, start_position, false)
+    }
+
+    /// Positive duration estimate for an unmeasured packed multi-request
+    /// prefill shape (`B >= 2`) with aggregate token capacity `packed`, derived
+    /// from already-measured solo and packed pure-prefill peers (preferring
+    /// packed peers on equal capacity ties) and the measured decode floor.
+    pub fn interpolated_packed_prefill_duration(
+        &self,
+        kind: GraphKind,
+        packed: usize,
+        start_position: u64,
+    ) -> Option<u64> {
+        let sibling = match kind {
+            GraphKind::Prefill => Some(GraphKind::TerminalPrefill),
+            GraphKind::TerminalPrefill => Some(GraphKind::Prefill),
+            _ => return None,
+        };
+        self.interpolated_prefill_duration_impl(kind, sibling, packed, start_position, true)
+    }
+
+    fn interpolated_prefill_duration_impl(
+        &self,
+        kind: GraphKind,
+        sibling: Option<GraphKind>,
+        capacity: usize,
+        start_position: u64,
+        target_packed: bool,
+    ) -> Option<u64> {
+        // Tie-break at equal token capacity prefers matching batch class (solo vs packed),
+        // then matching GraphKind, then smaller full-capacity duration so results stay
+        // independent of graph registration order.
+        type Anchor = (usize, (bool, bool), u64);
+        let better_rank = |rank: (bool, bool), ns: u64, cur_rank: (bool, bool), cur_ns: u64| {
+            rank > cur_rank || (rank == cur_rank && ns < cur_ns)
+        };
+        let mut exact: Option<((bool, bool), u64)> = None;
+        let mut lo: Option<Anchor> = None;
+        let mut lo_prev: Option<Anchor> = None;
+        let mut hi: Option<Anchor> = None;
         let mut decode_floor: Option<u64> = None;
         for (key, estimate) in &self.entries {
             if estimate.nanos == 0 {
@@ -858,55 +1078,123 @@ impl ActionCosts {
                 decode_floor = Some(decode_floor.map_or(estimate.nanos, |f| f.min(estimate.nanos)));
                 continue;
             }
-            if key.batch != 1 || key.tokens == capacity {
-                continue;
-            }
             if key.kind != kind && Some(key.kind) != sibling {
                 continue;
             }
-            let same_kind = key.kind == kind;
-            let upper = key.tokens > capacity;
-            let closer = |a: usize, b: usize| if upper { a < b } else { a > b };
-            let target = if upper { &mut hi } else { &mut lo };
-            if (*target).is_some_and(|(c, cur_same, _)| {
-                closer(c, key.tokens) || (key.tokens == c && cur_same && !same_kind)
-            }) {
-                continue;
-            }
-            let mut pred = estimate
-                .prefill
-                .as_ref()
-                .and_then(|model| model.predictor)
-                .unwrap_or_else(|| PrefillPredictor::constant(key.tokens, estimate.nanos));
-            if !pred.has_deep_context()
-                && let Some(theta2) = self.borrowed_prefill_context_slope(key.kind, key.tokens)
+            let (peer_cap, peer_packed) = if key.batch == 1 {
+                (key.tokens, false)
+            } else if key.batch >= 2
+                && matches!(key.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                && key.packed > 0
             {
-                pred = pred.with_borrowed_context_slope(theta2);
+                (key.packed, true)
+            } else {
+                continue;
+            };
+            let rank = (peer_packed == target_packed, key.kind == kind);
+            if peer_cap == capacity {
+                if exact.is_some_and(|(cur_rank, _)| cur_rank > rank) {
+                    continue;
+                }
+            } else if peer_cap > capacity {
+                if hi.is_some_and(|(c, cur_rank, _)| {
+                    c < peer_cap || (peer_cap == c && cur_rank > rank)
+                }) {
+                    continue;
+                }
+            } else if let Some((lc, l_rank, _)) = lo {
+                if (peer_cap == lc && l_rank > rank)
+                    || (peer_cap < lc
+                        && lo_prev.is_some_and(|(pc, p_rank, _)| {
+                            peer_cap < pc || (peer_cap == pc && p_rank > rank)
+                        }))
+                {
+                    continue;
+                }
             }
-            let full_ns = pred.predict(key.tokens, start_position);
+            let full_ns = if peer_packed {
+                estimate.nanos
+            } else {
+                let mut pred = estimate
+                    .prefill
+                    .as_ref()
+                    .and_then(|model| model.predictor)
+                    .unwrap_or_else(|| PrefillPredictor::constant(key.tokens, estimate.nanos));
+                if !pred.has_deep_context()
+                    && let Some(theta2) = self.borrowed_prefill_context_slope(key.kind, key.tokens)
+                {
+                    pred = pred.with_borrowed_context_slope(theta2);
+                }
+                pred.predict(key.tokens, start_position)
+            };
             if full_ns == 0 {
                 continue;
             }
-            if (*target).is_none_or(|(c, cur_same, cur_ns)| {
-                closer(key.tokens, c)
-                    || (key.tokens == c
-                        && ((same_kind && !cur_same) || (same_kind == cur_same && full_ns < cur_ns)))
-            }) {
-                *target = Some((key.tokens, same_kind, full_ns));
+            if peer_cap == capacity {
+                if exact.is_none_or(|(cur_rank, cur_ns)| better_rank(rank, full_ns, cur_rank, cur_ns))
+                {
+                    exact = Some((rank, full_ns));
+                }
+            } else if peer_cap > capacity {
+                if hi.is_none_or(|(c, cur_rank, cur_ns)| {
+                    peer_cap < c || (peer_cap == c && better_rank(rank, full_ns, cur_rank, cur_ns))
+                }) {
+                    hi = Some((peer_cap, rank, full_ns));
+                }
+            } else {
+                match lo {
+                    None => lo = Some((peer_cap, rank, full_ns)),
+                    Some((lc, _, _)) if peer_cap > lc => {
+                        lo_prev = lo;
+                        lo = Some((peer_cap, rank, full_ns));
+                    }
+                    Some((lc, l_rank, l_ns)) if peer_cap == lc => {
+                        if better_rank(rank, full_ns, l_rank, l_ns) {
+                            lo = Some((peer_cap, rank, full_ns));
+                        }
+                    }
+                    Some(_) => {
+                        if lo_prev.is_none_or(|(pc, p_rank, p_ns)| {
+                            peer_cap > pc
+                                || (peer_cap == pc && better_rank(rank, full_ns, p_rank, p_ns))
+                        }) {
+                            lo_prev = Some((peer_cap, rank, full_ns));
+                        }
+                    }
+                }
             }
         }
-        let (c_hi, _, t_hi) = hi?;
-        let (c_lo, t_lo) = match lo {
-            Some((c, _, t)) => (c, t),
-            None => (0, decode_floor?.min(t_hi)),
-        };
-        if t_hi <= t_lo {
-            return Some(t_hi.max(1));
+        if let Some((_, t_exact)) = exact {
+            return Some(t_exact.max(1));
         }
-        let span = (c_hi - c_lo) as u128;
+        if let Some((c_hi, _, t_hi)) = hi {
+            let (c_lo, t_lo) = match lo {
+                Some((c, _, t)) => (c, t),
+                None => (0, decode_floor?.min(t_hi)),
+            };
+            if t_hi <= t_lo {
+                return Some(t_hi.max(1));
+            }
+            let span = (c_hi - c_lo) as u128;
+            let offset = (capacity - c_lo) as u128;
+            let interp = u128::from(t_lo) + (u128::from(t_hi - t_lo) * offset) / span;
+            return Some((interp.min(u128::from(u64::MAX)) as u64).max(1));
+        }
+        let (c_lo, _, t_lo) = lo?;
+        let (c_0, t_0) = match lo_prev {
+            Some((c_prev, _, t_prev)) if t_lo > t_prev => (c_prev, t_prev),
+            _ => {
+                let floor = decode_floor?;
+                if t_lo <= floor {
+                    return None;
+                }
+                (0, floor)
+            }
+        };
+        let span = (c_lo - c_0) as u128;
         let offset = (capacity - c_lo) as u128;
-        let interp = u128::from(t_lo) + (u128::from(t_hi - t_lo) * offset) / span;
-        Some((interp.min(u128::from(u64::MAX)) as u64).max(1))
+        let extrap = u128::from(t_lo) + (u128::from(t_lo - t_0) * offset) / span;
+        Some((extrap.min(u128::from(u64::MAX)) as u64).max(1))
     }
 
     fn borrowed_prefill_context_slope(&self, kind: GraphKind, capacity: usize) -> Option<f64> {
@@ -1101,13 +1389,30 @@ impl ActionCosts {
     }
 
     pub fn observe(&mut self, step: &ScheduledStep, timing: ExecutionTiming) {
-        let Some(raw_sample) = timing.gpu_ns.into_iter().flatten().max().filter(|n| *n > 0) else {
+        let sample = timing
+            .gpu_ns
+            .into_iter()
+            .flatten()
+            .max()
+            .filter(|n| *n > 0)
+            .map(|raw| raw.saturating_sub(timing.readiness.map_or(0, |intervals| intervals.wait_ns())))
+            .filter(|&s| s > 0);
+        let serviced_age_priced = match step.kind {
+            GraphKind::Decode | GraphKind::Speculative | GraphKind::Resume => true,
+            GraphKind::Mixed => (0..step.lanes.len()).any(|row| {
+                matches!(
+                    step.lane_kind(row),
+                    GraphKind::Decode | GraphKind::Speculative | GraphKind::Resume
+                )
+            }),
+            _ => false,
+        };
+        if serviced_age_priced {
+            self.clear_cold_seed_backoff();
+        }
+        let Some(sample) = sample else {
             return;
         };
-        let sample = raw_sample.saturating_sub(timing.readiness.map_or(0, |intervals| intervals.wait_ns()));
-        if sample == 0 {
-            return;
-        }
         let key = Key {
             drafts: step.draft_tokens,
             kind: step.kind,
@@ -1117,31 +1422,39 @@ impl ActionCosts {
             packed: step.packed_token_capacity,
         };
         if let Some(&index) = self.index.get(&key) {
-            let estimate = &mut self.entries[index].1;
-            let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
-            if let Some(model) = estimate.prefill.as_mut() {
-                let (work, start_position) = if step.kind == GraphKind::Mixed {
-                    if step.lanes.is_empty() {
-                        (step.prefill_capacity(), 0)
+            let (was_measured, is_measured) = {
+                let estimate = &mut self.entries[index].1;
+                let was = estimate.nanos > 0;
+                let fresh = estimate.fresh(self.now_ns, self.ttl_ns);
+                if let Some(model) = estimate.prefill.as_mut() {
+                    let (work, start_position) = if step.kind == GraphKind::Mixed {
+                        if step.lanes.is_empty() {
+                            (step.prefill_capacity(), 0)
+                        } else {
+                            step.mixed
+                                .as_ref()
+                                .and_then(|m| m.prefill_row)
+                                .and_then(|row| step.lanes.get(row))
+                                .map_or((0, 0), |lane| (lane.tokens, lane.start_position))
+                        }
                     } else {
-                        step.mixed
-                            .as_ref()
-                            .and_then(|m| m.prefill_row)
-                            .and_then(|row| step.lanes.get(row))
-                            .map_or((0, 0), |lane| (lane.tokens, lane.start_position))
-                    }
+                        step.lanes
+                            .first()
+                            .map_or((step.token_capacity, 0), |lane| (lane.tokens, lane.start_position))
+                    };
+                    estimate.nanos = model.observe(sample, work, start_position, fresh);
                 } else {
-                    step.lanes
-                        .first()
-                        .map_or((step.token_capacity, 0), |lane| (lane.tokens, lane.start_position))
-                };
-                estimate.nanos = model.observe(sample, work, start_position, fresh);
-            } else {
-                estimate.nanos = estimate.replays.observe(sample, fresh);
+                    estimate.nanos = estimate.replays.observe(sample, fresh);
+                }
+                estimate.observed_at_ns = self.now_ns;
+                (was, estimate.nanos > 0)
+            };
+            self.update_measured_counts(key, was_measured, is_measured);
+            if is_measured {
+                self.reset_cold_seed_for(key);
             }
-            estimate.observed_at_ns = self.now_ns;
             self.refresh_packed_durations();
-            if key.kind.is_prefill() || key.kind == GraphKind::Mixed {
+            if (key.kind.is_prefill() && key.batch == 1) || key.kind == GraphKind::Mixed {
                 self.refresh_prefill_context_slopes();
             }
         }
@@ -1927,5 +2240,298 @@ mod tests {
         costs.observe(&mixed_step(4, 1, 2048, Some((128, 0))), make_test_timing(20_000_000));
         let guarded = costs.mixed_duration(4, 1, 2048, 2048, 0).unwrap();
         assert_eq!(guarded, 80_000_000);
+    }
+
+    #[test]
+    fn interpolated_prefill_duration_extrapolates_upward_from_smaller_peers_or_decode_floor() {
+        const MS: u64 = 1_000_000;
+        let graphs = vec![
+            make_test_graph("d2", GraphKind::Decode, 2, 1),
+            make_test_graph("r1", GraphKind::Resume, 1, 1),
+            make_test_graph("p128", GraphKind::Prefill, 1, 128),
+            make_test_graph("p256", GraphKind::Prefill, 1, 256),
+            make_test_graph("p512", GraphKind::Prefill, 1, 512),
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+            make_test_graph("t4096", GraphKind::TerminalPrefill, 1, 4096),
+            make_test_graph("s256", GraphKind::ScoredPrefill, 1, 256),
+            make_test_graph("s4096", GraphKind::ScoredPrefill, 1, 4096),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000_000_000, 30_000_000_000);
+        costs.observe(&make_test_step(GraphKind::Decode, 2, 1, 1), make_test_timing(45 * MS));
+        costs.observe(&make_test_step(GraphKind::Resume, 1, 1, 1), make_test_timing(500_000));
+        costs.observe(&make_test_step(GraphKind::Prefill, 1, 256, 256), make_test_timing(145 * MS));
+
+        assert!(costs.has_measured_decode());
+        assert!(costs.has_measured_prefill_peer(GraphKind::Prefill));
+        assert!(costs.has_measured_prefill_peer(GraphKind::TerminalPrefill));
+        assert!(!costs.has_measured_prefill_peer(GraphKind::ScoredPrefill));
+
+        // Upward secant from (0, decode_floor=45ms) through (256, 145ms):
+        // slope = 100ms / 256 tok -> 512 => 245ms, 4096 => 1645ms (including TerminalPrefill sibling).
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::Prefill, 512, 512, 0),
+            Some(245 * MS)
+        );
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(1645 * MS)
+        );
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0),
+            Some(1645 * MS)
+        );
+        // ScoredPrefill remains isolated from Prefill/TerminalPrefill peers.
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::ScoredPrefill, 4096, 4096, 0),
+            None
+        );
+
+        // Two smaller measured peers (lo_prev=128 @ 95ms, lo=256 @ 155ms) take precedence over decode_floor:
+        // slope = 60ms / 128 tok -> 512 => 155 + 60 * 2 = 275ms.
+        let mut two_peers = ActionCosts::prepared(&graphs, 1).unwrap();
+        two_peers.advance_to(1_000_000_000, 30_000_000_000);
+        two_peers.observe(&make_test_step(GraphKind::Decode, 2, 1, 1), make_test_timing(45 * MS));
+        two_peers.observe(&make_test_step(GraphKind::Prefill, 1, 128, 128), make_test_timing(95 * MS));
+        two_peers.observe(&make_test_step(GraphKind::Prefill, 1, 256, 256), make_test_timing(155 * MS));
+        assert_eq!(
+            two_peers.interpolated_prefill_duration(GraphKind::Prefill, 512, 512, 0),
+            Some(275 * MS)
+        );
+
+        // Non-monotonic smaller peers (t_lo <= t_prev) fall back to decode_floor when t_lo > decode_floor.
+        let mut non_mono = ActionCosts::prepared(&graphs, 1).unwrap();
+        non_mono.advance_to(1_000_000_000, 30_000_000_000);
+        non_mono.observe(&make_test_step(GraphKind::Decode, 2, 1, 1), make_test_timing(45 * MS));
+        non_mono.observe(&make_test_step(GraphKind::Prefill, 1, 128, 128), make_test_timing(200 * MS));
+        non_mono.observe(&make_test_step(GraphKind::Prefill, 1, 256, 256), make_test_timing(145 * MS));
+        assert_eq!(
+            non_mono.interpolated_prefill_duration(GraphKind::Prefill, 512, 512, 0),
+            Some(245 * MS)
+        );
+
+        // When t_lo <= decode_floor and no strictly increasing smaller peer exists, return None
+        // so fast/synthetic catalogs are never trapped on a tiny bucket.
+        let below_graphs = vec![
+            make_test_graph("d1", GraphKind::Decode, 1, 1),
+            make_test_graph("p64", GraphKind::Prefill, 1, 64),
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+        ];
+        let mut below_floor = ActionCosts::prepared(&below_graphs, 1).unwrap();
+        below_floor.advance_to(1_000_000_000, 30_000_000_000);
+        below_floor.observe(&make_test_step(GraphKind::Decode, 1, 1, 1), make_test_timing(15 * MS));
+        below_floor.observe(&make_test_step(GraphKind::Prefill, 1, 64, 64), make_test_timing(3 * MS));
+        assert_eq!(
+            below_floor.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            None
+        );
+
+        // Resume-only does not satisfy has_measured_decode or provide an upward floor.
+        let resume_graphs = vec![
+            make_test_graph("r1", GraphKind::Resume, 1, 1),
+            make_test_graph("p256", GraphKind::Prefill, 1, 256),
+            make_test_graph("p4096", GraphKind::Prefill, 1, 4096),
+        ];
+        let mut resume_only = ActionCosts::prepared(&resume_graphs, 1).unwrap();
+        resume_only.advance_to(1_000_000_000, 30_000_000_000);
+        resume_only.observe(&make_test_step(GraphKind::Resume, 1, 1, 1), make_test_timing(500_000));
+        resume_only.observe(&make_test_step(GraphKind::Prefill, 1, 256, 256), make_test_timing(145 * MS));
+        assert!(!resume_only.has_measured_decode());
+        assert_eq!(
+            resume_only.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            None
+        );
+
+        // Extreme durations clamp cleanly to u64::MAX without overflow.
+        let mut extreme = ActionCosts::prepared(&below_graphs, 1).unwrap();
+        extreme.advance_to(1_000_000_000, 30_000_000_000);
+        extreme.observe(&make_test_step(GraphKind::Decode, 1, 1, 1), make_test_timing(1));
+        extreme.observe(&make_test_step(GraphKind::Prefill, 1, 64, 64), make_test_timing(u64::MAX / 2));
+        assert_eq!(
+            extreme.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn interpolated_prefill_duration_upward_extrapolation_is_order_independent() {
+        const MS: u64 = 1_000_000;
+        let specs = [
+            ("d1", GraphKind::Decode, 1usize, 1usize, Some(20 * MS)),
+            ("p128", GraphKind::Prefill, 1, 128, Some(60 * MS)),
+            ("p256", GraphKind::Prefill, 1, 256, Some(110 * MS)),
+            ("t256", GraphKind::TerminalPrefill, 1, 256, Some(125 * MS)),
+            ("p512", GraphKind::Prefill, 1, 512, Some(230 * MS)),
+            ("t512", GraphKind::TerminalPrefill, 1, 512, Some(245 * MS)),
+            ("p4096", GraphKind::Prefill, 1, 4096, None),
+            ("t4096", GraphKind::TerminalPrefill, 1, 4096, None),
+        ];
+        let orderings: [[usize; 8]; 4] = [
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [7, 6, 5, 4, 3, 2, 1, 0],
+            [5, 3, 1, 4, 2, 0, 6, 7],
+            [2, 5, 1, 3, 4, 0, 7, 6],
+        ];
+        for perm in orderings {
+            let graphs: Vec<_> = perm
+                .iter()
+                .map(|&i| {
+                    let (name, kind, b, tok, _) = specs[i];
+                    make_test_graph(name, kind, b, tok)
+                })
+                .collect();
+            let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+            costs.advance_to(1_000_000_000, 30_000_000_000);
+            for &i in &perm {
+                let (_, kind, b, tok, dur) = specs[i];
+                if let Some(ns) = dur {
+                    costs.observe(&make_test_step(kind, b, tok, tok), make_test_timing(ns));
+                }
+            }
+            assert_eq!(
+                costs.interpolated_prefill_duration(GraphKind::Prefill, 4096, 4096, 0),
+                Some(1910 * MS),
+                "Prefill(4096) upward extrapolation depended on registration order {perm:?}"
+            );
+            assert_eq!(
+                costs.interpolated_prefill_duration(GraphKind::TerminalPrefill, 4096, 4096, 0),
+                Some(1925 * MS),
+                "TerminalPrefill(4096) upward extrapolation depended on registration order {perm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn interpolated_packed_prefill_duration_interpolates_extrapolates_and_prefers_packed_peers() {
+        const MS: u64 = 1_000_000;
+        let make_packed = |name: &str, kind: GraphKind, batch: usize, width: usize, packed: usize| {
+            let mut g = make_test_graph(name, kind, batch, width);
+            g.packed_token_capacity = packed;
+            g
+        };
+        let make_packed_step = |kind: GraphKind, batch: usize, width: usize, packed: usize| {
+            let mut step = make_test_step(kind, batch, width, packed);
+            step.packed_token_capacity = packed;
+            step
+        };
+        let graphs = vec![
+            make_test_graph("d2", GraphKind::Decode, 2, 1),
+            make_test_graph("p256", GraphKind::Prefill, 1, 256),
+            make_test_graph("p1024", GraphKind::Prefill, 1, 1024),
+            make_packed("tp-b4-w128-p512", GraphKind::TerminalPrefill, 4, 128, 512),
+            make_packed("tp-b8-w128-p1024", GraphKind::TerminalPrefill, 8, 128, 1024),
+            make_packed("tp-b16-w128-p1024", GraphKind::TerminalPrefill, 16, 128, 1024),
+            make_packed("tp-b16-w128-p2048", GraphKind::TerminalPrefill, 16, 128, 2048),
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 1).unwrap();
+        costs.advance_to(1_000_000_000, 30_000_000_000);
+        costs.observe(&make_test_step(GraphKind::Decode, 2, 1, 1), make_test_timing(45 * MS));
+        costs.observe(&make_test_step(GraphKind::Prefill, 1, 256, 256), make_test_timing(145 * MS));
+
+        // Upward secant from (0, decode=45ms) through solo Prefill(256)=145ms:
+        // slope = 100ms / 256 tok -> packed 512 => 245ms, packed 2048 => 845ms.
+        assert_eq!(
+            costs.interpolated_packed_prefill_duration(GraphKind::TerminalPrefill, 512, 0),
+            Some(245 * MS)
+        );
+        assert_eq!(
+            costs.interpolated_packed_prefill_duration(GraphKind::TerminalPrefill, 2048, 0),
+            Some(845 * MS)
+        );
+
+        // Once packed (4, 128, 512) is measured at 265ms and solo Prefill(1024) at 465ms:
+        // - packed 1024 matches exact capacity solo Prefill(1024) = 465ms.
+        // - once packed (8, 128, 1024) is measured at 485ms, packed 1024 prefers the packed peer
+        //   over solo Prefill(1024), and packed 2048 extrapolates from packed 512 (265ms) and
+        //   packed 1024 (485ms) -> 485 + 220 * 2 = 925ms.
+        costs.observe(
+            &make_packed_step(GraphKind::TerminalPrefill, 4, 128, 512),
+            make_test_timing(265 * MS),
+        );
+        costs.observe(&make_test_step(GraphKind::Prefill, 1, 1024, 1024), make_test_timing(465 * MS));
+        assert_eq!(
+            costs.interpolated_packed_prefill_duration(GraphKind::TerminalPrefill, 1024, 0),
+            Some(465 * MS)
+        );
+        costs.observe(
+            &make_packed_step(GraphKind::TerminalPrefill, 8, 128, 1024),
+            make_test_timing(485 * MS),
+        );
+        assert_eq!(
+            costs.interpolated_packed_prefill_duration(GraphKind::TerminalPrefill, 1024, 0),
+            Some(485 * MS)
+        );
+        assert_eq!(
+            costs.interpolated_packed_prefill_duration(GraphKind::TerminalPrefill, 2048, 0),
+            Some(925 * MS)
+        );
+        // Solo query at 2048 still prefers solo Prefill(1024) (465ms) over packed (485ms) on equal capacity.
+        assert_eq!(
+            costs.interpolated_prefill_duration(GraphKind::Prefill, 2048, 2048, 0),
+            Some(865 * MS)
+        );
+    }
+
+    #[test]
+    fn prefill_discovery_availability_tracks_measured_counts_across_transitions() {
+        let mut packed_graph = make_test_graph("packed_512", GraphKind::TerminalPrefill, 4, 128);
+        packed_graph.packed_token_capacity = 512;
+        let graphs = vec![
+            make_test_graph("decode_b1", GraphKind::Decode, 1, 1),
+            make_test_graph("spec_b1", GraphKind::Speculative, 1, 4),
+            make_test_graph("resume_b1", GraphKind::Resume, 1, 1),
+            make_test_graph("prefill_256", GraphKind::Prefill, 1, 256),
+            make_test_graph("tprefill_256", GraphKind::TerminalPrefill, 1, 256),
+            make_test_graph("scored_256", GraphKind::ScoredPrefill, 1, 256),
+            packed_graph,
+        ];
+        let mut costs = ActionCosts::prepared(&graphs, 256).unwrap();
+        let dec = make_test_step(GraphKind::Decode, 1, 1, 1);
+        let spec = make_test_step(GraphKind::Speculative, 1, 4, 4);
+        let res = make_test_step(GraphKind::Resume, 1, 1, 1);
+        let pref = make_test_step(GraphKind::Prefill, 1, 256, 256);
+        let tpref = make_test_step(GraphKind::TerminalPrefill, 1, 256, 256);
+        let scored = make_test_step(GraphKind::ScoredPrefill, 1, 256, 256);
+        let mut packed_step = make_test_step(GraphKind::TerminalPrefill, 4, 128, 512);
+        packed_step.packed_token_capacity = 512;
+
+        let a0 = costs.prefill_discovery_availability();
+        assert!(!a0.has_measured_decode);
+        assert!(!a0.has_measured_ordinary_prefill);
+        assert!(!a0.has_measured_scored_prefill);
+
+        // Resume never counts toward decode availability.
+        costs.set_measured(&res, 1_000_000);
+        assert!(!costs.prefill_discovery_availability().has_measured_decode);
+
+        // 0 -> >0 -> >0 must not double-count; clearing one of two keeps decode true until both clear.
+        costs.set_measured(&dec, 2_000_000);
+        costs.set_measured(&dec, 3_000_000);
+        costs.set_measured(&spec, 4_000_000);
+        assert!(costs.prefill_discovery_availability().has_measured_decode);
+        costs.set_measured(&dec, 0);
+        assert!(costs.prefill_discovery_availability().has_measured_decode);
+        costs.set_measured(&spec, 0);
+        assert!(!costs.prefill_discovery_availability().has_measured_decode);
+
+        // Ordinary prefill (solo and packed Prefill | TerminalPrefill) stays isolated from ScoredPrefill.
+        costs.set_measured(&pref, 5_000_000);
+        costs.set_measured(&tpref, 6_000_000);
+        costs.set_measured(&packed_step, 8_000_000);
+        let a1 = costs.prefill_discovery_availability();
+        assert!(a1.has_measured_ordinary_prefill);
+        assert!(!a1.has_measured_scored_prefill);
+        costs.set_measured(&pref, 0);
+        costs.set_measured(&tpref, 0);
+        assert!(costs.prefill_discovery_availability().has_measured_ordinary_prefill);
+        costs.set_measured(&packed_step, 0);
+        assert!(!costs.prefill_discovery_availability().has_measured_ordinary_prefill);
+
+        costs.set_measured(&scored, 7_000_000);
+        let a2 = costs.prefill_discovery_availability();
+        assert!(!a2.has_measured_ordinary_prefill);
+        assert!(a2.has_measured_scored_prefill);
+        costs.set_measured(&scored, 0);
+        assert!(!costs.prefill_discovery_availability().has_measured_scored_prefill);
     }
 }

@@ -15,8 +15,9 @@ pub use describe::InspectionOptions;
 pub mod address_space;
 mod deployment_select;
 pub use deployment_select::{
-    CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, RankMemoryProfile,
-    SelectedDeployment,
+    CapabilitySelection, DeploymentCapabilities, DevicePoolBounds, EngramMemoryProfile,
+    EngramRankBytes, Feasibility, InfeasibilityScope, RankCapability, RankMemoryProfile,
+    SelectedDeployment, select_cluster_deployment,
 };
 mod device_memory;
 pub use device_memory::DeviceCapability;
@@ -37,7 +38,7 @@ pub use metadata::{
     unverified_metadata, unverified_metadata_for_deployment, unverified_metadata_selected,
 };
 mod memory;
-pub use memory::MemorySnapshot;
+pub use memory::{KvPlaneBounds, MemorySnapshot, host_ram_bytes, integrated_host_reserve_bytes};
 mod model;
 mod payload;
 mod peer_access;
@@ -81,8 +82,8 @@ pub use archive::{
 };
 pub use limits::{KvCacheLimit, MemoryLimit, PoolMemoryLimit};
 pub use model::{
-    CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster, rank_needs,
-    rank_ranges, reserve_bytes,
+    CacheAgreement, ClusterRank, NativeModel, RankNeeds, RoceSpec, core_cluster,
+    core_requires_closed_ring_proxy, rank_needs, rank_ranges, reserve_bytes,
 };
 pub use selection::LoadOptions;
 
@@ -99,7 +100,10 @@ use driver::{
     AllocationProperties, CopyEndpoint, CopyParams, Driver, Handle, KernelParams, Location,
     MemsetParams, TensorMap,
 };
-use format::{Blob, Core, Memory, Node, Reference, Relocation, RelocationKind, invalid};
+use format::{
+    Blob, CU_LAUNCH_ATTRIBUTE_COOPERATIVE, CooperativeGridPolicy, Core, Memory, Node, Reference,
+    Relocation, RelocationKind, invalid,
+};
 
 struct Storage {
     base: u64,
@@ -150,6 +154,10 @@ pub struct NativeResources {
     events: HashMap<String, Handle>,
     cache: Option<flare_selene::CacheGeometry>,
     host_mappings: Vec<(u64, usize)>,
+    #[cfg(unix)]
+    host_mmap_spans: Vec<(u64, usize)>,
+    #[cfg(unix)]
+    host_registrations: Vec<u64>,
     green_partition: Option<persistent_worker::GreenContextPartition>,
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
     async_transfers: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
@@ -337,6 +345,43 @@ fn node_peer_usage(
     }
 }
 
+unsafe fn device_sm_count(driver: &Driver, device: i32) -> Result<u32> {
+    let mut raw_device_sms = 0;
+    unsafe {
+        driver.check(
+            "cuDeviceGetAttribute(MULTIPROCESSOR_COUNT)",
+            (driver.device_attribute)(&mut raw_device_sms, 16, device),
+        )?;
+    }
+    u32::try_from(raw_device_sms)
+        .ok()
+        .filter(|&sms| sms > 0)
+        .ok_or_else(|| invalid("device reported non-positive SM count"))
+}
+
+fn validate_graph_sm_bounds(
+    graph_name: &str,
+    min_compute_sms: u32,
+    max_cluster_size: u32,
+    avail_sms: u32,
+    is_partition: bool,
+    codec_hint: &str,
+) -> Result<()> {
+    let scope = if is_partition { "partition" } else { "device" };
+    let hint = if is_partition { codec_hint } else { "" };
+    if min_compute_sms > avail_sms {
+        return Err(invalid(format!(
+            "graph {graph_name} requires at least {min_compute_sms} compute SMs, but {scope} has {avail_sms} SMs{hint}",
+        )));
+    }
+    if max_cluster_size > avail_sms {
+        return Err(invalid(format!(
+            "graph {graph_name} declares cluster size {max_cluster_size}, exceeding {scope} SM count {avail_sms}{hint}",
+        )));
+    }
+    Ok(())
+}
+
 fn clamp_cooperative_grid(mut grid: [u32; 3], capacity: u64) -> Result<[u32; 3]> {
     let axis = (0..3).max_by_key(|&axis| grid[axis]).unwrap();
     let plane = u64::from(grid[(axis + 1) % 3]) * u64::from(grid[(axis + 2) % 3]);
@@ -348,6 +393,37 @@ fn clamp_cooperative_grid(mut grid: [u32; 3], capacity: u64) -> Result<[u32; 3]>
     }
     grid[axis] = u64::from(grid[axis]).min(max_workers) as u32;
     Ok(grid)
+}
+
+fn plan_cooperative_grid(
+    grid: [u32; 3],
+    capacity: u64,
+    policy: CooperativeGridPolicy,
+    launch_too_large: bool,
+    graph_name: &str,
+    symbol: &str,
+    blocks_per_sm: i32,
+    avail_sms: u32,
+    codec_hint: &str,
+) -> Result<Option<[u32; 3]>> {
+    let total_ctas = u64::from(grid[0])
+        .checked_mul(u64::from(grid[1]))
+        .and_then(|xy| xy.checked_mul(u64::from(grid[2])))
+        .ok_or_else(|| invalid("cooperative kernel grid size overflow"))?;
+    if !launch_too_large && total_ctas <= capacity {
+        return Ok(None);
+    }
+    if policy == CooperativeGridPolicy::Fixed {
+        if total_ctas > capacity {
+            return Err(invalid(format!(
+                "graph {graph_name} fixed-grid cooperative kernel {symbol} requires grid {grid:?} ({total_ctas} CTAs), exceeding resident capacity {capacity} ({blocks_per_sm} blocks/SM * {avail_sms} SMs){codec_hint}",
+            )));
+        }
+        return Err(invalid(format!(
+            "graph {graph_name} fixed-grid cooperative kernel {symbol} with grid {grid:?} ({total_ctas} CTAs) was rejected by CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE (estimated resident capacity {capacity} = {blocks_per_sm} blocks/SM * {avail_sms} SMs){codec_hint}",
+        )));
+    }
+    clamp_cooperative_grid(grid, capacity).map(Some)
 }
 
 /// An accepted core from either on-disk format, ready for a loader entry point.
@@ -406,7 +482,11 @@ impl NativeResources {
     /// # Safety
     /// The core must be trusted. Its kernels and declared bindings must obey
     /// CUDA's memory and execution contracts, including any mapped host access.
-    /// Cooperative kernels must tolerate fewer worker CTAs in the largest grid dimension.
+    /// Cooperative kernels declaring `COOPERATIVE_GRID_POLICY_FIXED` require
+    /// exact captured grids and fail loading when resident capacity is exceeded;
+    /// kernels with `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS` or
+    /// `COOPERATIVE_GRID_POLICY_UNSPECIFIED` must tolerate fewer worker CTAs
+    /// in the largest grid dimension.
     /// This method makes the owner's context current on the calling thread.
     pub unsafe fn load(authorized: AuthorizedCore, ordinal: i32) -> Result<Self> {
         authorized.require_loadable()?;
@@ -568,6 +648,17 @@ impl NativeResources {
                     return Err(invalid("core GPU architecture does not match device"));
                 }
             }
+            let device_sms = device_sm_count(&driver, device)?;
+            for graph in &core.graphs {
+                validate_graph_sm_bounds(
+                    &graph.name,
+                    graph.min_compute_sms,
+                    graph.max_cluster_size,
+                    device_sms,
+                    false,
+                    "",
+                )?;
+            }
             let mut integrated = 0;
             driver.check(
                 "cuDeviceGetAttribute(INTEGRATED)",
@@ -662,6 +753,10 @@ impl NativeResources {
                 events: HashMap::new(),
                 cache: None,
                 host_mappings: Vec::new(),
+                #[cfg(unix)]
+                host_mmap_spans: Vec::new(),
+                #[cfg(unix)]
+                host_registrations: Vec::new(),
                 green_partition: None,
                 persistent_worker: None,
                 async_transfers: Vec::new(),
@@ -777,10 +872,9 @@ impl NativeResources {
         Ok(())
     }
 
-    unsafe fn allocate(&mut self, core: &Core, phase: &Phase) -> Result<()> {
-        if self.host_vmm && self.host_mappings.is_empty() {
-            unsafe { self.allocate_host(core)? };
-        }
+    /// Split `allocate()` into device-only allocation so mapped-host VMA preparation and
+    /// pre-faulting can overlap with device weight loading.
+    unsafe fn allocate_device(&mut self, core: &Core, phase: &Phase) -> Result<()> {
         let driver = self.driver.clone();
         // SAFETY: Core validation bounds all indexes and relocation fields.
         // Every CUDA resource is immediately retained by self for error cleanup.
@@ -807,10 +901,11 @@ impl NativeResources {
                 )));
             }
             for allocation in &core.allocations {
-                if self
-                    .allocations
-                    .get(&allocation.name)
-                    .is_some_and(|a| a.nbytes > 0)
+                if matches!(allocation.memory, Memory::MappedHost)
+                    || self
+                        .allocations
+                        .get(&allocation.name)
+                        .is_some_and(|a| a.nbytes > 0)
                 {
                     continue;
                 }
@@ -857,42 +952,7 @@ impl NativeResources {
                             (driver.physical_release)(physical);
                             driver.check("cuMemMap", mapped)?;
                         }
-                        Memory::MappedHost => {
-                            #[cfg(unix)]
-                            if !self.host_vmm {
-                                let mapped = libc::mmap(
-                                    address as Handle,
-                                    allocation.nbytes,
-                                    libc::PROT_READ | libc::PROT_WRITE,
-                                    libc::MAP_PRIVATE
-                                        | libc::MAP_ANONYMOUS
-                                        | libc::MAP_FIXED_NOREPLACE,
-                                    -1,
-                                    0,
-                                );
-                                if mapped != address as Handle {
-                                    return Err(invalid(format!(
-                                        "host address collision at {address:#x}: {}",
-                                        std::io::Error::last_os_error()
-                                    )));
-                                }
-                                // Registration does not pin host memory for an integrated GPU, and a
-                                // swapped-out page turns each GPU access during replay into a fault.
-                                if self.integrated && libc::mlock(mapped, allocation.nbytes) != 0 {
-                                    let error = std::io::Error::last_os_error();
-                                    libc::munmap(mapped, allocation.nbytes);
-                                    return Err(invalid(format!(
-                                        "cannot lock {} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK",
-                                        allocation.nbytes
-                                    )));
-                                }
-                                let status = (driver.host_register)(mapped, allocation.nbytes, 2);
-                                if status != 0 {
-                                    libc::munmap(mapped, allocation.nbytes);
-                                }
-                                driver.check("cuMemHostRegister_v2", status)?;
-                            }
-                        }
+                        Memory::MappedHost => unreachable!(),
                         // The owning rank maps peer storage and grants this rank access.
                         Memory::Peer => {}
                     }
@@ -918,42 +978,19 @@ impl NativeResources {
                         },
                     },
                 );
-                if allocation.address.is_some() {
-                    match allocation.memory {
-                        Memory::Device => {
-                            self.grant_storage_access(&allocation.name)?;
-                        }
-                        Memory::MappedHost => {
-                            #[cfg(unix)]
-                            if !self.host_vmm {
-                                let mut gpu = 0;
-                                driver.check(
-                                    "cuMemHostGetDevicePointer_v2",
-                                    (driver.host_device)(&mut gpu, address as Handle, 0),
-                                )?;
-                                if gpu != address {
-                                    return Err(invalid(
-                                        "mapped host address differs from recorded CUDA address",
-                                    ));
-                                }
-                            }
-                        }
-                        Memory::Peer => {}
-                    }
+                if allocation.address.is_some() && matches!(allocation.memory, Memory::Device) {
+                    self.grant_storage_access(&allocation.name)?;
                 }
-                if allocation.stored_bytes().saturating_add(core.strided_destination_bytes(&allocation.name))
+                if allocation
+                    .stored_bytes()
+                    .saturating_add(core.strided_destination_bytes(&allocation.name))
                     < allocation.nbytes
+                    && matches!(allocation.memory, Memory::Device)
                 {
-                    match allocation.memory {
-                        Memory::MappedHost => {
-                            std::ptr::write_bytes(address as *mut u8, 0, allocation.nbytes)
-                        }
-                        Memory::Device => driver.check(
-                            "cuMemsetD8_v2",
-                            (driver.zero)(address, 0, allocation.nbytes),
-                        )?,
-                        Memory::Peer => {}
-                    }
+                    driver.check(
+                        "cuMemsetD8_v2",
+                        (driver.zero)(address, 0, allocation.nbytes),
+                    )?;
                 }
                 phase.advance(allocation.nbytes as u64);
             }
@@ -962,19 +999,267 @@ impl NativeResources {
         Ok(())
     }
 
-    unsafe fn load_payload<F: payload::Files>(
+    unsafe fn allocate_mapped_host_vmm(&mut self, core: &Core, phase: &Phase) -> Result<()> {
+        if self.host_mappings.is_empty() {
+            unsafe { self.allocate_host(core)? };
+        }
+        for allocation in &core.allocations {
+            if allocation.sizing.is_some()
+                || !matches!(allocation.memory, Memory::MappedHost)
+                || self
+                    .allocations
+                    .get(&allocation.name)
+                    .is_some_and(|s| s.nbytes > 0)
+            {
+                continue;
+            }
+            let Some(address) = allocation.address else {
+                continue;
+            };
+            if allocation.nbytes > 0
+                && allocation
+                    .stored_bytes()
+                    .saturating_add(core.strided_destination_bytes(&allocation.name))
+                    < allocation.nbytes
+            {
+                unsafe {
+                    std::ptr::write_bytes(address as *mut u8, 0, allocation.nbytes);
+                }
+            }
+            self.allocations.insert(
+                allocation.name.clone(),
+                Storage {
+                    base: 0,
+                    address,
+                    nbytes: allocation.nbytes,
+                    memory: allocation.memory,
+                    fixed: true,
+                    mappings: Vec::new(),
+                },
+            );
+            phase.advance(allocation.nbytes as u64);
+        }
+        Ok(())
+    }
+
+    /// Map and pre-fault fixed `MappedHost` VMAs (without CUDA context locks) while concurrently
+    /// streaming `Device` payload bytes into GPU memory. Returns the `512 MiB` registration chunks
+    /// queued for `cuMemHostRegister_v2` during host payload loading.
+    unsafe fn load_device_overlapping_mapped_host(
         &mut self,
-        files: &F,
+        path: &Path,
         core: &Core,
         phase: &Phase,
         ranks: usize,
+        device_plan: &payload::DeviceLoadPlan,
+    ) -> Result<PendingHostRegistration> {
+        if self.host_vmm {
+            let silent = StartupProgress::silent().phase("Allocate model memory", None);
+            unsafe {
+                self.allocate_mapped_host_vmm(core, &silent)?;
+                let peer_tables = self.load_device_plan(path, core, phase, device_plan)?;
+                self.peer_table_allocations.extend(peer_tables);
+            }
+            return Ok(PendingHostRegistration::default());
+        }
+        #[cfg(unix)]
+        {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let (device_result, host_result) = std::thread::scope(|scope| {
+                let integrated = self.integrated;
+                let peer_readers = &self.peer_readers;
+                let existing = &self.allocations;
+                let cancel_ref = &cancel;
+                let host_worker = std::thread::Builder::new()
+                    .name(format!("flare-host-alloc-{}", self.rank))
+                    .spawn_scoped(scope, move || unsafe {
+                        prepare_mapped_host_vmas(
+                            integrated,
+                            peer_readers,
+                            existing,
+                            core,
+                            ranks,
+                            cancel_ref,
+                        )
+                    });
+                let device_result = unsafe { self.load_device_plan(path, core, phase, device_plan) };
+                if device_result.is_err() {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                let host_result = match host_worker {
+                    Ok(handle) => match handle.join() {
+                        Ok(result) => result,
+                        Err(_) => Err(invalid("mapped host allocation thread panicked")),
+                    },
+                    Err(error) => Err(error.to_string().into()),
+                };
+                (device_result, host_result)
+            });
+            let silent = StartupProgress::silent().phase("Allocate model memory", None);
+            match host_result {
+                Ok((allocation, pending)) => {
+                    self.attach_mapped_host(allocation, &silent);
+                    let peer_tables = device_result?;
+                    self.peer_table_allocations.extend(peer_tables);
+                    Ok(pending)
+                }
+                Err(host_error) => {
+                    let peer_tables = device_result?;
+                    self.peer_table_allocations.extend(peer_tables);
+                    Err(host_error)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            unreachable!("non-unix platforms always set host_vmm = true")
+        }
+    }
+
+    /// Pin and GPU-map previously `mmap`-prepared `MappedHost` chunks in `512 MiB` windows,
+    /// signaling `gate` after each chunk so concurrent `O_DIRECT` readers can stream into
+    /// registered pages immediately.
+    unsafe fn register_pending_mapped_host(
+        &mut self,
+        core: &Core,
+        pending: PendingHostRegistration,
+        gate: Option<&payload::RegistrationGate>,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
-        let driver = self.driver.clone();
+        let _close_gate = GateCloseGuard(gate);
+        #[cfg(unix)]
+        {
+            use std::sync::atomic::Ordering;
+
+            if self.host_vmm || pending.chunks.is_empty() {
+                return Ok(());
+            }
+            let driver = self.driver.clone();
+            let result = (|| -> Result<()> {
+                unsafe {
+                    driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
+                    for (chunk_addr, chunk_bytes, flags) in pending.chunks {
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        driver.check(
+                            "cuMemHostRegister_v2",
+                            (driver.host_register)(chunk_addr as Handle, chunk_bytes, flags),
+                        )?;
+                        self.host_registrations.push(chunk_addr);
+                        if let Some(gate) = gate {
+                            gate.advance();
+                        }
+                    }
+                    if !cancel.load(Ordering::Acquire) {
+                        for allocation in &core.allocations {
+                            if allocation.sizing.is_some()
+                                || !matches!(allocation.memory, Memory::MappedHost)
+                                || allocation.nbytes == 0
+                            {
+                                continue;
+                            }
+                            let Some(address) = allocation.address else {
+                                continue;
+                            };
+                            let mut gpu = 0;
+                            driver.check(
+                                "cuMemHostGetDevicePointer_v2",
+                                (driver.host_device)(&mut gpu, address as Handle, 0),
+                            )?;
+                            if gpu != address {
+                                return Err(invalid(
+                                    "mapped host address differs from recorded CUDA address",
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                cancel.store(true, Ordering::Release);
+            }
+            result
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (core, pending, cancel);
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    fn attach_mapped_host(&mut self, allocation: MappedHostAllocation, phase: &Phase) {
+        self.host_mmap_spans.extend(allocation.mappings);
+        for (name, storage) in allocation.storages {
+            let nbytes = storage.nbytes as u64;
+            self.allocations.insert(name, storage);
+            phase.advance(nbytes);
+        }
+    }
+
+    unsafe fn allocate(&mut self, core: &Core, phase: &Phase) -> Result<()> {
+        unsafe { self.allocate_device(core, phase)? };
+        if self.host_vmm {
+            unsafe { self.allocate_mapped_host_vmm(core, phase)? };
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let (mapped, pending) = unsafe {
+                prepare_mapped_host_vmas(
+                    self.integrated,
+                    &self.peer_readers,
+                    &self.allocations,
+                    core,
+                    1,
+                    &cancel,
+                )?
+            };
+            self.attach_mapped_host(mapped, phase);
+            unsafe { self.register_pending_mapped_host(core, pending, None, &cancel)? };
+        }
+        Ok(())
+    }
+
+    fn peer_intervals(&self) -> Vec<(u64, u64)> {
+        peer_address_intervals(&self.allocations)
+    }
+
+    fn record_peer_tables(&mut self, tables: impl IntoIterator<Item = String>) {
+        self.peer_table_allocations.extend(tables);
+    }
+
+    fn collect_device_payload_plan<F: payload::Files>(
+        &self,
+        files: &F,
+        core: &Core,
+        ranks: usize,
+    ) -> Result<payload::DeviceLoadPlan> {
+        payload::collect_device_chunks(self, files, core, ranks)
+    }
+
+    unsafe fn load_device_plan(
+        &self,
+        path: &Path,
+        core: &Core,
+        phase: &Phase,
+        device_plan: &payload::DeviceLoadPlan,
+    ) -> Result<HashSet<String>> {
         let peer_intervals = peer_address_intervals(&self.allocations);
         unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            payload::load_device_plan(self, path, core, phase, device_plan, &peer_intervals)
+        }
+    }
+
+    unsafe fn apply_payload_relocations(&mut self, core: &Core) -> Result<()> {
+        let driver = self.driver.clone();
+        unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            let peer_tables = payload::load(self, files, core, phase, ranks, &peer_intervals)?;
-            self.peer_table_allocations.extend(peer_tables);
             for allocation in &core.allocations {
                 for relocation in &allocation.relocations {
                     let address =
@@ -993,6 +1278,24 @@ impl NativeResources {
             }
         }
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    unsafe fn load_payload<F: payload::Files>(
+        &mut self,
+        files: &F,
+        core: &Core,
+        phase: &Phase,
+        ranks: usize,
+    ) -> Result<()> {
+        let peer_intervals = peer_address_intervals(&self.allocations);
+        unsafe {
+            self.driver
+                .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;
+            let peer_tables = payload::load(self, files, core, phase, ranks, &peer_intervals)?;
+            self.peer_table_allocations.extend(peer_tables);
+            self.apply_payload_relocations(core)
+        }
     }
 
     unsafe fn prepare_kernels<F: payload::Files>(
@@ -1193,6 +1496,12 @@ impl NativeResources {
                 .iter()
                 .map(|entry| (entry.id, entry.module.as_str()))
                 .collect();
+            let function_symbols: HashMap<usize, &str> = core
+                .functions
+                .iter()
+                .map(|entry| (entry.id, entry.symbol.as_str()))
+                .collect();
+            let device_sms = device_sm_count(&driver, self.device)?;
             let worker_graph_name = core
                 .execution
                 .as_ref()
@@ -1228,20 +1537,20 @@ impl NativeResources {
                 } else {
                     ""
                 };
-                if let Some(avail_sms) = partition_sms {
-                    if graph.min_compute_sms > avail_sms {
-                        return Err(invalid(format!(
-                            "graph {} requires at least {} compute SMs, but partition has {avail_sms} SMs{codec_hint}",
-                            graph.name, graph.min_compute_sms
-                        )));
-                    }
-                    if graph.max_cluster_size > avail_sms {
-                        return Err(invalid(format!(
-                            "graph {} declares cluster size {}, exceeding partition SM count {avail_sms}{codec_hint}",
-                            graph.name, graph.max_cluster_size
-                        )));
-                    }
-                }
+                let avail_sms = partition_sms.unwrap_or(device_sms);
+                let (scope, effective_hint) = if partition_sms.is_some() {
+                    ("partition", codec_hint)
+                } else {
+                    ("device", "")
+                };
+                validate_graph_sm_bounds(
+                    &graph.name,
+                    graph.min_compute_sms,
+                    graph.max_cluster_size,
+                    avail_sms,
+                    partition_sms.is_some(),
+                    effective_hint,
+                )?;
                 if let Some(alignment) = compute_coscheduled
                     && graph.max_cluster_size > alignment
                 {
@@ -1288,6 +1597,7 @@ impl NativeResources {
                             shared,
                             arguments,
                             attributes,
+                            cooperative_grid_policy,
                         } => {
                             let function_handle = self.functions[function];
                             let allowance =
@@ -1325,11 +1635,9 @@ impl NativeResources {
                             let status =
                                 (driver.graph_kernel)(&mut result, handle, null(), 0, &params);
                             if status != 0 {
-                                let symbol = core
-                                    .functions
-                                    .iter()
-                                    .find(|entry| entry.id == *function)
-                                    .map(|entry| entry.symbol.as_str())
+                                let symbol = function_symbols
+                                    .get(function)
+                                    .copied()
                                     .unwrap_or("unknown");
                                 driver.check(
                                     &format!(
@@ -1351,11 +1659,9 @@ impl NativeResources {
                                     // Per-node check also covers legacy cores whose manifest leaves max_cluster_size at 0.
                                     let cluster_size = kernel_cluster_size_from_bytes(&bytes)?;
                                     if cluster_size > 0 {
-                                        if let Some(avail_sms) = partition_sms
-                                            && cluster_size > avail_sms
-                                        {
+                                        if cluster_size > avail_sms {
                                             return Err(invalid(format!(
-                                                "graph {} kernel cluster size {cluster_size} exceeds partition SM count {avail_sms}{codec_hint}",
+                                                "graph {} kernel cluster size {cluster_size} exceeds {scope} SM count {avail_sms}{effective_hint}",
                                                 graph.name
                                             )));
                                         }
@@ -1374,20 +1680,33 @@ impl NativeResources {
                                     attribute.id,
                                     value.as_ptr().cast(),
                                 );
-                                if attribute.id == 2
+                                if attribute.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE
                                     && value[0] as u32 != 0
                                     && (status == 720 || (status == 0 && partition_sms.is_some()))
                                 {
-                                    self.clamp_cooperative_launch(&mut params, partition_sms)?;
-                                    driver.check(
-                                        "cuGraphKernelNodeSetParams_v2",
-                                        (driver.graph_kernel_params)(result, &params),
-                                    )?;
-                                    status = (driver.graph_attribute)(
-                                        result,
-                                        attribute.id,
-                                        value.as_ptr().cast(),
-                                    );
+                                    let symbol = function_symbols
+                                        .get(function)
+                                        .copied()
+                                        .unwrap_or("unknown");
+                                    if self.resolve_cooperative_launch(
+                                        &mut params,
+                                        avail_sms,
+                                        *cooperative_grid_policy,
+                                        status == 720,
+                                        &graph.name,
+                                        symbol,
+                                        effective_hint,
+                                    )? {
+                                        driver.check(
+                                            "cuGraphKernelNodeSetParams_v2",
+                                            (driver.graph_kernel_params)(result, &params),
+                                        )?;
+                                        status = (driver.graph_attribute)(
+                                            result,
+                                            attribute.id,
+                                            value.as_ptr().cast(),
+                                        );
+                                    }
                                 }
                                 driver.check("cuGraphKernelNodeSetAttribute", status)?;
                             }
@@ -1737,17 +2056,22 @@ impl NativeResources {
         }
     }
 
-    unsafe fn clamp_cooperative_launch(
+    unsafe fn resolve_cooperative_launch(
         &self,
         params: &mut KernelParams,
-        partition_sms: Option<u32>,
-    ) -> Result<()> {
+        avail_sms: u32,
+        policy: CooperativeGridPolicy,
+        launch_too_large: bool,
+        graph_name: &str,
+        symbol: &str,
+        codec_hint: &str,
+    ) -> Result<bool> {
         let threads = params
             .block
             .iter()
             .try_fold(1i32, |n, &dim| n.checked_mul(i32::try_from(dim).ok()?))
             .ok_or_else(|| invalid("cooperative kernel block size overflow"))?;
-        let (mut blocks_per_sm, mut sms) = (0, 0);
+        let mut blocks_per_sm = 0;
         unsafe {
             self.driver.check(
                 "cuOccupancyMaxActiveBlocksPerMultiprocessor",
@@ -1758,24 +2082,28 @@ impl NativeResources {
                     params.shared as usize,
                 ),
             )?;
-            if let Some(partition_sms) = partition_sms {
-                sms = i32::try_from(partition_sms)
-                    .map_err(|_| invalid("partition SM count exceeds CUDA attribute range"))?;
-            } else if let Some(partition) = self.green_partition.as_ref() {
-                sms = partition.compute_sm_count as i32;
-            } else {
-                self.driver.check(
-                    "cuDeviceGetAttribute",
-                    (self.driver.device_attribute)(&mut sms, 16, self.device),
-                )?;
-            }
         }
-        if blocks_per_sm <= 0 || sms <= 0 {
+        if blocks_per_sm <= 0 || avail_sms == 0 {
             return Err(invalid("cooperative kernel has no resident CTA capacity"));
         }
-        let capacity = blocks_per_sm as u64 * sms as u64;
-        params.grid = clamp_cooperative_grid(params.grid, capacity)?;
-        Ok(())
+        let capacity = blocks_per_sm as u64 * u64::from(avail_sms);
+        match plan_cooperative_grid(
+            params.grid,
+            capacity,
+            policy,
+            launch_too_large,
+            graph_name,
+            symbol,
+            blocks_per_sm,
+            avail_sms,
+            codec_hint,
+        )? {
+            Some(clamped) => {
+                params.grid = clamped;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     pub fn graph_names(&self) -> &[String] {
@@ -2275,15 +2603,17 @@ impl NativeResources {
                             (self.driver.unmap)(address, bytes);
                         }
                     }
-                    (Memory::MappedHost, _) => {
-                        #[cfg(unix)]
-                        if !self.host_vmm {
-                            (self.driver.host_unregister)(allocation.address as Handle);
-                            libc::munmap(allocation.address as Handle, allocation.nbytes);
-                        }
-                    }
+                    (Memory::MappedHost, _) => {}
                     (Memory::Peer, _) => {}
                 }
+            }
+            #[cfg(unix)]
+            for address in self.host_registrations.drain(..).rev() {
+                (self.driver.host_unregister)(address as Handle);
+            }
+            #[cfg(unix)]
+            for (address, bytes) in self.host_mmap_spans.drain(..).rev() {
+                libc::munmap(address as Handle, bytes);
             }
             for (address, bytes) in self.host_mappings.drain(..).rev() {
                 (self.driver.unmap)(address, bytes);
@@ -2560,6 +2890,7 @@ mod peer_usage_tests {
                 relocations: vec![],
             }],
             attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
@@ -2584,6 +2915,7 @@ mod peer_usage_tests {
                 relocations: vec![],
             }],
             attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
@@ -2621,6 +2953,7 @@ mod peer_usage_tests {
                     }],
                 },
             }],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
@@ -2645,6 +2978,7 @@ mod peer_usage_tests {
                 relocations: vec![],
             }],
             attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
@@ -2669,6 +3003,7 @@ mod peer_usage_tests {
                 relocations: vec![],
             }],
             attributes: vec![],
+            cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
         };
         assert_eq!(
             node_peer_usage(
@@ -2711,5 +3046,606 @@ mod peer_usage_tests {
         assert!(worker_stopped);
 
         assert!(stop_rank_workers(|| Ok(()), || Ok(())));
+    }
+}
+
+struct GateCloseGuard<'a>(Option<&'a payload::RegistrationGate>);
+
+impl Drop for GateCloseGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.0 {
+            gate.close();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PendingHostRegistration {
+    #[cfg(unix)]
+    chunks: Vec<(u64, usize, u32)>,
+}
+
+impl PendingHostRegistration {
+    pub(super) fn is_empty(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.chunks.is_empty()
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+
+    pub(super) fn chunk_ends(&self) -> Vec<u64> {
+        #[cfg(unix)]
+        {
+            self.chunks
+                .iter()
+                .map(|&(addr, bytes, _)| addr.saturating_add(bytes as u64))
+                .collect()
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(any(unix, test))]
+#[derive(Default)]
+struct MappedHostAllocation {
+    mappings: Vec<(u64, usize)>,
+    storages: Vec<(String, Storage)>,
+}
+
+#[cfg(unix)]
+struct MappedHostGuard {
+    outcome: MappedHostAllocation,
+}
+
+#[cfg(unix)]
+impl MappedHostGuard {
+    fn new() -> Self {
+        Self {
+            outcome: MappedHostAllocation::default(),
+        }
+    }
+
+    fn into_inner(mut self) -> MappedHostAllocation {
+        std::mem::take(&mut self.outcome)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for MappedHostGuard {
+    fn drop(&mut self) {
+        for (addr, bytes) in self.outcome.mappings.drain(..).rev() {
+            // SAFETY: Every entry was mapped in `prepare_mapped_host_vmas_with_spawner` and has
+            // not been transferred to `NativeResources::host_mmap_spans`.
+            unsafe {
+                libc::munmap(addr as Handle, bytes);
+            }
+        }
+    }
+}
+
+/// Map, hint THP, and parallel-pre-fault coalesced fixed `MappedHost` VMAs without touching any
+/// CUDA context or driver locks, returning `512 MiB` registration chunks for subsequent GPU pinning.
+#[cfg(unix)]
+unsafe fn prepare_mapped_host_vmas(
+    integrated: bool,
+    peer_readers: &HashMap<u64, Vec<(usize, i32)>>,
+    existing_allocations: &HashMap<String, Storage>,
+    core: &Core,
+    ranks: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(MappedHostAllocation, PendingHostRegistration)> {
+    unsafe {
+        prepare_mapped_host_vmas_with_spawner(
+            integrated,
+            peer_readers,
+            existing_allocations,
+            core,
+            ranks,
+            cancel,
+            #[cfg(target_os = "linux")]
+            crate::os::thp_prefault_is_nonblocking(),
+            |scope, worker_idx, work| {
+                std::thread::Builder::new()
+                    .name(format!("flare-prefault-{worker_idx}"))
+                    .spawn_scoped(scope, work)
+                    .map(|_| ())
+            },
+        )
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_mapped_host_vmas_with_spawner<F>(
+    integrated: bool,
+    peer_readers: &HashMap<u64, Vec<(usize, i32)>>,
+    existing_allocations: &HashMap<String, Storage>,
+    core: &Core,
+    ranks: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")] prefault_enabled: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    spawn_worker: F,
+) -> Result<(MappedHostAllocation, PendingHostRegistration)>
+where
+    F: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        usize,
+        Box<dyn FnOnce() + Send + 'scope>,
+    ) -> std::io::Result<()>,
+{
+    use std::sync::atomic::Ordering;
+
+    let mut pending = PendingHostRegistration::default();
+    // SAFETY: Any partial mappings are owned by `MappedHostGuard` and unmapped on error,
+    // cancellation, or unwind until `guard.into_inner()` transfers them to the caller.
+    unsafe {
+        // Coalesce contiguous fixed MappedHost allocations into shared VMAs before pinning so
+        // transparent huge pages can span layer boundaries without losing alignment edges.
+        let mut spans: Vec<(u64, usize, u32)> = core
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.sizing.is_none()
+                    && matches!(a.memory, Memory::MappedHost)
+                    && a.nbytes > 0
+                    && !existing_allocations
+                        .get(&a.name)
+                        .is_some_and(|s| s.nbytes > 0)
+            })
+            .filter_map(|a| {
+                let addr = a.address?;
+                let flags = if peer_readers.contains_key(&addr) {
+                    3
+                } else {
+                    2
+                };
+                Some((addr, a.nbytes, flags))
+            })
+            .collect();
+        if spans.is_empty() {
+            return Ok((MappedHostAllocation::default(), pending));
+        }
+        spans.sort_unstable_by_key(|&(addr, _, _)| addr);
+        let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(spans.len());
+        for (addr, nbytes, flags) in spans {
+            if let Some(last) = merged.last_mut()
+                && last.2 == flags
+                && last.0.checked_add(last.1 as u64) == Some(addr)
+            {
+                last.1 = last
+                    .1
+                    .checked_add(nbytes)
+                    .ok_or_else(|| invalid("coalesced mapped host size overflow"))?;
+            } else {
+                merged.push((addr, nbytes, flags));
+            }
+        }
+        let mut guard = MappedHostGuard::new();
+        let mut mapped_spans: Vec<(u64, usize, u32)> = Vec::with_capacity(merged.len());
+        for (span_addr, span_bytes, flags) in merged {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok((
+                    MappedHostAllocation::default(),
+                    PendingHostRegistration::default(),
+                ));
+            }
+            let mapped = libc::mmap(
+                span_addr as Handle,
+                span_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            );
+            if mapped != span_addr as Handle {
+                let error = std::io::Error::last_os_error();
+                return Err(invalid(format!(
+                    "host address collision at {span_addr:#x}: {error}"
+                )));
+            }
+            guard.outcome.mappings.push((span_addr, span_bytes));
+            #[cfg(target_os = "linux")]
+            {
+                // Advise transparent huge pages only when Linux THP defrag is non-blocking
+                // (`defer` or `never`), matching `eos::map_host` to avoid synchronous direct
+                // compaction stalls on fragmented host memory.
+                crate::os::advise_hugepage_if_nonblocking(mapped as usize, span_bytes, false);
+            }
+            mapped_spans.push((span_addr, span_bytes, flags));
+        }
+        #[cfg(target_os = "linux")]
+        if prefault_enabled {
+            // Pre-fault at 2 MiB stride in package allocation order across bounded CPU
+            // threads before cuMemHostRegister_v2 pins the VMA: ordered FIFO slices preserve
+            // scarce 512 MiB PMDs for the exporter's hot layout priority while parallelizing
+            // zero-page faulting without holding any CUDA locks. Only run when Linux THP
+            // faulting is non-blocking so fragmented `defrag=madvise`/`always` hosts never
+            // stall in synchronous direct reclaim or compaction.
+            let slices = prefault_slices(
+                core.allocations
+                    .iter()
+                    .filter(|a| {
+                        a.sizing.is_none()
+                            && matches!(a.memory, Memory::MappedHost)
+                            && a.nbytes > 0
+                            && !existing_allocations
+                                .get(&a.name)
+                                .is_some_and(|s| s.nbytes > 0)
+                    })
+                    .filter_map(|a| a.address.map(|addr| (addr as usize, a.nbytes))),
+            );
+            let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+            let workers = (cpus / ranks.max(1)).clamp(1, 8).min(slices.len().max(1));
+            prefault_mapped_slices(&slices, workers, cancel, spawn_worker)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Ok((
+                    MappedHostAllocation::default(),
+                    PendingHostRegistration::default(),
+                ));
+            }
+        }
+        for &(span_addr, span_bytes, flags) in &mapped_spans {
+            // Registration does not pin host memory for an integrated GPU, and a
+            // swapped-out page turns each GPU access during replay into a fault.
+            if integrated && libc::mlock(span_addr as Handle, span_bytes) != 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(invalid(format!(
+                    "cannot lock {span_bytes} bytes of mapped host storage: {error}; raise RLIMIT_MEMLOCK"
+                )));
+            }
+            for (chunk_addr, chunk_bytes) in registration_chunks(span_addr, span_bytes) {
+                pending.chunks.push((chunk_addr, chunk_bytes, flags));
+            }
+        }
+        for allocation in &core.allocations {
+            if allocation.sizing.is_some()
+                || !matches!(allocation.memory, Memory::MappedHost)
+                || existing_allocations
+                    .get(&allocation.name)
+                    .is_some_and(|s| s.nbytes > 0)
+            {
+                continue;
+            }
+            let Some(address) = allocation.address else {
+                continue;
+            };
+            if allocation.nbytes > 0
+                && allocation
+                    .stored_bytes()
+                    .saturating_add(core.strided_destination_bytes(&allocation.name))
+                    < allocation.nbytes
+            {
+                std::ptr::write_bytes(address as *mut u8, 0, allocation.nbytes);
+            }
+            guard.outcome.storages.push((
+                allocation.name.clone(),
+                Storage {
+                    base: 0,
+                    address,
+                    nbytes: allocation.nbytes,
+                    memory: allocation.memory,
+                    fixed: true,
+                    mappings: Vec::new(),
+                },
+            ));
+        }
+        let outcome = guard.into_inner();
+        Ok((outcome, pending))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+unsafe fn prefault_mapped_slices<F>(
+    slices: &[(usize, usize)],
+    workers: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut spawn_worker: F,
+) -> Result<()>
+where
+    F: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        usize,
+        Box<dyn FnOnce() + Send + 'scope>,
+    ) -> std::io::Result<()>,
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let fault_slice = |start: usize, end: usize| {
+        let mut cur = start;
+        while cur < end {
+            // SAFETY: Caller guarantees `start..end` is live writable anonymous memory
+            // for the duration of `prefault_mapped_slices`.
+            unsafe {
+                std::ptr::write_volatile(cur as *mut u8, 0);
+            }
+            cur = match cur.checked_add(PREFAULT_STRIDE) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    };
+    if workers <= 1 {
+        for &(start, end) in slices {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            fault_slice(start, end);
+        }
+        return Ok(());
+    }
+    let cursor = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut spawn_err: Option<std::io::Error> = None;
+        for worker_idx in 0..workers {
+            let cursor = &cursor;
+            let stop = &stop;
+            let work: Box<dyn FnOnce() + Send + '_> = Box::new(move || loop {
+                if cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&(start, end)) = slices.get(idx) else {
+                    break;
+                };
+                fault_slice(start, end);
+            });
+            if let Err(error) = spawn_worker(scope, worker_idx, work) {
+                stop.store(true, Ordering::Relaxed);
+                spawn_err = Some(error);
+                break;
+            }
+        }
+        // `thread::scope` joins every already-spawned worker before returning so the caller's
+        // VMA cleanup guard can safely `munmap` if spawning failed.
+        match spawn_err {
+            Some(error) => Err(invalid(format!(
+                "spawn mapped host pre-fault worker: {error}"
+            ))),
+            None => Ok(()),
+        }
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+const PREFAULT_STRIDE: usize = 2 * 1024 * 1024;
+#[cfg(any(target_os = "linux", test))]
+const PREFAULT_SLICE: usize = 32 * 1024 * 1024;
+#[cfg(any(unix, test))]
+const REGISTER_CHUNK_BYTES: usize = 512 * 1024 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
+fn prefault_slices(allocations: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
+    let mut slices = Vec::new();
+    for (start_addr, nbytes) in allocations {
+        let Some(end_addr) = start_addr.checked_add(nbytes) else {
+            continue;
+        };
+        let Some(mut cur) = start_addr
+            .checked_add(PREFAULT_STRIDE - 1)
+            .map(|v| v & !(PREFAULT_STRIDE - 1))
+        else {
+            continue;
+        };
+        while cur < end_addr {
+            let slice_end = cur.saturating_add(PREFAULT_SLICE).min(end_addr);
+            slices.push((cur, slice_end));
+            cur = slice_end;
+        }
+    }
+    slices
+}
+
+#[cfg(any(unix, test))]
+fn registration_chunks(span_addr: u64, span_bytes: usize) -> Vec<(u64, usize)> {
+    let mut chunks = Vec::new();
+    let Some(span_end) = span_addr.checked_add(span_bytes as u64) else {
+        return chunks;
+    };
+    let align = REGISTER_CHUNK_BYTES as u64;
+    let mut cur = span_addr;
+    while cur < span_end {
+        let next_aligned = (cur.saturating_add(align)) & !(align - 1);
+        let next = if next_aligned > cur {
+            next_aligned.min(span_end)
+        } else {
+            span_end
+        };
+        chunks.push((cur, (next - cur) as usize));
+        cur = next;
+    }
+    chunks
+}
+
+#[cfg(test)]
+mod startup_overlap_tests {
+    use super::*;
+
+    #[test]
+    fn registration_chunks_align_to_512mib_boundaries_without_splitting_pmds() {
+        let align = REGISTER_CHUNK_BYTES as u64;
+        let start = 4 * align + (128 << 20);
+        let len = 1280 << 20;
+        let chunks = registration_chunks(start, len);
+        assert_eq!(
+            chunks,
+            vec![
+                (start, 384 << 20),
+                (5 * align, 512 << 20),
+                (6 * align, 384 << 20),
+            ]
+        );
+        assert_eq!(
+            registration_chunks(2 * align, 2 * REGISTER_CHUNK_BYTES),
+            vec![
+                (2 * align, REGISTER_CHUNK_BYTES),
+                (3 * align, REGISTER_CHUNK_BYTES),
+            ]
+        );
+        assert_eq!(
+            registration_chunks(0x1000_0000, 64 << 20),
+            vec![(0x1000_0000, 64 << 20)]
+        );
+    }
+
+    #[test]
+    fn prefault_slices_preserve_allocation_order_and_2mib_alignment() {
+        let a = 0x2000_0000 + (1 << 20);
+        let b = 0x4000_0000;
+        let slices = prefault_slices([(a, 70 << 20), (b, 16 << 20)].into_iter());
+        assert_eq!(slices[0], (0x2020_0000, 0x2220_0000));
+        assert_eq!(slices[1], (0x2220_0000, 0x2420_0000));
+        assert_eq!(slices[2], (0x2420_0000, a + (70 << 20)));
+        assert_eq!(slices[3], (b, b + (16 << 20)));
+        assert_eq!(slices.len(), 4);
+    }
+
+    #[test]
+    fn gate_close_guard_closes_registration_gate_on_error_and_unwind() {
+        let gate = payload::RegistrationGate::new(vec![0x2000_0000]);
+        let err_run = (|| -> Result<()> {
+            let _guard = GateCloseGuard(Some(&gate));
+            Err(invalid("simulated registration failure"))
+        })();
+        assert!(err_run.is_err());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        assert!(
+            !gate.wait_for(0, &cancel),
+            "gate must be closed after early error return"
+        );
+
+        let gate_unwind = payload::RegistrationGate::new(vec![0x2000_0000]);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = GateCloseGuard(Some(&gate_unwind));
+            panic!("simulated unwind");
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            !gate_unwind.wait_for(0, &cancel),
+            "gate must be closed even on unwind"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefault_worker_spawn_failure_releases_fixed_vmas_for_retry() {
+        use super::format::{Allocation, Context, Graph};
+
+        // Reserve a free 2 MiB-aligned virtual address range spanning 2 slices (> PREFAULT_SLICE)
+        // so `prepare_mapped_host_vmas_with_spawner` spawns >= 2 pre-fault workers, then release
+        // it so the address is unoccupied for `MAP_FIXED_NOREPLACE`.
+        let span_bytes = 2 * PREFAULT_SLICE; // 64 MiB -> 2 pre-fault slices
+        let probe = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                span_bytes + PREFAULT_STRIDE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(probe, libc::MAP_FAILED);
+        let aligned_addr = ((probe as usize) + PREFAULT_STRIDE - 1) & !(PREFAULT_STRIDE - 1);
+        unsafe {
+            libc::munmap(probe, span_bytes + PREFAULT_STRIDE);
+        }
+
+        let core = Core {
+            resources: HashMap::new(),
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![Allocation {
+                name: "host_fixed".into(),
+                nbytes: span_bytes,
+                alignment: 4096,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: Some(aligned_addr as u64),
+                memory: Memory::MappedHost,
+                sizing: None,
+            }],
+            strided_initializers: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![Graph {
+                name: "dummy".into(),
+                flags: 0,
+                resource: "dummy".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![],
+            execution: None,
+            context: Context::default(),
+            external_extents: vec![],
+        };
+        let peer_readers = HashMap::new();
+        let existing = HashMap::new();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+
+        let err = unsafe {
+            prepare_mapped_host_vmas_with_spawner(
+                false,
+                &peer_readers,
+                &existing,
+                &core,
+                1,
+                &cancel,
+                true,
+                |scope, idx, work| {
+                    if idx == 1 {
+                        return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
+                    }
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, work)
+                        .map(|_| ())
+                },
+            )
+        }
+        .err()
+        .expect("worker spawn failure must return an error");
+        assert!(
+            err.to_string().contains("spawn mapped host pre-fault worker"),
+            "unexpected error: {err}"
+        );
+
+        // Retry acquiring the exact same fixed address through the production VMA preparer must
+        // succeed without EEXIST, proving the failed run unmapped its VMA.
+        let (mapped, pending) = unsafe {
+            prepare_mapped_host_vmas_with_spawner(
+                false,
+                &peer_readers,
+                &existing,
+                &core,
+                1,
+                &cancel,
+                true,
+                |scope, idx, work| {
+                    std::thread::Builder::new()
+                        .name(format!("flare-prefault-retry-{idx}"))
+                        .spawn_scoped(scope, work)
+                        .map(|_| ())
+                },
+            )
+        }
+        .expect("fixed VMA must be released after pre-fault worker spawn failure");
+        assert_eq!(mapped.mappings, vec![(aligned_addr as u64, span_bytes)]);
+        assert!(!pending.chunks.is_empty());
+        // Release the retry mapping via the same owning guard.
+        drop(MappedHostGuard { outcome: mapped });
     }
 }

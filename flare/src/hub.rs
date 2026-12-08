@@ -143,19 +143,7 @@ pub fn repository(text: &str) -> Result<(&str, Option<&str>)> {
         Some(_) => return Err("Hugging Face revision cannot be empty".into()),
         None => (text, None),
     };
-    let parts: Vec<_> = id.split('/').collect();
-    if parts.len() != 2
-        || parts.iter().any(|part| {
-            part.is_empty()
-                || part.starts_with(['.', '-'])
-                || part.ends_with(['.', '-'])
-                || part.contains("..")
-                || part.contains("--")
-                || !part
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        })
-    {
+    if !flare_helios::core::schema::is_valid_repository_id(id) {
         return Err("expected a Hugging Face repository as ORG/NAME[@REVISION]".into());
     }
     if let Some(revision) = revision {
@@ -314,7 +302,7 @@ fn download_with_token_at(
         supplied_profiles,
         None,
         None,
-        true,
+        options.rank.is_none(),
         counters,
     )
 }
@@ -334,6 +322,8 @@ fn download_for_model_at(
     select_default: bool,
     counters: Option<flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<flare_helios::core::cache::Entry> {
+    // A single-rank sparse acquisition must never replace refs/<model>.
+    let select_default = select_default && options.rank.is_none();
     check_cancel(counters.as_ref())?;
     let (id, given_revision) = repository(source)?;
     let revision = match options.revision.as_deref().or(given_revision) {
@@ -374,11 +364,12 @@ fn download_for_model_at(
             let sizes =
                 crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
                     .map_err(|error| error.to_string())?;
-            let source = crate::cache_support::select_bound_core_source(
+            let source = crate::cache_support::select_bound_core_source_with_rank(
                 metadata,
                 expected_envelope,
                 &resolved.profiles,
                 &sizes,
+                options.rank,
             )
             .map_err(|error| error.to_string())?;
             let store = flare_helios::core::cache::Root::open(&model_root)?;
@@ -387,6 +378,9 @@ fn download_for_model_at(
                 store.publish_entry(&entry)?;
             }
             return Ok(entry);
+        }
+        if options.rank.is_some() {
+            return Err("--rank is supported only for payload-format cores".into());
         }
         let resolved = crate::trust::resolve_identity_with(
             &primary,
@@ -417,7 +411,7 @@ fn download_for_model_at(
     let cache = Cache::new(transport.root().to_owned());
     let repo = Repo::with_revision(id.to_owned(), RepoType::Model, revision.clone());
     log::info!("Core source: {id}@{revision}");
-    let (path, installed_folder, installed_commit, fetched_transport) = {
+    let (path, installed_folder, installed_commit, fetched_transport, external_commits) = {
         let api = ApiBuilder::from_cache(cache)
             .with_token(access_token.clone())
             .with_endpoint(endpoint.into())
@@ -469,7 +463,13 @@ fn download_for_model_at(
             if select_default {
                 flare_helios::core::cache::Root::open(&model_root)?.publish_entry(&entry)?;
             }
-            (entry, pinned.folder_name(), pinned.revision().to_owned(), false)
+            (
+                entry,
+                pinned.folder_name(),
+                pinned.revision().to_owned(),
+                false,
+                BTreeSet::new(),
+            )
         } else {
             report.progress.set_phase(AcquisitionPhase::Downloading);
             let primary = fetch_resolved_primary(
@@ -525,7 +525,11 @@ fn download_for_model_at(
                     return Err("the Hugging Face update names a different model; the selected version is unchanged".into());
                 }
             }
+            let mut external_commits: BTreeSet<(String, String, String)> = BTreeSet::new();
             let entry = if legacy {
+                if options.rank.is_some() {
+                    return Err("--rank is supported only for payload-format cores".into());
+                }
                 match legacy_warm_entry(
                     &primary,
                     options,
@@ -605,9 +609,15 @@ fn download_for_model_at(
                 )? {
                     PayloadAcquisition::Ready(entry) => entry,
                     PayloadAcquisition::Planned { plan, staging } => {
+                        let specs = plan.remote_specs();
                         let names = plan.remote_files();
-                        let planned = plan_dependency_download(
-                            &api, &transport, &pinned, &primary, &names, token,
+                        let planned = plan_dependency_download_specs(
+                            &api,
+                            &transport,
+                            &pinned,
+                            &primary,
+                            &specs,
+                            token,
                             Some(&report.progress),
                         )?;
                         let pending = planned.pending.as_ref();
@@ -626,20 +636,47 @@ fn download_for_model_at(
                             &model_root,
                             pending.map(|pending| pending.bound),
                         );
-                        if !names.is_empty() {
+                        if !specs.is_empty() {
                             check_cancel(Some(&report.progress))?;
                         }
                         report.progress.set_phase(AcquisitionPhase::Downloading);
-                        fetch_dependencies_parallel(
+                        if let Err(error) = fetch_dependencies_specs_parallel(
                             &api,
                             &transport,
                             &pinned,
                             &primary,
-                            &names,
+                            &specs,
                             &planned.identities,
                             token,
                             Some(&report.progress),
-                        )?;
+                        ) {
+                            remove_staged_external_links(&transport, &pinned, &primary, &specs);
+                            return Err(error);
+                        }
+                        for spec in &specs {
+                            if let Some((ext_repo, ext_commit)) = &spec.external_repository {
+                                let repo_url = if ext_repo.is_empty() {
+                                    pinned.url()
+                                } else {
+                                    ext_repo.clone()
+                                };
+                                let ext = Repo::with_revision(
+                                    repo_url,
+                                    RepoType::Model,
+                                    ext_commit.clone(),
+                                );
+                                let ext_folder = ext.folder_name();
+                                if ext_folder != pinned.folder_name()
+                                    || ext_commit != pinned.revision()
+                                {
+                                    external_commits.insert((
+                                        transport.scope(&ext_folder),
+                                        ext_folder,
+                                        ext_commit.clone(),
+                                    ));
+                                }
+                            }
+                        }
                         // A completed transfer ends at exactly the bytes it pulled,
                         // even when adoption saved more or less than predicted.
                         report
@@ -648,8 +685,19 @@ fn download_for_model_at(
                         check_cancel(Some(&report.progress))?;
 
                         report.progress.set_phase(AcquisitionPhase::Installing);
-                        finish_payload_acquisition(&primary, &names, plan, staging, &model_root)
-                            .map_err(|error| transport_hint(transport.root(), error))?
+                        match finish_payload_acquisition(
+                            &primary,
+                            &names,
+                            plan,
+                            staging,
+                            &model_root,
+                        ) {
+                            Ok(entry) => entry,
+                            Err(error) => {
+                                remove_staged_external_links(&transport, &pinned, &primary, &specs);
+                                return Err(transport_hint(transport.root(), error));
+                            }
+                        }
                     }
                 }
             };
@@ -675,7 +723,13 @@ fn download_for_model_at(
             if select_default {
                 flare_helios::core::cache::Root::open(&model_root)?.publish_entry(&entry)?;
             }
-            (entry, pinned.folder_name(), pinned.revision().to_owned(), true)
+            (
+                entry,
+                pinned.folder_name(),
+                pinned.revision().to_owned(),
+                true,
+                external_commits,
+            )
         }
     };
     let mut report = report;
@@ -689,20 +743,26 @@ fn download_for_model_at(
     let scope = transport.scope(&installed_folder);
     drop(transport);
     if fetched_transport {
-        match crate::download_cache::reclaim_installed(
-            &root,
-            &scope,
-            &installed_folder,
-            &installed_commit,
-        ) {
-            Ok(consumed) if consumed.complete_bytes > 0 => log::info!(
-                "Reclaimed {} bytes of consumed Hugging Face transport content",
-                consumed.complete_bytes
-            ),
-            Ok(_) => {}
-            Err(error) => log::info!(
-                "Warning: the core is installed, but its transport content was not reclaimed: {error}"
-            ),
+        let mut total_reclaimed = 0u64;
+        let targets = std::iter::once((scope, installed_folder, installed_commit))
+            .chain(external_commits);
+        for (target_scope, target_folder, target_commit) in targets {
+            match crate::download_cache::reclaim_installed(
+                &root,
+                &target_scope,
+                &target_folder,
+                &target_commit,
+            ) {
+                Ok(consumed) => total_reclaimed = total_reclaimed.saturating_add(consumed.complete_bytes),
+                Err(error) => log::info!(
+                    "Warning: the core is installed, but its transport content was not reclaimed: {error}"
+                ),
+            }
+        }
+        if total_reclaimed > 0 {
+            log::info!(
+                "Reclaimed {total_reclaimed} bytes of consumed Hugging Face transport content"
+            );
         }
     }
     Ok(path)
@@ -768,6 +828,17 @@ const TRANSFER_CHUNK_SIZE: u64 = 4 << 20;
 const TRANSFER_PARALLEL_MIN_BYTES: u64 = 8 << 20;
 /// Maximum files downloaded concurrently within one acquisition.
 const TRANSFER_FILE_WORKERS: usize = 8;
+
+/// Bound concurrent file workers on hosts with less than 16 GiB of RAM to limit
+/// in-flight chunk buffering.
+fn transfer_file_workers_for_host(total_ram_bytes: Option<u64>) -> usize {
+    const LOW_RAM_THRESHOLD: u64 = 16 << 30;
+    const LOW_RAM_FILE_WORKERS: usize = 4;
+    match total_ram_bytes {
+        Some(bytes) if bytes > 0 && bytes < LOW_RAM_THRESHOLD => LOW_RAM_FILE_WORKERS,
+        _ => TRANSFER_FILE_WORKERS,
+    }
+}
 /// Maximum concurrent HTTP range streams across all active file workers.
 const TRANSFER_MAX_STREAMS: usize = 64;
 /// Maximum concurrent HTTP range streams for a single large file.
@@ -1182,6 +1253,55 @@ fn fetch_tree_identities(
     map
 }
 
+struct ResolvedRemoteSpec {
+    source_repo: Repo,
+    remote_relative: String,
+    local_relative: String,
+    is_external: bool,
+}
+
+fn resolve_remote_spec(
+    transport: &Transport,
+    pinned: &Repo,
+    primary: &Path,
+    spec: &flare_helios::core::cache::RemoteFile,
+) -> Result<ResolvedRemoteSpec> {
+    validate_relative(&spec.relative)?;
+    let local_relative = dependency_relative(transport, pinned, primary, &spec.relative);
+    match &spec.external_repository {
+        None => Ok(ResolvedRemoteSpec {
+            source_repo: pinned.clone(),
+            remote_relative: local_relative.clone(),
+            local_relative,
+            is_external: false,
+        }),
+        Some((ext_repo, ext_commit)) => {
+            validate_commit(ext_commit)?;
+            let repo_url = if ext_repo.is_empty() {
+                pinned.url()
+            } else {
+                let (id, rev) = repository(ext_repo)?;
+                if rev.is_some() {
+                    return Err(format!(
+                        "external repository hint must not include a revision suffix: {ext_repo:?}"
+                    )
+                    .into());
+                }
+                id.to_owned()
+            };
+            let source_repo = Repo::with_revision(repo_url, RepoType::Model, ext_commit.clone());
+            let is_external = source_repo.url() != pinned.url()
+                || source_repo.revision() != pinned.revision();
+            Ok(ResolvedRemoteSpec {
+                source_repo,
+                remote_relative: spec.relative.clone(),
+                local_relative,
+                is_external,
+            })
+        }
+    }
+}
+
 fn plan_dependency_download(
     api: &Api,
     transport: &Transport,
@@ -1191,46 +1311,87 @@ fn plan_dependency_download(
     token: Option<&str>,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<PlannedDownload> {
+    let specs: Vec<flare_helios::core::cache::RemoteFile> = names
+        .iter()
+        .map(|relative| flare_helios::core::cache::RemoteFile {
+            relative: relative.clone(),
+            external_repository: None,
+        })
+        .collect();
+    plan_dependency_download_specs(api, transport, pinned, primary, &specs, token, progress)
+}
+
+fn plan_dependency_download_specs(
+    api: &Api,
+    transport: &Transport,
+    pinned: &Repo,
+    primary: &Path,
+    specs: &[flare_helios::core::cache::RemoteFile],
+    token: Option<&str>,
+    progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
+) -> Result<PlannedDownload> {
     check_cancel(progress)?;
     if let Some(progress) = progress {
-        progress.begin_download_planning(names.len() as u64);
+        progress.begin_download_planning(specs.len() as u64);
     }
-    let remote = api.repo(pinned.clone());
-    let folder = pinned.folder_name();
-    let snapshot = transport.snapshot_dir(&folder, pinned.revision());
-    let filename = primary.strip_prefix(&snapshot).unwrap_or(primary);
-    let base = filename.parent().map(Path::to_owned).unwrap_or_default();
-    let relatives: Vec<_> = names
+    let resolved: Vec<ResolvedRemoteSpec> = specs
         .iter()
-        .map(|name| base.join(name).to_string_lossy().replace('\\', "/"))
-        .collect();
-    let tree = if relatives.is_empty() {
-        std::collections::BTreeMap::new()
-    } else if let Some(origin) = origin_from_url(&remote.url("")) {
-        fetch_tree_identities(
-            &transport.metadata_agent,
-            &origin,
-            &pinned.url(),
-            pinned.revision(),
-            token,
-            progress,
-        )
-    } else {
-        std::collections::BTreeMap::new()
-    };
+        .map(|spec| resolve_remote_spec(transport, pinned, primary, spec))
+        .collect::<Result<_>>()?;
+    let mut unique_repos: std::collections::BTreeMap<(String, String), Repo> =
+        std::collections::BTreeMap::new();
+    for item in &resolved {
+        unique_repos
+            .entry((
+                item.source_repo.url(),
+                item.source_repo.revision().to_owned(),
+            ))
+            .or_insert_with(|| item.source_repo.clone());
+    }
+    let mut trees: std::collections::BTreeMap<
+        (String, String),
+        std::collections::BTreeMap<String, FileIdentity>,
+    > = std::collections::BTreeMap::new();
+    for ((repo_url, commit), source_repo) in unique_repos {
+        check_cancel(progress)?;
+        let remote = api.repo(source_repo);
+        let tree = if let Some(origin) = origin_from_url(&remote.url("")) {
+            fetch_tree_identities(
+                &transport.metadata_agent,
+                &origin,
+                &repo_url,
+                &commit,
+                token,
+                progress,
+            )
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        trees.insert((repo_url, commit), tree);
+    }
     check_cancel(progress)?;
-    let mut identities = vec![None; relatives.len()];
+    let mut identities = vec![None; resolved.len()];
     let mut missing_indices = Vec::new();
     let mut missing_urls = Vec::new();
-    for (index, relative) in relatives.iter().enumerate() {
-        if let Some(identity) = tree.get(relative) {
+    for (index, item) in resolved.iter().enumerate() {
+        let key = (
+            item.source_repo.url(),
+            item.source_repo.revision().to_owned(),
+        );
+        if let Some(identity) = trees
+            .get(&key)
+            .and_then(|tree| tree.get(&item.remote_relative))
+        {
             identities[index] = Some(identity.clone());
             if let Some(progress) = progress {
                 progress.record_planned_file();
             }
         } else {
             missing_indices.push(index);
-            missing_urls.push(remote.url(relative));
+            missing_urls.push(
+                api.repo(item.source_repo.clone())
+                    .url(&item.remote_relative),
+            );
         }
     }
     if !missing_urls.is_empty() {
@@ -1244,7 +1405,7 @@ fn plan_dependency_download(
             identities[index] = identity;
         }
     }
-    let pending = pending_network_from_identities(transport, pinned, &relatives, &identities);
+    let pending = pending_network_from_spec_identities(transport, pinned, &resolved, &identities);
     Ok(PlannedDownload {
         pending,
         identities,
@@ -1265,32 +1426,47 @@ fn pending_network_bytes(
         .pending
 }
 
-fn pending_network_from_identities(
+fn pending_network_from_spec_identities(
     transport: &Transport,
     pinned: &Repo,
-    relatives: &[String],
+    resolved: &[ResolvedRemoteSpec],
     identities: &[Option<FileIdentity>],
 ) -> Option<PendingNetwork> {
-    let folder = pinned.folder_name();
-    let snapshot = transport.snapshot_dir(&folder, pinned.revision());
+    let core_snapshot = transport.snapshot_dir(&pinned.folder_name(), pinned.revision());
     let mut pending = PendingNetwork {
         total: Some(0),
         bound: 0,
     };
-    // Transfers are keyed by content identity, so several paths that share an
-    // ETag are filled by one transfer and counted once.
-    let mut contents: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-    for (relative, identity) in relatives.iter().zip(identities) {
+    // Transfers are keyed by repository scope and content identity, so several
+    // paths in the same repository sharing an ETag are filled by one transfer
+    // and counted once.
+    let mut contents: std::collections::BTreeMap<(String, String), u64> =
+        std::collections::BTreeMap::new();
+    for (item, identity) in resolved.iter().zip(identities) {
         let identity = identity.as_ref()?;
-        if identity.commit_hash() != pinned.revision() {
+        if identity.commit_hash() != item.source_repo.revision() {
             return None;
         }
         let size = identity.size();
-        if snapshot.join(&relative).is_file() {
+        let source_folder = item.source_repo.folder_name();
+        let source_snapshot =
+            transport.snapshot_dir(&source_folder, item.source_repo.revision());
+        let key = blob_key(identity.etag()).ok()?;
+        let expected_blob = transport.blob(&source_folder, &key);
+        if !item.is_external {
+            if core_snapshot.join(&item.local_relative).is_file() {
+                continue;
+            }
+        } else if (same_regular_file(&core_snapshot.join(&item.local_relative), &expected_blob)
+            || same_regular_file(&source_snapshot.join(&item.remote_relative), &expected_blob))
+            && identity.sha256().is_none()
+            && std::fs::symlink_metadata(&expected_blob)
+                .is_ok_and(|info| info.is_file() && info.len() == size)
+        {
             continue;
         }
-        let key = blob_key(identity.etag()).ok()?;
-        if let Some(known) = contents.get(&key) {
+        let content_key = (source_folder.clone(), key.clone());
+        if let Some(known) = contents.get(&content_key) {
             if *known != size {
                 // One identity cannot describe two lengths; stop predicting.
                 pending.total = None;
@@ -1298,7 +1474,7 @@ fn pending_network_from_identities(
             }
             continue;
         }
-        contents.insert(key.clone(), size);
+        contents.insert(content_key, size);
 
         // Bytes already local are not network work, but only when nothing can
         // still replace them: a complete blob with a stated SHA-256 is verified
@@ -1306,7 +1482,7 @@ fn pending_network_from_identities(
         // its identity. A saved resume prefix is always continued from.
         let mut saved = 0u64;
         let mut settled = true;
-        if std::fs::symlink_metadata(transport.blob(&folder, &key))
+        if std::fs::symlink_metadata(transport.blob(&source_folder, &key))
             .is_ok_and(|info| info.is_file() && info.len() == size)
         {
             if identity.sha256().is_some() {
@@ -1315,7 +1491,7 @@ fn pending_network_from_identities(
             } else {
                 saved = size;
             }
-        } else if let Ok(info) = std::fs::symlink_metadata(transport.part(&folder, &key))
+        } else if let Ok(info) = std::fs::symlink_metadata(transport.part(&source_folder, &key))
             && info.is_file()
         {
             saved = info.len().min(size);
@@ -1325,10 +1501,10 @@ fn pending_network_from_identities(
             && transport.hub_cache.as_ref().is_some_and(|hub_cache| {
                 std::fs::metadata(
                     hub_cache
-                        .join(&folder)
+                        .join(&source_folder)
                         .join("snapshots")
-                        .join(pinned.revision())
-                        .join(&relative),
+                        .join(item.source_repo.revision())
+                        .join(&item.remote_relative),
                 )
                 .is_ok_and(|info| info.is_file() && info.len() == size)
             })
@@ -1801,7 +1977,32 @@ fn source_selector(
     filename: Option<&str>,
     sizes: &[u32],
 ) -> String {
-    serde_json::json!(["huggingface", repository, revision, filename, sizes]).to_string()
+    source_selector_for_rank(repository, revision, filename, sizes, None)
+}
+
+fn source_selector_for_rank(
+    repository: &str,
+    revision: &str,
+    filename: Option<&str>,
+    sizes: &[u32],
+    rank: Option<u32>,
+) -> String {
+    let base = serde_json::json!(["huggingface", repository, revision, filename, sizes]).to_string();
+    match rank {
+        Some(rank) => format!("{base}:rank{rank}"),
+        None => base,
+    }
+}
+
+fn split_selector_rank(selector: &str) -> (&str, Option<u32>) {
+    if let Some((prefix, suffix)) = selector.rsplit_once("]:rank")
+        && !suffix.is_empty()
+        && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(rank) = suffix.parse::<u32>()
+    {
+        return (&selector[..prefix.len() + 1], Some(rank));
+    }
+    (selector, None)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1811,6 +2012,7 @@ pub(crate) struct HubOrigin {
     pub commit: String,
     pub filename: Option<String>,
     pub sizes: Vec<u32>,
+    pub rank: Option<u32>,
     expected_envelope: [u8; 32],
 }
 
@@ -1820,13 +2022,14 @@ impl HubOrigin {
     }
 
     fn from_reference(reference: &flare_helios::core::cache::SourceRef) -> Result<Self> {
+        let (base, rank) = split_selector_rank(reference.selector());
         let (provider, repository_id, revision, filename, sizes): (
             String,
             String,
             String,
             Option<String>,
             Vec<u32>,
-        ) = serde_json::from_str(reference.selector())?;
+        ) = serde_json::from_str(base)?;
         if provider != "huggingface" || repository(&repository_id)?.1.is_some() {
             return Err("model origin is not a Hugging Face repository".into());
         }
@@ -1846,6 +2049,7 @@ impl HubOrigin {
             commit: reference.revision().into(),
             filename,
             sizes,
+            rank,
             expected_envelope,
         })
     }
@@ -1861,11 +2065,12 @@ pub(crate) fn entry_origin(
     let origin = recover_entry_origin(store, entry)?;
     if let Some(origin) = &origin {
         store.publish_entry_source(
-            &source_selector(
+            &source_selector_for_rank(
                 &origin.repository,
                 &origin.revision,
                 origin.filename.as_deref(),
                 &origin.sizes,
+                origin.rank,
             ),
             &origin.commit,
             entry,
@@ -1882,7 +2087,8 @@ fn recover_entry_origin(
     // Source selectors can recover an origin only when they identify one acquisition unambiguously.
     let mut origins = std::collections::BTreeSet::new();
     for reference in store.entry_source_refs(entry)? {
-        let value: serde_json::Value = match serde_json::from_str(reference.selector()) {
+        let (base, _) = split_selector_rank(reference.selector());
+        let value: serde_json::Value = match serde_json::from_str(base) {
             Ok(value) => value,
             Err(_) => continue,
         };
@@ -1949,6 +2155,7 @@ pub(crate) fn update_notice<'a>(
             && candidate.origin.repository.eq_ignore_ascii_case(&core.origin.repository)
             && candidate.origin.commit.eq_ignore_ascii_case(revision.commit())
             && candidate.origin.filename.as_deref() == Some(filename.as_str())
+            && (candidate.origin.rank.is_none() || candidate.origin.rank == core.origin.rank)
             && core.origin.sizes.iter().all(|size| candidate.ready_sizes.contains(size))
     });
     (!already_installed).then(|| ModelUpdateNotice {
@@ -2130,11 +2337,15 @@ fn refresh_model_at(
         }
         return Ok(entry);
     }
-    if options.offline && options.revision.is_none() && options.filename.is_none() {
+    if options.offline
+        && options.revision.is_none()
+        && options.filename.is_none()
+        && options.rank.is_none()
+    {
         return Ok(entry);
     }
     let Some(origin) = entry_origin(store, &entry)? else {
-        if options.revision.is_some() || options.filename.is_some() {
+        if options.revision.is_some() || options.filename.is_some() || options.rank.is_some() {
             return Err("this local model has no Hugging Face origin; download the intended repository explicitly".into());
         }
         return Ok(entry);
@@ -2148,6 +2359,9 @@ fn refresh_model_at(
                 .filename
                 .as_ref()
                 .is_some_and(|filename| Some(filename) != origin.filename.as_ref())
+            || options
+                .rank
+                .is_some_and(|rank| Some(rank) != origin.rank)
         {
             return Err(
                 "the selected local model does not match the requested offline source".into(),
@@ -2162,6 +2376,9 @@ fn refresh_model_at(
     }
     if requested.tensor_parallel.is_empty() {
         requested.tensor_parallel = origin.sizes.clone();
+    }
+    if requested.rank.is_none() {
+        requested.rank = origin.rank;
     }
     let primary = store.primary(&entry)?;
     let resolved = crate::trust::resolve_identity_with(
@@ -2212,6 +2429,7 @@ fn refresh_model_at(
         && revision == origin.revision
         && requested.filename == origin.filename
         && requested.tensor_parallel == origin.sizes
+        && requested.rank == origin.rank
     {
         return Ok(entry);
     }
@@ -2227,7 +2445,7 @@ fn refresh_model_at(
         supplied_profiles,
         Some(entry.model()),
         None,
-        true,
+        requested.rank.is_none(),
         None,
     )
 }
@@ -2244,6 +2462,9 @@ fn authenticated_source(
         .map_err(|error| error.to_string())?
         .is_none()
     {
+        if options.rank.is_some() {
+            return Err("--rank is supported only for payload-format cores".into());
+        }
         let verified = VerifiedCore::open(primary, publishers, None)?;
         let ranks = verified
             .identity()
@@ -2255,8 +2476,13 @@ fn authenticated_source(
     let sizes =
         crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
             .map_err(|error| error.to_string())?;
-    let source = crate::cache_support::select_core_source(metadata, publishers, &sizes)
-        .map_err(|error| error.to_string())?;
+    let source = crate::cache_support::select_core_source_with_rank(
+        metadata,
+        publishers,
+        &sizes,
+        options.rank,
+    )
+    .map_err(|error| error.to_string())?;
     source_envelope_and_sizes(&source)
 }
 
@@ -2272,7 +2498,9 @@ fn source_envelope_and_sizes(
         let deployment = verified
             .deployment()
             .ok_or("authenticated source deployment has no body")?;
-        resolved.insert(deployment.tensor_parallel);
+        let tp = flare_helios::core::schema::effective_tensor_parallel(deployment)
+            .ok_or("authenticated source deployment has no ranks or overflows u32")?;
+        resolved.insert(tp);
     }
     let envelope = envelope.ok_or("authenticated source has no selected deployment")?;
     Ok((envelope, resolved.into_iter().collect()))
@@ -2350,7 +2578,13 @@ fn remember_download_sizes(
             // selector also permits subsets of the most recently acquired union.
             for selection in [sizes, &[]] {
                 store.publish_source_ref(
-                    &source_selector(repository, revision, *filename, selection),
+                    &source_selector_for_rank(
+                        repository,
+                        revision,
+                        *filename,
+                        selection,
+                        options.rank,
+                    ),
                     commit,
                     entry,
                     expected_envelope,
@@ -2359,7 +2593,7 @@ fn remember_download_sizes(
         }
     }
     store.publish_entry_source(
-        &source_selector(repository, revision, Some(filename), sizes),
+        &source_selector_for_rank(repository, revision, Some(filename), sizes, options.rank),
         commit,
         entry,
         expected_envelope,
@@ -2396,14 +2630,26 @@ fn offline_entry_with_expected(
     let sizes =
         crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
             .map_err(|error| error.to_string())?;
-    let unqualified = source_selector(repository, revision, options.filename.as_deref(), &[]);
+    let unqualified = source_selector_for_rank(
+        repository,
+        revision,
+        options.filename.as_deref(),
+        &[],
+        options.rank,
+    );
     // The unqualified record establishes the latest resolved commit. Its own
     // expected envelope is not used when an exact-TP record supplies the entry.
     let Some(latest) = store.read_source_ref(&unqualified)? else {
         return Err(missing_source(repository, revision, options, &sizes, root).into());
     };
     let commit = latest.revision().to_owned();
-    let exact = source_selector(repository, revision, options.filename.as_deref(), &sizes);
+    let exact = source_selector_for_rank(
+        repository,
+        revision,
+        options.filename.as_deref(),
+        &sizes,
+        options.rank,
+    );
     // An exact TP entry is usable only at the last known revision. Preferring it
     // before the unqualified selector would let a moving branch fall back to an
     // older commit merely because that commit had the requested TP cached.
@@ -2466,11 +2712,18 @@ fn missing_source(
     } else {
         format!("{sizes:?}")
     };
-    format!(
-        "core {repository}@{revision} (filename: {}, TP: {tp}) is not available in the Flare cache {}; download it online first",
-        options.filename.as_deref().unwrap_or("automatic"),
-        root.display(),
-    )
+    match options.rank {
+        Some(rank) => format!(
+            "core {repository}@{revision} (filename: {}, TP: {tp}, rank: {rank}) is not available in the Flare cache {}; download it online first",
+            options.filename.as_deref().unwrap_or("automatic"),
+            root.display(),
+        ),
+        None => format!(
+            "core {repository}@{revision} (filename: {}, TP: {tp}) is not available in the Flare cache {}; download it online first",
+            options.filename.as_deref().unwrap_or("automatic"),
+            root.display(),
+        ),
+    }
 }
 
 fn enforce_legacy_tensor_parallel(
@@ -2505,6 +2758,9 @@ fn verify_offline_entry(
         crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
             .map_err(|error| error.to_string())?;
     if conversion::form(&primary)?.is_none() {
+        if options.rank.is_some() {
+            return Err("--rank is supported only for payload-format cores".into());
+        }
         let verified = VerifiedCore::open(&primary, publishers, None)?;
         // A node-side download with neither an explicit TP request nor a GPU
         // count does not constrain a legacy core's signed rank topology.
@@ -2513,8 +2769,13 @@ fn verify_offline_entry(
         }
     } else {
         let metadata = reader::Metadata::open(&primary)?;
-        let source = crate::cache_support::select_core_source(metadata, publishers, &sizes)
-            .map_err(|error| error.to_string())?;
+        let source = crate::cache_support::select_core_source_with_rank(
+            metadata,
+            publishers,
+            &sizes,
+            options.rank,
+        )
+        .map_err(|error| error.to_string())?;
         let model_root = crate::cache_support::model_root(options.core_cache.as_deref())
             .map_err(|error| error.to_string())?;
         cache::Root::open(&model_root)?.check_ready_installed(entry, &source)?;
@@ -2653,10 +2914,9 @@ fn signed_hardware(
         let deployment = verified
             .deployment()
             .ok_or("selected deployment lacks an authenticated deployment body")?;
-        if deployment.tensor_parallel == 0 {
-            return Err("signed deployment has a zero tensor-parallel size".into());
-        }
-        sizes.insert(deployment.tensor_parallel);
+        let tp = flare_helios::core::schema::effective_tensor_parallel(deployment)
+            .ok_or("signed deployment has a zero tensor-parallel size")?;
+        sizes.insert(tp);
 
         let signed_platform = verified.core().hardware_identity.as_str();
         if naming::PLATFORMS.contains(&signed_platform) {
@@ -2680,7 +2940,7 @@ fn signed_hardware(
                     return None;
                 }
                 let tensor_parallel = suffix.parse::<u32>().ok()?;
-                (tensor_parallel == deployment.tensor_parallel).then_some(device)
+                (tensor_parallel == tp).then_some(device)
             });
         match parsed {
             Some(device) => {
@@ -2703,13 +2963,26 @@ fn signed_hardware(
     Ok((platform.map(str::to_owned), sizes.into_iter().collect()))
 }
 
-fn acquisition_candidate(platform: Option<&str>, sizes: &[u32]) -> Result<String> {
-    flare_helios::core::naming::deployment_candidate(
+fn acquisition_candidate(
+    platform: Option<&str>,
+    sizes: &[u32],
+    rank: Option<u32>,
+) -> Result<String> {
+    let base = flare_helios::core::naming::deployment_candidate(
         platform,
         sizes,
         std::time::SystemTime::now(),
     )
-    .ok_or_else(|| "acquisition naming requires at least one non-zero TP size".into())
+    .ok_or_else(|| "acquisition naming requires at least one non-zero TP size")?;
+    let Some(rank) = rank else {
+        return Ok(base);
+    };
+    // Embed `-rank<N>` before the timestamp so a rank-only sparse entry never
+    // parses as a complete multi-rank deployment name.
+    match base.rsplit_once('-') {
+        Some((build, timestamp)) => Ok(format!("{build}-rank{rank}-{timestamp}")),
+        None => Ok(format!("{base}-rank{rank}")),
+    }
 }
 
 fn is_fd_exhaustion_message(text: &str) -> bool {
@@ -2754,11 +3027,12 @@ fn warm_entry_for_commit(
     for source_revision in [revision, commit] {
         for source_filename in &filenames {
             for selection in [sizes.as_slice(), &[]] {
-                selectors.push(source_selector(
+                selectors.push(source_selector_for_rank(
                     repository,
                     source_revision,
                     *source_filename,
                     selection,
+                    options.rank,
                 ));
             }
         }
@@ -2826,11 +3100,12 @@ fn warm_entry_for_commit(
             }) {
                 continue;
             }
-            let Ok(source) = crate::cache_support::select_bound_core_source(
+            let Ok(source) = crate::cache_support::select_bound_core_source_with_rank(
                 metadata,
                 expected_envelope,
                 &publishers,
                 &sizes,
+                options.rank,
             ) else {
                 continue;
             };
@@ -2846,6 +3121,9 @@ fn warm_entry_for_commit(
                 continue;
             }
             return Ok(Some((entry, actual_envelope, resolved_sizes)));
+        }
+        if options.rank.is_some() {
+            continue;
         }
         let Ok(resolved) = crate::trust::resolve_identity_with(
             &primary,
@@ -2915,8 +3193,13 @@ fn plan_payload_acquisition<'a>(
     let (resolved, cleanup) = resolve_transport(primary, &[], model_root)?;
     let result = (|| {
         let metadata = reader::Metadata::open(&resolved)?;
-        let source = crate::cache_support::select_core_source(metadata, publishers, &sizes)
-            .map_err(|error| error.to_string())?;
+        let source = crate::cache_support::select_core_source_with_rank(
+            metadata,
+            publishers,
+            &sizes,
+            options.rank,
+        )
+        .map_err(|error| error.to_string())?;
         let model_key = acquisition_model_key(&source, repository)?;
         let store = cache::Root::open(model_root)?;
         let (platform, signed_sizes) = signed_hardware(&source)?;
@@ -2932,11 +3215,12 @@ fn plan_payload_acquisition<'a>(
         for source_revision in [revision, commit] {
             for source_filename in [Some(filename), None] {
                 for selection in [lookup_sizes, &[]] {
-                    selectors.push(source_selector(
+                    selectors.push(source_selector_for_rank(
                         repository,
                         source_revision,
                         source_filename,
                         selection,
+                        options.rank,
                     ));
                 }
             }
@@ -2957,7 +3241,7 @@ fn plan_payload_acquisition<'a>(
             }
         }
 
-        let candidate = acquisition_candidate(platform.as_deref(), &signed_sizes)?;
+        let candidate = acquisition_candidate(platform.as_deref(), &signed_sizes, options.rank)?;
         let staging = store.stage_named(&model_key, &candidate)?;
         let plan = store.plan_acquisition_for_model(
             source,
@@ -3020,6 +3304,9 @@ fn legacy_warm_entry(
     model_root: &Path,
 ) -> Result<Option<flare_helios::core::cache::Entry>> {
     use flare_helios::core::cache;
+    if options.rank.is_some() {
+        return Err("--rank is supported only for payload-format cores".into());
+    }
     let sizes =
         crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
             .map_err(|error| error.to_string())?;
@@ -3144,6 +3431,9 @@ fn install_ready(
         };
     }
 
+    if options.rank.is_some() {
+        return Err("--rank is supported only for payload-format cores".into());
+    }
     let names = flare_helios::runtime_core::core_companions(path)?;
     let (resolved, cleanup) = resolve_transport(path, &names, model_root)?;
     let install = (|| {
@@ -3159,7 +3449,7 @@ fn install_ready(
             } else {
                 None
             };
-        let candidate = acquisition_candidate(platform, &[signed.tensor_parallel])?;
+        let candidate = acquisition_candidate(platform, &[signed.tensor_parallel], None)?;
         let store = cache::Root::open(model_root).map_err(|error| error.to_string())?;
         let model_key = legacy_key(repository)?;
         // Existing legacy entries keep their historical core-hash names.
@@ -3491,48 +3781,124 @@ fn fetch_dependencies_parallel(
     token: Option<&str>,
     progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
 ) -> Result<()> {
+    let specs: Vec<flare_helios::core::cache::RemoteFile> = names
+        .iter()
+        .map(|relative| flare_helios::core::cache::RemoteFile {
+            relative: relative.clone(),
+            external_repository: None,
+        })
+        .collect();
+    fetch_dependencies_specs_parallel(
+        api, transport, pinned, primary, &specs, identities, token, progress,
+    )
+}
+
+/// Remove snapshot links staged for external companions after an acquisition or
+/// verification failure so retries re-download and re-verify instead of reusing stale links.
+fn remove_staged_external_links(
+    transport: &Transport,
+    pinned: &Repo,
+    primary: &Path,
+    specs: &[flare_helios::core::cache::RemoteFile],
+) {
+    let core_snapshot_dir = transport.snapshot_dir(&pinned.folder_name(), pinned.revision());
+    for spec in specs {
+        let Ok(item) = resolve_remote_spec(transport, pinned, primary, spec) else {
+            continue;
+        };
+        if !item.is_external {
+            continue;
+        }
+        let _ = std::fs::remove_file(core_snapshot_dir.join(&item.local_relative));
+        let ext_snapshot_dir =
+            transport.snapshot_dir(&item.source_repo.folder_name(), item.source_repo.revision());
+        let _ = std::fs::remove_file(ext_snapshot_dir.join(&item.remote_relative));
+    }
+}
+
+/// Fetch dependency files (including files hosted in external repositories or
+/// alternate commits named by unsigned `flare.locations` hints) concurrently
+/// across bounded file workers, linking every downloaded companion into
+/// `pinned`'s snapshot directory for installation and digest verification.
+#[allow(clippy::too_many_arguments)]
+fn fetch_dependencies_specs_parallel(
+    api: &Api,
+    transport: &Transport,
+    pinned: &Repo,
+    primary: &Path,
+    specs: &[flare_helios::core::cache::RemoteFile],
+    identities: &[Option<FileIdentity>],
+    token: Option<&str>,
+    progress: Option<&flare_helios::core::progress::AcquisitionProgress>,
+) -> Result<()> {
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
-    if names.is_empty() {
+    if specs.is_empty() {
         return Ok(());
     }
     check_cancel(progress)?;
+    let resolved: Vec<ResolvedRemoteSpec> = specs
+        .iter()
+        .map(|spec| resolve_remote_spec(transport, pinned, primary, spec))
+        .collect::<Result<_>>()?;
+    let mut external_counts: std::collections::BTreeMap<(String, String), usize> =
+        std::collections::BTreeMap::new();
+    for item in &resolved {
+        if item.is_external {
+            *external_counts
+                .entry((
+                    item.source_repo.url(),
+                    item.source_repo.revision().to_owned(),
+                ))
+                .or_default() += 1;
+        }
+    }
+    for ((repo_url, commit), count) in external_counts {
+        log::info!("Fetching {count} payload file(s) from {repo_url}@{commit}");
+    }
     struct WorkItem {
-        primary_relative: String,
-        alias_relatives: Vec<String>,
+        source_repo: Repo,
+        remote_relative: String,
+        local_relatives: Vec<String>,
         identity: Option<FileIdentity>,
         sort_size: u64,
     }
-    let folder = pinned.folder_name();
-    let snapshot_dir = transport.snapshot_dir(&folder, pinned.revision());
-    let mut keyed: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    let mut work: Vec<WorkItem> = Vec::with_capacity(names.len());
-    for (index, name) in names.iter().enumerate() {
-        let relative = dependency_relative(transport, pinned, primary, name);
+    let core_snapshot_dir = transport.snapshot_dir(&pinned.folder_name(), pinned.revision());
+    let mut keyed: std::collections::BTreeMap<(String, String, String), usize> =
+        std::collections::BTreeMap::new();
+    let mut work: Vec<WorkItem> = Vec::with_capacity(resolved.len());
+    for (index, item) in resolved.into_iter().enumerate() {
         let identity = identities.get(index).and_then(Option::as_ref).cloned();
         if let Some(ref id) = identity
-            && id.commit_hash() == pinned.revision()
+            && id.commit_hash() == item.source_repo.revision()
             && let Ok(key) = blob_key(id.etag())
         {
-            if let Some(&slot) = keyed.get(&key) {
-                work[slot].alias_relatives.push(relative);
+            let dedup_key = (
+                item.source_repo.url(),
+                item.source_repo.revision().to_owned(),
+                key,
+            );
+            if let Some(&slot) = keyed.get(&dedup_key) {
+                work[slot].local_relatives.push(item.local_relative);
                 continue;
             }
             let slot = work.len();
-            keyed.insert(key, slot);
+            keyed.insert(dedup_key, slot);
             work.push(WorkItem {
-                primary_relative: relative,
-                alias_relatives: Vec::new(),
+                source_repo: item.source_repo,
+                remote_relative: item.remote_relative,
+                local_relatives: vec![item.local_relative],
                 sort_size: id.size(),
                 identity,
             });
             continue;
         }
         work.push(WorkItem {
-            primary_relative: relative,
-            alias_relatives: Vec::new(),
+            source_repo: item.source_repo,
+            remote_relative: item.remote_relative,
+            local_relatives: vec![item.local_relative],
             sort_size: u64::MAX,
             identity,
         });
@@ -3543,26 +3909,101 @@ fn fetch_dependencies_parallel(
         right
             .sort_size
             .cmp(&left.sort_size)
-            .then_with(|| left.primary_relative.cmp(&right.primary_relative))
+            .then_with(|| left.source_repo.url().cmp(&right.source_repo.url()))
+            .then_with(|| {
+                left.source_repo
+                    .revision()
+                    .cmp(right.source_repo.revision())
+            })
+            .then_with(|| left.remote_relative.cmp(&right.remote_relative))
     });
-    let worker_count = work.len().min(TRANSFER_FILE_WORKERS).max(1);
+    let max_workers = transfer_file_workers_for_host(flare_helios::total_host_memory());
+    let worker_count = work.len().min(max_workers).max(1);
     let streams_per_worker =
         (TRANSFER_MAX_STREAMS / worker_count).clamp(1, TRANSFER_SINGLE_FILE_STREAMS);
-    if worker_count == 1 {
-        let item = &work[0];
+    let fetch_one = |item: &WorkItem, abort: Option<&AtomicBool>| -> Result<()> {
+        let same_repo = item.source_repo.url() == pinned.url()
+            && item.source_repo.revision() == pinned.revision();
+        if same_repo
+            && item
+                .local_relatives
+                .iter()
+                .all(|local_rel| core_snapshot_dir.join(local_rel).is_file())
+        {
+            return Ok(());
+        }
+        if !same_repo
+            && let Some(ref id) = item.identity
+            && let Ok(key) = blob_key(id.etag())
+        {
+            let ext_folder = item.source_repo.folder_name();
+            let expected_blob = transport.blob(&ext_folder, &key);
+            let ext_snap_path = transport
+                .snapshot_dir(&ext_folder, item.source_repo.revision())
+                .join(&item.remote_relative);
+            if std::fs::symlink_metadata(&ext_snap_path).is_ok() {
+                let stale = !same_regular_file(&ext_snap_path, &expected_blob)
+                    || id.sha256().is_some_and(|digest| {
+                        !blob_matches(&ext_snap_path, id.size(), digest, progress).unwrap_or(false)
+                    });
+                if stale {
+                    let _ = std::fs::remove_file(&ext_snap_path);
+                }
+            }
+            for local_rel in &item.local_relatives {
+                let local_path = core_snapshot_dir.join(local_rel);
+                if std::fs::symlink_metadata(&local_path).is_ok()
+                    && !same_regular_file(&local_path, &expected_blob)
+                {
+                    let _ = std::fs::remove_file(&local_path);
+                }
+            }
+        }
         let path = fetch_file_with_identity_and_streams(
             api,
             transport,
-            pinned,
-            &item.primary_relative,
+            &item.source_repo,
+            &item.remote_relative,
             token,
             progress,
             item.identity.as_ref(),
             streams_per_worker,
-            None,
+            abort,
         )?;
-        for alias in &item.alias_relatives {
-            link_snapshot(&snapshot_dir, alias, &path)?;
+        for local_rel in &item.local_relatives {
+            if !same_repo {
+                let local_path = core_snapshot_dir.join(local_rel);
+                if std::fs::symlink_metadata(&local_path).is_ok()
+                    && !same_regular_file(&local_path, &path)
+                {
+                    let _ = std::fs::remove_file(&local_path);
+                }
+            }
+            if !same_repo || local_rel != &item.remote_relative {
+                link_snapshot(&core_snapshot_dir, local_rel, &path)?;
+            }
+        }
+        Ok(())
+    };
+    let cleanup_external = || {
+        for item in &work {
+            let same_repo = item.source_repo.url() == pinned.url()
+                && item.source_repo.revision() == pinned.revision();
+            if same_repo {
+                continue;
+            }
+            for local_rel in &item.local_relatives {
+                let _ = std::fs::remove_file(core_snapshot_dir.join(local_rel));
+            }
+            let ext_snap_dir =
+                transport.snapshot_dir(&item.source_repo.folder_name(), item.source_repo.revision());
+            let _ = std::fs::remove_file(ext_snap_dir.join(&item.remote_relative));
+        }
+    };
+    if worker_count == 1 {
+        if let Err(error) = fetch_one(&work[0], None) {
+            cleanup_external();
+            return Err(error);
         }
         return Ok(());
     }
@@ -3570,7 +4011,7 @@ fn fetch_dependencies_parallel(
     let aborted = AtomicBool::new(false);
     let first_error: Mutex<Option<String>> = Mutex::new(None);
     let work_ref = &work;
-    let snapshot_ref = &snapshot_dir;
+    let fetch_ref = &fetch_one;
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             let next = &next;
@@ -3594,24 +4035,7 @@ fn fetch_dependencies_parallel(
                 let Some(item) = work_ref.get(index) else {
                     return;
                 };
-                let step = (|| -> Result<()> {
-                    let path = fetch_file_with_identity_and_streams(
-                        api,
-                        transport,
-                        pinned,
-                        &item.primary_relative,
-                        token,
-                        progress,
-                        item.identity.as_ref(),
-                        streams_per_worker,
-                        Some(aborted),
-                    )?;
-                    for alias in &item.alias_relatives {
-                        link_snapshot(snapshot_ref, alias, &path)?;
-                    }
-                    Ok(())
-                })();
-                if let Err(error) = step {
+                if let Err(error) = fetch_ref(item, Some(aborted)) {
                     aborted.store(true, Ordering::Release);
                     let mut slot = first_error
                         .lock()
@@ -3628,9 +4052,13 @@ fn fetch_dependencies_parallel(
         .into_inner()
         .unwrap_or_else(|error| error.into_inner())
     {
+        cleanup_external();
         return Err(error.into());
     }
-    check_cancel(progress)?;
+    if let Err(error) = check_cancel(progress) {
+        cleanup_external();
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -3648,13 +4076,21 @@ fn dependency_files(
     use flare_helios::core::{derivation, reader};
 
     let Ok(metadata) = reader::Metadata::open(primary) else {
+        if options.rank.is_some() {
+            return Err("--rank is supported only for payload-format cores".into());
+        }
         return Ok(flare_helios::runtime_core::core_companions(primary)?);
     };
     let sizes =
         crate::cache_support::requested_tensor_parallel(&options.tensor_parallel, gpu_count)
             .map_err(|error| error.to_string())?;
-    let source = crate::cache_support::select_core_source(metadata, publishers, &sizes)
-        .map_err(|error| error.to_string())?;
+    let source = crate::cache_support::select_core_source_with_rank(
+        metadata,
+        publishers,
+        &sizes,
+        options.rank,
+    )
+    .map_err(|error| error.to_string())?;
     let placed: std::collections::BTreeMap<Vec<u8>, String> = source
         .metadata()
         .locations
@@ -5701,9 +6137,43 @@ fn publish_blob(part: &Path, blob: &Path, size: u64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn same_regular_file(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (
+        std::fs::symlink_metadata(left),
+        std::fs::symlink_metadata(right),
+    ) {
+        (Ok(a), Ok(b)) => a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_regular_file(left: &Path, right: &Path) -> bool {
+    match (
+        std::fs::symlink_metadata(left),
+        std::fs::symlink_metadata(right),
+    ) {
+        (Ok(a), Ok(b)) if a.is_file() && b.is_file() => matches!(
+            (
+                crate::windows::file_identity(left),
+                crate::windows::file_identity(right),
+            ),
+            (Some((left_id, _)), Some((right_id, _))) if left_id == right_id
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_regular_file(_left: &Path, _right: &Path) -> bool {
+    false
+}
+
 fn link_snapshot(snapshot: &Path, filename: &str, blob: &Path) -> Result<()> {
     let path = snapshot.join(filename);
-    if path.is_file() {
+    if same_regular_file(&path, blob) {
         return Ok(());
     }
     let parent = path
@@ -5712,7 +6182,17 @@ fn link_snapshot(snapshot: &Path, filename: &str, blob: &Path) -> Result<()> {
     std::fs::create_dir_all(parent)?;
     match std::fs::hard_link(blob, &path) {
         Ok(()) => sync_directory(parent),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if same_regular_file(&path, blob) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "snapshot path {} already exists with a different file",
+                    path.display()
+                )
+                .into())
+            }
+        }
         Err(error) => Err(format!(
             "cannot link cached core file {}: {error}",
             path.display()
@@ -5885,7 +6365,8 @@ pub(crate) mod tests {
                             0,
                             weights.len() as u64,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         id,
                     }],
                     resources: vec![export::PublishResource {
@@ -6522,10 +7003,17 @@ pub(crate) mod tests {
         log: Option<std::sync::Arc<std::sync::Mutex<TransferLog>>>,
         idle_limit: u64,
     ) -> (String, thread::JoinHandle<()>) {
+        serve_hub_shared(std::sync::Arc::new(std::sync::Mutex::new(routes)), log, idle_limit)
+    }
+
+    fn serve_hub_shared(
+        routes: std::sync::Arc<std::sync::Mutex<HubRoutes>>,
+        log: Option<std::sync::Arc<std::sync::Mutex<TransferLog>>>,
+        idle_limit: u64,
+    ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let routes = std::sync::Arc::new(std::sync::Mutex::new(routes));
         let worker = thread::spawn(move || {
             let mut idle = 0;
             let mut served = 0;
@@ -6839,6 +7327,26 @@ pub(crate) mod tests {
         let log = std::sync::Arc::new(std::sync::Mutex::new(TransferLog::default()));
         let (endpoint, worker) = serve_hub(routes, Some(std::sync::Arc::clone(&log)), 600);
         (endpoint, worker, log)
+    }
+
+    /// Serve a Hub with swappable routes so retry tests reuse the exact same
+    /// endpoint URL and transport scope across attempts.
+    fn mock_hub_mutable(
+        routes: HubRoutes,
+    ) -> (
+        String,
+        thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<TransferLog>>,
+        std::sync::Arc<std::sync::Mutex<HubRoutes>>,
+    ) {
+        let shared_routes = std::sync::Arc::new(std::sync::Mutex::new(routes));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(TransferLog::default()));
+        let (endpoint, worker) = serve_hub_shared(
+            std::sync::Arc::clone(&shared_routes),
+            Some(std::sync::Arc::clone(&log)),
+            600,
+        );
+        (endpoint, worker, log, shared_routes)
     }
 
     /// A Hub that keeps accepting for the whole test, for a request that stalls
@@ -7566,6 +8074,7 @@ pub(crate) mod tests {
             version: metadata.locations.version,
             locations: preserved,
             available_deployments: metadata.locations.available_deployments.clone(),
+            external_repositories: metadata.locations.external_repositories.clone(),
         };
         let path = directory.join("model.safetensors");
         let temporary = directory.join("model.rebuilt");
@@ -9334,23 +9843,25 @@ pub(crate) mod tests {
 
     #[test]
     fn multi_tp_entry_names_are_readable() {
-        let name = acquisition_candidate(Some("gb202"), &[1, 2]).unwrap();
+        let name = acquisition_candidate(Some("gb202"), &[1, 2], None).unwrap();
         assert!(name.starts_with("gb202-tp1+tp2-"), "{name}");
         assert!(!name.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
-        let single = acquisition_candidate(Some("gb10"), &[1]).unwrap();
+        let single = acquisition_candidate(Some("gb10"), &[1], None).unwrap();
         assert!(single.starts_with("gb10-tp1-"), "{single}");
-        let deduplicated = acquisition_candidate(Some("gb202"), &[2, 1, 2]).unwrap();
+        let rank_only = acquisition_candidate(Some("gb202"), &[4], Some(2)).unwrap();
+        assert!(rank_only.starts_with("gb202-tp4-rank2-"), "{rank_only}");
+        let deduplicated = acquisition_candidate(Some("gb202"), &[2, 1, 2], None).unwrap();
         assert!(
             deduplicated.starts_with("gb202-tp1+tp2-"),
             "shared naming must deduplicate and sort union labels: {deduplicated}"
         );
-        let unknown = acquisition_candidate(None, &[2, 1]).unwrap();
+        let unknown = acquisition_candidate(None, &[2, 1], None).unwrap();
         assert!(
             unknown.starts_with("unknown-device-tp1+tp2-"),
             "signed-device fallback must use the shared unknown-device union: {unknown}"
         );
-        assert!(acquisition_candidate(Some("gb202"), &[]).is_err());
-        assert!(acquisition_candidate(Some("gb202"), &[0]).is_err());
+        assert!(acquisition_candidate(Some("gb202"), &[], None).is_err());
+        assert!(acquisition_candidate(Some("gb202"), &[0], None).is_err());
     }
 
     fn inverse_tp_core(
@@ -9380,7 +9891,7 @@ pub(crate) mod tests {
         let payload = |relative: &str, path: &Path, bytes: &[u8]| export::PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: relative.into(),
-            source: export::pin_file(path, bytes.len() as u64).unwrap(),
+            source: export::pin_file(path, bytes.len() as u64).unwrap().into(),
             id: PayloadId::of(bytes),
             tensor: None,
         };
@@ -10009,7 +10520,8 @@ pub(crate) mod tests {
                     0,
                     nbytes as u64,
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
                 id,
             }
         };
@@ -10097,7 +10609,8 @@ pub(crate) mod tests {
                     0,
                     tokenizer.len() as u64,
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
                 id: tokenizer_id,
             }],
             deployments: vec![
@@ -10402,7 +10915,8 @@ pub(crate) mod tests {
                                 0,
                                 weights.len() as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id,
                         }],
                         resources: vec![export::PublishResource {
@@ -10629,7 +11143,8 @@ pub(crate) mod tests {
                             0,
                             (weights.len() as u64) as u64,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         id,
                     }],
                     resources: vec![export::PublishResource {
@@ -14565,7 +15080,8 @@ pub(crate) mod tests {
                                 0,
                                 weights.len() as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id,
                         }],
                         resources: vec![export::PublishResource {
@@ -14743,6 +15259,2280 @@ pub(crate) mod tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn transfer_file_workers_scales_down_on_hosts_below_16_gib() {
+        assert_eq!(transfer_file_workers_for_host(Some(8 << 30)), 4);
+        assert_eq!(transfer_file_workers_for_host(Some((16 << 30) - 1)), 4);
+        assert_eq!(transfer_file_workers_for_host(Some(16 << 30)), 8);
+        assert_eq!(transfer_file_workers_for_host(Some(64 << 30)), 8);
+        assert_eq!(transfer_file_workers_for_host(Some(0)), 8);
+        assert_eq!(transfer_file_workers_for_host(None), 8);
+    }
+
+    #[test]
+    fn external_repository_hints_fetch_verify_and_clear_locations() {
+        use flare_helios::core::{PayloadId, cache, container, derivation, export, reader, schema::wire};
+        use flare_helios::runtime_core::Publisher;
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core_dir = temp.path().join("core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+
+        let alt_weights = b"same-repo-alt-commit-weights".repeat(16);
+        let cross_weights = b"cross-repo-canonical-weights".repeat(16);
+        let alt_id = PayloadId::of(&alt_weights);
+        let cross_id = PayloadId::of(&cross_weights);
+        let alt_raw = temp.path().join("alt.bin");
+        let cross_raw = temp.path().join("cross.bin");
+        let graph = temp.path().join("graph.bin");
+        std::fs::write(&alt_raw, &alt_weights).unwrap();
+        std::fs::write(&cross_raw, &cross_weights).unwrap();
+        std::fs::write(&graph, b"graph-bytes").unwrap();
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "External Hint Publisher".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let contract = flare_helios::runtime_core::wire::ServingContract {
+            model_id: "external-hint-model".into(),
+            identity: "external-hint-model-sm120".into(),
+            max_sequence_tokens: 8,
+            prefill_chunk_size: 1,
+            pages: 1,
+            state_rows: 1,
+            page_tokens: 1,
+            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                vocabulary: 8,
+                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                    graph: "decode".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let total_weight_bytes = (alt_weights.len() + cross_weights.len()) as u64;
+        let rank_body = wire::RankBody {
+            rank: 0,
+            deployment_id: "gb10-tp1".into(),
+            context: Some(Default::default()),
+            allocations: vec![wire::Allocation {
+                name: "device-0".into(),
+                nbytes: total_weight_bytes,
+                alignment: 4096,
+                ..Default::default()
+            }],
+            initializers: vec![
+                wire::Initializer {
+                    allocation: "device-0".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: alt_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: alt_weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+                wire::Initializer {
+                    allocation: "device-0".into(),
+                    destination_offset: alt_weights.len() as u64,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: cross_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: cross_weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+            ],
+            graphs: vec![wire::Graph {
+                name: "decode".into(),
+                resource: 0,
+                node_count: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = export::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/external-hint-model".into(),
+                hardware_identity: "gb10".into(),
+                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![export::PublishDeployment {
+                payloads: vec![],
+                body: wire::DeploymentBody {
+                    deployment_id: "gb10-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(contract),
+                    ..Default::default()
+                },
+                ranks: vec![export::PublishRank {
+                    body: rank_body,
+                    payloads: vec![
+                        export::PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/same-repo-alt.safetensors".into(),
+                            tensor: Some(container::COMPANION_TENSOR.into()),
+                            source: container::Slice::new(
+                                std::sync::Arc::new(std::fs::File::open(&alt_raw).unwrap()),
+                                0,
+                                alt_weights.len() as u64,
+                            )
+                            .unwrap()
+                            .into(),
+                            id: alt_id,
+                        },
+                        export::PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/cross-repo.safetensors".into(),
+                            tensor: Some(container::COMPANION_TENSOR.into()),
+                            source: container::Slice::new(
+                                std::sync::Arc::new(std::fs::File::open(&cross_raw).unwrap()),
+                                0,
+                                cross_weights.len() as u64,
+                            )
+                            .unwrap()
+                            .into(),
+                            id: cross_id,
+                        },
+                    ],
+                    resources: vec![export::PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph,
+                        nbytes: 11,
+                    }],
+                }],
+            }],
+            core_id: [61u8; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        export::publish(&request, &key, export::Destination::Directory(&core_dir)).unwrap();
+
+        let alt_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let ext_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // Rewrite flare.locations so alt_id points to the same repo at alt_commit
+        // (empty repository string) and cross_id points to owner/weights at ext_commit.
+        {
+            let metadata = reader::Metadata::open(&core_dir).unwrap();
+            let manifest = metadata.primary().tensor(reader::MANIFEST).unwrap();
+            let mut locations = metadata.locations.clone();
+            locations.external_repositories = vec![
+                wire::ExternalRepositoryHint {
+                    id: 1,
+                    repository: String::new(),
+                    commit_sha: alt_commit.into(),
+                },
+                wire::ExternalRepositoryHint {
+                    id: 2,
+                    repository: "owner/weights".into(),
+                    commit_sha: ext_commit.into(),
+                },
+            ];
+            for loc in &mut locations.locations {
+                if loc.payload_id == alt_id.as_bytes().as_slice() {
+                    loc.external_repository_id = 1;
+                } else if loc.payload_id == cross_id.as_bytes().as_slice() {
+                    loc.external_repository_id = 2;
+                }
+            }
+            let primary_path = core_dir.join("model.safetensors");
+            let temp_primary = core_dir.join("model.ext-hints");
+            let mut output = std::fs::File::create(&temp_primary).unwrap();
+            let mut writer = container::Writer::new(&mut output, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    reader::MANIFEST,
+                    manifest.len(),
+                    container::Source::Slice(manifest),
+                )
+                .unwrap();
+            let encoded = locations.encode_to_vec();
+            writer
+                .add(
+                    reader::LOCATIONS,
+                    encoded.len() as u64,
+                    container::Source::Bytes(encoded),
+                )
+                .unwrap();
+            for name in metadata.primary().tensor_names() {
+                if name == reader::MANIFEST
+                    || name == reader::LOCATIONS
+                    || name.starts_with(container::ALIGNMENT_PREFIX)
+                {
+                    continue;
+                }
+                let tensor = metadata.primary().tensor(name).unwrap();
+                writer
+                    .add(name, tensor.len(), container::Source::Slice(tensor))
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            output.sync_all().unwrap();
+            drop(output);
+            drop(metadata);
+            std::fs::rename(temp_primary, primary_path).unwrap();
+        }
+
+        let alt_body = std::fs::read(core_dir.join("weights/same-repo-alt.safetensors")).unwrap();
+        let cross_body = std::fs::read(core_dir.join("weights/cross-repo.safetensors")).unwrap();
+        let alt_etag = format!("{:x}", Sha256::digest(&alt_body));
+        let cross_etag = format!("{:x}", Sha256::digest(&cross_body));
+
+        let build_routes = |cross_payload: Vec<u8>, cross_payload_etag: &str| {
+            let core_only_files: Vec<String> = core_files(&core_dir)
+                .into_iter()
+                .filter(|f| {
+                    f != "weights/same-repo-alt.safetensors" && f != "weights/cross-repo.safetensors"
+                })
+                .collect();
+            let sibling_refs: Vec<&str> = core_only_files.iter().map(String::as_str).collect();
+            let mut routes = HubRoutes::default().document(
+                "/api/models/owner/core/revision/gb10",
+                metadata_response_with(&sibling_refs),
+            );
+            for file in &core_only_files {
+                let body = std::fs::read(core_dir.join(file)).unwrap();
+                let etag = format!("{:x}", Sha256::digest(&body));
+                routes = routes.file(
+                    format!("/owner/core/resolve/{COMMIT}/{file}"),
+                    MockFile::new(&etag, body),
+                );
+            }
+            // Exercise tree-API identity resolution for owner/weights and range-probe
+            // fallback for owner/core@alt_commit.
+            let ext_tree_json = serde_json::json!([
+                {
+                    "type": "file",
+                    "path": "weights/cross-repo.safetensors",
+                    "size": cross_payload.len(),
+                    "lfs": {
+                        "oid": cross_payload_etag,
+                        "size": cross_payload.len()
+                    }
+                }
+            ])
+            .to_string();
+            let ext_tree_response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ext_tree_json}",
+                ext_tree_json.len()
+            )
+            .into_bytes();
+            routes
+                .document(
+                    format!("/api/models/owner/weights/tree/{ext_commit}?recursive=true&limit=1000"),
+                    ext_tree_response,
+                )
+                .file(
+                    format!("/owner/core/resolve/{alt_commit}/weights/same-repo-alt.safetensors"),
+                    MockFile::new(&alt_etag, alt_body.clone()).at_commit(alt_commit),
+                )
+                .file(
+                    format!("/owner/weights/resolve/{ext_commit}/weights/cross-repo.safetensors"),
+                    MockFile::new(cross_payload_etag, cross_payload).at_commit(ext_commit),
+                )
+        };
+
+        // 1. Direct plan_dependency_download_specs + fetch_dependencies_specs_parallel +
+        //    install_planned_named verification.
+        {
+            let routes = build_routes(cross_body.clone(), &cross_etag);
+            let (endpoint, worker, log) = mock_hub_counted(routes);
+            let model_root = temp.path().join("direct-models");
+            let downloads = temp.path().join("direct-downloads");
+            let transport = Transport::open(&model_root, Some(&downloads), &endpoint).unwrap();
+            let api = ApiBuilder::from_cache(Cache::new(transport.root().to_owned()))
+                .with_endpoint(endpoint.clone())
+                .with_progress(false)
+                .with_retries(0)
+                .build()
+                .unwrap();
+            let pinned = Repo::with_revision("owner/core".into(), RepoType::Model, COMMIT.into());
+            let primary = fetch_file(&api, &transport, &pinned, "model.safetensors").unwrap();
+
+            let store = cache::Root::open(&model_root).unwrap();
+            let metadata = reader::Metadata::open(&primary).unwrap();
+            let source = crate::cache_support::select_core_source(
+                metadata,
+                std::slice::from_ref(&publisher),
+                &[1],
+            )
+            .unwrap();
+            let staging = store.stage_named("owner_2Fexternal-hint-model", "ext-test").unwrap();
+            let plan = store
+                .plan_acquisition(source, &derivation::Limits::default())
+                .unwrap();
+            let specs = plan.remote_specs();
+            assert!(
+                specs.iter().any(|s| s.relative == "weights/same-repo-alt.safetensors"
+                    && s.external_repository == Some((String::new(), alt_commit.to_owned()))),
+                "missing same-repo alternate-commit spec: {specs:?}"
+            );
+            assert!(
+                specs.iter().any(|s| s.relative == "weights/cross-repo.safetensors"
+                    && s.external_repository
+                        == Some(("owner/weights".to_owned(), ext_commit.to_owned()))),
+                "missing cross-repo spec: {specs:?}"
+            );
+
+            let planned = plan_dependency_download_specs(
+                &api,
+                &transport,
+                &pinned,
+                &primary,
+                &specs,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                planned
+                    .pending
+                    .as_ref()
+                    .and_then(|p| p.total)
+                    .is_some_and(|total| total > 0),
+                "planned pending bytes should reflect missing companions"
+            );
+            fetch_dependencies_specs_parallel(
+                &api,
+                &transport,
+                &pinned,
+                &primary,
+                &specs,
+                &planned.identities,
+                None,
+                None,
+            )
+            .unwrap();
+
+            // Both external companions must be hardlinked into the core's snapshot directory.
+            let core_snap = transport.snapshot_dir(&pinned.folder_name(), pinned.revision());
+            assert!(core_snap.join("weights/same-repo-alt.safetensors").is_file());
+            assert!(core_snap.join("weights/cross-repo.safetensors").is_file());
+
+            let entry = store.install_planned_named(plan, staging).unwrap();
+            let installed = reader::Metadata::open(entry.directory()).unwrap();
+            assert!(installed.locations.external_repositories.is_empty());
+            assert!(
+                installed
+                    .locations
+                    .locations
+                    .iter()
+                    .all(|loc| loc.external_repository_id == 0)
+            );
+            drop(transport);
+            worker.join().unwrap();
+
+            let files = &log.lock().unwrap().files;
+            assert!(files.contains_key(&format!(
+                "/owner/core/resolve/{alt_commit}/weights/same-repo-alt.safetensors"
+            )));
+            assert!(files.contains_key(&format!(
+                "/owner/weights/resolve/{ext_commit}/weights/cross-repo.safetensors"
+            )));
+        }
+
+        // 2. End-to-end download_with_token_at succeeds and clears external hints.
+        {
+            let routes = build_routes(cross_body.clone(), &cross_etag);
+            let (endpoint, worker, _log) = mock_hub_counted(routes);
+            let model_root = temp.path().join("e2e-models");
+            let options = HubOptions {
+                revision: Some("gb10".into()),
+                tensor_parallel: vec![1],
+                core_cache: Some(model_root.clone()),
+                cache_dir: Some(temp.path().join("e2e-downloads")),
+                ..Default::default()
+            };
+            let entry = download_with_token_at(
+                &endpoint,
+                "owner/core@gb10",
+                &options,
+                1,
+                None,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .unwrap();
+            worker.join().unwrap();
+            let installed = reader::Metadata::open(entry.directory()).unwrap();
+            assert!(installed.locations.external_repositories.is_empty());
+            assert!(
+                installed
+                    .locations
+                    .locations
+                    .iter()
+                    .all(|loc| loc.external_repository_id == 0)
+            );
+        }
+
+        // 3. External repository serving wrong bytes fails signed PayloadId verification.
+        {
+            let mut wrong_weights = cross_weights.clone();
+            wrong_weights[0] ^= 0xff;
+            let corrupt_path = temp.path().join("corrupt-cross.safetensors");
+            let mut out = std::fs::File::create(&corrupt_path).unwrap();
+            let mut writer = container::Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    container::COMPANION_TENSOR,
+                    wrong_weights.len() as u64,
+                    container::Source::Bytes(wrong_weights),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+            drop(out);
+            let corrupt_body = std::fs::read(&corrupt_path).unwrap();
+            let corrupt_etag = format!("{:x}", Sha256::digest(&corrupt_body));
+
+            let routes = build_routes(corrupt_body, &corrupt_etag);
+            let (endpoint, worker, _log) = mock_hub_counted(routes);
+            let model_root = temp.path().join("corrupt-models");
+            let options = HubOptions {
+                revision: Some("gb10".into()),
+                tensor_parallel: vec![1],
+                core_cache: Some(model_root.clone()),
+                cache_dir: Some(temp.path().join("corrupt-downloads")),
+                ..Default::default()
+            };
+            let error = download_with_token_at(
+                &endpoint,
+                "owner/core@gb10",
+                &options,
+                1,
+                None,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .err()
+            .expect("wrong bytes from external repository must fail digest verification");
+            worker.join().unwrap();
+            assert!(
+                error.to_string().contains("payload digest"),
+                "unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_rank_acquisition_fetches_only_requested_rank_and_rejects_out_of_range_rank() {
+        use flare_helios::core::{PayloadId, container, export, schema::wire};
+        use flare_helios::runtime_core::Publisher;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core_dir = temp.path().join("tp2-core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+
+        let r0_weights = b"tp2-rank0-unique-weights".repeat(16);
+        let r1_weights = b"tp2-rank1-unique-weights".repeat(16);
+        let r0_id = PayloadId::of(&r0_weights);
+        let r1_id = PayloadId::of(&r1_weights);
+        let r0_raw = temp.path().join("r0.bin");
+        let r1_raw = temp.path().join("r1.bin");
+        let r0_graph = temp.path().join("r0-graph.bin");
+        let r1_graph = temp.path().join("r1-graph.bin");
+        std::fs::write(&r0_raw, &r0_weights).unwrap();
+        std::fs::write(&r1_raw, &r1_weights).unwrap();
+        std::fs::write(&r0_graph, b"rank0-graph").unwrap();
+        std::fs::write(&r1_graph, b"rank1-graph").unwrap();
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Single Rank Publisher".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let contract = flare_helios::runtime_core::wire::ServingContract {
+            model_id: "single-rank-model".into(),
+            identity: "single-rank-model-sm120".into(),
+            max_sequence_tokens: 8,
+            prefill_chunk_size: 1,
+            pages: 1,
+            state_rows: 1,
+            page_tokens: 1,
+            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                vocabulary: 8,
+                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                    graph: "decode".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let make_rank = |rank: u32, id: PayloadId, len: usize| wire::RankBody {
+            rank,
+            deployment_id: "gb10-tp2".into(),
+            context: Some(Default::default()),
+            allocations: vec![wire::Allocation {
+                name: format!("device-{rank}"),
+                nbytes: len as u64,
+                alignment: 4096,
+                ..Default::default()
+            }],
+            initializers: vec![wire::Initializer {
+                allocation: format!("device-{rank}"),
+                destination_offset: 0,
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: len as u64,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+            }],
+            graphs: vec![wire::Graph {
+                name: "decode".into(),
+                resource: 0,
+                node_count: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = export::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/single-rank-model".into(),
+                hardware_identity: "gb10".into(),
+                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![export::PublishDeployment {
+                payloads: vec![],
+                body: wire::DeploymentBody {
+                    deployment_id: "gb10-tp2".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 2,
+                    contract: Some(contract),
+                    ..Default::default()
+                },
+                ranks: vec![
+                    export::PublishRank {
+                        body: make_rank(0, r0_id, r0_weights.len()),
+                        payloads: vec![export::PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/rank0.safetensors".into(),
+                            tensor: Some(container::COMPANION_TENSOR.into()),
+                            source: container::Slice::new(
+                                std::sync::Arc::new(std::fs::File::open(&r0_raw).unwrap()),
+                                0,
+                                r0_weights.len() as u64,
+                            )
+                            .unwrap()
+                            .into(),
+                            id: r0_id,
+                        }],
+                        resources: vec![export::PublishResource {
+                            kind: wire::ExecutableKind::Graph,
+                            path: r0_graph,
+                            nbytes: 11,
+                        }],
+                    },
+                    export::PublishRank {
+                        body: make_rank(1, r1_id, r1_weights.len()),
+                        payloads: vec![export::PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/rank1.safetensors".into(),
+                            tensor: Some(container::COMPANION_TENSOR.into()),
+                            source: container::Slice::new(
+                                std::sync::Arc::new(std::fs::File::open(&r1_raw).unwrap()),
+                                0,
+                                r1_weights.len() as u64,
+                            )
+                            .unwrap()
+                            .into(),
+                            id: r1_id,
+                        }],
+                        resources: vec![export::PublishResource {
+                            kind: wire::ExecutableKind::Graph,
+                            path: r1_graph,
+                            nbytes: 11,
+                        }],
+                    },
+                ],
+            }],
+            core_id: [62u8; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        export::publish(&request, &key, export::Destination::Directory(&core_dir)).unwrap();
+
+        let model_root = temp.path().join("models");
+        let downloads = temp.path().join("downloads");
+        let routes = core_routes(&core_dir, "owner/tp2-repo", "gb10");
+        let (endpoint, worker, log) = mock_hub_counted(routes);
+
+        let rank1_options = HubOptions {
+            revision: Some("gb10".into()),
+            tensor_parallel: vec![2],
+            rank: Some(1),
+            core_cache: Some(model_root.clone()),
+            cache_dir: Some(downloads.clone()),
+            ..Default::default()
+        };
+        let entry = download_with_token_at(
+            &endpoint,
+            "owner/tp2-repo@gb10",
+            &rank1_options,
+            0,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        assert!(
+            entry.id().contains("-rank1-"),
+            "single-rank entry must include rank suffix, got {}",
+            entry.id()
+        );
+        assert!(
+            flare_helios::core::naming::parse_version(entry.id()).is_none(),
+            "single-rank entry must not parse as a complete multi-rank deployment"
+        );
+
+        let fetched = log.lock().unwrap().files.clone();
+        assert!(
+            fetched
+                .keys()
+                .any(|path| path.ends_with("/weights/rank1.safetensors")),
+            "expected rank 1 companion download, got {fetched:?}"
+        );
+        assert!(
+            !fetched
+                .keys()
+                .any(|path| path.ends_with("/weights/rank0.safetensors")
+                    || path.contains("/rank-0/")),
+            "rank 0 companion must not be downloaded for --rank 1, got {fetched:?}"
+        );
+
+        // Single-rank source refs must not collide with a full-deployment offline lookup.
+        let full_offline = HubOptions {
+            offline: true,
+            rank: None,
+            ..rank1_options.clone()
+        };
+        assert!(
+            download_with_token_at(
+                &endpoint,
+                "owner/tp2-repo@gb10",
+                &full_offline,
+                0,
+                None,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .is_err(),
+            "full-deployment offline lookup must not match a rank-only sparse entry"
+        );
+
+        let rank1_offline = HubOptions {
+            offline: true,
+            ..rank1_options.clone()
+        };
+        let cached = download_with_token_at(
+            &endpoint,
+            "owner/tp2-repo@gb10",
+            &rank1_offline,
+            0,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cached.id(), entry.id());
+
+        // Reject out-of-range rank (rank >= tp) and multi-TP selection with --rank.
+        let out_of_range = HubOptions {
+            rank: Some(2),
+            ..rank1_options.clone()
+        };
+        let err = download_with_token_at(
+            &endpoint,
+            "owner/tp2-repo@gb10",
+            &out_of_range,
+            0,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .err()
+        .expect("rank >= tp must be rejected");
+        assert!(
+            err.to_string()
+                .contains("rank 2 is outside tensor-parallel size 2"),
+            "unexpected error: {err}"
+        );
+
+        let multi_tp = HubOptions {
+            tensor_parallel: vec![1, 2],
+            rank: Some(0),
+            ..rank1_options
+        };
+        let err = download_with_token_at(
+            &endpoint,
+            "owner/tp2-repo@gb10",
+            &multi_tp,
+            0,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .err()
+        .expect("--rank with multiple --tensor-parallel sizes must be rejected");
+        assert!(
+            err.to_string()
+                .contains("--rank requires a single --tensor-parallel size"),
+            "unexpected error: {err}"
+        );
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn single_rank_preserves_default_ref_checks_offline_rank_and_reuses_shared_companions() {
+        use flare_helios::core::{PayloadId, cache, container, export, schema::wire};
+        use flare_helios::runtime_core::Publisher;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core_dir = temp.path().join("tp2-shared-core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+
+        let shared_weights = b"tp2-shared-common-weights".repeat(16);
+        let r0_weights = b"tp2-rank0-private-weights".repeat(16);
+        let r1_weights = b"tp2-rank1-private-weights".repeat(16);
+        let shared_id = PayloadId::of(&shared_weights);
+        let r0_id = PayloadId::of(&r0_weights);
+        let r1_id = PayloadId::of(&r1_weights);
+        let shared_raw = temp.path().join("shared.bin");
+        let r0_raw = temp.path().join("r0.bin");
+        let r1_raw = temp.path().join("r1.bin");
+        let r0_graph = temp.path().join("r0-graph.bin");
+        let r1_graph = temp.path().join("r1-graph.bin");
+        std::fs::write(&shared_raw, &shared_weights).unwrap();
+        std::fs::write(&r0_raw, &r0_weights).unwrap();
+        std::fs::write(&r1_raw, &r1_weights).unwrap();
+        std::fs::write(&r0_graph, b"rank0-graph").unwrap();
+        std::fs::write(&r1_graph, b"rank1-graph").unwrap();
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Single Rank Publisher".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let contract = flare_helios::runtime_core::wire::ServingContract {
+            model_id: "single-rank-shared".into(),
+            identity: "single-rank-shared-sm120".into(),
+            max_sequence_tokens: 8,
+            prefill_chunk_size: 1,
+            pages: 1,
+            state_rows: 1,
+            page_tokens: 1,
+            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                vocabulary: 8,
+                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                    graph: "decode".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let make_rank = |rank: u32, priv_id: PayloadId, priv_len: usize| wire::RankBody {
+            rank,
+            deployment_id: "gb10-tp2".into(),
+            context: Some(Default::default()),
+            allocations: vec![wire::Allocation {
+                name: format!("device-{rank}"),
+                nbytes: (shared_weights.len() + priv_len) as u64,
+                alignment: 4096,
+                ..Default::default()
+            }],
+            initializers: vec![
+                wire::Initializer {
+                    allocation: format!("device-{rank}"),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: shared_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: shared_weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+                wire::Initializer {
+                    allocation: format!("device-{rank}"),
+                    destination_offset: shared_weights.len() as u64,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: priv_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: priv_len as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+            ],
+            graphs: vec![wire::Graph {
+                name: "decode".into(),
+                resource: 0,
+                node_count: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = export::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/single-rank-shared".into(),
+                hardware_identity: "gb10".into(),
+                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![export::PublishDeployment {
+                payloads: vec![],
+                body: wire::DeploymentBody {
+                    deployment_id: "gb10-tp2".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 2,
+                    contract: Some(contract),
+                    ..Default::default()
+                },
+                ranks: vec![
+                    export::PublishRank {
+                        body: make_rank(0, r0_id, r0_weights.len()),
+                        payloads: vec![
+                            export::PublishPayload::from_path(
+                                wire::PayloadRole::Weights,
+                                "weights/shared/common.safetensors",
+                                &shared_raw,
+                                0,
+                                shared_weights.len() as u64,
+                                shared_id,
+                                Some(container::COMPANION_TENSOR.into()),
+                            ),
+                            export::PublishPayload::from_path(
+                                wire::PayloadRole::Weights,
+                                "weights/rank0.safetensors",
+                                &r0_raw,
+                                0,
+                                r0_weights.len() as u64,
+                                r0_id,
+                                Some(container::COMPANION_TENSOR.into()),
+                            ),
+                        ],
+                        resources: vec![export::PublishResource {
+                            kind: wire::ExecutableKind::Graph,
+                            path: r0_graph,
+                            nbytes: 11,
+                        }],
+                    },
+                    export::PublishRank {
+                        body: make_rank(1, r1_id, r1_weights.len()),
+                        payloads: vec![
+                            export::PublishPayload::from_path(
+                                wire::PayloadRole::Weights,
+                                "weights/shared/common-r1.safetensors",
+                                &shared_raw,
+                                0,
+                                shared_weights.len() as u64,
+                                shared_id,
+                                Some(container::COMPANION_TENSOR.into()),
+                            ),
+                            export::PublishPayload::from_path(
+                                wire::PayloadRole::Weights,
+                                "weights/rank1.safetensors",
+                                &r1_raw,
+                                0,
+                                r1_weights.len() as u64,
+                                r1_id,
+                                Some(container::COMPANION_TENSOR.into()),
+                            ),
+                        ],
+                        resources: vec![export::PublishResource {
+                            kind: wire::ExecutableKind::Graph,
+                            path: r1_graph,
+                            nbytes: 11,
+                        }],
+                    },
+                ],
+            }],
+            core_id: [63u8; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        export::publish(&request, &key, export::Destination::Directory(&core_dir)).unwrap();
+
+        // 1. Default ref preservation + offline refresh_model_at rank check + missing_source rank reporting.
+        {
+            let model_root = temp.path().join("default-ref-models");
+            let downloads = temp.path().join("default-ref-downloads");
+            let routes = core_routes(&core_dir, "owner/tp2-shared", "gb10");
+            let (endpoint, worker, _log) = mock_hub_counted(routes);
+            let base = HubOptions {
+                revision: Some("gb10".into()),
+                tensor_parallel: vec![2],
+                core_cache: Some(model_root.clone()),
+                cache_dir: Some(downloads.clone()),
+                ..Default::default()
+            };
+
+            let rank0_entry = download_with_token_at(
+                &endpoint,
+                "owner/tp2-shared@gb10",
+                &HubOptions {
+                    rank: Some(0),
+                    ..base.clone()
+                },
+                0,
+                None,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .unwrap();
+            let store = cache::Root::open(&model_root).unwrap();
+            assert!(
+                store.resolve(rank0_entry.model()).unwrap().is_none(),
+                "single-rank download must not publish default refs/<model>"
+            );
+
+            let full_entry = download_with_token_at(
+                &endpoint,
+                "owner/tp2-shared@gb10",
+                &base,
+                0,
+                None,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                store
+                    .resolve(full_entry.model())
+                    .unwrap()
+                    .map(|e| e.id().to_owned()),
+                Some(full_entry.id().to_owned())
+            );
+
+            // Subsequent --rank 1 download must preserve refs/<model> pointing to full_entry.
+            let rank1_entry = download_with_token_at(
+                &endpoint,
+                "owner/tp2-shared@gb10",
+                &HubOptions {
+                    rank: Some(1),
+                    ..base.clone()
+                },
+                0,
+                None,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .unwrap();
+            assert!(rank1_entry.id().contains("-rank1-"));
+            assert_eq!(
+                store
+                    .resolve(full_entry.model())
+                    .unwrap()
+                    .map(|e| e.id().to_owned()),
+                Some(full_entry.id().to_owned()),
+                "--rank 1 must preserve existing refs/<model> pointing to complete TP2 core"
+            );
+
+            // Offline refresh_model_at rejects conflicting explicit options.rank.
+            let model_key = full_entry.model().to_owned();
+            let full_id = full_entry.id().to_owned();
+            let rank0_id = rank0_entry.id().to_owned();
+            let err = refresh_model_at(
+                &endpoint,
+                &store,
+                store.entry(&model_key, &full_id).unwrap(),
+                false,
+                &HubOptions {
+                    offline: true,
+                    rank: Some(1),
+                    ..base.clone()
+                },
+                0,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+            )
+            .err()
+            .expect("offline refresh with rank=Some(1) against complete core must fail");
+            assert!(
+                err.to_string()
+                    .contains("does not match the requested offline source"),
+                "unexpected error: {err}"
+            );
+
+            let err = refresh_model_at(
+                &endpoint,
+                &store,
+                store.entry(&model_key, &rank0_id).unwrap(),
+                false,
+                &HubOptions {
+                    offline: true,
+                    rank: Some(1),
+                    ..base.clone()
+                },
+                0,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+            )
+            .err()
+            .expect("offline refresh with rank=Some(1) against rank 0 entry must fail");
+            assert!(
+                err.to_string()
+                    .contains("does not match the requested offline source"),
+                "unexpected error: {err}"
+            );
+
+            let kept_rank0 = refresh_model_at(
+                &endpoint,
+                &store,
+                store.entry(&model_key, &rank0_id).unwrap(),
+                false,
+                &HubOptions {
+                    offline: true,
+                    rank: Some(0),
+                    ..base.clone()
+                },
+                0,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+            )
+            .unwrap();
+            assert_eq!(kept_rank0.id(), rank0_id);
+
+            let kept_full = refresh_model_at(
+                &endpoint,
+                &store,
+                store.entry(&model_key, &full_id).unwrap(),
+                false,
+                &HubOptions {
+                    offline: true,
+                    rank: None,
+                    ..base.clone()
+                },
+                0,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+            )
+            .unwrap();
+            assert_eq!(kept_full.id(), full_id);
+
+            // Offline lookup miss must include explicit options.rank in missing_source.
+            let miss = download_with_token_at(
+                &endpoint,
+                "owner/tp2-shared@gb202",
+                &HubOptions {
+                    offline: true,
+                    revision: Some("gb202".into()),
+                    rank: Some(1),
+                    ..base.clone()
+                },
+                0,
+                None,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .err()
+            .expect("uncached revision offline lookup must fail");
+            assert!(
+                miss.to_string().contains("rank: 1"),
+                "missing_source must report explicit rank, got: {miss}"
+            );
+
+            worker.join().unwrap();
+        }
+
+        // 2. Sequential --rank 0 then --rank 1 downloads zero shared companions on rank 1.
+        {
+            let model_root = temp.path().join("seq-models");
+            let downloads = temp.path().join("seq-downloads");
+            let routes = core_routes(&core_dir, "owner/tp2-seq", "gb10");
+            let (endpoint, worker, log) = mock_hub_counted(routes);
+            let base = HubOptions {
+                revision: Some("gb10".into()),
+                tensor_parallel: vec![2],
+                core_cache: Some(model_root.clone()),
+                cache_dir: Some(downloads.clone()),
+                ..Default::default()
+            };
+
+            let shared_route = format!("/owner/tp2-seq/resolve/{COMMIT}/weights/shared/common.safetensors");
+            let r0_route = format!("/owner/tp2-seq/resolve/{COMMIT}/weights/rank0.safetensors");
+            let r1_route = format!("/owner/tp2-seq/resolve/{COMMIT}/weights/rank1.safetensors");
+
+            let _e0 = download_with_token_at(
+                &endpoint,
+                "owner/tp2-seq@gb10",
+                &HubOptions {
+                    rank: Some(0),
+                    ..base.clone()
+                },
+                0,
+                None,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .unwrap();
+            {
+                let files = &log.lock().unwrap().files;
+                assert_eq!(files.get(&shared_route).copied().unwrap_or(0), 1);
+                assert_eq!(files.get(&r0_route).copied().unwrap_or(0), 1);
+                assert_eq!(files.get(&r1_route).copied().unwrap_or(0), 0);
+            }
+
+            let _e1 = download_with_token_at(
+                &endpoint,
+                "owner/tp2-seq@gb10",
+                &HubOptions {
+                    rank: Some(1),
+                    ..base
+                },
+                0,
+                None,
+                &[],
+                None,
+                std::slice::from_ref(&publisher),
+                None,
+            )
+            .unwrap();
+            worker.join().unwrap();
+
+            let files = &log.lock().unwrap().files;
+            assert_eq!(
+                files.get(&shared_route).copied().unwrap_or(0),
+                1,
+                "rank 1 must reuse shared companion without transferring it again: {files:?}"
+            );
+            assert_eq!(files.get(&r0_route).copied().unwrap_or(0), 1);
+            assert_eq!(files.get(&r1_route).copied().unwrap_or(0), 1);
+        }
+    }
+
+    #[test]
+    fn corrupt_external_companion_retry_cleans_stale_snapshot_and_link_snapshot_rejects_inode_conflict() {
+        use flare_helios::core::{PayloadId, cache, container, derivation, export, reader, schema::wire};
+        use flare_helios::runtime_core::Publisher;
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Direct link_snapshot check: same inode succeeds, distinct inode fails.
+        {
+            let snap = temp.path().join("link-snap");
+            let blob_a = temp.path().join("blob-a");
+            let blob_b = temp.path().join("blob-b");
+            std::fs::write(&blob_a, b"payload-a").unwrap();
+            std::fs::write(&blob_b, b"payload-b").unwrap();
+            link_snapshot(&snap, "weights/item.safetensors", &blob_a).unwrap();
+            link_snapshot(&snap, "weights/item.safetensors", &blob_a).unwrap();
+            let err = link_snapshot(&snap, "weights/item.safetensors", &blob_b)
+                .err()
+                .expect("linking a distinct inode over an existing snapshot path must fail");
+            assert!(
+                err.to_string().contains("already exists with a different file"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(
+                std::fs::read(snap.join("weights/item.safetensors")).unwrap(),
+                b"payload-a"
+            );
+        }
+
+        // 2. Build a signed core whose weight companion lives in owner/weights@ext_commit.
+        let core_dir = temp.path().join("retry-ext-core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        let good_weights = b"canonical-external-weights-retry".repeat(16);
+        let cross_id = PayloadId::of(&good_weights);
+        let cross_raw = temp.path().join("cross.bin");
+        let graph = temp.path().join("graph.bin");
+        std::fs::write(&cross_raw, &good_weights).unwrap();
+        std::fs::write(&graph, b"graph-bytes").unwrap();
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Retry Ext Publisher".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let contract = flare_helios::runtime_core::wire::ServingContract {
+            model_id: "retry-ext-model".into(),
+            identity: "retry-ext-model-sm120".into(),
+            max_sequence_tokens: 8,
+            prefill_chunk_size: 1,
+            pages: 1,
+            state_rows: 1,
+            page_tokens: 1,
+            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                vocabulary: 8,
+                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                    graph: "decode".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rank_body = wire::RankBody {
+            rank: 0,
+            deployment_id: "gb10-tp1".into(),
+            context: Some(Default::default()),
+            allocations: vec![wire::Allocation {
+                name: "device-0".into(),
+                nbytes: good_weights.len() as u64,
+                alignment: 4096,
+                ..Default::default()
+            }],
+            initializers: vec![wire::Initializer {
+                allocation: "device-0".into(),
+                destination_offset: 0,
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: cross_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: good_weights.len() as u64,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+            }],
+            graphs: vec![wire::Graph {
+                name: "decode".into(),
+                resource: 0,
+                node_count: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = export::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/retry-ext-model".into(),
+                hardware_identity: "gb10".into(),
+                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![export::PublishDeployment {
+                payloads: vec![],
+                body: wire::DeploymentBody {
+                    deployment_id: "gb10-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(contract),
+                    ..Default::default()
+                },
+                ranks: vec![export::PublishRank {
+                    body: rank_body,
+                    payloads: vec![export::PublishPayload::from_path(
+                        wire::PayloadRole::Weights,
+                        "weights/cross-repo.safetensors",
+                        &cross_raw,
+                        0,
+                        good_weights.len() as u64,
+                        cross_id,
+                        Some(container::COMPANION_TENSOR.into()),
+                    )],
+                    resources: vec![export::PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph,
+                        nbytes: 11,
+                    }],
+                }],
+            }],
+            core_id: [64u8; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        export::publish(&request, &key, export::Destination::Directory(&core_dir)).unwrap();
+
+        let ext_commit = "cccccccccccccccccccccccccccccccccccccccc";
+        {
+            let metadata = reader::Metadata::open(&core_dir).unwrap();
+            let manifest = metadata.primary().tensor(reader::MANIFEST).unwrap();
+            let mut locations = metadata.locations.clone();
+            locations.external_repositories = vec![wire::ExternalRepositoryHint {
+                id: 1,
+                repository: "owner/weights".into(),
+                commit_sha: ext_commit.into(),
+            }];
+            for loc in &mut locations.locations {
+                if loc.payload_id == cross_id.as_bytes().as_slice() {
+                    loc.external_repository_id = 1;
+                }
+            }
+            let primary_path = core_dir.join("model.safetensors");
+            let temp_primary = core_dir.join("model.ext-retry");
+            let mut output = std::fs::File::create(&temp_primary).unwrap();
+            let mut writer = container::Writer::new(&mut output, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    reader::MANIFEST,
+                    manifest.len(),
+                    container::Source::Slice(manifest),
+                )
+                .unwrap();
+            let encoded = locations.encode_to_vec();
+            writer
+                .add(
+                    reader::LOCATIONS,
+                    encoded.len() as u64,
+                    container::Source::Bytes(encoded),
+                )
+                .unwrap();
+            for name in metadata.primary().tensor_names() {
+                if name == reader::MANIFEST
+                    || name == reader::LOCATIONS
+                    || name.starts_with(container::ALIGNMENT_PREFIX)
+                {
+                    continue;
+                }
+                let tensor = metadata.primary().tensor(name).unwrap();
+                writer
+                    .add(name, tensor.len(), container::Source::Slice(tensor))
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            output.sync_all().unwrap();
+            drop(output);
+            drop(metadata);
+            std::fs::rename(temp_primary, primary_path).unwrap();
+        }
+
+        let good_body = std::fs::read(core_dir.join("weights/cross-repo.safetensors")).unwrap();
+        let good_etag = format!("{:x}", Sha256::digest(&good_body));
+
+        let mut bad_weights = good_weights.clone();
+        bad_weights[0] ^= 0xff;
+        let corrupt_path = temp.path().join("corrupt-retry.safetensors");
+        {
+            let mut out = std::fs::File::create(&corrupt_path).unwrap();
+            let mut writer = container::Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    container::COMPANION_TENSOR,
+                    bad_weights.len() as u64,
+                    container::Source::Bytes(bad_weights),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let bad_body = std::fs::read(&corrupt_path).unwrap();
+        let bad_etag = format!("{:x}", Sha256::digest(&bad_body));
+
+        let make_routes = |payload: Vec<u8>, etag: &str| {
+            let core_only: Vec<String> = core_files(&core_dir)
+                .into_iter()
+                .filter(|f| f != "weights/cross-repo.safetensors")
+                .collect();
+            let sibling_refs: Vec<&str> = core_only.iter().map(String::as_str).collect();
+            let mut routes = HubRoutes::default().document(
+                "/api/models/owner/retry-core/revision/gb10",
+                metadata_response_with(&sibling_refs),
+            );
+            for file in &core_only {
+                let body = std::fs::read(core_dir.join(file)).unwrap();
+                let file_etag = format!("{:x}", Sha256::digest(&body));
+                routes = routes.file(
+                    format!("/owner/retry-core/resolve/{COMMIT}/{file}"),
+                    MockFile::new(&file_etag, body),
+                );
+            }
+            let tree_json = serde_json::json!([
+                {
+                    "type": "file",
+                    "path": "weights/cross-repo.safetensors",
+                    "size": payload.len(),
+                    "lfs": {
+                        "oid": etag,
+                        "size": payload.len()
+                    }
+                }
+            ])
+            .to_string();
+            let tree_response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tree_json}",
+                tree_json.len()
+            )
+            .into_bytes();
+            routes
+                .document(
+                    format!("/api/models/owner/weights/tree/{ext_commit}?recursive=true&limit=1000"),
+                    tree_response,
+                )
+                .file(
+                    format!("/owner/weights/resolve/{ext_commit}/weights/cross-repo.safetensors"),
+                    MockFile::new(etag, payload).at_commit(ext_commit),
+                )
+        };
+
+        let (endpoint, worker, _log, shared_routes) =
+            mock_hub_mutable(make_routes(bad_body, &bad_etag));
+        let model_root = temp.path().join("retry-models");
+        let downloads = temp.path().join("retry-downloads");
+        let options = HubOptions {
+            revision: Some("gb10".into()),
+            tensor_parallel: vec![1],
+            core_cache: Some(model_root.clone()),
+            cache_dir: Some(downloads.clone()),
+            ..Default::default()
+        };
+
+        // Attempt 1 fails SHA-256 verification and removes staged external snapshot links.
+        let err = download_with_token_at(
+            &endpoint,
+            "owner/retry-core@gb10",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .err()
+        .expect("attempt 1 with corrupt external companion must fail digest verification");
+        assert!(
+            err.to_string().contains("payload digest"),
+            "unexpected error: {err}"
+        );
+        {
+            let transport = Transport::open(&model_root, Some(&downloads), &endpoint).unwrap();
+            let core_folder =
+                Repo::with_revision("owner/retry-core".into(), RepoType::Model, COMMIT.into())
+                    .folder_name();
+            let ext_folder =
+                Repo::with_revision("owner/weights".into(), RepoType::Model, ext_commit.into())
+                    .folder_name();
+            assert!(
+                !transport
+                    .snapshot_dir(&core_folder, COMMIT)
+                    .join("weights/cross-repo.safetensors")
+                    .exists(),
+                "failed verification must remove staged external link in core snapshot dir"
+            );
+            assert!(
+                !transport
+                    .snapshot_dir(&ext_folder, ext_commit)
+                    .join("weights/cross-repo.safetensors")
+                    .exists(),
+                "failed verification must remove staged external link in external snapshot dir"
+            );
+        }
+
+        // Swap the SAME mock hub to serve the valid blob and retry on the SAME transport cache.
+        *shared_routes.lock().unwrap() = make_routes(good_body.clone(), &good_etag);
+        let entry = download_with_token_at(
+            &endpoint,
+            "owner/retry-core@gb10",
+            &options,
+            1,
+            None,
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .expect("attempt 2 on the same transport cache with corrected blob must succeed");
+        let installed = reader::Metadata::open(entry.directory()).unwrap();
+        assert!(installed.locations.external_repositories.is_empty());
+
+        // 3. Even if a stale mismatched file is left behind in core_snapshot_dir (e.g. crash
+        //    before cleanup), fetch_dependencies_specs_parallel replaces it cleanly.
+        let stale_models = temp.path().join("stale-models");
+        let stale_downloads = temp.path().join("stale-downloads");
+        let transport = Transport::open(&stale_models, Some(&stale_downloads), &endpoint).unwrap();
+        let api = ApiBuilder::from_cache(Cache::new(transport.root().to_owned()))
+            .with_endpoint(endpoint.clone())
+            .with_progress(false)
+            .with_retries(0)
+            .build()
+            .unwrap();
+        let pinned = Repo::with_revision("owner/retry-core".into(), RepoType::Model, COMMIT.into());
+        let primary = fetch_file(&api, &transport, &pinned, "model.safetensors").unwrap();
+        let core_snap = transport.snapshot_dir(&pinned.folder_name(), COMMIT);
+        std::fs::create_dir_all(core_snap.join("weights")).unwrap();
+        std::fs::write(core_snap.join("weights/cross-repo.safetensors"), b"stale-garbage").unwrap();
+
+        let store = cache::Root::open(&stale_models).unwrap();
+        let metadata = reader::Metadata::open(&primary).unwrap();
+        let source = crate::cache_support::select_core_source(
+            metadata,
+            std::slice::from_ref(&publisher),
+            &[1],
+        )
+        .unwrap();
+        let staging = store
+            .stage_named("owner_2Fretry-ext-model", "stale-recovery")
+            .unwrap();
+        let plan = store
+            .plan_acquisition(source, &derivation::Limits::default())
+            .unwrap();
+        let specs = plan.remote_specs();
+        let planned = plan_dependency_download_specs(
+            &api,
+            &transport,
+            &pinned,
+            &primary,
+            &specs,
+            None,
+            None,
+        )
+        .unwrap();
+        fetch_dependencies_specs_parallel(
+            &api,
+            &transport,
+            &pinned,
+            &primary,
+            &specs,
+            &planned.identities,
+            None,
+            None,
+        )
+        .unwrap();
+        let recovered = store.install_planned_named(plan, staging).unwrap();
+        assert!(reader::Metadata::open(recovered.directory()).is_ok());
+
+        drop(transport);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn subdirectory_primary_external_double_hyphen_repo_reclaims_both_and_strips_cross_origin_auth() {
+        use flare_helios::core::{PayloadId, container, export, reader, schema::wire};
+        use flare_helios::runtime_core::Publisher;
+        use prost::Message;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core_dir = temp.path().join("subdir-ext-core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+
+        let alt_weights = b"subdir-same-repo-alt-commit-weights".repeat(16);
+        let cross_weights = b"subdir-cross-repo-double-hyphen-weights".repeat(16);
+        let alt_id = PayloadId::of(&alt_weights);
+        let cross_id = PayloadId::of(&cross_weights);
+        let alt_raw = temp.path().join("alt.bin");
+        let cross_raw = temp.path().join("cross.bin");
+        let graph = temp.path().join("graph.bin");
+        std::fs::write(&alt_raw, &alt_weights).unwrap();
+        std::fs::write(&cross_raw, &cross_weights).unwrap();
+        std::fs::write(&graph, b"graph-bytes").unwrap();
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Subdir Ext Publisher".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let contract = flare_helios::runtime_core::wire::ServingContract {
+            model_id: "subdir-ext-model".into(),
+            identity: "subdir-ext-model-sm120".into(),
+            max_sequence_tokens: 8,
+            prefill_chunk_size: 1,
+            pages: 1,
+            state_rows: 1,
+            page_tokens: 1,
+            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+                vocabulary: 8,
+                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                    graph: "decode".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rank_body = wire::RankBody {
+            rank: 0,
+            deployment_id: "gb10-tp1".into(),
+            context: Some(Default::default()),
+            allocations: vec![wire::Allocation {
+                name: "device-0".into(),
+                nbytes: (alt_weights.len() + cross_weights.len()) as u64,
+                alignment: 4096,
+                ..Default::default()
+            }],
+            initializers: vec![
+                wire::Initializer {
+                    allocation: "device-0".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: alt_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: alt_weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+                wire::Initializer {
+                    allocation: "device-0".into(),
+                    destination_offset: alt_weights.len() as u64,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: cross_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: cross_weights.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+            ],
+            graphs: vec![wire::Graph {
+                name: "decode".into(),
+                resource: 0,
+                node_count: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = export::PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "owner/subdir-ext-model".into(),
+                hardware_identity: "gb10".into(),
+                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "local-development".into(),
+                    official_source: "local-development".into(),
+                    development: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![export::PublishDeployment {
+                payloads: vec![],
+                body: wire::DeploymentBody {
+                    deployment_id: "gb10-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(contract),
+                    ..Default::default()
+                },
+                ranks: vec![export::PublishRank {
+                    body: rank_body,
+                    payloads: vec![
+                        export::PublishPayload::from_path(
+                            wire::PayloadRole::Weights,
+                            "weights/same-repo-alt.safetensors",
+                            &alt_raw,
+                            0,
+                            alt_weights.len() as u64,
+                            alt_id,
+                            Some(container::COMPANION_TENSOR.into()),
+                        ),
+                        export::PublishPayload::from_path(
+                            wire::PayloadRole::Weights,
+                            "weights/cross-repo.safetensors",
+                            &cross_raw,
+                            0,
+                            cross_weights.len() as u64,
+                            cross_id,
+                            Some(container::COMPANION_TENSOR.into()),
+                        ),
+                    ],
+                    resources: vec![export::PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph,
+                        nbytes: 11,
+                    }],
+                }],
+            }],
+            core_id: [65u8; 32],
+            public_key,
+            accepted: "local-development".into(),
+            no_weights: false,
+        };
+        export::publish(&request, &key, export::Destination::Directory(&core_dir)).unwrap();
+
+        let alt_commit = "dddddddddddddddddddddddddddddddddddddddd";
+        let ext_commit = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let primary_repo = "owner/core--main";
+        let ext_repo = "owner/weights--v2";
+
+        {
+            let metadata = reader::Metadata::open(&core_dir).unwrap();
+            let manifest = metadata.primary().tensor(reader::MANIFEST).unwrap();
+            let mut locations = metadata.locations.clone();
+            locations.external_repositories = vec![
+                wire::ExternalRepositoryHint {
+                    id: 1,
+                    repository: String::new(),
+                    commit_sha: alt_commit.into(),
+                },
+                wire::ExternalRepositoryHint {
+                    id: 2,
+                    repository: ext_repo.into(),
+                    commit_sha: ext_commit.into(),
+                },
+            ];
+            for loc in &mut locations.locations {
+                if loc.payload_id == alt_id.as_bytes().as_slice() {
+                    loc.external_repository_id = 1;
+                } else if loc.payload_id == cross_id.as_bytes().as_slice() {
+                    loc.external_repository_id = 2;
+                }
+            }
+            let primary_path = core_dir.join("model.safetensors");
+            let temp_primary = core_dir.join("model.ext-subdir");
+            let mut output = std::fs::File::create(&temp_primary).unwrap();
+            let mut writer = container::Writer::new(&mut output, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    reader::MANIFEST,
+                    manifest.len(),
+                    container::Source::Slice(manifest),
+                )
+                .unwrap();
+            let encoded = locations.encode_to_vec();
+            writer
+                .add(
+                    reader::LOCATIONS,
+                    encoded.len() as u64,
+                    container::Source::Bytes(encoded),
+                )
+                .unwrap();
+            for name in metadata.primary().tensor_names() {
+                if name == reader::MANIFEST
+                    || name == reader::LOCATIONS
+                    || name.starts_with(container::ALIGNMENT_PREFIX)
+                {
+                    continue;
+                }
+                let tensor = metadata.primary().tensor(name).unwrap();
+                writer
+                    .add(name, tensor.len(), container::Source::Slice(tensor))
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            output.sync_all().unwrap();
+            drop(output);
+            drop(metadata);
+            std::fs::rename(temp_primary, primary_path).unwrap();
+        }
+
+        let alt_body = std::fs::read(core_dir.join("weights/same-repo-alt.safetensors")).unwrap();
+        let cross_body = std::fs::read(core_dir.join("weights/cross-repo.safetensors")).unwrap();
+        let alt_etag = format!("{:x}", Sha256::digest(&alt_body));
+        let cross_etag = format!("{:x}", Sha256::digest(&cross_body));
+
+        // Cross-origin content host on a separate port serves the redirected external blob.
+        let cdn_path = "/cdn/cross-repo.safetensors";
+        let cdn_routes = HubRoutes::default().file(
+            cdn_path,
+            MockFile::new(&cross_etag, cross_body.clone()).at_commit(ext_commit),
+        );
+        let (cdn_endpoint, cdn_worker, cdn_log) = mock_hub_counted(cdn_routes);
+
+        let core_only: Vec<String> = core_files(&core_dir)
+            .into_iter()
+            .filter(|f| {
+                f != "weights/same-repo-alt.safetensors" && f != "weights/cross-repo.safetensors"
+            })
+            .collect();
+        let subdir_siblings: Vec<String> = core_only.iter().map(|f| format!("sm120/{f}")).collect();
+        let sibling_refs: Vec<&str> = subdir_siblings.iter().map(String::as_str).collect();
+        let mut hub_routes = HubRoutes::default().document(
+            format!("/api/models/{primary_repo}/revision/gb10"),
+            metadata_response_with(&sibling_refs),
+        );
+        for file in &core_only {
+            let body = std::fs::read(core_dir.join(file)).unwrap();
+            let etag = format!("{:x}", Sha256::digest(&body));
+            hub_routes = hub_routes.file(
+                format!("/{primary_repo}/resolve/{COMMIT}/sm120/{file}"),
+                MockFile::new(&etag, body),
+            );
+        }
+        let ext_tree_json = serde_json::json!([
+            {
+                "type": "file",
+                "path": "weights/cross-repo.safetensors",
+                "size": cross_body.len(),
+                "lfs": {
+                    "oid": cross_etag,
+                    "size": cross_body.len()
+                }
+            }
+        ])
+        .to_string();
+        let ext_tree_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ext_tree_json}",
+            ext_tree_json.len()
+        )
+        .into_bytes();
+        let cross_redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {cdn_endpoint}{cdn_path}\r\nX-Repo-Commit: {ext_commit}\r\nX-Linked-ETag: \"{cross_etag}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        hub_routes = hub_routes
+            .document(
+                format!("/api/models/{ext_repo}/tree/{ext_commit}?recursive=true&limit=1000"),
+                ext_tree_response,
+            )
+            .file(
+                format!("/{primary_repo}/resolve/{alt_commit}/weights/same-repo-alt.safetensors"),
+                MockFile::new(&alt_etag, alt_body).at_commit(alt_commit),
+            )
+            .document(
+                format!("/{ext_repo}/resolve/{ext_commit}/weights/cross-repo.safetensors"),
+                cross_redirect,
+            );
+        let (hub_endpoint, hub_worker, hub_log) = mock_hub_counted(hub_routes);
+
+        let model_root = temp.path().join("subdir-models");
+        let downloads = temp.path().join("subdir-downloads");
+        let options = HubOptions {
+            revision: Some("gb10".into()),
+            filename: Some("sm120/model.safetensors".into()),
+            tensor_parallel: vec![1],
+            core_cache: Some(model_root.clone()),
+            cache_dir: Some(downloads.clone()),
+            ..Default::default()
+        };
+        let entry = download_with_token_at(
+            &hub_endpoint,
+            &format!("{primary_repo}@gb10"),
+            &options,
+            1,
+            Some("hub-secret-token".into()),
+            &[],
+            None,
+            std::slice::from_ref(&publisher),
+            None,
+        )
+        .unwrap();
+        hub_worker.join().unwrap();
+        cdn_worker.join().unwrap();
+
+        let installed = reader::Metadata::open(entry.directory()).unwrap();
+        assert!(installed.locations.external_repositories.is_empty());
+
+        // Origin Hub received Authorization; cross-origin CDN must NOT receive it.
+        {
+            let hub_auth = &hub_log.lock().unwrap().auth;
+            assert_eq!(
+                hub_auth
+                    .get(&format!(
+                        "/{ext_repo}/resolve/{ext_commit}/weights/cross-repo.safetensors"
+                    ))
+                    .map(String::as_str),
+                Some("Bearer hub-secret-token"),
+                "origin Hub must receive bearer credential on external resolve hop"
+            );
+            let cdn_guard = cdn_log.lock().unwrap();
+            assert_eq!(
+                cdn_guard.files.get(cdn_path).copied().unwrap_or(0),
+                1,
+                "cross-origin CDN must serve the redirected external companion"
+            );
+            assert!(
+                cdn_guard.auth.is_empty(),
+                "cross-origin redirect must strip Authorization header, got {:?}",
+                cdn_guard.auth
+            );
+        }
+
+        // reclaim_installed must have cleaned up BOTH the primary and external transport dirs.
+        let primary_folder =
+            Repo::with_revision(primary_repo.into(), RepoType::Model, COMMIT.into()).folder_name();
+        let ext_folder =
+            Repo::with_revision(ext_repo.into(), RepoType::Model, ext_commit.into()).folder_name();
+        let primary_scope = Transport::scope_for(&hub_endpoint, &primary_folder);
+        let ext_scope = Transport::scope_for(&hub_endpoint, &ext_folder);
+        assert!(
+            retained_transport_files(&downloads, &primary_scope).is_empty(),
+            "primary transport scope must be reclaimed after install"
+        );
+        assert!(
+            retained_transport_files(&downloads, &ext_scope).is_empty(),
+            "external repository transport scope must be reclaimed after install"
+        );
+        assert!(
+            !downloads
+                .join("repos")
+                .join(&primary_scope)
+                .join(&primary_folder)
+                .join("snapshots")
+                .join(COMMIT)
+                .exists(),
+            "primary commit snapshot must be reclaimed"
+        );
+        assert!(
+            !downloads
+                .join("repos")
+                .join(&primary_scope)
+                .join(&primary_folder)
+                .join("snapshots")
+                .join(alt_commit)
+                .exists(),
+            "same-repo alternate commit snapshot must be reclaimed"
+        );
+        assert!(
+            !downloads
+                .join("repos")
+                .join(&ext_scope)
+                .join(&ext_folder)
+                .join("snapshots")
+                .join(ext_commit)
+                .exists(),
+            "external repository snapshot must be reclaimed"
+        );
+    }
+
+    #[test]
+    fn repository_identifier_validation_matches_schema_including_double_hyphen() {
+        use flare_helios::core::schema::is_valid_repository_id;
+
+        for valid in [
+            "org/model--v2",
+            "my--org/model--v2",
+            "org/model_v1.2-rc1",
+            "a/b",
+        ] {
+            assert!(
+                is_valid_repository_id(valid),
+                "schema must accept valid repository id {valid:?}"
+            );
+            assert_eq!(repository(valid).unwrap(), (valid, None));
+            let with_rev = format!("{valid}@gb10");
+            assert_eq!(repository(&with_rev).unwrap(), (valid, Some("gb10")));
+        }
+
+        for invalid in [
+            "",
+            "noslash",
+            "a/b/c",
+            ".org/model",
+            "org/.model",
+            "-org/model",
+            "org/model-",
+            "org/model.",
+            "org./model",
+            "org/m..v2",
+            "org..x/model",
+            "org/bad space",
+            "org/bad$char",
+        ] {
+            assert!(
+                !is_valid_repository_id(invalid),
+                "schema must reject invalid repository id {invalid:?}"
+            );
+            assert!(
+                repository(invalid).is_err(),
+                "hub::repository must reject invalid repository id {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_regular_file_distinguishes_equal_length_files_and_matches_hardlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left.safetensors");
+        let right = dir.path().join("right.safetensors");
+        let linked = dir.path().join("linked.safetensors");
+        std::fs::write(&left, b"aaaaaaaaaaaaaaaa").unwrap();
+        std::fs::write(&right, b"bbbbbbbbbbbbbbbb").unwrap();
+        std::fs::hard_link(&left, &linked).unwrap();
+
+        assert!(same_regular_file(&left, &left));
+        assert!(same_regular_file(&left, &linked));
+        assert!(
+            !same_regular_file(&left, &right),
+            "distinct files with identical byte lengths must not test equal"
+        );
+
+        let snapshot = dir.path().join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        link_snapshot(&snapshot, "weights/shard.safetensors", &left).unwrap();
+        link_snapshot(&snapshot, "weights/shard.safetensors", &left).unwrap();
+        let conflict = link_snapshot(&snapshot, "weights/shard.safetensors", &right)
+            .expect_err("link_snapshot must reject an existing distinct equal-length file");
+        assert!(conflict.to_string().contains("different file"), "{conflict}");
+
+        #[cfg(unix)]
+        {
+            let sym = dir.path().join("sym.safetensors");
+            std::os::unix::fs::symlink(&left, &sym).unwrap();
+            assert!(!same_regular_file(&left, &sym));
+        }
+    }
+
+    #[test]
+    fn signed_hardware_and_source_sizes_resolve_zero_tensor_parallel() {
+        use flare_helios::core::{
+            PayloadId,
+            container::{self, Source, Writer},
+            protection::{EnvelopeBuilder, compress, sha256},
+            reader,
+            schema::{self, wire},
+        };
+        use prost::Message as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = flare_helios::runtime_core::Publisher {
+            name: "Zero TP Hub Publisher".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let (graph_stored, graph_meta) = compress(b"graph-bytes").unwrap();
+        let graph_id = PayloadId::of(&graph_stored);
+        let graph_rel = "deployments/gb202-tp2/graphs.safetensors";
+        let graph_path = temp.path().join(graph_rel);
+        std::fs::create_dir_all(graph_path.parent().unwrap()).unwrap();
+        {
+            let mut out = std::fs::File::create(&graph_path).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    container::COMPANION_TENSOR,
+                    graph_stored.len() as u64,
+                    Source::Bytes(graph_stored.clone()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let make_rank = |rank: u32| {
+            wire::RankBody {
+                rank,
+                deployment_id: "gb202-tp2".into(),
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: format!("device-{rank}"),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    ..Default::default()
+                }],
+                resources: vec![wire::ExecutableResource {
+                    resource_id: rank as u64 + 1,
+                    kind: wire::ExecutableKind::Graph as i32,
+                    stored: Some(wire::PayloadSlice {
+                        payload_id: graph_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: graph_stored.len() as u64,
+                    }),
+                    decoded_nbytes: 11,
+                    chunk_nbytes: schema::MAX_CHUNK as u32,
+                    chunk_sha256: graph_meta.chunk_sha256.clone(),
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                payloads: vec![wire::PayloadDescriptor {
+                    id: graph_id.as_bytes().to_vec(),
+                    nbytes: graph_stored.len() as u64,
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        let r0 = make_rank(0);
+        let r1 = make_rank(1);
+        // Set hardware_identity to a non-platform string so signed_hardware must rely on the
+        // conventional `-tp2` suffix match against the resolved TP size (2, not raw 0).
+        let dep = wire::DeploymentBody {
+            deployment_id: "gb202-tp2".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 0,
+            contract: Some(Default::default()),
+            ranks: vec![
+                wire::RankCommitment {
+                    rank: 0,
+                    body_digest: sha256(&r0).to_vec(),
+                },
+                wire::RankCommitment {
+                    rank: 1,
+                    body_digest: sha256(&r1).to_vec(),
+                },
+            ],
+            payloads: vec![wire::PayloadDescriptor {
+                id: graph_id.as_bytes().to_vec(),
+                nbytes: graph_stored.len() as u64,
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let core = wire::CoreBody {
+            format_version: schema::FORMAT_VERSION,
+            core_id: vec![0x77; 32],
+            model_identity: "owner/zero-tp-hub".into(),
+            hardware_identity: "sm120".into(),
+            frontend: Some(Default::default()),
+            sampling_defaults: Some(Default::default()),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: "local-development".into(),
+                official_source: "local-development".into(),
+                development: true,
+                ..Default::default()
+            }),
+            deployments: vec![wire::DeploymentCommitment {
+                deployment_id: "gb202-tp2".into(),
+                body_digest: sha256(&dep).to_vec(),
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut builder = EnvelopeBuilder::new(core, public_key, [0x77; 32]).unwrap();
+        builder.deployment(0, dep).unwrap();
+        builder.rank(0, 0, r0).unwrap();
+        builder.rank(0, 1, r1).unwrap();
+        let envelope = builder.sign(&key).unwrap();
+        let locations = wire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![wire::PayloadLocation {
+                payload_id: graph_id.as_bytes().to_vec(),
+                file: graph_rel.into(),
+                tensor: container::COMPANION_TENSOR.into(),
+                external_repository_id: 0,
+            }],
+            available_deployments: vec!["gb202-tp2".into()],
+            external_repositories: vec![],
+        }
+        .encode_to_vec();
+        let primary = temp.path().join("model.safetensors");
+        {
+            let mut out = std::fs::File::create(&primary).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                .unwrap();
+            writer
+                .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let metadata = reader::Metadata::open(&primary).unwrap();
+        let source = crate::cache_support::select_core_source_with_rank(
+            metadata,
+            std::slice::from_ref(&publisher),
+            &[2],
+            None,
+        )
+        .unwrap();
+        let (platform, sizes) = signed_hardware(&source).unwrap();
+        assert_eq!(platform.as_deref(), Some("gb202"));
+        assert_eq!(sizes, vec![2]);
+        let (_digest, resolved_sizes) = source_envelope_and_sizes(&source).unwrap();
+        assert_eq!(resolved_sizes, vec![2]);
+        let candidate = acquisition_candidate(platform.as_deref(), &sizes, Some(1)).unwrap();
+        assert!(candidate.starts_with("gb202-tp2-rank1-"), "{candidate}");
+    }
 }
 
 /// Install a Hugging Face core without changing the selected local version.
@@ -14802,7 +17592,7 @@ pub(crate) fn acquire_update(
         profiles,
         Some(model),
         Some(commit),
-        true,
+        options.rank.is_none(),
         Some(progress),
     )
 }

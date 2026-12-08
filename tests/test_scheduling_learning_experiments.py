@@ -204,8 +204,18 @@ def test_concurrent_decode_variants_cover_low_and_heterogeneous_acceptance_with_
         (acceptance,) * 7 for acceptance in (0., .3, .8, 1.)]
     assert not any(graph.prefill_capacity and graph.decode_capacity for graph in low.graphs)
     assert any(graph.prefill_capacity and graph.decode_capacity for graph in heterogeneous.graphs)
-    assert len(cases) == 62
-    assert sum(case.group == "core" for case in cases.values()) == 35
+    packed_core = cases["packed-4-prefills-cv0.2"]
+    packed_poison = cases["poisoned-first-10x-packed-prefill"]
+    assert packed_core.group == "core" and packed_core.execution == {"cv": .2}
+    assert packed_poison.group == "stress"
+    assert packed_poison.execution["poison_graphs"] == (
+        "packed-prefill-b4-w1024-p4096", "packed-prefill-b2-w1024-p2048")
+    for case in (packed_core, packed_poison):
+        assert len(case.requests) == 4
+        assert any(graph.prefill_batch_capacity >= 2 and graph.packed_token_capacity > 0
+                   for graph in case.graphs)
+    assert len(cases) == 64
+    assert sum(case.group == "core" for case in cases.values()) == 36
 
 
 def test_mature_recovery_retains_one_thousand_observations_before_unused_winner_changes():

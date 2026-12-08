@@ -17,6 +17,139 @@ use crate::{
 };
 use serde_json::Value;
 
+#[derive(PartialEq, Eq)]
+struct FrontendCacheKey {
+    assets: Option<Value>,
+    frontend: Option<Value>,
+    template_defaults: Option<Value>,
+    contract_frontend: Option<Value>,
+}
+
+pub(crate) struct PreloadedFrontend {
+    key: FrontendCacheKey,
+    frontend: Frontend,
+}
+
+fn frontend_cache_key(object: &serde_json::Map<String, Value>) -> FrontendCacheKey {
+    FrontendCacheKey {
+        assets: object.get("assets").cloned(),
+        frontend: object.get("frontend").cloned(),
+        template_defaults: object.get("template_defaults").cloned(),
+        contract_frontend: object
+            .get("model_contract")
+            .and_then(|c| c.get("frontend"))
+            .cloned(),
+    }
+}
+
+fn load_frontend_inner(
+    object: &serde_json::Map<String, Value>,
+    frontend_settings: &FrontendSettings,
+    contract_frontend: &crate::model::contract::FrontendContract,
+) -> Result<Frontend> {
+    let assets = object
+        .get("assets")
+        .and_then(Value::as_object)
+        .ok_or("assets must contain verified frontend descriptors")?;
+    let jinja = matches!(
+        frontend_settings.prompt_encoder,
+        crate::frontend::PromptEncoder::Jinja
+    );
+    let expected = if jinja {
+        &["tokenizer", "chat_template"][..]
+    } else {
+        &["tokenizer"][..]
+    };
+    if assets.len() != expected.len() || expected.iter().any(|name| !assets.contains_key(*name)) {
+        return Err(
+            format!("runtime assets must contain exactly {}", expected.join(" and ")).into(),
+        );
+    }
+    let asset = |name: &str| -> Result<Asset> {
+        let descriptor = assets
+            .get(name)
+            .ok_or_else(|| format!("missing asset {name}"))?;
+        Ok(Asset {
+            range: match (descriptor.get("offset"), descriptor.get("nbytes")) {
+                (None, None) => None,
+                (Some(offset), Some(size)) => Some((
+                    offset.as_u64().ok_or("invalid asset offset")?,
+                    usize::try_from(size.as_u64().ok_or("invalid asset size")?)
+                        .map_err(|_| "asset size exceeds usize")?,
+                )),
+                _ => return Err("asset range requires offset and nbytes".into()),
+            },
+            path: descriptor
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("asset path must be a string")?
+                .into(),
+            sha256: descriptor
+                .get("sha256")
+                .and_then(Value::as_str)
+                .ok_or("asset sha256 must be a string")?
+                .into(),
+        })
+    };
+    let mut defaults = match object.get("template_defaults") {
+        None => serde_json::Map::new(),
+        Some(Value::Object(defaults)) => defaults.clone(),
+        _ => return Err("template_defaults must be an object".into()),
+    };
+    defaults
+        .entry("add_generation_prompt")
+        .or_insert(Value::Bool(true));
+    let frontend = Frontend::load_with_settings(
+        FrontendAssets {
+            tokenizer: asset("tokenizer")?,
+            tokens: frontend_settings.tokenizer.clone(),
+            chat_template: jinja.then(|| asset("chat_template")).transpose()?,
+        },
+        defaults,
+        frontend_settings,
+    )?;
+    let declared = crate::model::declared_control_tokens(&frontend, contract_frontend)?;
+    let frontend = frontend.with_controls(declared);
+    frontend.prepare_token_bytes()?;
+    Ok(frontend)
+}
+
+/// Pre-load the tokenizer and chat template from prepared server config on a background CPU thread.
+pub(crate) fn preload_frontend(server_config: &Value) -> Result<PreloadedFrontend> {
+    let object = server_config
+        .as_object()
+        .ok_or("server configuration must be a JSON object")?;
+    let frontend_settings: FrontendSettings = serde_json::from_value(
+        object
+            .get("frontend")
+            .ok_or("prepared frontend settings are required")?
+            .clone(),
+    )
+    .map_err(|error| {
+        crate::ExecutionError::Manifest(crate::Failure::caused_by(
+            "invalid prepared frontend settings",
+            error,
+        ))
+    })?;
+    let contract: crate::model::PreparedContract = serde_json::from_value(
+        object
+            .get("model_contract")
+            .ok_or("prepared model contract is required")?
+            .clone(),
+    )
+    .map_err(|error| {
+        crate::ExecutionError::Manifest(crate::Failure::caused_by(
+            "invalid prepared model contract",
+            error,
+        ))
+    })?;
+    let frontend = load_frontend_inner(object, &frontend_settings, &contract.frontend)?;
+    Ok(PreloadedFrontend {
+        key: frontend_cache_key(object),
+        frontend,
+    })
+}
+
 pub struct Bootstrap {
     pub model: ModelConfig,
     pub frontend: Frontend,
@@ -25,7 +158,15 @@ pub struct Bootstrap {
 }
 impl Bootstrap {
     pub fn load(json: &str, manifest: &ExecutionManifest) -> Result<Self> {
-        Self::load_inner(json, manifest).map_err(|error| match error {
+        Self::load_with_preloaded(json, manifest, None)
+    }
+
+    pub(crate) fn load_with_preloaded(
+        json: &str,
+        manifest: &ExecutionManifest,
+        preloaded: Option<PreloadedFrontend>,
+    ) -> Result<Self> {
+        Self::load_inner(json, manifest, preloaded).map_err(|error| match error {
             crate::Error::Execution(crate::ExecutionError::State(_)) => {
                 crate::ExecutionError::Manifest(crate::Failure::caused_by(error.to_string(), error))
                     .into()
@@ -34,7 +175,11 @@ impl Bootstrap {
         })
     }
 
-    fn load_inner(json: &str, manifest: &ExecutionManifest) -> Result<Self> {
+    fn load_inner(
+        json: &str,
+        manifest: &ExecutionManifest,
+        preloaded: Option<PreloadedFrontend>,
+    ) -> Result<Self> {
         let value: Value = serde_json::from_str(json).map_err(|error| {
             crate::ExecutionError::Manifest(crate::Failure::caused_by(
                 format!("invalid server configuration JSON: {error}"),
@@ -212,61 +357,10 @@ impl Bootstrap {
             .retain(|g| manifest.graphs.iter().any(|m| m.name == g.graph));
         model.fit_context();
         crate::model::catalog::validate(&model, manifest)?;
-        let assets = object
-            .get("assets")
-            .and_then(Value::as_object)
-            .ok_or("assets must contain verified frontend descriptors")?;
-        let jinja = matches!(frontend_settings.prompt_encoder, crate::frontend::PromptEncoder::Jinja);
-        let expected = if jinja { &["tokenizer", "chat_template"][..] } else { &["tokenizer"][..] };
-        if assets.len() != expected.len() || expected.iter().any(|name| !assets.contains_key(*name)) {
-            return Err(format!("runtime assets must contain exactly {}", expected.join(" and ")).into());
-        }
-        let asset = |name: &str| -> Result<Asset> {
-            let descriptor = assets
-                .get(name)
-                .ok_or_else(|| format!("missing asset {name}"))?;
-            Ok(Asset {
-                range: match (descriptor.get("offset"), descriptor.get("nbytes")) {
-                    (None, None) => None,
-                    (Some(offset), Some(size)) => Some((
-                        offset.as_u64().ok_or("invalid asset offset")?,
-                        usize::try_from(size.as_u64().ok_or("invalid asset size")?)
-                            .map_err(|_| "asset size exceeds usize")?,
-                    )),
-                    _ => return Err("asset range requires offset and nbytes".into()),
-                },
-                path: descriptor
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or("asset path must be a string")?
-                    .into(),
-                sha256: descriptor
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .ok_or("asset sha256 must be a string")?
-                    .into(),
-            })
+        let frontend = match preloaded {
+            Some(preloaded) if preloaded.key == frontend_cache_key(object) => preloaded.frontend,
+            _ => load_frontend_inner(object, &frontend_settings, &model.contract.frontend)?,
         };
-        let mut defaults = match object.get("template_defaults") {
-            None => serde_json::Map::new(),
-            Some(Value::Object(defaults)) => defaults.clone(),
-            _ => return Err("template_defaults must be an object".into()),
-        };
-        defaults
-            .entry("add_generation_prompt")
-            .or_insert(Value::Bool(true));
-        let frontend = Frontend::load_with_settings(
-            FrontendAssets {
-                tokenizer: asset("tokenizer")?,
-                tokens: frontend_settings.tokenizer.clone(),
-                chat_template: jinja.then(|| asset("chat_template")).transpose()?,
-            },
-            defaults,
-            &frontend_settings,
-        )?;
-        let declared = crate::model::declared_control_tokens(&frontend, &model.contract.frontend)?;
-        let frontend = frontend.with_controls(declared);
-        frontend.prepare_token_bytes()?;
         if frontend_settings
             .image
             .as_ref()
@@ -900,5 +994,27 @@ mod tests {
                 .contains("invalid prepared frontend settings"),
             "{error}"
         );
+
+        // Preloading a config that omits `template_defaults` must not cause a cache hit when a
+        // subsequent load passes an explicit `"template_defaults": null`.
+        let mut omitted = declared;
+        omitted.as_object_mut().unwrap().remove("template_defaults");
+        let preloaded = preload_frontend(&omitted).unwrap();
+        let mut with_null = omitted;
+        with_null["template_defaults"] = Value::Null;
+        let uncached_err = Bootstrap::load(&with_null.to_string(), &manifest)
+            .err()
+            .unwrap()
+            .to_string();
+        let cached_err =
+            Bootstrap::load_with_preloaded(&with_null.to_string(), &manifest, Some(preloaded))
+                .err()
+                .unwrap()
+                .to_string();
+        assert!(
+            uncached_err.contains("template_defaults must be an object"),
+            "{uncached_err}"
+        );
+        assert_eq!(cached_err, uncached_err);
     }
 }

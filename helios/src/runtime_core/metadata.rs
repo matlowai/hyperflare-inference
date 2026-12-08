@@ -252,8 +252,10 @@ fn unverified_payload(
         }
     }
     let mut rank_bodies = Vec::with_capacity(candidate_ranks.len());
+    let mut raw_rank_nbytes = Vec::with_capacity(candidate_ranks.len());
     for signed in candidate_ranks {
         let raw = crate::core::protection::read_rank_body(signed, Some(body_store.as_ref()))?;
+        raw_rank_nbytes.push(raw.len());
         rank_bodies.push(
             crate::core::schema::wire::RankBody::decode(raw.as_ref())
                 .map_err(|e| invalid(format!("invalid rank body: {e}")))?,
@@ -400,13 +402,37 @@ fn unverified_payload(
             .unwrap_or(Value::Null)
     };
 
+    let mut reconstructed_nbytes = 0u64;
+    for &index in &selected_ranks {
+        let rank_nbytes = crate::core::prepared_weights::reconstructed_rank_nbytes(
+            &rank_bodies[index],
+            raw_rank_nbytes[index],
+        )?;
+        reconstructed_nbytes = reconstructed_nbytes
+            .checked_add(rank_nbytes)
+            .ok_or_else(|| invalid("rank metadata length overflow"))?;
+        if reconstructed_nbytes > crate::core::schema::MAX_SELECTED_RANK_METADATA {
+            return Err(invalid(
+                "unverified reconstructed rank metadata exceeds its limit; pass --tensor-parallel (and --rank if needed) to narrow the selection",
+            ));
+        }
+    }
+
+    let location_external_repo: std::collections::BTreeMap<&[u8], u32> = metadata
+        .locations
+        .locations
+        .iter()
+        .map(|location| (location.payload_id.as_slice(), location.external_repository_id))
+        .collect();
     let mut ranks = Vec::with_capacity(selected_ranks.len());
     for index in selected_ranks {
         let body = &rank_bodies[index];
         let execution = body.execution.as_ref();
+        let rebuild_weights = super::describe::payload_rebuild_weights_json(body, options)?;
         let mut entry = json!({
             "rank": body.rank,
             "deployment": body.deployment_id,
+            "rebuild_weights": rebuild_weights,
         });
         super::describe::insert_rank_dynamic_metadata(
             &mut entry,
@@ -429,29 +455,50 @@ fn unverified_payload(
                     }))
                     .collect::<Vec<_>>()
             );
-            entry["initializers"] = json!(body.initializers.iter().map(|initializer| json!({
-                "allocation": initializer.allocation,
-                "destination_offset": initializer.destination_offset,
-                "payload": initializer.source.as_ref().and_then(|use_| use_.slice.as_ref()).map(|slice| json!({
-                    "id": slice.payload_id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-                    "offset": slice.offset, "nbytes": slice.nbytes,
-                })),
-            })).collect::<Vec<_>>());
-            entry["strided_initializers"] = json!(body.strided_initializers.iter().map(|init| json!({
-                "record_stride": init.record_stride,
-                "record_count": init.record_count,
-                "payload": init.source.as_ref().and_then(|use_| use_.slice.as_ref()).map(|slice| json!({
-                    "id": slice.payload_id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-                    "offset": slice.offset, "nbytes": slice.nbytes,
-                })),
-                "fields": init.fields.iter().map(|field| json!({
-                    "allocation": field.allocation,
-                    "destination_offset": field.destination_offset,
-                    "destination_stride": field.destination_stride,
-                    "source_offset": field.source_offset,
-                    "nbytes": field.nbytes,
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>());
+            entry["initializers"] = json!(body.initializers.iter().map(|initializer| {
+                let external_repository_id = initializer
+                    .source
+                    .as_ref()
+                    .and_then(|use_| use_.slice.as_ref())
+                    .and_then(|slice| location_external_repo.get(slice.payload_id.as_slice()).copied())
+                    .unwrap_or(0);
+                json!({
+                    "allocation": initializer.allocation,
+                    "destination_offset": initializer.destination_offset,
+                    "external_repository_id": external_repository_id,
+                    "payload": initializer.source.as_ref().and_then(|use_| use_.slice.as_ref()).map(|slice| json!({
+                        "id": slice.payload_id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                        "offset": slice.offset, "nbytes": slice.nbytes,
+                    })),
+                })
+            }).collect::<Vec<_>>());
+            entry["strided_initializers"] = json!(body.strided_initializers.iter().map(|init| {
+                let external_repository_id = init
+                    .source
+                    .as_ref()
+                    .and_then(|use_| use_.slice.as_ref())
+                    .and_then(|slice| location_external_repo.get(slice.payload_id.as_slice()).copied())
+                    .unwrap_or(0);
+                json!({
+                    "record_stride": init.record_stride,
+                    "record_count": init.record_count,
+                    "external_repository_id": external_repository_id,
+                    "payload": init.source.as_ref().and_then(|use_| use_.slice.as_ref()).map(|slice| json!({
+                        "id": slice.payload_id.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                        "offset": slice.offset, "nbytes": slice.nbytes,
+                    })),
+                    "fields": init.fields.iter().map(|field| json!({
+                        "allocation": field.allocation,
+                        "destination_offset": field.destination_offset,
+                        "destination_stride": field.destination_stride,
+                        "source_offset": field.source_offset,
+                        "nbytes": field.nbytes,
+                        "inner_count": field.inner_count,
+                        "inner_source_stride": field.inner_source_stride,
+                        "inner_destination_stride": field.inner_destination_stride,
+                    })).collect::<Vec<_>>(),
+                })
+            }).collect::<Vec<_>>());
             entry["execution_buffers"] = json!(body.execution.as_ref().map(|execution| execution.buffers.iter().map(|buffer| json!({
                 "name": buffer.name, "nbytes": buffer.nbytes, "dtype": buffer.dtype,
                 "shape": buffer.shape, "strides": buffer.strides,
@@ -525,7 +572,9 @@ fn unverified_payload(
                 "official_source": publisher.official_source,
                 "development": publisher.development,
             })),
+            "external_repositories": super::describe::external_repositories_json(&metadata.locations),
         },
+        "external_repositories": super::describe::external_repositories_json(&metadata.locations),
         "preparation": capacity("preparation"),
         "rebuild": capacity("rebuild"),
         "model": {
@@ -565,6 +614,156 @@ mod tests {
         let file = root.join("packed.safetensors");
         fs::write(&file, b"x").unwrap();
         assert_eq!(super::core_primary(&file).unwrap(), file);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unverified_metadata_exposes_3d_strided_fields_and_external_repositories() {
+        use crate::core::{
+            PayloadId,
+            container::{self, Source, Writer},
+            protection::EnvelopeBuilder,
+            reader,
+            schema::{self, wire as pwire},
+        };
+        use prost::Message as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-unverified-3d-ext-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let shard_id = PayloadId::of(b"3d-strided-external-shard");
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+
+        let rank = pwire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            context: Some(Default::default()),
+            allocations: vec![pwire::Allocation {
+                name: "w3d".into(),
+                nbytes: 2048,
+                alignment: 64,
+                address: Some(0x1000),
+                memory: crate::runtime_core::protobuf::wire::Memory::Device as i32,
+                ..Default::default()
+            }],
+            strided_initializers: vec![pwire::StridedInitializer {
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: shard_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: 1024,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+                record_stride: 256,
+                record_count: 4,
+                fields: vec![pwire::StridedField {
+                    allocation: "w3d".into(),
+                    destination_offset: 32,
+                    destination_stride: 512,
+                    source_offset: 0,
+                    nbytes: 32,
+                    inner_count: 8,
+                    inner_source_stride: 32,
+                    inner_destination_stride: 64,
+                }],
+            }],
+            payloads: vec![pwire::PayloadDescriptor {
+                id: shard_id.as_bytes().to_vec(),
+                nbytes: 1024,
+            }],
+            ..Default::default()
+        };
+        let rank_bytes = rank.encode_to_vec();
+        let deployment = pwire::DeploymentBody {
+            deployment_id: "sm120-tp1".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 1,
+            contract: Some(Default::default()),
+            ranks: vec![pwire::RankCommitment {
+                rank: 0,
+                body_digest: crate::core::protection::sha256(&rank_bytes).to_vec(),
+            }],
+            payloads: vec![pwire::PayloadDescriptor {
+                id: shard_id.as_bytes().to_vec(),
+                nbytes: 1024,
+            }],
+            ..Default::default()
+        };
+        let dep_bytes = deployment.encode_to_vec();
+        let core = pwire::CoreBody {
+            format_version: schema::FORMAT_VERSION,
+            core_id: vec![0x55; 32],
+            model_identity: "org/inspect-3d".into(),
+            hardware_identity: "sm120".into(),
+            frontend: Some(Default::default()),
+            sampling_defaults: Some(Default::default()),
+            deployments: vec![pwire::DeploymentCommitment {
+                deployment_id: "sm120-tp1".into(),
+                body_digest: crate::core::protection::sha256(&dep_bytes).to_vec(),
+            }],
+            ..Default::default()
+        };
+        let mut builder = EnvelopeBuilder::new(core.encode_to_vec(), public_key, [0x55; 32]).unwrap();
+        builder.deployment(0, dep_bytes).unwrap();
+        builder.rank(0, 0, rank_bytes).unwrap();
+        let envelope = builder.sign(&key).unwrap();
+        let locations = pwire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![pwire::PayloadLocation {
+                payload_id: shard_id.as_bytes().to_vec(),
+                file: "weights/shard-00/group-000.safetensors".into(),
+                tensor: container::COMPANION_TENSOR.into(),
+                external_repository_id: 1,
+            }],
+            available_deployments: vec!["sm120-tp1".into()],
+            external_repositories: vec![pwire::ExternalRepositoryHint {
+                id: 1,
+                repository: "org/weights--v2".into(),
+                commit_sha: sha.into(),
+            }],
+        }
+        .encode_to_vec();
+
+        let primary = root.join("model.safetensors");
+        let mut out = fs::File::create(&primary).unwrap();
+        let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+        writer
+            .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+            .unwrap();
+        writer
+            .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
+            .unwrap();
+        writer.finish().unwrap();
+        drop(out);
+
+        let inspected = super::unverified_metadata(
+            &root,
+            crate::runtime_core::InspectionOptions {
+                memory_map: true,
+                ..Default::default()
+            },
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(inspected["external_repositories"][0]["id"], 1);
+        assert_eq!(inspected["external_repositories"][0]["repository"], "org/weights--v2");
+        assert_eq!(inspected["external_repositories"][0]["commit_sha"], sha);
+        assert_eq!(inspected["core"]["external_repositories"][0]["id"], 1);
+        let strided = &inspected["ranks"][0]["strided_initializers"][0];
+        assert_eq!(strided["external_repository_id"], 1);
+        assert_eq!(strided["fields"][0]["inner_count"], 8);
+        assert_eq!(strided["fields"][0]["inner_source_stride"], 32);
+        assert_eq!(strided["fields"][0]["inner_destination_stride"], 64);
+
         let _ = fs::remove_dir_all(root);
     }
 }

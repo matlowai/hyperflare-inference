@@ -181,9 +181,9 @@ def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
             from .csf_checkpoint import inspect_mxfp4_csf
 
             return inspect_mxfp4_csf(snapshot, description)
-    if not (snapshot / "model.safetensors.index.json").exists() and (
-            (snapshot / "model.safetensors").is_file() or remote is not None and "model.safetensors" in remote.files):
-        shard, tensors = _read_header(snapshot / "model.safetensors", "model.safetensors")
+    single = snapshot / "model.safetensors"
+    if not (snapshot / "model.safetensors.index.json").exists() and _file_size_or_none(single, remote) is not None:
+        shard, tensors = _read_header(single, "model.safetensors")
         return IndexedCheckpoint(snapshot, MappingProxyType(tensors), (shard,))
     index = _parse_json((snapshot / "model.safetensors.index.json").read_bytes(),
                         "model.safetensors.index.json")
@@ -228,8 +228,35 @@ def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoin
     return IndexedCheckpoint(snapshot, MappingProxyType(tensors), tuple(shards))
 
 
-def _has_safetensors_assets(directory: Path) -> bool:
-    return (directory / "model.safetensors.index.json").is_file() or (directory / "model.safetensors").is_file()
+_UNSET = object()
+
+
+def _validate_overlay_arg(overlay: object) -> CheckpointOverlay:
+    from ignition.declaration import CheckpointOverlay
+
+    if not isinstance(overlay, CheckpointOverlay):
+        raise TypeError("overlay must be a CheckpointOverlay")
+    return overlay
+
+
+def _file_size_or_none(path: Path, remote=_UNSET) -> int | None:
+    if remote is _UNSET:
+        from .checkpoint_source import source_for
+
+        remote = source_for(path)
+    if remote is not None:
+        resolved = path.resolve()
+        if resolved.is_relative_to(remote.snapshot):
+            entry = remote.files.get(resolved.relative_to(remote.snapshot).as_posix())
+            if entry is not None:
+                return entry["bytes"]
+    return path.stat().st_size if path.is_file() else None
+
+
+def _has_safetensors_assets(directory: Path, remote=_UNSET) -> bool:
+    if (directory / "model.safetensors.index.json").is_file():
+        return True
+    return _file_size_or_none(directory / "model.safetensors", remote) is not None
 
 
 def _read_manifest_json(manifest_path: Path) -> dict | None:
@@ -245,21 +272,43 @@ def _read_manifest_json(manifest_path: Path) -> dict | None:
 def read_overlay_manifest(root: str | Path, overlay: CheckpointOverlay) -> dict | None:
     """Return the parsed overlay manifest when `root` declares `overlay.schema`, else None.
 
-    Raises `CheckpointError` when `overlay.manifest` exists under `root` but
-    cannot be read as a JSON object.
+    Speculative probe for unknown checkpoint directories: returns `None` when
+    `overlay.manifest` is absent or declares a different schema. Raises
+    `TypeError` if `overlay` is not a `CheckpointOverlay`, and
+    `CheckpointError` when `overlay.manifest` exists under `root` but cannot be
+    read as a JSON object.
     """
+    _validate_overlay_arg(overlay)
     manifest = _read_manifest_json(Path(root).expanduser() / overlay.manifest)
     return manifest if manifest is not None and manifest.get("schema") == overlay.schema else None
 
 
-def _overlay_assets_root(resolved: Path, overlay: CheckpointOverlay) -> Path:
-    if not overlay.assets_subdir:
-        return resolved
-    assets = resolved / overlay.assets_subdir
-    if not assets.is_dir() or not _has_safetensors_assets(assets):
+def _require_overlay_manifest(
+    resolved: Path,
+    overlay: CheckpointOverlay,
+    manifest: Mapping[str, object] | None = None,
+) -> Mapping[str, object]:
+    if manifest is None:
+        parsed = _read_manifest_json(resolved / overlay.manifest)
+        if parsed is None:
+            raise CheckpointError(f"{resolved} is missing overlay manifest {overlay.manifest}")
+    else:
+        if not isinstance(manifest, Mapping):
+            raise TypeError("manifest must be a mapping or None")
+        parsed = manifest
+    if parsed.get("schema") != overlay.schema:
         raise CheckpointError(
-            f"{resolved} declares overlay {overlay.schema!r} but lacks safetensors assets under"
-            f" {overlay.assets_subdir!r}"
+            f"{resolved} overlay manifest {overlay.manifest} does not declare schema {overlay.schema!r}"
+        )
+    return parsed
+
+
+def _overlay_assets_root(resolved: Path, overlay: CheckpointOverlay, remote=_UNSET) -> Path:
+    assets = resolved / overlay.assets_subdir if overlay.assets_subdir else resolved
+    if not _has_safetensors_assets(assets, remote):
+        location = f" under {overlay.assets_subdir!r}" if overlay.assets_subdir else ""
+        raise CheckpointError(
+            f"{resolved} declares overlay {overlay.schema!r} but lacks safetensors assets{location}"
         )
     return assets
 
@@ -272,34 +321,32 @@ def checkpoint_assets_root(
 ) -> Path:
     """Return the directory holding `root`'s safetensors index and frontend assets.
 
-    Non-overlay roots pass through unchanged: when `overlay` is `None`,
-    `overlay.assets_subdir` is empty, `overlay.manifest` is absent, or the
-    manifest declares another schema, returns `root`. When `root` carries a
-    manifest matching `overlay.schema` and `overlay.assets_subdir` is
-    non-empty, returns `root / overlay.assets_subdir` if it holds a
-    safetensors index or single-file checkpoint, and raises `CheckpointError`
-    otherwise so a broken or misdeclared overlay never falls back to reading
-    root metadata or licenses. Raises `CheckpointError` when
-    `overlay.manifest` exists but cannot be read as a JSON object.
+    When `overlay` is `None`, returns `Path(root).expanduser()` unchanged. When
+    `overlay` is a declared `CheckpointOverlay`, resolution fails closed:
+    requires `overlay.manifest` (or the supplied `manifest` mapping) to declare
+    `overlay.schema` and requires safetensors carrier assets (indexed or
+    single-file, including under an active `RemoteSource`) at
+    `root / overlay.assets_subdir` (or `root` when `assets_subdir` is empty),
+    raising `CheckpointError` otherwise so callers holding a resolved overlay
+    never silently fall back to root metadata or licenses. Use
+    `read_overlay_manifest` to probe unknown directories speculatively.
     """
     resolved = Path(root).expanduser()
-    if overlay is None or not overlay.assets_subdir:
+    if overlay is None:
         return resolved
-    # Only roots declaring this overlay's schema redirect to assets_subdir; plain
-    # checkpoints and unrelated schemas pass through to `root`.
-    parsed = read_overlay_manifest(resolved, overlay) if manifest is None else manifest
-    if parsed is None or parsed.get("schema") != overlay.schema:
-        return resolved
-    return _overlay_assets_root(resolved, overlay)
+    _validate_overlay_arg(overlay)
+    _require_overlay_manifest(resolved, overlay, manifest=manifest)
+    from .checkpoint_source import source_for
+
+    remote = source_for(resolved)
+    return _overlay_assets_root(resolved, overlay, remote)
 
 
-def overlay_manifest_files(manifest: Mapping[str, object]) -> tuple[tuple[str, int], ...]:
-    """Validate declarative overlay manifest file entries and return `(relative_path, byte_size)` pairs."""
+def _overlay_manifest_files(manifest: Mapping[str, object]) -> tuple[tuple[str, int], ...]:
+    """Validate required overlay manifest `files` entries and return `(relative_path, byte_size)` pairs."""
     from ignition.declaration import validate_relative_path
 
-    if "files" not in manifest:
-        return ()
-    files = manifest["files"]
+    files = manifest.get("files")
     if not isinstance(files, list) or not files:
         raise CheckpointError("overlay manifest 'files' must be a nonempty list")
     entries = []
@@ -320,7 +367,7 @@ def overlay_manifest_files(manifest: Mapping[str, object]) -> tuple[tuple[str, i
     return tuple(entries)
 
 
-def _validate_carrier_assets(assets: Path, *, check_shards: bool) -> int:
+def _validate_carrier_assets(assets: Path, *, check_shards: bool, remote=_UNSET) -> int:
     """Validate carrier safetensors metadata (and shards when `check_shards` is True) and return payload bytes."""
     from ignition.declaration import validate_relative_path
 
@@ -353,33 +400,50 @@ def _validate_carrier_assets(assets: Path, *, check_shards: bool) -> int:
                     raise CheckpointError(f"{assets} has an invalid carrier shard path: {shard!r}") from error
                 if not shard.endswith(".safetensors"):
                     raise CheckpointError(f"{assets} has an invalid carrier shard path: {shard!r}")
-                shard_path = assets / shard
-                if not shard_path.is_file() or shard_path.stat().st_size <= 0:
+                size = _file_size_or_none(assets / shard, remote)
+                if size is None or size <= 0:
                     missing.append(shard)
             if missing:
                 raise CheckpointError(
                     f"{assets} lacks carrier tensor files named by its safetensors index: {', '.join(missing)}"
                 )
         return carrier
-    if single_path.is_file():
-        carrier = single_path.stat().st_size
+    carrier = _file_size_or_none(single_path, remote)
+    if carrier is not None:
         if carrier <= 0:
             raise CheckpointError(f"{assets} has an invalid safetensors file size: {carrier!r}")
         return carrier
     raise CheckpointError(f"{assets} has no safetensors index or weights file")
 
 
-def _overlay_files_complete(
+def _validate_overlay_files(
     resolved: Path,
     overlay: CheckpointOverlay,
     entries: tuple[tuple[str, int], ...],
-    assets: Path,
-) -> bool:
-    if not _has_safetensors_assets(assets):
-        return False
-    if not all((resolved / rel).is_file() for rel in overlay.required_files):
-        return False
-    return all((resolved / rel).is_file() and (resolved / rel).stat().st_size == size for rel, size in entries)
+    remote=_UNSET,
+) -> None:
+    missing_required = [rel for rel in overlay.required_files if _file_size_or_none(resolved / rel, remote) is None]
+    if missing_required:
+        raise CheckpointError(f"{resolved} lacks required overlay files: {', '.join(missing_required)}")
+    missing: list[str] = []
+    mismatched: list[str] = []
+    for rel, expected_size in entries:
+        actual = _file_size_or_none(resolved / rel, remote)
+        if actual is None:
+            missing.append(rel)
+        elif actual != expected_size:
+            mismatched.append(f"{rel} (expected {expected_size} bytes, got {actual})")
+    if missing and mismatched:
+        raise CheckpointError(
+            f"{resolved} has incomplete files declared by its overlay manifest;"
+            f" missing: {', '.join(missing)}; size mismatch: {', '.join(mismatched)}"
+        )
+    if missing:
+        raise CheckpointError(f"{resolved} lacks files declared by its overlay manifest: {', '.join(missing)}")
+    if mismatched:
+        raise CheckpointError(
+            f"{resolved} has size-mismatched files declared by its overlay manifest: {', '.join(mismatched)}"
+        )
 
 
 def check_overlay(
@@ -392,53 +456,39 @@ def check_overlay(
     """Validate an overlay snapshot in one manifest read and return `(assets_root, stored_bytes)`.
 
     Reads `overlay.manifest` once (unless `manifest` is already provided) and
-    verifies `overlay.schema` and `overlay_manifest_files`. When `complete` is
-    True, requires the manifest, every `overlay.required_files` entry, every
-    manifest-declared file at its expected byte size, and the carrier
-    safetensors index and non-empty shard files under `overlay.assets_subdir`
-    (or `root` when empty). When `complete` is False (pre-download metadata
-    validation), returns early if the manifest is absent and validates carrier
+    verifies `overlay.schema` and the required nonempty `files` inventory. When
+    `complete` is True, requires the manifest, every `overlay.required_files`
+    entry, every manifest-declared file at its expected byte size, and the
+    carrier safetensors index and non-empty shard files under
+    `overlay.assets_subdir` (or `root` when empty). When `complete` is False
+    (pre-download metadata validation), returns `(resolved, 0)` if `manifest` is
+    not supplied and `overlay.manifest` is absent on disk, and validates carrier
     metadata only when present without requiring shards or sidecars on disk.
     Raises `CheckpointError` on failure.
     """
+    _validate_overlay_arg(overlay)
     resolved = Path(root).expanduser()
-    if manifest is None:
+    from .checkpoint_source import source_for
+
+    remote = source_for(resolved)
+    if manifest is None and not complete:
         parsed = _read_manifest_json(resolved / overlay.manifest)
         if parsed is None:
-            if not complete:
-                return resolved, 0
-            raise CheckpointError(f"{resolved} is missing overlay manifest {overlay.manifest}")
+            return resolved, 0
+        if parsed.get("schema") != overlay.schema:
+            raise CheckpointError(
+                f"{resolved} overlay manifest {overlay.manifest} does not declare schema {overlay.schema!r}"
+            )
     else:
-        parsed = manifest
-    if parsed.get("schema") != overlay.schema:
-        raise CheckpointError(
-            f"{resolved} overlay manifest {overlay.manifest} does not declare schema {overlay.schema!r}"
-        )
-    entries = overlay_manifest_files(parsed)
+        parsed = _require_overlay_manifest(resolved, overlay, manifest=manifest)
+    entries = _overlay_manifest_files(parsed)
     sidecar_bytes = sum(size for _, size in entries)
     if not complete:
         assets = resolved / overlay.assets_subdir if overlay.assets_subdir else resolved
-        if _has_safetensors_assets(assets):
-            return assets, _validate_carrier_assets(assets, check_shards=False) + sidecar_bytes
+        if _has_safetensors_assets(assets, remote):
+            return assets, _validate_carrier_assets(assets, check_shards=False, remote=remote) + sidecar_bytes
         return assets, sidecar_bytes
-    assets = _overlay_assets_root(resolved, overlay)
-    if not _overlay_files_complete(resolved, overlay, entries, assets):
-        raise CheckpointError(f"{resolved} lacks files declared by its overlay manifest")
-    carrier_bytes = _validate_carrier_assets(assets, check_shards=True)
+    assets = _overlay_assets_root(resolved, overlay, remote)
+    _validate_overlay_files(resolved, overlay, entries, remote)
+    carrier_bytes = _validate_carrier_assets(assets, check_shards=True, remote=remote)
     return assets, carrier_bytes + sidecar_bytes
-
-
-def overlay_stored_bytes(
-    root: str | Path,
-    overlay: CheckpointOverlay,
-    *,
-    manifest: Mapping[str, object] | None = None,
-) -> int:
-    """Return stored payload bytes of an overlay checkpoint: carrier payload plus manifest-declared files."""
-    resolved = Path(root).expanduser()
-    parsed = read_overlay_manifest(resolved, overlay) if manifest is None else manifest
-    if parsed is None or parsed.get("schema") != overlay.schema:
-        raise CheckpointError(f"{resolved} does not declare overlay schema {overlay.schema!r}")
-    entries = overlay_manifest_files(parsed)
-    assets = resolved / overlay.assets_subdir if overlay.assets_subdir else resolved
-    return _validate_carrier_assets(assets, check_shards=False) + sum(size for _, size in entries)

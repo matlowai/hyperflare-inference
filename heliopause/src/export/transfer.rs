@@ -1475,6 +1475,7 @@ mod tests {
             }],
             initial_state: crate::export::WeightPayloadGroup::default(),
             views: Vec::new(),
+            ..Default::default()
         });
         output.payload_leases = crate::export::PayloadLeases(vec![object]);
         (output, id)
@@ -2244,6 +2245,7 @@ mod tests {
                     nbytes: payload_len,
                 }],
                 engram: None,
+                ..Default::default()
             }),
             external_extents: vec![],
             strided_initializers: vec![],
@@ -2302,6 +2304,10 @@ mod tests {
             channel: "experts".into(),
             directory: ext_dir_path.clone(),
             segments: vec![ext_seg0_path.clone(), ext_seg1_path.clone()],
+            segment_names: vec![
+                "shard-00/extents-experts-seg-000".into(),
+                "shard-01/extents-experts-seg-001".into(),
+            ],
         }];
 
         let received = roundtrip(&directory, "rank0.sources", &source, false).unwrap();
@@ -2312,6 +2318,13 @@ mod tests {
         assert_eq!(transferred.segments.len(), 2);
         assert_ne!(transferred.segments[0], ext_seg0_path);
         assert_ne!(transferred.segments[1], ext_seg1_path);
+        assert_eq!(
+            transferred.segment_names,
+            vec![
+                "shard-00/extents-experts-seg-000".to_string(),
+                "shard-01/extents-experts-seg-001".to_string(),
+            ]
+        );
 
         // Removing sender-local files proves coordinator reads only rewritten local copies.
         fs::remove_dir_all(&sender_dir).unwrap();
@@ -2323,6 +2336,10 @@ mod tests {
         assert_eq!(reloaded.external_extents.len(), 1);
         assert_eq!(reloaded.external_extents[0].directory, transferred.directory);
         assert_eq!(reloaded.external_extents[0].segments, transferred.segments);
+        assert_eq!(
+            reloaded.external_extents[0].segment_names,
+            transferred.segment_names
+        );
     }
 
     #[test]
@@ -2350,6 +2367,9 @@ mod tests {
                 destination_stride: 256,
                 source_offset: 0,
                 nbytes: 256,
+                inner_count: 0,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
             }],
             payload_name: Some("extents-tiered_moe-seg-0".into()),
         }];

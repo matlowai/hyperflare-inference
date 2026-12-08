@@ -594,9 +594,13 @@ impl Engine {
         self.collect_ranks();
         self.collect_outbound_fills();
         for (owner, result, active_elapsed) in poll_jobs(&self.copier, &mut self.jobs) {
-            if let Owner::Claim { claim, .. } = owner {
-                self.requester
-                    .note_claim_job_replied(claim, result.is_ok(), active_elapsed);
+            if let Owner::Claim { claim, window } = owner {
+                self.requester.note_claim_job_replied(
+                    claim,
+                    window,
+                    result.is_ok(),
+                    active_elapsed,
+                );
             }
             self.copy_done(owner, result);
         }
@@ -607,13 +611,12 @@ impl Engine {
     }
 
     fn submit_pending(&mut self) {
-        let requester = &mut self.requester;
-        let failed = submit_pending_with(&self.copier, &mut self.pending, &mut self.jobs, |owner| {
-            if let Owner::Claim { claim, .. } = owner {
-                requester.note_claim_job_submitted(*claim);
-            }
-        });
+        let failed = submit_pending(&self.copier, &mut self.pending, &mut self.jobs);
         for (owner, result) in failed {
+            if let Owner::Claim { claim, window } = owner {
+                self.requester
+                    .note_claim_job_replied(claim, window, false, None);
+            }
             self.copy_done(owner, result);
         }
     }
@@ -626,6 +629,9 @@ impl Engine {
     }
 
     pub(crate) fn queue_job(&mut self, job: Job, owner: Owner) -> JobId {
+        if let Owner::Claim { claim, window } = owner {
+            self.requester.note_claim_job_submitted(claim, window);
+        }
         queue_job(&mut self.next_job, &mut self.pending, job, owner)
     }
 
@@ -708,11 +714,12 @@ impl Engine {
                     index,
                     result,
                     sums,
+                    excluded_wait,
                 } => {
                     let owner = self.ranks.as_ref().and_then(|r| r.owner(xfer));
                     match owner {
                         Some((XferOwner::Claim(claim), _)) => {
-                            self.on_peer_window_done(claim, rank, index, result)
+                            self.on_peer_window_done(claim, rank, index, result, excluded_wait)
                         }
                         Some((owner, _)) => {
                             let result = self.outbound(owner).and_then(|out| {
@@ -733,6 +740,7 @@ impl Engine {
                     xfer,
                     result,
                     quarantined,
+                    excluded_wait,
                 } => {
                     let owner = self.ranks.as_mut().and_then(|r| {
                         let owner = r.owner(xfer);
@@ -741,7 +749,7 @@ impl Engine {
                     });
                     match owner {
                         Some((XferOwner::Claim(claim), _)) => {
-                            self.on_peer_done(claim, rank, result, quarantined)
+                            self.on_peer_done(claim, rank, result, quarantined, excluded_wait)
                         }
                         Some((owner, _)) => {
                             if let Some(out) = self.outbound(owner) {
@@ -864,21 +872,11 @@ pub(crate) fn submit_pending<O>(
     pending: &mut VecDeque<(Job, O)>,
     jobs: &mut HashMap<JobId, O>,
 ) -> Vec<(O, crate::Result<()>)> {
-    submit_pending_with(copier, pending, jobs, |_| {})
-}
-
-pub(crate) fn submit_pending_with<O>(
-    copier: &SharedCopier,
-    pending: &mut VecDeque<(Job, O)>,
-    jobs: &mut HashMap<JobId, O>,
-    mut on_submitted: impl FnMut(&O),
-) -> Vec<(O, crate::Result<()>)> {
     let mut failed = Vec::new();
     while let Some((job, owner)) = pending.pop_front() {
         let result = copier.lock().unwrap().submit(job.clone());
         match result {
             Ok(()) => {
-                on_submitted(&owner);
                 jobs.insert(job.id, owner);
             }
             Err(error) => {

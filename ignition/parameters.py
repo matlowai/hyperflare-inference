@@ -129,6 +129,7 @@ class ParameterContext:
     defaults: RecipeParameters | None = None
     gpus: tuple[Any, ...] = ()
     world_size: int | None = None
+    lcm_shards: int | None = None
     explicit_flags: frozenset[str] = frozenset()
     command: str | None = None
 
@@ -139,6 +140,17 @@ class ParameterContext:
         if self.recipe is not None:
             return self.recipe.name
         return "model"
+
+
+@dataclass(frozen=True)
+class UnifiedExportVariant:
+    """One child deployment variant emitted by a parameter group during unified export."""
+
+    label: str
+    group: ParameterGroup
+    strip_flags: tuple[str, ...] = ()
+    extra_args: tuple[str, ...] = ()
+    optional_on_capacity_error: bool = False
 
 
 def _record_explicit(namespace: argparse.Namespace, option_string: str | None, dest: str) -> None:
@@ -1665,22 +1677,60 @@ class RecipeParameters(ParameterGroup):
         self, context: ParameterContext, *, kernel_cache: Any, staging_dir: Any = None,
     ) -> tuple[tuple[str, RecipeParameters, tuple[str, ...], tuple[str, ...]], ...] | None:
         """Return ordered child deployment specs when one export combines multiple deployments."""
+        entries = self.unified_export_entries(context, kernel_cache=kernel_cache, staging_dir=staging_dir)
+        if entries is None:
+            return None
+        return tuple(
+            (entry.label, entry.parameters, entry.strip_flags, entry.extra_args)
+            for entry in entries
+        )
+
+    def unified_export_entries(
+        self, context: ParameterContext, *, kernel_cache: Any, staging_dir: Any = None,
+    ) -> tuple[Any, ...] | None:
+        """Return ordered child deployment entries, including optionality on capacity errors."""
         ctx = replace(context, root=self)
         for dc_field, subgroup in self._subgroups():
             variants = subgroup.unified_export_variants(
                 ctx, kernel_cache=kernel_cache, staging_dir=staging_dir,
             )
             if variants is not None:
-                return tuple(
-                    (
-                        label,
-                        child_group.adjust_resolved(replace(self, **{dc_field.name: child_group}), ctx),
-                        strip_flags,
-                        extra_args,
+                resolved = []
+                for variant in variants:
+                    if isinstance(variant, UnifiedExportVariant):
+                        label = variant.label
+                        child_group = variant.group
+                        strip_flags = tuple(variant.strip_flags)
+                        extra_args = tuple(variant.extra_args)
+                        optional = bool(variant.optional_on_capacity_error)
+                    else:
+                        label, child_group, strip_flags, extra_args = variant
+                        optional = False
+                    child_params = child_group.adjust_resolved(
+                        replace(self, **{dc_field.name: child_group}), ctx,
                     )
-                    for label, child_group, strip_flags, extra_args in variants
-                )
+                    resolved.append(
+                        UnifiedExportPlanEntry(
+                            label=label,
+                            parameters=child_params,
+                            strip_flags=tuple(strip_flags),
+                            extra_args=tuple(extra_args),
+                            optional_on_capacity_error=optional,
+                        )
+                    )
+                return tuple(resolved)
         return None
+
+
+@dataclass(frozen=True)
+class UnifiedExportPlanEntry:
+    """Resolved child deployment specification for unified export."""
+
+    label: str
+    parameters: RecipeParameters
+    strip_flags: tuple[str, ...] = ()
+    extra_args: tuple[str, ...] = ()
+    optional_on_capacity_error: bool = False
 
 
 def known_core_abi_flags() -> frozenset[str]:

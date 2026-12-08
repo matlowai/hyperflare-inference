@@ -237,14 +237,24 @@ struct Gate {
     held: AtomicUsize,
     open: AtomicBool,
     fail: AtomicBool,
+    active_elapsed: Option<Duration>,
 }
 
 impl Gate {
+    /// Hold copier replies without reporting `Reply::active_elapsed`, which causes
+    /// `CopierWaitTracker` to conservatively report `Duration::ZERO` excluded wait.
     fn shut() -> Arc<Self> {
+        Self::shut_with_active(None)
+    }
+
+    /// Hold copier replies and report `active_elapsed` on release so `CopierWaitTracker`
+    /// separates active copy time from gate wait.
+    fn shut_with_active(active_elapsed: Option<Duration>) -> Arc<Self> {
         Arc::new(Self {
             held: AtomicUsize::new(0),
             open: AtomicBool::new(false),
             fail: AtomicBool::new(false),
+            active_elapsed,
         })
     }
 }
@@ -270,6 +280,9 @@ impl flare_selene::PageCopier for GatedGpu {
             for mut reply in self.held.drain(..) {
                 if self.gate.fail.load(Ordering::SeqCst) {
                     reply.result = Err("injected copy failure".into());
+                }
+                if let Some(active) = self.gate.active_elapsed {
+                    reply.active_elapsed = Some(active);
                 }
                 replies.push(reply);
             }
@@ -306,7 +319,18 @@ fn instance_with(
             }
         }
     }
-    let (copier, gpu0) = SimulatedGpu::shared(&[local()]).unwrap();
+    let (copier, gpu0) = match faults.gates.iter().find(|(r, _)| *r == 0) {
+        Some((_, gate)) => {
+            let (inner, gpu) = SimulatedGpu::new(&[local()]).unwrap();
+            let copier: flare_selene::SharedCopier = Arc::new(std::sync::Mutex::new(GatedGpu {
+                inner,
+                gate: gate.clone(),
+                held: Vec::new(),
+            }));
+            (copier, gpu)
+        }
+        None => SimulatedGpu::shared(&[local()]).unwrap(),
+    };
     let gpus: Vec<[u8; 16]> = (0..world).map(|r| [seed + r as u8; 16]).collect();
     let rank0 = PoolClient::start(
         config_at(address_for(manager, reach[0]), world, gpus.clone()),
@@ -2020,7 +2044,219 @@ fn rank_zero_approval_rejection_fails_startup_and_stops_its_agents() {
     .expect("rank zero's refusal must fail agent startup")
     .to_string();
     assert!(
-        agent.contains("rank 0 is not using the pool") || agent.contains("rank links closed"),
+        agent.contains("rank 0 is not using the pool")
+            || agent.contains("rank links closed")
+            || agent.contains("rank link failed"),
         "{agent}"
     );
+}
+
+#[test]
+fn peer_rank_copier_wait_is_forwarded_in_shared_channel_and_mixed_restores() {
+    let cases: &[(&str, &[Reach], usize)] = &[
+        ("shared-rank0", &[Reach::Local, Reach::Local], 0),
+        ("shared-peer1", &[Reach::Local, Reach::Local], 1),
+        ("channel-rank0", &[Reach::Network, Reach::Network], 0),
+        ("channel-peer1", &[Reach::Network, Reach::Network], 1),
+        (
+            "mixed-rank0",
+            &[Reach::Local, Reach::Local, Reach::Network],
+            0,
+        ),
+        (
+            "mixed-shared-peer1",
+            &[Reach::Local, Reach::Local, Reach::Network],
+            1,
+        ),
+        (
+            "mixed-channel-peer2",
+            &[Reach::Local, Reach::Local, Reach::Network],
+            2,
+        ),
+    ];
+    for &(label, reach, gated_rank) in cases {
+        let world = reach.len();
+        let manager = if reach.contains(&Reach::Network) {
+            network_manager(false)
+        } else {
+            Manager::start()
+        };
+        let mut src = source(&manager, world);
+        wait("the source", || src.client.status() == PoolStatus::Ready);
+        let gate = Gate::shut_with_active(Some(Duration::from_millis(2)));
+        let faults = Faults {
+            gates: vec![(gated_rank, gate.clone())],
+            ..Default::default()
+        };
+        let mut requester = instance_with(&manager, world, reach, 2, &faults);
+        requester.ready();
+
+        let history = history_of(PT as u32);
+        let key = offer(&src, &history, world, 1);
+        wait_offered(&requester.rank0, &history);
+        let scratch = [10];
+        let fetch = fetch_for(&requester.rank0, world, &history, 1, &scratch);
+        let hold_start = Instant::now();
+        let id = requester.rank0.fetch(fetch).unwrap();
+
+        let src_client = &mut src.client;
+        wait("ungated ranks to finish and gated rank to hold", || {
+            let mut events = Vec::new();
+            src_client.poll(&mut events).unwrap();
+            for event in events {
+                if let PoolEvent::Export(req) = event {
+                    src_client.host_pinned(req.export, pin(world, key, 1));
+                }
+            }
+            requester.poll();
+            let ungated_landed = (0..world).filter(|&r| r != gated_rank).all(|r| {
+                requester.memory[r]
+                    .pages
+                    .lock()
+                    .unwrap()
+                    .contains_key(&scratch[0])
+            });
+            ungated_landed && gate.held.load(Ordering::SeqCst) > 0
+        });
+        // Give rank zero a brief settle pass to observe ungated completions before timing the hold.
+        thread::sleep(Duration::from_millis(15));
+        requester.poll();
+        thread::sleep(Duration::from_millis(90));
+        gate.open.store(true, Ordering::SeqCst);
+
+        let (result, excluded_wait) = requester.event("fetch completion", |event| match event {
+            PoolEvent::Fetched {
+                id: got,
+                result,
+                excluded_wait,
+            } if *got == id => Some((result.clone(), *excluded_wait)),
+            _ => None,
+        });
+        let total_elapsed = hold_start.elapsed();
+        assert!(
+            result.is_ok(),
+            "{label}: unexpected fetch failure: {result:?}"
+        );
+        assert!(
+            excluded_wait >= Duration::from_millis(50) && excluded_wait <= total_elapsed,
+            "{label}: expected copier wait (~90 ms) within total {total_elapsed:?}, got {excluded_wait:?}"
+        );
+        assert_slices(&requester, world, 1, &scratch);
+        requester.close();
+        let _ = src.client.close();
+    }
+}
+
+#[test]
+fn peer_rank_without_active_elapsed_does_not_fabricate_excluded_wait() {
+    let manager = Manager::start();
+    let mut src = source(&manager, 2);
+    wait("the source", || src.client.status() == PoolStatus::Ready);
+    let gate = Gate::shut();
+    let faults = Faults {
+        gates: vec![(1, gate.clone())],
+        ..Default::default()
+    };
+    let mut requester = instance_with(&manager, 2, &[Reach::Local, Reach::Local], 2, &faults);
+    requester.ready();
+
+    let history = history_of(3 * PT as u32);
+    let key = offer(&src, &history, 2, 3);
+    wait_offered(&requester.rank0, &history);
+    let scratch = [20, 21, 22];
+    let fetch = fetch_for(&requester.rank0, 2, &history, 3, &scratch);
+    let id = requester.rank0.fetch(fetch).unwrap();
+
+    let src_client = &mut src.client;
+    wait("peer rank 1 to hold copier job", || {
+        let mut events = Vec::new();
+        src_client.poll(&mut events).unwrap();
+        for event in events {
+            if let PoolEvent::Export(req) = event {
+                src_client.host_pinned(req.export, pin(2, key, 3));
+            }
+        }
+        requester.poll();
+        gate.held.load(Ordering::SeqCst) > 0
+    });
+    thread::sleep(Duration::from_millis(60));
+    gate.open.store(true, Ordering::SeqCst);
+
+    let (result, excluded_wait) = requester.event("fetch completion", |event| match event {
+        PoolEvent::Fetched {
+            id: got,
+            result,
+            excluded_wait,
+        } if *got == id => Some((result.clone(), *excluded_wait)),
+        _ => None,
+    });
+    assert!(result.is_ok(), "unexpected fetch failure: {result:?}");
+    assert_eq!(excluded_wait, Duration::ZERO);
+    assert_slices(&requester, 2, 3, &scratch);
+    requester.close();
+    let _ = src.client.close();
+}
+
+#[test]
+fn unattributed_peer_delay_is_not_masked_by_rank_zero_copier_wait() {
+    let manager = Manager::start();
+    let mut src = source(&manager, 2);
+    wait("the source", || src.client.status() == PoolStatus::Ready);
+    let gate0 = Gate::shut_with_active(Some(Duration::from_millis(2)));
+    let gate1 = Gate::shut();
+    let faults = Faults {
+        gates: vec![(0, gate0.clone()), (1, gate1.clone())],
+        ..Default::default()
+    };
+    let mut requester = instance_with(&manager, 2, &[Reach::Local, Reach::Local], 2, &faults);
+    requester.ready();
+
+    // Single page + row fits in one shared-memory window, eliminating multi-window races.
+    let history = history_of(PT as u32);
+    let key = offer(&src, &history, 2, 1);
+    wait_offered(&requester.rank0, &history);
+    let scratch = [30];
+    let fetch = fetch_for(&requester.rank0, 2, &history, 1, &scratch);
+    let id = requester.rank0.fetch(fetch).unwrap();
+
+    let src_client = &mut src.client;
+    wait("both ranks to hold copier jobs", || {
+        let mut events = Vec::new();
+        src_client.poll(&mut events).unwrap();
+        for event in events {
+            if let PoolEvent::Export(req) = event {
+                src_client.host_pinned(req.export, pin(2, key, 1));
+            }
+        }
+        requester.poll();
+        gate0.held.load(Ordering::SeqCst) > 0 && gate1.held.load(Ordering::SeqCst) > 0
+    });
+    thread::sleep(Duration::from_millis(80));
+    // Release rank 0 first and wait for its copier job to drain while peer 1 remains held
+    // without `active_elapsed`, so peer 1 is deterministically the window bottleneck.
+    gate0.open.store(true, Ordering::SeqCst);
+    wait("rank 0 copier to drain before releasing peer 1", || {
+        requester.poll();
+        gate0.held.load(Ordering::SeqCst) == 0
+    });
+    thread::sleep(Duration::from_millis(20));
+    gate1.open.store(true, Ordering::SeqCst);
+
+    let (result, excluded_wait) = requester.event("fetch completion", |event| match event {
+        PoolEvent::Fetched {
+            id: got,
+            result,
+            excluded_wait,
+        } if *got == id => Some((result.clone(), *excluded_wait)),
+        _ => None,
+    });
+    assert!(result.is_ok(), "unexpected fetch failure: {result:?}");
+    assert_eq!(
+        excluded_wait,
+        Duration::ZERO,
+        "unattributed peer bottleneck must not be masked by rank 0 wait"
+    );
+    assert_slices(&requester, 2, 1, &scratch);
+    requester.close();
+    let _ = src.client.close();
 }

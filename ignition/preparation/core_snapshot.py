@@ -15,22 +15,46 @@ _OPTIONS = ContextVar('core_snapshot_options', default=None)
 
 @dataclass(frozen=True)
 class ExportOptions:
-    cache: Path
+    cache: Path | None
     no_weights: bool = False
     reuse_weights: dict | None = None
     kernel_cache: Path | None = None
     remote_cache: bool = False
+    lcm_atom_dir: Path | None = None
+    lcm_shards: int | None = None
+
+
+def current_lcm_shards() -> int | None:
+    """Return the active unified multi-TP LCM shard count, or None outside unified export."""
+    opts = _OPTIONS.get()
+    return None if opts is None else opts.lcm_shards
 
 
 @contextmanager
-def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=None, remote_cache=False):
+def bind_export_options(options: ExportOptions | None):
+    """Rebind an existing `ExportOptions` snapshot verbatim, or no-op when `None`."""
+    if options is None:
+        yield
+        return
+    token = _OPTIONS.set(options)
+    try:
+        yield
+    finally:
+        _OPTIONS.reset(token)
+
+
+@contextmanager
+def export_options(cache, *, no_weights=False, reuse_weights=None, kernel_cache=None, remote_cache=False,
+                   lcm_atom_dir=None, lcm_shards=None):
     token = _OPTIONS.set(
         ExportOptions(
-            Path(cache),
+            None if cache is None else Path(cache),
             no_weights,
             reuse_weights,
             None if kernel_cache is None else Path(kernel_cache),
             remote_cache,
+            None if lcm_atom_dir is None else Path(lcm_atom_dir),
+            lcm_shards,
         )
     )
     try:
@@ -52,11 +76,21 @@ def validate_layout(layout):
     flare_heliopause.export_validate_layout(json.dumps(layout))
 
 
-def payload_convert_cache(source, cache, destination=None, *, profiles, form='directory'):
+def payload_convert_cache(
+    source,
+    cache,
+    destination=None,
+    *,
+    profiles,
+    form='directory',
+    adopt_source: bool = False,
+):
     """Install a payload core as a shared cache entry, optionally exporting it.
 
     An omitted destination leaves the committed leased entry in the shared cache;
-    the returned `entry_path` is that entry's actual directory.
+    the returned `entry_path` is that entry's actual directory. When
+    `adopt_source` is true, canonical companion wrappers owned by the caller in
+    `source` are adopted into the cache blob store by hardlink instead of copied.
     """
     import flare_heliopause
     from types import SimpleNamespace
@@ -64,7 +98,7 @@ def payload_convert_cache(source, cache, destination=None, *, profiles, form='di
         raise FileExistsError(destination)
     value = flare_heliopause.export_payload_convert_cache(
         str(source), str(cache), '' if destination is None else str(destination),
-        json.dumps(profiles), form)
+        json.dumps(profiles), form, bool(adopt_source))
     return SimpleNamespace(**json.loads(value))
 
 
@@ -78,6 +112,45 @@ def payload_combine(sources, destination, *, publisher, profiles, accepted, targ
     value = flare_heliopause.export_payload_combine(
         [str(source) for source in sources], str(destination), json.dumps(publisher.native_request),
         json.dumps(profiles), accepted, target_accepted, form)
+    return SimpleNamespace(**json.loads(value))
+
+
+def payload_assemble(sources, destination, *, publisher, profiles, accepted, target_accepted):
+    """Assemble pre-partitioned directory cores in O(metadata) without running derivation planning."""
+    import flare_heliopause
+    from types import SimpleNamespace
+    if Path(destination).exists():
+        raise FileExistsError(destination)
+    value = flare_heliopause.export_payload_assemble(
+        [str(source) for source in sources], str(destination), json.dumps(publisher.native_request),
+        json.dumps(profiles), accepted, target_accepted)
+    return SimpleNamespace(**json.loads(value))
+
+
+def payload_assemble_lcm(sources, destination, *, publisher, profiles, accepted, target_accepted,
+                         fail_on_divergence=False):
+    """Assemble unified multi-TP directory cores, packing shared LCM atoms and reporting divergence."""
+    import flare_heliopause
+    from types import SimpleNamespace
+    if Path(destination).exists():
+        raise FileExistsError(destination)
+    value = flare_heliopause.export_payload_assemble_lcm(
+        [str(source) for source in sources], str(destination), json.dumps(publisher.native_request),
+        json.dumps(profiles), accepted, target_accepted, bool(fail_on_divergence))
+    return SimpleNamespace(**json.loads(value))
+
+
+def payload_relocate(source, destination, *, external_repositories, relocated=None, relocate_prefix=None):
+    """Keylessly rewrite unsigned `flare.locations` to point weight payloads at an external Hub ref."""
+    import flare_heliopause
+    from types import SimpleNamespace
+    if relocated and relocate_prefix is not None:
+        raise ValueError('relocate_prefix cannot accompany an explicit relocated payload map')
+    if Path(destination).exists():
+        raise FileExistsError(destination)
+    value = flare_heliopause.export_payload_relocate(
+        str(source), str(destination), json.dumps(external_repositories),
+        json.dumps({} if relocated is None else relocated), relocate_prefix)
     return SimpleNamespace(**json.loads(value))
 
 

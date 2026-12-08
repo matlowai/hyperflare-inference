@@ -64,7 +64,8 @@ pub fn reconstructed_rank_nbytes(body: &wire::RankBody, signed_nbytes: usize) ->
     Ok(nbytes)
 }
 
-/// Read a catalog from authenticated rank metadata or trusted preparation input.
+/// Read a catalog from authenticated rank metadata, bounded unverified inspection,
+/// or trusted preparation input.
 /// Compressed catalogs are temporary owners; inline catalogs remain borrowed.
 pub fn catalog(body: &wire::RankBody) -> Result<Option<Cow<'_, wire::PreparedWeightCatalog>>> {
     reconstructed_rank_nbytes(body, body.encoded_len())?;

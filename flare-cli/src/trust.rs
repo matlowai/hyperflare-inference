@@ -16,25 +16,50 @@ pub fn load(
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    load_with(root, args, progress, origin, true, None, false)
+    let (authorized, publisher, _) =
+        load_with(root, args, progress, origin, true, args.deployment.as_deref(), false)?;
+    Ok((authorized, publisher))
 }
 fn build_capability_selection(
     args: &crate::cli::Run,
-) -> Option<flare_helios::runtime_core::CapabilitySelection> {
+) -> (
+    flare_helios::runtime_core::CapabilitySelection,
+    flare_helios::runtime_core::RankCapability,
+) {
     let ordinals: Vec<i32> = if !args.gpus.is_empty() {
         (0..args.gpus.len() as i32).collect()
     } else {
         Vec::new()
     };
-    let devices = flare_helios::runtime_core::NativeResources::visible_device_capabilities(
-        &ordinals,
+    let (devices, host_ram) = match crate::hardware::probe_capabilities_isolated(&ordinals) {
+        Ok(probed) => {
+            if let Some(err) = probed.probe_error.as_deref() {
+                eprintln!("warning: pre-context device capability probe failed: {err}");
+            }
+            (
+                probed.devices,
+                probed
+                    .host_ram
+                    .or_else(flare_helios::runtime_core::host_ram_bytes),
+            )
+        }
+        Err(err) => {
+            eprintln!("warning: pre-context device capability probe failed: {err}");
+            (Vec::new(), flare_helios::runtime_core::host_ram_bytes())
+        }
+    };
+    let rank0 = flare_helios::runtime_core::RankCapability {
+        device: devices.first().copied(),
+        host_ram,
+    };
+    (
+        flare_helios::runtime_core::CapabilitySelection {
+            devices,
+            host_ram,
+            options: args.load_options(),
+        },
+        rank0,
     )
-    .unwrap_or_default();
-    Some(flare_helios::runtime_core::CapabilitySelection {
-        devices,
-        host_ram: None,
-        options: args.load_options(),
-    })
 }
 
 pub fn load_for_run(
@@ -42,8 +67,20 @@ pub fn load_for_run(
     args: &crate::cli::Run,
     progress: &mut flare_helios::startup::StartupProgress,
     origin: Option<&str>,
-) -> Result<(AuthorizedCore, Publisher)> {
-    load_with(root, args, progress, origin, true, None, true)
+) -> Result<(
+    AuthorizedCore,
+    Publisher,
+    flare_helios::runtime_core::RankCapability,
+)> {
+    load_with(
+        root,
+        args,
+        progress,
+        origin,
+        true,
+        args.deployment.as_deref(),
+        args.deployment.is_none(),
+    )
 }
 pub fn load_deployment(
     root: &Path,
@@ -52,7 +89,10 @@ pub fn load_deployment(
     origin: Option<&str>,
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    load_with(root, args, progress, origin, true, deployment_id, false)
+    let effective = deployment_id.or(args.deployment.as_deref());
+    let (authorized, publisher, _) =
+        load_with(root, args, progress, origin, true, effective, false)?;
+    Ok((authorized, publisher))
 }
 pub fn load_metadata_deployment(
     root: &Path,
@@ -61,7 +101,10 @@ pub fn load_metadata_deployment(
     origin: Option<&str>,
     deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher)> {
-    load_with(root, args, progress, origin, false, deployment_id, false)
+    let effective = deployment_id.or(args.deployment.as_deref());
+    let (authorized, publisher, _) =
+        load_with(root, args, progress, origin, false, effective, false)?;
+    Ok((authorized, publisher))
 }
 fn load_with(
     root: &Path,
@@ -71,25 +114,30 @@ fn load_with(
     verify_payloads: bool,
     deployment_id: Option<&str>,
     probe_capabilities: bool,
-) -> Result<(AuthorizedCore, Publisher)> {
+) -> Result<(
+    AuthorizedCore,
+    Publisher,
+    flare_helios::runtime_core::RankCapability,
+)> {
     if args.hub.tensor_parallel.len() > 1 {
         return Err("select one tensor-parallel size for a run".into());
     }
     let tensor_parallel = args.hub.tensor_parallel.first().copied().or_else(|| {
         if !args.hosts.is_empty() {
             Some((args.hosts.len() + 1) as u32)
-        } else if args.rank.is_none() && !args.gpus.is_empty() {
+        } else if deployment_id.is_none() && args.rank.is_none() && !args.gpus.is_empty() {
             Some(args.gpus.len() as u32)
         } else {
             None
         }
     });
     let phase = progress.phase("Verify core", None);
-    let capability_selection = if probe_capabilities {
+    let (capability_selection, rank0_capability) = if probe_capabilities {
         phase.detail("probing GPUs");
-        build_capability_selection(args)
+        let (selection, rank0) = build_capability_selection(args);
+        (Some(selection), rank0)
     } else {
-        None
+        (None, flare_helios::runtime_core::RankCapability::default())
     };
     phase.detail("checking signatures");
     let review = flare::trust::review(
@@ -173,7 +221,7 @@ fn load_with(
         fingerprint: disclosure.fingerprint.clone(),
         namespace: accepted,
     };
-    let result = review.accept(
+    let (authorized, publisher) = review.accept(
         &acceptance,
         args.verify_weights,
         verify_payloads,
@@ -182,7 +230,7 @@ fn load_with(
     if first_use {
         eprintln!("Signing key accepted for {}.\n", acceptance.namespace);
     }
-    Ok(result)
+    Ok((authorized, publisher, rank0_capability))
 }
 pub fn revoke(fingerprint: &str, path: Option<&Path>) -> Result<()> {
     flare::trust::revoke(fingerprint, path)?;
@@ -496,5 +544,59 @@ mod tests {
         assert!(acceptance_line(&b"example-publisher"[..]).is_err());
         assert!(acceptance_line([vec![b'x'; 256], vec![b'\n']].concat().as_slice()).is_err());
         assert!(acceptance_line(&b""[..]).is_err());
+    }
+
+    #[test]
+    fn load_for_run_selects_explicit_deployment_and_rejects_tp_conflict() {
+        use clap::Parser as _;
+        let temp = tempfile::tempdir().unwrap();
+        let (core, profile_path, profile, _) = crate::hub::tests::signed_payload_fixture(temp.path());
+        let trust_store = temp.path().join("trust.toml");
+        let dep_id = flare_helios::runtime_core::VerifiedCore::open(
+            &core,
+            std::slice::from_ref(&profile),
+            None,
+        )
+        .unwrap()
+        .deployment_id()
+        .unwrap()
+        .to_owned();
+
+        let make_run = |extra: &[&str]| {
+            let mut argv = vec![
+                "flare".to_owned(),
+                "run".to_owned(),
+                core.display().to_string(),
+                "--publisher-keys".to_owned(),
+                profile_path.display().to_string(),
+                "--trust-store".to_owned(),
+                trust_store.display().to_string(),
+                "--dangerously-approve-key".to_owned(),
+                profile.fingerprint(),
+                "--dangerously-accept-publisher".to_owned(),
+                profile.namespace.clone(),
+                "--offline".to_owned(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            match crate::cli::Cli::try_parse_from(argv).unwrap().command {
+                crate::cli::Command::Run(run) => *run,
+                other => panic!("expected Run, got {other:?}"),
+            }
+        };
+
+        let mut progress = flare_helios::startup::StartupProgress::silent();
+        let ok_args = make_run(&["--deployment", &dep_id]);
+        let (authorized, _, _) = load_for_run(&core, &ok_args, &mut progress, None).unwrap();
+        assert_eq!(authorized.deployment_id(), Some(dep_id.as_str()));
+
+        let bad_dep = make_run(&["--deployment", "nonexistent-deployment"]);
+        assert!(load_for_run(&core, &bad_dep, &mut progress, None).is_err());
+
+        let conflict_tp = make_run(&["--deployment", &dep_id, "--tensor-parallel", "4"]);
+        let err = load_for_run(&core, &conflict_tp, &mut progress, None)
+            .err()
+            .expect("conflicting --deployment and --tensor-parallel must fail")
+            .to_string();
+        assert!(err.contains("tensor-parallel"), "{err}");
     }
 }

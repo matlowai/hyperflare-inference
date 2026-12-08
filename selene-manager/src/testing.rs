@@ -90,10 +90,24 @@ impl Manager {
         }
     }
     pub fn run(&mut self) {
+        let same_data_port =
+            self.config.listen.is_some() && self.config.listen_data == self.config.listen;
         for attempt in 0..4 {
             if attempt > 0 {
-                // A failed attempt may have lost its metrics port after the probe.
-                self.config.metrics = Some(free_address());
+                // A failed attempt may have lost a probed TCP port to a parallel test.
+                if self.config.listen.is_some() {
+                    let listen = free_address();
+                    self.config.listen = Some(listen);
+                    if same_data_port {
+                        self.config.listen_data = Some(listen);
+                    }
+                }
+                if !same_data_port && self.config.listen_data.is_some() {
+                    self.config.listen_data = Some(free_address());
+                }
+                if self.config.metrics.is_some() {
+                    self.config.metrics = Some(free_address());
+                }
             }
             match self.try_start() {
                 Ok(()) => {

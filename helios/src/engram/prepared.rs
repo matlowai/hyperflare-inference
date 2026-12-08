@@ -108,12 +108,7 @@ impl PreparedTables {
                         "embedding weight and scale planes have different row counts".into(),
                     );
                 }
-                Ok(Plane {
-                    file: 0,
-                    offset: 0,
-                    nbytes,
-                    row_bytes: plane.row_bytes,
-                })
+                Ok(Plane::single(0, 0, nbytes, plane.row_bytes))
             };
             let weights_plane = validate_plane(&source.weights_plane)?;
             let scales_plane = source
@@ -143,7 +138,7 @@ impl PreparedTables {
     /// opens or reads the checkpoint files after this constructor succeeds.
     pub fn load(vocabulary: usize, sources: &[TableSource]) -> Result<Self> {
         let index = Self::index(vocabulary, sources)?;
-        let load_plane = |source: &PlaneSource, plane: Plane| -> Result<Arc<reader::Resident>> {
+        let load_plane = |source: &PlaneSource, plane: &Plane| -> Result<Arc<reader::Resident>> {
             let segments = source
                 .segments
                 .iter()
@@ -157,11 +152,11 @@ impl PreparedTables {
         };
         let mut data = Vec::new();
         for (source, table) in sources.iter().zip(&index.tables) {
-            let weights = load_plane(&source.weights_plane, table.planes.weights)?;
+            let weights = load_plane(&source.weights_plane, &table.planes.weights)?;
             let scales = source
                 .scales
                 .as_ref()
-                .zip(table.planes.scales)
+                .zip(table.planes.scales.as_ref())
                 .map(|((src, _), plane)| load_plane(src, plane))
                 .transpose()?;
             data.push((weights, scales));
@@ -185,7 +180,7 @@ impl PreparedTables {
         if descriptors.len() != expected_descriptors {
             return Err("shared embedding descriptor count differs from its catalog".into());
         }
-        let dup_plane = |plane: Plane, descriptor: i32| -> Result<Arc<reader::Resident>> {
+        let dup_plane = |plane: &Plane, descriptor: i32| -> Result<Arc<reader::Resident>> {
             let owned = unsafe { libc::fcntl(descriptor, libc::F_DUPFD_CLOEXEC, 0) };
             if owned < 0 {
                 return Err(format!(
@@ -200,10 +195,11 @@ impl PreparedTables {
         let mut data = Vec::new();
         let mut cursor = descriptors.iter().copied();
         for table in &index.tables {
-            let weights = dup_plane(table.planes.weights, cursor.next().unwrap())?;
+            let weights = dup_plane(&table.planes.weights, cursor.next().unwrap())?;
             let scales = table
                 .planes
                 .scales
+                .as_ref()
                 .map(|plane| dup_plane(plane, cursor.next().unwrap()))
                 .transpose()?;
             data.push((weights, scales));
@@ -267,7 +263,7 @@ impl PreparedTables {
                 ),
                 (&table.hashes, Dtype::Int64, tokens, table.heads),
             ];
-            if let (Some(name), Some(plane)) = (&table.scales, table.planes.scales) {
+            if let (Some(name), Some(plane)) = (&table.scales, &table.planes.scales) {
                 required.push((name, Dtype::Uint8, rows, plane.row_bytes));
             }
             for (name, dtype, height, width) in required {

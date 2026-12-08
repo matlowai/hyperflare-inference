@@ -49,9 +49,16 @@ impl Instance {
         let mut stream = TcpStream::connect(&reference.address).await.unwrap();
         stream.write_all(&reference.token).await.unwrap();
         let (base, len) = self.staging.mapping();
-        // SAFETY: staging stays mapped for the life of the pair.
-        let device = unsafe { rdma::Device::open(base, len, stream.local_addr().unwrap().ip()) }
-            .expect("an RDMA device on the data connection's route");
+        // SAFETY: `staging` keeps the mapping live while owned by `device`.
+        let device = unsafe {
+            rdma::Device::open_owned(
+                base,
+                len,
+                std::sync::Arc::new(self.staging.clone()),
+                stream.local_addr().unwrap().ip(),
+            )
+        }
+        .expect("an RDMA device on the data connection's route");
         let pair = rdma::Pair::new(&device).unwrap();
         ToManager::Hello(Carrier::Rdma(pair.handshake().encode().to_vec()))
             .write(&mut stream)

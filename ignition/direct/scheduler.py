@@ -182,6 +182,8 @@ class Layout:
                 key = (signature.kind, signature.batch_capacity, signature.token_capacity)
                 if signature.kind == "speculative":
                     key += (signature.packed_token_capacity, signature.draft_tokens)
+                elif signature.kind in ("prefill", "terminal_prefill") and signature.batch_capacity >= 2:
+                    key += (signature.packed_token_capacity,)
                 graphs[key] = name
         return cls(capacity=buffers["row_slot_ids"].numel(), max_active=model.max_active,
                    context=config["max_sequence_tokens"], page_tokens=config["model_contract"]["cache"]["page_tokens"],
@@ -271,7 +273,7 @@ class Layout:
     def capacities(self, kind, *, width=None):
         """Prepared capacities of one graph kind: token capacities for prefill, batch capacities otherwise."""
         if kind in ("prefill", "terminal_prefill"):
-            return sorted({key[2] for key in self.graphs if key[0] == kind})
+            return sorted({key[2] for key in self.graphs if len(key) == 3 and key[0] == kind and key[1] == 1})
         return sorted({key[1] for key in self.graphs
                        if len(key) == 3 and key[0] == kind and (width is None or key[2] == width)})
 

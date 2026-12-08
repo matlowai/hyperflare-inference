@@ -366,6 +366,7 @@ class RemoteSource:
             raise ValueError("checkpoint snapshot name must be a basename")
         self.snapshot = Path(self.temporary.name) / name
         self.snapshot.mkdir()
+        self.snapshot = self.snapshot.resolve()
         self.headers = {}
         self.stats = dict(payload_bytes=0, metadata_bytes=0, requests=0)
         self.control_stats = self.stats
@@ -542,5 +543,5 @@ def read_small_tensor(manifest, name, *, limit):
         raise ValueError("remote scalar exceeds its declared read budget")
     if not tensor.nbytes:
         return torch.empty(tensor.shape, dtype=tensor_dtype(tensor.dtype), device="cpu")
-    content = bytearray(source.read(tensor.shard, tensor.offset, tensor.nbytes))
+    content = bytearray(source.read(source.name(manifest.snapshot / tensor.shard), tensor.offset, tensor.nbytes))
     return torch.frombuffer(content, dtype=tensor_dtype(tensor.dtype)).reshape(tensor.shape)

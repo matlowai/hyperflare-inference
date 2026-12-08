@@ -55,7 +55,7 @@ fn equal_counts_from_different_cohorts_and_different_logical_prefixes_are_not_pr
     ready(&mut s, &handles);
     let candidate = Candidate { host_lengths: None, draft_tokens: 0, kind: GraphKind::Speculative, mask: 1 << handles[0].slot,
         batch: 1, capacity: 1, packed_token_capacity: 1, prefill_capacity: 0, prefill_slot: None,
-        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true,
+        work: 0, duration_ns: MS, rate: ValueRate::new(MS, 1.0, 0.0), feedback: true, cold_seed_prefill: false,
         };
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, capacity: 4, draft_tokens: 3, packed_token_capacity: 16, ..candidate }));
     assert!(!s.dominates_padding(candidate, Candidate { batch: 4, packed_token_capacity: 4, mask: 1 << handles[1].slot, ..candidate }));
@@ -8245,6 +8245,7 @@ fn resize_prefill_caps_age_priced_chunk_when_checkpoint_cut_drops() {
         duration_ns: 239 * MS,
         rate: ValueRate::new(239 * MS, 1.0, age_price),
         feedback: true,
+        cold_seed_prefill: false,
     };
     let plan = s
         .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
@@ -8463,6 +8464,7 @@ fn resize_prefill_uses_terminal_catalog_under_deferred_prefill_and_atomic_span()
         duration_ns: 76 * MS,
         rate: ValueRate::new(76 * MS, 1.0, age_price),
         feedback: true,
+        cold_seed_prefill: false,
     };
     let plan = s
         .available_plan(candidate, &values, age_price, scale, PlanOrigin::Ordinary)
@@ -9973,4 +9975,2628 @@ fn cached_lane_pricing_matches_uncached_for_unit_and_fractional_alpha() {
             )
         );
     }
+}
+
+#[test]
+fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
+    use crate::execution::GraphDescriptor;
+    let limits = SchedulerLimits {
+        max_active: 8,
+        request_slots: 8,
+        max_sequence_tokens: 4096,
+        prefill_chunk_size: 1024,
+        pages: 2048,
+        snapshots: 64,
+    };
+    let caps = SchedulerCapabilities {
+        completion_token_capacity: 8,
+        vocabulary: 32000,
+        page_tokens: 64,
+        vision: crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 256,
+            max_images: 4,
+            patches_per_feature: 1,
+            patch_capacities: vec![64],
+        },
+        draft_pages_per_request: 0,
+        completion_inputs: vec![],
+        speculative_allocations: vec![],
+        core_parameters: vec![],
+        state_rows_per_request: Some(1),
+    };
+    let mut graphs = vec![];
+    for batch in [1usize, 4, 8] {
+        for kind in [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+            GraphKind::Decode,
+        ] {
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-{batch}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: 1,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+    }
+    for cap in [128usize, 256, 512, 1024] {
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill, GraphKind::ScoredPrefill] {
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-1-{cap}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+    }
+    graphs.push(GraphDescriptor {
+        name: "vision-1-64".into(),
+        kind: GraphKind::Vision,
+        sampling_mode: SamplingMode::General,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: 64,
+        prefill_capacity: 0,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    let packed_shapes = [
+        (GraphKind::TerminalPrefill, 4, 128, 512),
+        (GraphKind::TerminalPrefill, 4, 256, 512),
+        (GraphKind::TerminalPrefill, 8, 128, 1024),
+    ];
+    for (kind, batch, width, packed) in packed_shapes {
+        graphs.push(GraphDescriptor {
+            name: format!("{kind:?}-{batch}-{width}-{packed}"),
+            kind,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: batch,
+            token_capacity: width,
+            prefill_capacity: 0,
+            packed_token_capacity: packed,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+
+    let make = || {
+        let mut s = RequestScheduler::new([0; 32], limits, caps.clone()).unwrap();
+        s.prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.terminal_prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.scored_prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.packed_prefill_graphs(&packed_shapes).unwrap();
+        s.measured_graph_durations(&graphs).unwrap();
+        for batch in [1, 4, 8] {
+            for kind in [
+                GraphKind::Init,
+                GraphKind::Restore,
+                GraphKind::Snapshot,
+                GraphKind::Resume,
+                GraphKind::Decode,
+            ] {
+                set_cost(&mut s, kind, batch, 1, MS);
+            }
+        }
+        set_cost(&mut s, GraphKind::Vision, 1, 64, 2 * MS);
+        for cap in [128, 256, 512, 1024] {
+            let ns = (cap as u64 / 128) * 5 * MS;
+            set_cost(&mut s, GraphKind::Prefill, 1, cap, ns);
+            set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, ns);
+            set_cost(&mut s, GraphKind::ScoredPrefill, 1, cap, ns);
+        }
+        for &(kind, batch, width, packed) in &packed_shapes {
+            let step = ScheduledStep {
+                draft_tokens: 0,
+                kind,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: true,
+            };
+            s.costs.set_measured(&step, 7 * MS);
+        }
+        s
+    };
+
+    // 1. Solo prompt stays on B == 1 even when packed shapes are faster per token.
+    {
+        let mut s = make();
+        let h = add(&mut s, 1, 96, 16);
+        initialize(&mut s, h);
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.batch_capacity, 1);
+        assert_eq!(plan.packed_token_capacity, 0);
+        assert_eq!(plan.lanes.len(), 1);
+    }
+
+    // 2. Concurrent burst of 4 short prompts packs into TerminalPrefill(4, 128, 512),
+    //    and Init(4) batches them first via continuation valuation.
+    {
+        let mut s = make();
+        let handles: Vec<_> = (0..4).map(|i| add(&mut s, 10 + i, 96, 16)).collect();
+        let init_plan = s.plan().unwrap();
+        assert_eq!(init_plan.kind, GraphKind::Init);
+        assert_eq!(init_plan.lanes.len(), 4);
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&init_plan, f1).unwrap();
+        let r1 = completion_records(&s, &init_plan, f1, 0);
+        s.complete(f1, &r1, gpu_time(MS)).unwrap();
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 4);
+        assert_eq!(plan.token_capacity, 128);
+        assert_eq!(plan.packed_token_capacity, 512);
+        assert_eq!(plan.lanes.len(), 4);
+        assert!(plan.lanes.iter().all(|l| l.tokens == 96));
+
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f2).unwrap();
+        let r2 = completion_records(&s, &plan, f2, 77);
+        let tokens = s.complete(f2, &r2, gpu_time(7 * MS)).unwrap();
+        assert_eq!(tokens.len(), 4);
+        for h in handles {
+            let req = s.request(h).unwrap();
+            assert!(
+                matches!(req.phase, RequestPhase::Decode | RequestPhase::Snapshot),
+                "unexpected phase {:?} after packed terminal prefill",
+                req.phase
+            );
+            assert_eq!(req.consumed_tokens, 96);
+        }
+    }
+
+    // 3. Mixed finishing + continuing lanes: lanes 0 (64) & 2 (96) finish while lane 1 (300)
+    //    advances to 256 in (4, 256, 512) and remains in Prefill.
+    {
+        let mut s = make();
+        let h0 = add(&mut s, 20, 64, 16);
+        let h1 = add(&mut s, 21, 300, 16);
+        let h2 = add(&mut s, 22, 96, 16);
+        for h in [h0, h1, h2] {
+            initialize(&mut s, h);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 4);
+        assert_eq!(plan.token_capacity, 256);
+        assert_eq!(plan.packed_token_capacity, 512);
+        assert_eq!(plan.lanes.len(), 3);
+        let by_handle = |h| plan.lanes.iter().find(|l| l.request == h).unwrap().tokens;
+        assert_eq!((by_handle(h0), by_handle(h1), by_handle(h2)), (64, 256, 96));
+
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        let mut recs = completion_records(&s, &plan, f, 42);
+        // Lane 1 did not reach prompt_tokens (256 < 300), so no generated token.
+        recs[h1.slot as usize].generated_tokens = 0;
+        recs[h1.slot as usize].token_id = -1;
+        let tokens = s.complete(f, &recs, gpu_time(7 * MS)).unwrap();
+        assert_eq!(tokens.len(), 2);
+        assert!(matches!(
+            s.request(h0).unwrap().phase,
+            RequestPhase::Decode | RequestPhase::Snapshot
+        ));
+        assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(s.request(h1).unwrap().consumed_tokens, 256);
+        assert!(matches!(
+            s.request(h2).unwrap().phase,
+            RequestPhase::Decode | RequestPhase::Snapshot
+        ));
+    }
+
+    // 4. Budget constraint B*W > P: 4 prompts of 200 tokens with (4, 256, 512) must keep sum <= 512.
+    {
+        let mut s = make();
+        for i in 0..4 {
+            let h = add(&mut s, 30 + i, 200, 16);
+            initialize(&mut s, h);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert!(plan.batch_capacity >= 2);
+        let sum: usize = plan.lanes.iter().map(|l| l.tokens).sum();
+        assert!(sum <= plan.packed_token_capacity);
+        assert!(plan.lanes.iter().all(|l| l.tokens <= plan.token_capacity));
+    }
+
+    // 5. Vision and prompt_logprobs requests are excluded from B >= 2 packed prefill.
+    {
+        let mut s = make();
+        let t0 = add(&mut s, 40, 96, 16);
+        let t1 = add(&mut s, 41, 96, 16);
+        let scored = s
+            .admit(RequestSpec {
+                prompt: (1..=96).collect(),
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 16,
+                grammar_constrained: false,
+                prompt_logprobs: true,
+                growable_output: false,
+                preserve_message_anchor: false,
+            })
+            .unwrap();
+        let vision = add(&mut s, 42, 96, 16);
+        for h in [t0, t1, scored, vision] {
+            initialize(&mut s, h);
+        }
+        s.request_mut(vision).unwrap().image_slot = Some(0);
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 4);
+        assert_eq!(plan.lanes.len(), 2);
+        assert!(plan.lanes.iter().all(|l| l.request == t0 || l.request == t1));
+    }
+
+    // 6. Unmeasured discovery: prune_padding drops oversized (8, 128, 1024) in favor of (4, 128, 512)
+    //    when 4 short prompts fit cleanly in (4, 128, 512).
+    {
+        let mut s = RequestScheduler::new([0; 32], limits, caps.clone()).unwrap();
+        s.prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.terminal_prefill_graphs(&[128, 256, 512, 1024]).unwrap();
+        s.packed_prefill_graphs(&packed_shapes).unwrap();
+        s.measured_graph_durations(&graphs).unwrap();
+        for batch in [1, 4, 8] {
+            set_cost(&mut s, GraphKind::Init, batch, 1, MS);
+            set_cost(&mut s, GraphKind::Decode, batch, 1, MS);
+        }
+        for cap in [128, 256, 512, 1024] {
+            set_cost(&mut s, GraphKind::Prefill, 1, cap, 5 * MS);
+            set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, 5 * MS);
+        }
+        for i in 0..4 {
+            let h = add(&mut s, 60 + i, 96, 16);
+            initialize(&mut s, h);
+        }
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 4);
+        assert_eq!(plan.token_capacity, 128);
+        assert_eq!(plan.packed_token_capacity, 512);
+        assert_eq!(plan.lanes.len(), 4);
+    }
+
+    // 7. Continuation cohort selection reserves a promoted lane so higher-value ready lanes
+    //    cannot crowd out promoted lanes and spuriously drop the packed continuation.
+    {
+        let offers = [
+            (0, 64, 500.0, false),
+            (1, 64, 400.0, false),
+            (2, 64, 100.0, true),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers, 2, 128, Some(1))
+            .expect("promoted lane must be reserved instead of crowded out by ready lanes");
+        assert_eq!(choice.promoted_count(), 1);
+        assert_eq!(choice.promoted_mask, 1u64 << 2);
+        assert_eq!(choice.mask, (1u64 << 0) | (1u64 << 2));
+        assert_eq!(choice.selected(), 2);
+    }
+
+    // 8. Unpairable lanes (`work + min_other_work > packed`, including `W == P` and `B * W > P`)
+    //    must not poison both greedy passes or steal the continuation seed slot.
+    {
+        // B * W > P: shape (2, 256, 320); A has highest total value AND highest density,
+        // yet cannot pair with B or C (`256 + 160 > 320`).
+        let offers_bw_gt_p = [
+            (0, 256, 384.0, false),
+            (1, 160, 160.0, false),
+            (2, 160, 160.0, false),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_bw_gt_p, 2, 320, None)
+            .expect("pairable cohort {1, 2} must be selected when slot 0 is unpairable");
+        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.total_work, 320);
+
+        // W == P: shape (2, 256, 256); A fills the entire packed budget by itself (`work == packed`).
+        let offers_w_eq_p = [
+            (0, 256, 384.0, false),
+            (1, 100, 100.0, false),
+            (2, 100, 100.0, false),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_w_eq_p, 2, 256, None)
+            .expect("pairable cohort {1, 2} must be selected when slot 0 equals packed budget");
+        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.total_work, 200);
+
+        // Continuation mode (`promoted_limit = Some(1)`): a promoted lane that can only fit with
+        // another promoted lane (not any ready lane) must not steal the seed slot from a promoted
+        // lane that pairs with a ready lane.
+        let offers_cont = [
+            (0, 200, 1000.0, true),
+            (1, 50, 50.0, true),
+            (2, 100, 100.0, false),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont, 2, 256, Some(1))
+            .expect("pairable promoted lane 1 must seed cohort with ready lane 2");
+        assert_eq!(choice.promoted_mask, 1u64 << 1);
+        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.total_work, 150);
+
+        // Continuation mode (`promoted_limit = Some(2)`): an unpairable promoted lane (`work == P`)
+        // must not steal the seed slot from a pairable promoted lane.
+        let offers_cont2 = [
+            (0, 256, 512.0, true),
+            (1, 160, 160.0, true),
+            (2, 160, 160.0, false),
+        ];
+        let choice = RequestScheduler::select_packed_prefill_cohort(&offers_cont2, 2, 320, Some(2))
+            .expect("pairable promoted lane 1 must seed cohort when promoted lane 0 is unpairable");
+        assert_eq!(choice.promoted_mask, 1u64 << 1);
+        assert_eq!(choice.mask, (1u64 << 1) | (1u64 << 2));
+        assert_eq!(choice.total_work, 320);
+    }
+}
+
+#[test]
+fn mixed_step_captures_checkpoint_when_prefill_capacity_matches_terminal_prefill_catalog() {
+    let mut s = mixed_engine(2, false, &[(2, 1, 512, 100_000)]);
+    let mut graphs = super::tests::duration_graphs(2);
+    for &cap in &[256usize, 512] {
+        graphs.push(crate::execution::GraphDescriptor {
+            name: format!("terminal-prefill-{cap}"),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            handle: 1000 + cap,
+            batch_capacity: 1,
+            token_capacity: cap,
+            prefill_capacity: 0,
+            packed_token_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 20 * MS,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+    }
+    graphs.push(crate::execution::GraphDescriptor {
+        name: "mixed-2-512-1".into(),
+        kind: GraphKind::Mixed,
+        sampling_mode: SamplingMode::General,
+        handle: 2000,
+        batch_capacity: 2,
+        token_capacity: 1,
+        prefill_capacity: 512,
+        packed_token_capacity: 0,
+        draft_tokens: 0,
+        confidence_width: 0,
+        estimated_duration_ns: 100_000,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    s.terminal_prefill_graphs(&[256, 512]).unwrap();
+    s.mixed_graphs(&[(2, 1, 512)]).unwrap();
+    s.measured_graph_durations(&graphs).unwrap();
+    for batch in [1, 2] {
+        set_cost(&mut s, GraphKind::Decode, batch, 1, 20 * MS);
+    }
+    for cap in [64, 128, 256, 512] {
+        set_cost(&mut s, GraphKind::Prefill, 1, cap, 20 * MS);
+    }
+    for cap in [256, 512] {
+        set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, 20 * MS);
+    }
+    throughput_only(&mut s);
+
+    let decoder = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[decoder]);
+
+    let mut spec = super::tests::spec(512, 16);
+    spec.message_boundaries = vec![512];
+    let prompt = s.admit(spec).unwrap();
+    initialize(&mut s, prompt);
+
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Mixed);
+    assert_eq!(plan.prefill_capacity(), 512);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    let records = completion_records(&s, &plan, fence, 77);
+    s.complete(fence, &records, gpu_time(MS)).unwrap();
+    assert_eq!(
+        s.request(prompt).unwrap().phase,
+        RequestPhase::Snapshot,
+        "mixed step must capture endpoint checkpoint even when prefill_capacity is in terminal_prefill_catalog"
+    );
+}
+
+#[test]
+fn packed_prefill_resolves_storage_quoted_checkpoint_cuts_under_snapshot_pressure() {
+    let set_packed_cost =
+        |s: &mut RequestScheduler, kind: GraphKind, batch: usize, width: usize, packed: usize, ns: u64| {
+            let step = ScheduledStep {
+                draft_tokens: 0,
+                kind,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: true,
+            };
+            s.costs.set_measured(&step, ns);
+        };
+    let build_scheduler = |packed_shapes: &[(GraphKind, usize, usize, usize)]| {
+        let mut s = engine(4, false);
+        let terminal_caps = [64usize, 128, 256, 512];
+        s.prefill_graphs(&terminal_caps).unwrap();
+        s.terminal_prefill_graphs(&terminal_caps).unwrap();
+        s.packed_prefill_graphs(packed_shapes).unwrap();
+        let mut graphs = super::tests::duration_graphs(4);
+        for g in &mut graphs {
+            g.estimated_duration_ns = s
+                .costs
+                .duration(g.kind, g.batch_capacity, g.token_capacity)
+                .unwrap();
+        }
+        for &cap in &terminal_caps {
+            graphs.push(crate::execution::GraphDescriptor {
+                name: format!("terminal-prefill-1-{cap}"),
+                kind: GraphKind::TerminalPrefill,
+                sampling_mode: SamplingMode::General,
+                handle: 1000 + cap,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 20 * MS,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+        for &(kind, batch, width, packed) in packed_shapes {
+            graphs.push(crate::execution::GraphDescriptor {
+                name: format!("{kind:?}-{batch}-{width}-{packed}"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: batch,
+                token_capacity: width,
+                prefill_capacity: 0,
+                packed_token_capacity: packed,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        throughput_only(&mut s);
+        s.policy.checkpoint_extra_work_fraction = 0.5;
+        set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+        for cap in terminal_caps {
+            let solo_ns = cap as u64 * 100_000;
+            set_cost(&mut s, GraphKind::Prefill, 1, cap, solo_ns);
+            set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, solo_ns);
+        }
+        s
+    };
+
+    // Case A: Under snapshot exhaustion, packed prefill drops the uncapturable 100-token
+    // message cut and resizes from (2, 128, 256) to (2, 256, 512) to finish both prompts.
+    {
+        let packed_shapes = [
+            (GraphKind::TerminalPrefill, 2, 128, 256),
+            (GraphKind::TerminalPrefill, 2, 256, 512),
+        ];
+        let mut s = build_scheduler(&packed_shapes);
+        set_packed_cost(&mut s, GraphKind::TerminalPrefill, 2, 128, 256, 2 * MS);
+        set_packed_cost(&mut s, GraphKind::TerminalPrefill, 2, 256, 512, 3 * MS);
+
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100, 200];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (1000..1200).collect();
+        spec1.message_boundaries = vec![100, 200];
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+        assert_eq!(
+            s.estimated_checkpoint_cut(s.request(h0).unwrap()),
+            Some(100),
+            "expected estimated_checkpoint_cut=100 before snapshot exhaustion"
+        );
+        assert_eq!(
+            s.checkpoint_cut(s.request(h0).unwrap()),
+            Some(100),
+            "expected checkpoint_cut=100 before snapshot exhaustion"
+        );
+
+        let before = s.plan().unwrap();
+        assert_eq!(before.kind, GraphKind::TerminalPrefill);
+        assert_eq!(
+            (before.batch_capacity, before.token_capacity, before.packed_token_capacity),
+            (2, 128, 256)
+        );
+        assert!(before.lanes.iter().all(|l| l.tokens == 100));
+
+        let mut held = Vec::new();
+        while let Some(snapshot) = s.reserve_snapshot(0) {
+            held.push(snapshot);
+        }
+        assert!(!held.is_empty());
+        assert!(s.free_snapshots.is_empty());
+        assert_eq!(s.estimated_checkpoint_cut(s.request(h0).unwrap()), Some(100));
+        assert_eq!(s.checkpoint_cut(s.request(h0).unwrap()), Some(200));
+
+        let after = s.plan().unwrap();
+        assert_eq!(after.kind, GraphKind::TerminalPrefill);
+        assert_eq!(
+            (after.batch_capacity, after.token_capacity, after.packed_token_capacity),
+            (2, 256, 512)
+        );
+        assert_eq!(after.lanes.len(), 2);
+        assert!(after.lanes.iter().all(|l| l.tokens == 200));
+
+        // Release snapshots and verify committing + completing the packed Message cut arms
+        // disjoint captures and anchor guards on every lane with zero storage skips.
+        for snapshot in held {
+            s.release_snapshot(snapshot);
+        }
+        let packed_cut = s.plan().unwrap();
+        assert_eq!(packed_cut.kind, GraphKind::TerminalPrefill);
+        assert_eq!(
+            (packed_cut.batch_capacity, packed_cut.token_capacity, packed_cut.packed_token_capacity),
+            (2, 128, 256)
+        );
+        assert!(packed_cut.lanes.iter().all(|l| l.tokens == 100));
+
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&packed_cut, fence).unwrap();
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 capture armed");
+        let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 capture armed");
+        let g0 = s.request(h0).unwrap().anchor_guard.expect("h0 anchor guard reserved");
+        let g1 = s.request(h1).unwrap().anchor_guard.expect("h1 anchor guard reserved");
+        assert_eq!(c0.role, crate::cache::RetentionRole::Message);
+        assert_eq!(c1.role, crate::cache::RetentionRole::Message);
+        let reserved: std::collections::BTreeSet<_> = [c0.snapshot, c1.snapshot, g0, g1].into();
+        assert_eq!(reserved.len(), 4, "all packed capture and guard snapshots must be disjoint");
+
+        let mut recs = completion_records(&s, &packed_cut, fence, 42);
+        for handle in [h0, h1] {
+            recs[handle.slot as usize].generated_tokens = 0;
+            recs[handle.slot as usize].token_id = -1;
+        }
+        s.complete(fence, &recs, gpu_time(2 * MS)).unwrap();
+        assert_eq!(s.request(h0).unwrap().phase, RequestPhase::Snapshot);
+        assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Snapshot);
+    }
+
+    // Case B: When snapshot exhaustion expands each lane past what any packed shape's
+    // aggregate P budget can hold, available_plan falls back to solo prefill instead of
+    // keeping stale split lengths or exceeding P.
+    {
+        let packed_shapes = [(GraphKind::TerminalPrefill, 2, 256, 256)];
+        let mut s = build_scheduler(&packed_shapes);
+        set_packed_cost(&mut s, GraphKind::TerminalPrefill, 2, 256, 256, 2 * MS);
+
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100, 200];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (2000..2200).collect();
+        spec1.message_boundaries = vec![100, 200];
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+        assert_eq!(
+            s.estimated_checkpoint_cut(s.request(h0).unwrap()),
+            Some(100),
+            "expected estimated_checkpoint_cut=100 before snapshot exhaustion"
+        );
+        assert_eq!(
+            s.checkpoint_cut(s.request(h0).unwrap()),
+            Some(100),
+            "expected checkpoint_cut=100 before snapshot exhaustion"
+        );
+
+        let before = s.plan().unwrap();
+        assert_eq!(before.kind, GraphKind::TerminalPrefill);
+        assert_eq!(
+            (before.batch_capacity, before.token_capacity, before.packed_token_capacity),
+            (2, 256, 256)
+        );
+        assert!(before.lanes.iter().all(|l| l.tokens == 100));
+
+        let mut held = Vec::new();
+        while let Some(snapshot) = s.reserve_snapshot(0) {
+            held.push(snapshot);
+        }
+        assert!(s.free_snapshots.is_empty());
+        assert_eq!(s.estimated_checkpoint_cut(s.request(h0).unwrap()), Some(100));
+        assert_eq!(s.checkpoint_cut(s.request(h0).unwrap()), Some(200));
+
+        let after = s.plan().unwrap();
+        assert_eq!(after.kind, GraphKind::TerminalPrefill);
+        assert_eq!(after.batch_capacity, 1);
+        assert_eq!(after.packed_token_capacity, 0);
+        assert_eq!(after.lanes.len(), 1);
+        assert_eq!(after.lanes[0].tokens, 200);
+    }
+}
+
+#[test]
+fn packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting() {
+    let set_packed_cost =
+        |s: &mut RequestScheduler, kind: GraphKind, batch: usize, width: usize, packed: usize, ns: u64| {
+            let step = ScheduledStep {
+                draft_tokens: 0,
+                kind,
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: packed,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: true,
+            };
+            s.costs.set_measured(&step, ns);
+        };
+    let build_scheduler_with_catalog = |pages: u32, snapshots: u32, extra_batch3: bool| {
+        let mut s = super::tests::scheduler(4, pages, snapshots);
+        let terminal_caps = [64usize, 128, 256, 512];
+        s.prefill_graphs(&terminal_caps).unwrap();
+        s.terminal_prefill_graphs(&terminal_caps).unwrap();
+        let mut packed_shapes = vec![(GraphKind::TerminalPrefill, 2, 128, 256)];
+        if extra_batch3 {
+            packed_shapes.push((GraphKind::TerminalPrefill, 3, 128, 384));
+        }
+        s.packed_prefill_graphs(&packed_shapes).unwrap();
+        let mut graphs = super::tests::duration_graphs(4);
+        for cap in terminal_caps {
+            graphs.push(crate::execution::GraphDescriptor {
+                name: format!("tp-1-{cap}"),
+                kind: GraphKind::TerminalPrefill,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: cap,
+                prefill_capacity: 0,
+                packed_token_capacity: 0,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 20 * MS,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+        graphs.push(crate::execution::GraphDescriptor {
+            name: "tp-2-128-256".into(),
+            kind: GraphKind::TerminalPrefill,
+            sampling_mode: SamplingMode::General,
+            handle: 1,
+            batch_capacity: 2,
+            token_capacity: 128,
+            prefill_capacity: 0,
+            packed_token_capacity: 256,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 0,
+            input_bindings: vec![],
+            tuned_bindings: vec![],
+        });
+        if extra_batch3 {
+            graphs.push(crate::execution::GraphDescriptor {
+                name: "tp-3-128-384".into(),
+                kind: GraphKind::TerminalPrefill,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 3,
+                token_capacity: 128,
+                prefill_capacity: 0,
+                packed_token_capacity: 384,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+        s.measured_graph_durations(&graphs).unwrap();
+        throughput_only(&mut s);
+        s.policy.checkpoint_extra_work_fraction = 0.5;
+        set_cost(&mut s, GraphKind::Snapshot, 1, 1, MS / 10);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, MS);
+        for cap in terminal_caps {
+            let solo_ns = cap as u64 * 100_000;
+            set_cost(&mut s, GraphKind::Prefill, 1, cap, solo_ns);
+            set_cost(&mut s, GraphKind::TerminalPrefill, 1, cap, solo_ns);
+        }
+        set_packed_cost(&mut s, GraphKind::TerminalPrefill, 2, 128, 256, 2 * MS);
+        if extra_batch3 {
+            set_packed_cost(&mut s, GraphKind::TerminalPrefill, 3, 128, 384, 2 * MS);
+        }
+        s
+    };
+    let build_scheduler_with_pages =
+        |pages: u32, snapshots: u32| build_scheduler_with_catalog(pages, snapshots, false);
+    let build_scheduler = |snapshots: u32| build_scheduler_with_pages(512, snapshots);
+    let publish_evictable = |s: &mut RequestScheduler, snap: SnapshotId, token: u32| {
+        s.reserve_snapshot_id(snap);
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&[token], &[]).unwrap();
+        s.cache
+            .publish(
+                &history,
+                &Publication {
+                    parent: None,
+                    consumed_tokens: 1,
+                    tail_pages: Vec::new(),
+                    snapshot: StateSnapshot {
+                        id: snap,
+                        consumed_tokens: 1,
+                    },
+                    ready_after: Fence(0),
+                },
+            )
+            .unwrap()
+            .id()
+    };
+
+    // Case 1: Multi-lane Endpoint captures (anchor=100 < prompt_tokens=200) arm disjoint
+    // snapshots on both lanes with zero storage skips.
+    {
+        let mut s = build_scheduler(16);
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (3000..3200).collect();
+        spec1.message_boundaries = vec![100];
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+
+        // Step 1 hits the Anchor cut at token 100 on both lanes.
+        let anchor_step = s.plan().unwrap();
+        assert_eq!(anchor_step.kind, GraphKind::TerminalPrefill);
+        assert_eq!(anchor_step.batch_capacity, 2);
+        assert!(anchor_step.lanes.iter().all(|l| l.tokens == 100));
+        let f1 = Fence(s.submitted.0 + 1);
+        s.commit(&anchor_step, f1).unwrap();
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        let mut recs = completion_records(&s, &anchor_step, f1, 11);
+        for handle in [h0, h1] {
+            recs[handle.slot as usize].generated_tokens = 0;
+            recs[handle.slot as usize].token_id = -1;
+        }
+        s.complete(f1, &recs, gpu_time(2 * MS)).unwrap();
+        for handle in [h0, h1] {
+            assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Snapshot);
+        }
+        // Drain Snapshot copies (batched or solo) so both lanes return to Prefill at position 100.
+        while s.request(h0).unwrap().phase == RequestPhase::Snapshot
+            || s.request(h1).unwrap().phase == RequestPhase::Snapshot
+        {
+            let snap_plan = s.plan().unwrap();
+            assert_eq!(snap_plan.kind, GraphKind::Snapshot);
+            let f = Fence(s.submitted.0 + 1);
+            s.commit(&snap_plan, f).unwrap();
+            let recs = completion_records(&s, &snap_plan, f, 12);
+            s.complete(f, &recs, gpu_time(MS / 10)).unwrap();
+        }
+        assert_eq!(s.request(h0).unwrap().phase, RequestPhase::Prefill);
+        assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Prefill);
+
+        // Step 2 finishes tokens 100..200 and hits the Endpoint cut on both lanes.
+        let endpoint_step = s.plan().unwrap();
+        assert_eq!(endpoint_step.kind, GraphKind::TerminalPrefill);
+        assert_eq!(endpoint_step.batch_capacity, 2);
+        assert!(endpoint_step.lanes.iter().all(|l| l.tokens == 100));
+        let f2 = Fence(s.submitted.0 + 1);
+        s.commit(&endpoint_step, f2).unwrap();
+        assert_eq!(
+            s.stats().checkpoint_skip_storage,
+            0,
+            "packed prefill lanes must reserve disjoint snapshots without storage skips"
+        );
+        let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 endpoint capture armed");
+        let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 endpoint capture armed");
+        assert_eq!(c0.role, crate::cache::RetentionRole::Endpoint);
+        assert_eq!(c1.role, crate::cache::RetentionRole::Endpoint);
+        assert_ne!(c0.snapshot, c1.snapshot);
+
+        let recs = completion_records(&s, &endpoint_step, f2, 13);
+        s.complete(f2, &recs, gpu_time(2 * MS)).unwrap();
+        assert_eq!(s.request(h0).unwrap().phase, RequestPhase::Snapshot);
+        assert_eq!(s.request(h1).unwrap().phase, RequestPhase::Snapshot);
+    }
+
+    // Case 2: Under 1 free snapshot across two Anchor lanes, plan_checkpoints quotes
+    // cumulatively so checkpoint_anchor_waiting waits iff a 2nd snapshot is retiring.
+    {
+        let mut s = build_scheduler(2);
+        let mut spec0 = super::tests::spec(100, 16);
+        spec0.message_boundaries = vec![100];
+        let mut spec1 = super::tests::spec(100, 16);
+        spec1.prompt = (4000..4100).collect();
+        spec1.message_boundaries = vec![100];
+        let mut spec_dec = super::tests::spec(64, 16);
+        spec_dec.prompt = (5000..5064).collect();
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        let h_dec = s.admit(spec_dec).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+        initialize(&mut s, h_dec);
+        // Move h_dec to Decode so we can hold an active in-flight submission.
+        {
+            let req = s.request_mut(h_dec).unwrap();
+            req.phase = RequestPhase::Decode;
+            req.consumed_tokens = 64;
+            req.scheduled_consumed = 64;
+            req.generated_tokens = 1;
+        }
+
+        // Build the packed Anchor step before placing a Decode submission in flight.
+        let packed_step = s.plan().unwrap().step;
+        assert_eq!(packed_step.kind, GraphKind::TerminalPrefill);
+        assert_eq!(packed_step.lanes.len(), 2);
+
+        // Hold one of the two snapshots so only 1 free snapshot remains.
+        let held_snap = s.reserve_snapshot(0).unwrap();
+        assert_eq!(s.free_snapshot_count(), 1);
+
+        // Submit a Decode step on h_dec so `submissions` is non-empty.
+        let decode_plan = s.phase_plan(GraphKind::Decode, Some(h_dec));
+        let f_dec = Fence(s.submitted.0 + 1);
+        s.commit(&decode_plan, f_dec).unwrap();
+
+        // With only a retiring KV page (0 retiring snapshots), waiting cannot unlock a
+        // 2nd snapshot for lane 1, so checkpoint_anchor_waiting must stay false.
+        let held_page = s.free_pages.pop_first().unwrap();
+        s.retired.push(RetiredRequest {
+            image_slot: None,
+            pages: vec![held_page],
+            snapshots: [None; 5],
+            slot: 3,
+            through: f_dec,
+        });
+        let plans_page_only = s.plan_checkpoints(&packed_step);
+        assert_eq!(plans_page_only.len(), 2);
+        assert!(
+            !s.checkpoint_anchor_waiting(&plans_page_only),
+            "retiring only a KV page must not trigger anchor wait for a 2nd snapshot"
+        );
+
+        // Once the held snapshot is retiring at f_dec, checkpoint_anchor_waiting must wait
+        // instead of double-counting the single free snapshot across both Anchor lanes.
+        s.retired[0].snapshots[0] = Some(held_snap);
+        let plans_waiting = s.plan_checkpoints(&packed_step);
+        assert!(
+            s.checkpoint_anchor_waiting(&plans_waiting),
+            "2 Anchor lanes with 1 free + 1 retiring snapshot must wait for retirement"
+        );
+
+        // Completing the in-flight Decode retires `held_snap`; both Anchor lanes now quote
+        // disjoint snapshots and commit with zero storage skips.
+        let dec_recs = completion_records(&s, &decode_plan, f_dec, 99);
+        s.complete(f_dec, &dec_recs, gpu_time(MS)).unwrap();
+        assert_eq!(s.free_snapshot_count(), 2);
+        let final_plan = s.plan().unwrap();
+        assert_eq!(final_plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(final_plan.lanes.len(), 2);
+        let f_pack = Fence(s.submitted.0 + 1);
+        s.commit(&final_plan, f_pack).unwrap();
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 anchor armed");
+        let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 anchor armed");
+        assert_ne!(c0.snapshot, c1.snapshot);
+    }
+
+    // Case 3: External snapshot reservation between plan() and commit() still triggers
+    // stale-quote rejection on lane 0 while rescuing its anchor guard.
+    {
+        let mut s = build_scheduler(16);
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100, 200];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (6000..6200).collect();
+        spec1.message_boundaries = vec![100, 200];
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.lanes.len(), 2);
+        let _external = s.reserve_snapshot(0).unwrap();
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        assert!(
+            s.request(h0).unwrap().checkpoint_capture.is_none(),
+            "stale Message quote on lane 0 must be rejected after external reservation"
+        );
+        assert!(s.request(h0).unwrap().anchor_guard.is_some());
+        assert_eq!(s.stats().checkpoint_skip_storage, 1);
+    }
+
+    // Case 4: Multi-lane packed checkpoint quoting with non-empty `quote.victims` on lane 0
+    // advances `SnapshotQuotePool::cache` so lane 1 evicts disjoint victims and commits cleanly.
+    {
+        let mut s = build_scheduler(4);
+        for i in 0..4u32 {
+            publish_evictable(&mut s, SnapshotId(i), 9000 + i);
+        }
+        assert_eq!(s.free_snapshot_count(), 0);
+
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100, 200];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (7000..7200).collect();
+        spec1.message_boundaries = vec![100, 200];
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 2);
+        assert!(plan.lanes.iter().all(|l| l.tokens == 100));
+
+        let plans = s.plan_checkpoints(&plan.step);
+        assert_eq!(plans.len(), 2);
+        let q0 = plans[0].quote().expect("lane 0 must quote via eviction");
+        let q1 = plans[1].quote().expect("lane 1 must quote via disjoint eviction");
+        assert!(!q0.victims.is_empty());
+        assert!(!q1.victims.is_empty());
+        let v0: std::collections::BTreeSet<_> = q0.victims.iter().copied().collect();
+        let v1: std::collections::BTreeSet<_> = q1.victims.iter().copied().collect();
+        assert!(v0.is_disjoint(&v1), "packed lanes must evict disjoint checkpoint victims");
+        let s0: std::collections::BTreeSet<_> = q0.snapshots.iter().copied().collect();
+        let s1: std::collections::BTreeSet<_> = q1.snapshots.iter().copied().collect();
+        assert!(s0.is_disjoint(&s1), "packed lanes must reserve disjoint evicted snapshots");
+
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        assert_eq!(s.stats().checkpoint_skip_storage, 0);
+        assert_eq!(s.stats().snapshot_evictions, 4);
+        let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 capture armed");
+        let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 capture armed");
+        let g0 = s.request(h0).unwrap().anchor_guard.expect("h0 anchor guard reserved");
+        let g1 = s.request(h1).unwrap().anchor_guard.expect("h1 anchor guard reserved");
+        let reserved: std::collections::BTreeSet<_> = [c0.snapshot, c1.snapshot, g0, g1].into();
+        assert_eq!(reserved.len(), 4);
+    }
+
+    // Case 5: Multi-lane packed checkpoint quoting with `share_snapshot_pages(...)` aliased
+    // backing under `decode_growth_pages` pressure tracks overlapping alias refcounts and
+    // cumulative `available_pages` across both lanes.
+    for (target_growth, expect_lane1_message) in [(4usize, true), (6usize, false)] {
+        let mut s = build_scheduler_with_pages(26, 5);
+        // Overlapping alias geometry on pages 14..26:
+        // - S0 (14..18): held by evictable cp0; shares 16..18 with pinned S1 and free S4.
+        // - S1 (16..20): held by pinned cp1; keeps refs[16..18] >= 1 even when cp0 evicts.
+        // - S2 (20..24): free, costs 4 fresh backing pages.
+        // - S3 (24..26): free, costs 2 fresh backing pages.
+        // - S4 (16..18): free, costs 0 fresh backing pages (covered by pinned S1).
+        s.share_snapshot_pages(&[14..18, 16..20, 20..24, 24..26, 16..18])
+            .unwrap();
+
+        let mut spec0 = super::tests::spec(200, 16);
+        spec0.message_boundaries = vec![100, 200];
+        let mut spec1 = super::tests::spec(200, 16);
+        spec1.prompt = (8000..8200).collect();
+        spec1.message_boundaries = vec![100, 200];
+        let mut spec_dec = super::tests::spec(60, 512);
+        spec_dec.prompt = (8500..8560).collect();
+        spec_dec.growable_output = true;
+        let h0 = s.admit(spec0).unwrap();
+        let h1 = s.admit(spec1).unwrap();
+        let h_dec = s.admit(spec_dec).unwrap();
+        initialize(&mut s, h0);
+        initialize(&mut s, h1);
+        initialize(&mut s, h_dec);
+        {
+            let reserved = s.request(h_dec).unwrap().reserved_pages.len();
+            let req = s.request_mut(h_dec).unwrap();
+            req.phase = RequestPhase::Decode;
+            let tokens = ((reserved + target_growth - 1) * 64) as u64;
+            req.consumed_tokens = tokens;
+            req.scheduled_consumed = tokens;
+            req.generated_tokens = (tokens - 60) as u32;
+        }
+        assert_eq!(s.decode_growth_pages(), target_growth);
+
+        let _cp0 = publish_evictable(&mut s, SnapshotId(0), 9200);
+        let cp1 = publish_evictable(&mut s, SnapshotId(1), 9201);
+        s.cache.pin(cp1).unwrap();
+        // Pages 0..10 are held by h0/h1/h_dec and 14..20 by cp0/cp1, leaving 10 free pages.
+        assert_eq!(s.free_page_count(), 10);
+
+        let plan = s.plan().unwrap();
+        assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+        assert_eq!(plan.batch_capacity, 2);
+        assert!(plan.lanes.iter().all(|l| l.tokens == 100));
+
+        let plans = s.plan_checkpoints(&plan.step);
+        assert_eq!(plans.len(), 2);
+        assert!(plans[0].quote().is_some());
+        if expect_lane1_message {
+            let q1 = plans[1]
+                .quote()
+                .expect("lane 1 must fit after evicting cp0 when growth pressure is 4");
+            assert!(!q1.victims.is_empty());
+        } else {
+            assert!(
+                plans[1].quote().is_none(),
+                "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"
+            );
+        }
+
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        assert!(
+            s.free_page_count() >= s.decode_growth_pages(),
+            "committed packed quotes must preserve decode_growth_pages headroom"
+        );
+        if expect_lane1_message {
+            assert_eq!(s.stats().checkpoint_skip_storage, 0);
+            assert_eq!(s.stats().snapshot_evictions, 1);
+            assert_eq!(s.free_page_count(), target_growth);
+            let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 capture armed");
+            let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 capture armed");
+            let g0 = s.request(h0).unwrap().anchor_guard.expect("h0 guard reserved");
+            let g1 = s.request(h1).unwrap().anchor_guard.expect("h1 guard reserved");
+            let reserved: std::collections::BTreeSet<_> =
+                [c0.snapshot, c1.snapshot, g0, g1].into();
+            assert_eq!(reserved.len(), 4);
+        } else {
+            assert_eq!(s.stats().checkpoint_skip_storage, 1);
+            assert!(s.request(h0).unwrap().checkpoint_capture.is_some());
+            assert!(s.request(h1).unwrap().checkpoint_capture.is_none());
+            assert!(s.request(h1).unwrap().anchor_guard.is_some());
+        }
+    }
+
+    // Case 6: SnapshotQuotePool avoids cloning the pool on zero-eviction and
+    // zero-evictable-victim paths, skips redundant Anchor re-quoting when
+    // `rows == 1 && planned_rows == 1`, and preserves Anchor re-quoting when
+    // `planned_rows > 1`.
+    {
+        // 6a: Zero-eviction multi-lane Anchor (`rows == 1, planned_rows == 1`) and
+        // multi-cut Anchor (`rows == 1, planned_rows == 2`) both perform 0 pool clones.
+        for (prompt_len, boundaries) in [(100usize, vec![100usize]), (200usize, vec![100usize])] {
+            let mut s = build_scheduler(8);
+            let mut spec0 = super::tests::spec(prompt_len, 16);
+            spec0.message_boundaries = boundaries.clone();
+            let mut spec1 = super::tests::spec(prompt_len, 16);
+            spec1.prompt = (9000..9000 + prompt_len as u32).collect();
+            spec1.message_boundaries = boundaries;
+            let h0 = s.admit(spec0).unwrap();
+            let h1 = s.admit(spec1).unwrap();
+            initialize(&mut s, h0);
+            initialize(&mut s, h1);
+
+            let step = s.plan().unwrap().step;
+            assert_eq!(step.lanes.len(), 2);
+            cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+            let plans = s.plan_checkpoints(&step);
+            assert_eq!(
+                cache_memory::SNAPSHOT_POOL_CLONES.get(),
+                0,
+                "zero-eviction packed prefill quoting must not clone SnapshotQuotePool"
+            );
+            assert_eq!(plans.len(), 2);
+            let q0 = plans[0].quote().expect("lane 0 quote");
+            let q1 = plans[1].quote().expect("lane 1 quote");
+            assert_ne!(q0.snapshots, q1.snapshots);
+        }
+
+        // 6b: Exhausted pool with zero evictable checkpoints across 2 Anchor lanes performs
+        // 0 pool clones (lane 0 hits the immediate path; lane 1 exits before cloning).
+        {
+            let mut s = build_scheduler(2);
+            let mut spec0 = super::tests::spec(100, 16);
+            spec0.message_boundaries = vec![100];
+            let mut spec1 = super::tests::spec(100, 16);
+            spec1.prompt = (9400..9500).collect();
+            spec1.message_boundaries = vec![100];
+            let h0 = s.admit(spec0).unwrap();
+            let h1 = s.admit(spec1).unwrap();
+            initialize(&mut s, h0);
+            initialize(&mut s, h1);
+            let step = s.plan().unwrap().step;
+            let _held = s.reserve_snapshot(0).unwrap();
+
+            cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+            let plans = s.plan_checkpoints(&step);
+            assert_eq!(
+                cache_memory::SNAPSHOT_POOL_CLONES.get(),
+                0,
+                "un-evictable exhausted pool must not clone SnapshotQuotePool"
+            );
+            assert!(plans[0].quote().is_some());
+            assert!(plans[1].quote().is_none());
+        }
+
+        // 6c: Eviction path on unguarded Anchor cuts with `rows == 1 && planned_rows == 1`
+        // clones once per lane (reusing `quote` instead of re-quoting `pool.quote_snapshots`).
+        {
+            let mut s = build_scheduler(2);
+            publish_evictable(&mut s, SnapshotId(0), 9600);
+            publish_evictable(&mut s, SnapshotId(1), 9601);
+            assert_eq!(s.free_snapshot_count(), 0);
+
+            let mut spec0 = super::tests::spec(100, 16);
+            spec0.message_boundaries = vec![100];
+            let mut spec1 = super::tests::spec(100, 16);
+            spec1.prompt = (9700..9800).collect();
+            spec1.message_boundaries = vec![100];
+            let h0 = s.admit(spec0).unwrap();
+            let h1 = s.admit(spec1).unwrap();
+            initialize(&mut s, h0);
+            initialize(&mut s, h1);
+
+            let plan = s.plan().unwrap();
+            assert_eq!(plan.lanes.len(), 2);
+            cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+            let plans = s.plan_checkpoints(&plan.step);
+            assert_eq!(
+                cache_memory::SNAPSHOT_POOL_CLONES.get(),
+                2,
+                "each Anchor lane with planned_rows == 1 must clone at most once under eviction"
+            );
+            let q0 = plans[0].quote().expect("lane 0 evicted quote");
+            let q1 = plans[1].quote().expect("lane 1 evicted quote");
+            assert_ne!(q0.victims, q1.victims);
+            assert_ne!(q0.snapshots, q1.snapshots);
+
+            let f = Fence(s.submitted.0 + 1);
+            s.commit(&plan, f).unwrap();
+            assert_eq!(s.stats().checkpoint_skip_storage, 0);
+            assert_eq!(s.stats().snapshot_evictions, 2);
+            let c0 = s.request(h0).unwrap().checkpoint_capture.expect("h0 anchor armed");
+            let c1 = s.request(h1).unwrap().checkpoint_capture.expect("h1 anchor armed");
+            assert_ne!(c0.snapshot, c1.snapshot);
+        }
+
+        // 6d: Unguarded Anchor with `planned_rows == 2` still advances the pool via
+        // `pool.quote_snapshots(1, 0, rank)` when `quote` (`planned_rows == 2`) returns None.
+        {
+            let mut s = build_scheduler_with_catalog(512, 2, true);
+            assert_eq!(s.free_snapshot_count(), 2);
+
+            let mut spec0 = super::tests::spec(200, 16);
+            spec0.message_boundaries = vec![100];
+            let mut spec1 = super::tests::spec(200, 16);
+            spec1.prompt = (9900..10100).collect();
+            spec1.message_boundaries = vec![100];
+            let mut spec2 = super::tests::spec(200, 16);
+            spec2.prompt = (10200..10400).collect();
+            spec2.message_boundaries = vec![100];
+            let h0 = s.admit(spec0).unwrap();
+            let h1 = s.admit(spec1).unwrap();
+            let h2 = s.admit(spec2).unwrap();
+            initialize(&mut s, h0);
+            initialize(&mut s, h1);
+            initialize(&mut s, h2);
+
+            let plan = s.plan().unwrap();
+            assert_eq!(plan.lanes.len(), 3);
+            cache_memory::SNAPSHOT_POOL_CLONES.set(0);
+            let plans = s.plan_checkpoints(&plan.step);
+            assert_eq!(
+                cache_memory::SNAPSHOT_POOL_CLONES.get(),
+                0,
+                "planned_rows == 2 failure with zero evictable checkpoints and Anchor 1-row immediate hit must not clone"
+            );
+            // Lane 0 quotes both planned rows (2 -> 1 free). Lane 1 fails `planned_rows == 2`
+            // (`quote == None`) but its Anchor re-quote reserves the remaining free snapshot
+            // (1 -> 0 free), so lane 2 observes `wait_snapshots == 3`.
+            assert!(plans[0].quote().is_some());
+            assert!(plans[1].quote().is_none());
+            assert!(plans[2].quote().is_none());
+            assert_eq!(plans[0].wait_snapshots(), 1);
+            assert_eq!(plans[1].wait_snapshots(), 2);
+            assert_eq!(plans[2].wait_snapshots(), 3);
+            let f = Fence(s.submitted.0 + 1);
+            s.commit(&plan, f).unwrap();
+            assert_eq!(s.stats().checkpoint_skip_storage, 1);
+            assert!(s.request(h0).unwrap().checkpoint_capture.is_some());
+            assert!(s.request(h1).unwrap().checkpoint_capture.is_some());
+            assert!(s.request(h2).unwrap().checkpoint_capture.is_none());
+        }
+    }
+}
+
+#[test]
+fn gb10_short_warmup_extrapolates_upward_and_avoids_monolithic_prefill_stall() {
+    use crate::execution::GraphDescriptor;
+
+    // Modeled after HF#676 (2x DGX Spark GB10 TP2, prefill_chunk=4096):
+    // Only Decode and Prefill(256) have been measured from short prompts.
+    let caps = [128usize, 256, 512, 1024, 2048, 4096];
+    let term_caps = [256usize, 512, 1024, 2048, 4096];
+    let prefill_ns = |cap: usize| -> u64 {
+        let ms = match cap {
+            128 => 95,
+            256 => 145,
+            512 => 245,
+            1024 => 440,
+            2048 => 820,
+            4096 => 1430,
+            _ => 1430,
+        };
+        ms * MS
+    };
+    let terminal_ns = |cap: usize| prefill_ns(cap) + 15 * MS;
+    let decode_ns = |batch: usize| -> u64 {
+        let ms = match batch {
+            1 => 45,
+            2 => 52,
+            4 => 65,
+            _ => 65,
+        };
+        ms * MS
+    };
+
+    let mut s = RequestScheduler::new(
+        [1; 32],
+        SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: 65_536,
+            prefill_chunk_size: 4096,
+            pages: 8192,
+            snapshots: 128,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 1,
+            vocabulary: 1024,
+            page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&caps).unwrap();
+    s.terminal_prefill_graphs(&term_caps).unwrap();
+    let mut graphs = vec![
+        GraphDescriptor {
+            name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+    ];
+    for &b in &[1usize, 2, 4] {
+        graphs.push(GraphDescriptor {
+            name: format!("decode-{b}"), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 10 + b, batch_capacity: b, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        });
+    }
+    for &c in &caps {
+        graphs.push(GraphDescriptor {
+            name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        });
+    }
+    for &c in &term_caps {
+        graphs.push(GraphDescriptor {
+            name: format!("terminal-prefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        });
+    }
+    s.graph_durations(&graphs).unwrap();
+    set_cost(&mut s, GraphKind::Init, 8, 1, MS);
+    set_cost(&mut s, GraphKind::Snapshot, 8, 1, 2 * MS);
+    for &b in &[1usize, 2, 4] {
+        set_cost(&mut s, GraphKind::Decode, b, 1, decode_ns(b));
+    }
+    // Only Prefill(256) was measured from earlier short prompts; 512..=4096 are all unmeasured!
+    set_cost(&mut s, GraphKind::Prefill, 1, 256, prefill_ns(256));
+
+    let d0 = add(&mut s, 1, 256, 80);
+    let d1 = add(&mut s, 2, 256, 80);
+    let decoders = [d0, d1];
+    ready(&mut s, &decoders);
+    let now = s.now_ns;
+    for &h in &decoders {
+        s.request_mut(h).unwrap().accounting.last_output_ns = Some(now);
+    }
+    let p_short = add(&mut s, 10, 4096, 8);
+    let p_long = add(&mut s, 11, 16_384, 8);
+    initialize(&mut s, p_short);
+    initialize(&mut s, p_long);
+
+    let mut active_decode_prefill_caps = Vec::new();
+    let mut solo_prefill_caps = Vec::new();
+    let mut max_decode_gap_ns = 0u64;
+    let mut last_decode_ns = [s.now_ns; 2];
+
+    for _ in 0..400 {
+        let Some(plan) = s.plan() else { break };
+        let decoders_active = decoders.iter().any(|&h| s.request(h).is_ok_and(|r| r.phase == RequestPhase::Decode));
+        if plan.kind.is_prefill() {
+            if decoders_active {
+                active_decode_prefill_caps.push((plan.kind, plan.token_capacity));
+            } else {
+                solo_prefill_caps.push((plan.kind, plan.token_capacity));
+            }
+        }
+        let dur_ns = match plan.kind {
+            GraphKind::Prefill => prefill_ns(plan.token_capacity),
+            GraphKind::TerminalPrefill => terminal_ns(plan.token_capacity),
+            GraphKind::Decode => decode_ns(plan.batch_capacity),
+            GraphKind::Snapshot => 2 * MS,
+            _ => MS,
+        };
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        s.advance_to(s.now_ns + dur_ns).unwrap();
+        let emitted = if plan.kind.is_prefill() {
+            let lane = &plan.lanes[0];
+            let req = s.request(lane.request).unwrap();
+            usize::from(lane.start_position + lane.tokens as u64 == req.prompt_tokens as u64)
+        } else if plan.kind == GraphKind::Decode {
+            1
+        } else {
+            0
+        };
+        complete_timed(&mut s, &plan, fence, emitted, true, gpu_time(dur_ns));
+        if plan.kind == GraphKind::Decode {
+            for lane in &plan.lanes {
+                if let Some(pos) = decoders.iter().position(|&h| h == lane.request) {
+                    max_decode_gap_ns = max_decode_gap_ns.max(s.now_ns - last_decode_ns[pos]);
+                    last_decode_ns[pos] = s.now_ns;
+                }
+            }
+        }
+        // Stop once p_long completes prefill after decoders drain.
+        if !decoders_active && !s.request(p_long).is_ok_and(|r| r.phase == RequestPhase::Prefill) {
+            break;
+        }
+    }
+
+    assert!(!active_decode_prefill_caps.is_empty(), "expected overlapped prefill steps");
+    assert!(
+        active_decode_prefill_caps.iter().all(|&(_, cap)| cap <= 1024),
+        "upward extrapolation must prevent >1024-token prefill stalls while decoders are active: {active_decode_prefill_caps:?}"
+    );
+    assert!(
+        max_decode_gap_ns < 700 * MS,
+        "max decode ITL must stay well below 1.4s (got {} ms); active_prefills={active_decode_prefill_caps:?}",
+        max_decode_gap_ns / MS
+    );
+    assert!(
+        solo_prefill_caps.iter().any(|&(_, cap)| cap == 4096),
+        "once decoders finish, solo prefill must immediately recover full 4096 capacity: {solo_prefill_caps:?}"
+    );
+}
+
+#[test]
+fn gb10_cold_start_with_active_decoders_seeds_smallest_prefill_then_extrapolates() {
+    use crate::execution::GraphDescriptor;
+
+    let caps = [128usize, 256, 512, 1024, 2048, 4096];
+    let term_caps = [256usize, 512, 1024, 2048, 4096];
+    let prefill_ns = |cap: usize| -> u64 {
+        match cap {
+            128 => 95 * MS,
+            256 => 145 * MS,
+            512 => 245 * MS,
+            1024 => 440 * MS,
+            2048 => 820 * MS,
+            _ => 1430 * MS,
+        }
+    };
+    let build = |policy: PolicyConfig| {
+        let mut s = RequestScheduler::new(
+            [1; 32],
+            SchedulerLimits {
+                max_active: 8,
+                request_slots: 8,
+                max_sequence_tokens: 65_536,
+                prefill_chunk_size: 4096,
+                pages: 8192,
+                snapshots: 128,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 1,
+                vocabulary: 1024,
+                page_tokens: 128,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.configure_policy(policy).unwrap();
+        s.prefill_graphs(&caps).unwrap();
+        s.terminal_prefill_graphs(&term_caps).unwrap();
+        let mut graphs = vec![
+            GraphDescriptor {
+                name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "decode-2".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 12, batch_capacity: 2, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+        ];
+        for &c in &caps {
+            graphs.push(GraphDescriptor {
+                name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            });
+        }
+        for &c in &term_caps {
+            graphs.push(GraphDescriptor {
+                name: format!("terminal-prefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            });
+        }
+        s.graph_durations(&graphs).unwrap();
+        set_cost(&mut s, GraphKind::Init, 8, 1, MS);
+    set_cost(&mut s, GraphKind::Snapshot, 8, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Decode, 2, 1, 52 * MS);
+        s
+    };
+
+    // 1. Balanced policy with 2 active decoders and ZERO measured prefill graphs:
+    // Both a 4096-token prompt (eligible for TerminalPrefill(4096)) and a 16384-token prompt arrive.
+    // First prefill discovery step must seed Prefill(128) (NOT Prefill(4096) or TerminalPrefill(4096))!
+    let mut balanced = build(PolicyConfig::default());
+    let d0 = add(&mut balanced, 1, 256, 64);
+    let d1 = add(&mut balanced, 2, 256, 64);
+    let now = balanced.now_ns;
+    for h in [d0, d1] {
+        let r = balanced.request_mut(h).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 256;
+        r.scheduled_consumed = 256;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(now);
+    }
+    let p4k = add(&mut balanced, 10, 4096, 16);
+    let p16k = add(&mut balanced, 11, 16_384, 16);
+    initialize(&mut balanced, p4k);
+    initialize(&mut balanced, p16k);
+
+    let first = balanced.plan().unwrap();
+    assert_eq!(first.kind, GraphKind::Prefill);
+    assert_eq!(first.token_capacity, 128, "cold start under active decoders must seed smallest Prefill(128)");
+    assert_eq!(first.origin, PlanOrigin::Discovery);
+
+    // Complete Prefill(128) at 95ms -> next prefill step must extrapolate upward and avoid 2048/4096!
+    let f1 = Fence(balanced.submitted.0 + 1);
+    balanced.commit(&first, f1).unwrap();
+    balanced.advance_to(balanced.now_ns + prefill_ns(128)).unwrap();
+    complete_timed(&mut balanced, &first, f1, 0, false, gpu_time(prefill_ns(128)));
+
+    let mut next_prefill = None;
+    for _ in 0..40 {
+        let plan = balanced.plan().unwrap();
+        if plan.kind.is_prefill() {
+            next_prefill = Some((plan.kind, plan.token_capacity));
+            break;
+        }
+        let dur = if plan.kind == GraphKind::Decode { 52 * MS } else { MS };
+        let f = Fence(balanced.submitted.0 + 1);
+        balanced.commit(&plan, f).unwrap();
+        balanced.advance_to(balanced.now_ns + dur).unwrap();
+        complete_timed(&mut balanced, &plan, f, usize::from(plan.kind == GraphKind::Decode), true, gpu_time(dur));
+    }
+    let (_, next_cap) = next_prefill.expect("expected subsequent extrapolated prefill step");
+    assert!(next_cap <= 1024, "post-seed extrapolated prefill must avoid monolithic 2048/4096 stall (got {next_cap})");
+
+    // 2. Throughput policy (decode_age_price == 0.0) still discovers nat_fit (4096) directly.
+    let mut throughput = build(PolicyConfig::throughput());
+    let td0 = add(&mut throughput, 1, 256, 64);
+    let td1 = add(&mut throughput, 2, 256, 64);
+    ready(&mut throughput, &[td0, td1]);
+    let tp16k = add(&mut throughput, 11, 16_384, 16);
+    initialize(&mut throughput, tp16k);
+    let tp_plan = throughput.plan().unwrap();
+    assert_eq!(tp_plan.kind, GraphKind::Prefill);
+    assert_eq!(tp_plan.token_capacity, 4096, "throughput policy must keep direct nat_fit discovery");
+
+    // 3. Solo prompt under balanced (no active decoders) still discovers nat_fit (4096) directly.
+    let mut solo = build(PolicyConfig::default());
+    let sp16k = add(&mut solo, 11, 16_384, 16);
+    initialize(&mut solo, sp16k);
+    let solo_plan = solo.plan().unwrap();
+    assert_eq!(solo_plan.kind, GraphKind::Prefill);
+    assert_eq!(solo_plan.token_capacity, 4096, "solo balanced prefill must keep direct nat_fit discovery");
+}
+
+#[test]
+fn cold_start_seed_respects_atomic_span_terminal_only_deferred_prefill_and_resume_only() {
+    use crate::execution::GraphDescriptor;
+
+    let caps = [128usize, 256, 512, 1024, 4096];
+    let term_caps = [256usize, 512, 1024, 4096];
+    let build = |with_decode: bool| {
+        let mut s = RequestScheduler::new(
+            [1; 32],
+            SchedulerLimits {
+                max_active: 8,
+                request_slots: 8,
+                max_sequence_tokens: 16_384,
+                prefill_chunk_size: 4096,
+                pages: 4096,
+                snapshots: 64,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 1,
+                vocabulary: 1024,
+                page_tokens: 128,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.prefill_graphs(&caps).unwrap();
+        s.terminal_prefill_graphs(&term_caps).unwrap();
+        let mut graphs = vec![
+            GraphDescriptor {
+                name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "resume-1".into(), kind: GraphKind::Resume, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 12, batch_capacity: 1, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+        ];
+        for &c in &caps {
+            graphs.push(GraphDescriptor {
+                name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            });
+        }
+        for &c in &term_caps {
+            graphs.push(GraphDescriptor {
+                name: format!("terminal-prefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            });
+        }
+        s.graph_durations(&graphs).unwrap();
+        set_cost(&mut s, GraphKind::Init, 8, 1, MS);
+    set_cost(&mut s, GraphKind::Snapshot, 8, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Resume, 1, 1, 500_000);
+        if with_decode {
+            set_cost(&mut s, GraphKind::Decode, 1, 1, 40 * MS);
+        }
+        s
+    };
+
+    // 1. Atomic span [0, 300) requires capacity >= 512 (work == 0 for 128 and 256).
+    let mut s_span = build(true);
+    let dec = add(&mut s_span, 1, 256, 64);
+    ready(&mut s_span, &[dec]);
+    let p_span = add(&mut s_span, 2, 4096, 16);
+    s_span.set_prefill_spans(p_span, &[0..300]).unwrap();
+    initialize(&mut s_span, p_span);
+    let plan_span = s_span.plan().unwrap();
+    assert_eq!(plan_span.kind, GraphKind::Prefill);
+    assert_eq!(plan_span.token_capacity, 512, "seed must skip capacities blocked by atomic span");
+
+    // 2. Short 200-token prompt where every capacity >= 256 is terminal (terminal_only == true)
+    // seeds TerminalPrefill(256).
+    let mut s_term = RequestScheduler::new(
+        [1; 32],
+        SchedulerLimits {
+            max_active: 8, request_slots: 8, max_sequence_tokens: 16_384,
+            prefill_chunk_size: 4096, pages: 4096, snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 1, vocabulary: 1024, page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(), draft_pages_per_request: 0,
+            completion_inputs: vec![], speculative_allocations: vec![],
+            state_rows_per_request: None, core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s_term.prefill_graphs(&term_caps).unwrap();
+    s_term.terminal_prefill_graphs(&term_caps).unwrap();
+    let mut term_graphs = vec![
+        GraphDescriptor {
+            name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+    ];
+    for &c in &term_caps {
+        term_graphs.push(GraphDescriptor {
+            name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        });
+        term_graphs.push(GraphDescriptor {
+            name: format!("terminal-prefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        });
+    }
+    s_term.graph_durations(&term_graphs).unwrap();
+    set_cost(&mut s_term, GraphKind::Init, 8, 1, MS);
+    set_cost(&mut s_term, GraphKind::Snapshot, 8, 1, 2 * MS);
+    set_cost(&mut s_term, GraphKind::Decode, 1, 1, 40 * MS);
+    let dec = add(&mut s_term, 1, 256, 64);
+    ready(&mut s_term, &[dec]);
+    let p_short = add(&mut s_term, 2, 200, 16);
+    initialize(&mut s_term, p_short);
+    let plan_term = s_term.plan().unwrap();
+    assert_eq!(plan_term.kind, GraphKind::TerminalPrefill);
+    assert_eq!(plan_term.token_capacity, 256);
+
+    // 3. Deferred prefill restricts seed to TERMINAL_PREFILL capacities (skips non-terminal-catalog
+    // Prefill(128) and selects the smallest TERMINAL_PREFILL capacity 256 as non-terminal Prefill).
+    let mut s_def = build(true);
+    let dec = add(&mut s_def, 1, 256, 64);
+    ready(&mut s_def, &[dec]);
+    let p_def = add(&mut s_def, 2, 4096, 16);
+    initialize(&mut s_def, p_def);
+    s_def.request_mut(p_def).unwrap().deferred_prefill = true;
+    let plan_def = s_def.plan().unwrap();
+    assert_eq!(plan_def.kind, GraphKind::Prefill);
+    assert_eq!(plan_def.token_capacity, 256);
+
+    // 4. Resume-only (no measured Decode/Speculative) falls back to nat_fit (4096) since no decode floor exists.
+    let mut s_res = build(false);
+    let dec = add(&mut s_res, 1, 256, 64);
+    ready(&mut s_res, &[dec]);
+    let p_res = add(&mut s_res, 2, 8192, 16);
+    initialize(&mut s_res, p_res);
+    let plan_res = s_res.plan().unwrap();
+    assert_eq!(plan_res.kind, GraphKind::Prefill);
+    assert_eq!(plan_res.token_capacity, 4096);
+}
+
+#[test]
+fn fast_gpu_upward_extrapolation_still_discovers_large_prefill_immediately() {
+    use crate::execution::GraphDescriptor;
+
+    // Fast SM120-like timings: Decode=20ms, Prefill(256)=24ms -> upward secant for 4096 is 84ms.
+    // Even with 2 active decoders, 4096 tokens in 84ms beats 256 tokens in 24ms by ValueRate.
+    let caps = [256usize, 512, 1024, 2048, 4096];
+    let mut s = RequestScheduler::new(
+        [1; 32],
+        SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: 16_384,
+            prefill_chunk_size: 4096,
+            pages: 4096,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 1,
+            vocabulary: 1024,
+            page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&caps).unwrap();
+    let mut graphs = vec![
+        GraphDescriptor {
+            name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "decode-2".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 12, batch_capacity: 2, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+    ];
+    for &c in &caps {
+        graphs.push(GraphDescriptor {
+            name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        });
+    }
+    s.graph_durations(&graphs).unwrap();
+    set_cost(&mut s, GraphKind::Init, 8, 1, MS);
+    set_cost(&mut s, GraphKind::Snapshot, 8, 1, 2 * MS);
+    set_cost(&mut s, GraphKind::Decode, 2, 1, 20 * MS);
+    set_cost(&mut s, GraphKind::Prefill, 1, 256, 24 * MS);
+
+    let d0 = add(&mut s, 1, 256, 64);
+    let d1 = add(&mut s, 2, 256, 64);
+    ready(&mut s, &[d0, d1]);
+    let now = s.now_ns;
+    for h in [d0, d1] {
+        s.request_mut(h).unwrap().accounting.last_output_ns = Some(now);
+    }
+    let p8k = add(&mut s, 10, 8192, 16);
+    initialize(&mut s, p8k);
+
+    let mut chosen_prefill = None;
+    for _ in 0..20 {
+        let plan = s.plan().unwrap();
+        if plan.kind == GraphKind::Prefill {
+            chosen_prefill = Some((plan.token_capacity, plan.origin));
+            break;
+        }
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        s.advance_to(s.now_ns + 20 * MS).unwrap();
+        complete_timed(&mut s, &plan, f, 1, true, gpu_time(20 * MS));
+    }
+    assert_eq!(
+        chosen_prefill,
+        Some((4096, PlanOrigin::Discovery)),
+        "fast GPUs must still discover Prefill(4096) immediately under upward extrapolation"
+    );
+}
+
+#[test]
+fn cold_seed_missing_gpu_timing_yields_to_waiting_decoder_then_retries_and_no_deadlock() {
+    use crate::execution::GraphDescriptor;
+
+    let build = || {
+        let mut s = RequestScheduler::new(
+            [1; 32],
+            SchedulerLimits {
+                max_active: 8,
+                request_slots: 8,
+                max_sequence_tokens: 16_384,
+                prefill_chunk_size: 4096,
+                pages: 4096,
+                snapshots: 64,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 1,
+                vocabulary: 1024,
+                page_tokens: 128,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.prefill_graphs(&[128, 4096]).unwrap();
+        s.graph_durations(&[
+            GraphDescriptor {
+                name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "prefill-128".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 101, batch_capacity: 1, token_capacity: 128,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "prefill-4096".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 102, batch_capacity: 1, token_capacity: 4096,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+        ])
+        .unwrap();
+        set_cost(&mut s, GraphKind::Init, 8, 1, 5 * MS);
+        set_cost(&mut s, GraphKind::Snapshot, 8, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+        s
+    };
+
+    // Part 1: Miss #1 (missing GPU timing) yields to waiting decoder (even with a newcomer Init
+    // in flight), retries Prefill(128) after Decode completes, and a valid GPU sample transitions
+    // directly to measured + upward secant pricing.
+    let mut s = build();
+    let decoder = add(&mut s, 1, 256, 64);
+    ready(&mut s, &[decoder]);
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+    let prompt = add(&mut s, 2, 4096, 16);
+    initialize(&mut s, prompt);
+
+    let p1 = s.plan().unwrap();
+    assert_eq!((p1.kind, p1.token_capacity, p1.origin), (GraphKind::Prefill, 128, PlanOrigin::Discovery));
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&p1, f1).unwrap();
+    s.advance_to(s.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut s, &p1, f1, 0, true, ExecutionTiming::default());
+    assert_eq!(s.request(prompt).unwrap().consumed_tokens, 128);
+    assert!(!s.costs.has_measured_prefill_peer(GraphKind::Prefill));
+    assert!(s.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+
+    // Add a newcomer prompt in Init: Init must run as Ordinary (not horizon=0 Discovery) and must
+    // NOT clear cold-seed backoff, so Decode runs before any Prefill(128) retry.
+    let newcomer = add(&mut s, 3, 4096, 16);
+    let p_init = s.plan().unwrap();
+    assert_eq!(p_init.kind, GraphKind::Init);
+    assert_eq!(p_init.origin, PlanOrigin::Ordinary);
+    assert!(p_init.estimated_duration_ns() > 0, "Init must not inherit horizon=0 from backed-off cold seed");
+    let fi = Fence(s.submitted.0 + 1);
+    s.commit(&p_init, fi).unwrap();
+    s.advance_to(s.now_ns + 5 * MS).unwrap();
+    complete_timed(&mut s, &p_init, fi, 0, true, gpu_time(5 * MS));
+    assert!(s.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+
+    let p2 = s.plan().unwrap();
+    assert_eq!(p2.kind, GraphKind::Decode, "backed-off cold seed must yield to waiting decoder");
+    let f2 = Fence(s.submitted.0 + 1);
+    s.commit(&p2, f2).unwrap();
+    s.advance_to(s.now_ns + 20 * MS).unwrap();
+    complete_timed(&mut s, &p2, f2, 1, true, gpu_time(20 * MS));
+    assert!(!s.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+
+    // Retry Prefill(128) with a valid positive GPU sample -> records timing and enables upward secant.
+    let _ = newcomer;
+    let p3 = s.plan().unwrap();
+    assert_eq!((p3.kind, p3.token_capacity, p3.origin), (GraphKind::Prefill, 128, PlanOrigin::Discovery));
+    let f3 = Fence(s.submitted.0 + 1);
+    s.commit(&p3, f3).unwrap();
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    complete_timed(&mut s, &p3, f3, 0, true, gpu_time(100 * MS));
+    assert!(s.costs.has_measured_prefill_peer(GraphKind::Prefill));
+    assert!(
+        s.costs
+            .interpolated_prefill_duration(GraphKind::Prefill, 4096, 3840, 256)
+            .is_some_and(|ns| ns > 100 * MS),
+        "valid seed timing must establish upward-secant pricing for larger unmeasured prefill"
+    );
+
+    // Part 2: Bounded escalation under persistently missing/zero GPU timing:
+    // Miss #1 -> Decode -> retry Prefill(128) -> Miss #2 (zero) -> Decode -> escalates to nat_fit (4096).
+    let mut esc = build();
+    let d_esc = add(&mut esc, 10, 256, 64);
+    ready(&mut esc, &[d_esc]);
+    let p_esc = add(&mut esc, 11, 4096, 16);
+    initialize(&mut esc, p_esc);
+    for miss_timing in [ExecutionTiming::default(), gpu_time(0)] {
+        let seed_plan = esc.plan().unwrap();
+        assert_eq!((seed_plan.kind, seed_plan.token_capacity), (GraphKind::Prefill, 128));
+        let f = Fence(esc.submitted.0 + 1);
+        esc.commit(&seed_plan, f).unwrap();
+        esc.advance_to(esc.now_ns + 40 * MS).unwrap();
+        complete_timed(&mut esc, &seed_plan, f, 0, true, miss_timing);
+
+        let dec_plan = esc.plan().unwrap();
+        assert_eq!(dec_plan.kind, GraphKind::Decode, "each failed cold seed must yield to waiting decoder");
+        let fd = Fence(esc.submitted.0 + 1);
+        esc.commit(&dec_plan, fd).unwrap();
+        esc.advance_to(esc.now_ns + 20 * MS).unwrap();
+        complete_timed(&mut esc, &dec_plan, fd, 1, true, gpu_time(20 * MS));
+    }
+    let escalated = esc.plan().unwrap();
+    assert_eq!(
+        (escalated.kind, escalated.token_capacity, escalated.origin),
+        (GraphKind::Prefill, 4096, PlanOrigin::Discovery),
+        "after two consecutive unmeasured cold-seed failures, discovery must escalate to natural fit"
+    );
+
+    // Part 3: Active age price (> 0) with backoff armed and ALL age-priced lanes INELIGIBLE
+    // must still emit the cold seed Prefill(128) (zero deadlock!).
+    let mut live = build();
+    let d_live = add(&mut live, 20, 256, 64);
+    ready(&mut live, &[d_live]);
+    let p_live = add(&mut live, 21, 4096, 16);
+    initialize(&mut live, p_live);
+    let seed_live = live.plan().unwrap();
+    assert_eq!((seed_live.kind, seed_live.token_capacity), (GraphKind::Prefill, 128));
+    let fl = Fence(live.submitted.0 + 1);
+    live.commit(&seed_live, fl).unwrap();
+    live.advance_to(live.now_ns + 40 * MS).unwrap();
+    complete_timed(&mut live, &seed_live, fl, 0, true, ExecutionTiming::default());
+    assert!(live.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+    assert_eq!(live.plan().unwrap().kind, GraphKind::Decode, "negative control: eligible decoder wins while backed off");
+    // Make the active decoder ineligible while keeping it resident (so age_price > 0.0 remains active).
+    live.request_mut(d_live).unwrap().pending = 2;
+    assert!(live.has_active_age_priced_stream());
+    let next = live.plan().expect("backed-off cold seed must remain runnable when no service lane is eligible");
+    assert_eq!(
+        (next.kind, next.token_capacity),
+        (GraphKind::Prefill, 128),
+        "with active age price and no eligible service candidate, cold seed 128 must still run"
+    );
+}
+
+#[test]
+fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_plan() {
+    use crate::execution::GraphDescriptor;
+
+    // 1. Prompt-only Mixed must NOT clear cold-seed backoff; decode-bearing Mixed MUST clear it;
+    //    forced phase_plan(Prefill) must NOT arm cold-seed backoff.
+    let mut s = RequestScheduler::new(
+        [1; 32],
+        SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: 16_384,
+            prefill_chunk_size: 4096,
+            pages: 4096,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 1,
+            vocabulary: 1024,
+            page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&[128, 4096]).unwrap();
+    s.mixed_graphs(&[(2, 1, 256)]).unwrap();
+    s.graph_durations(&[
+        GraphDescriptor {
+            name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "prefill-128".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 101, batch_capacity: 1, token_capacity: 128,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "prefill-4096".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 102, batch_capacity: 1, token_capacity: 4096,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "mixed-2-256".into(), kind: GraphKind::Mixed, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 201, batch_capacity: 2, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 256, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+    ])
+    .unwrap();
+    set_cost(&mut s, GraphKind::Init, 8, 1, MS);
+    set_cost(&mut s, GraphKind::Snapshot, 8, 1, 2 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+
+    let dec = add(&mut s, 1, 256, 64);
+    ready(&mut s, &[dec]);
+    let prompt = add(&mut s, 2, 4096, 16);
+    initialize(&mut s, prompt);
+
+    // Forced phase_plan(Prefill) with missing timing must NOT arm cold-seed backoff.
+    let forced = s.phase_plan(GraphKind::Prefill, Some(prompt));
+    assert!(!forced.cold_seed_prefill);
+    let ff = Fence(s.submitted.0 + 1);
+    s.commit(&forced, ff).unwrap();
+    s.advance_to(s.now_ns + 10 * MS).unwrap();
+    complete_timed(&mut s, &forced, ff, 0, true, ExecutionTiming::default());
+    assert!(!s.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+
+    // Observe a prompt-only Mixed step while backoff is armed: backoff MUST remain armed!
+    s.costs.arm_cold_seed_backoff(GraphKind::Prefill);
+    let prompt_only_mixed = ScheduledStep {
+        kind: GraphKind::Mixed,
+        draft_tokens: 0,
+        batch_capacity: 2,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep { prefill_capacity: 256, prefill_row: Some(0), speculative: false }),
+        lanes: vec![ScheduledLane { request: prompt, start_position: 128, tokens: 256 }],
+        requires_feedback: true,
+    };
+    s.costs.observe(&prompt_only_mixed, gpu_time(30 * MS));
+    assert!(
+        s.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off,
+        "prompt-only Mixed completion must NOT clear cold-seed backoff"
+    );
+    // Also verify a prompt-only Mixed candidate does NOT count as an age-priced service candidate.
+    let prompt_only_cand = Candidate {
+        host_lengths: None, draft_tokens: 0, kind: GraphKind::Mixed, mask: 1u64 << prompt.slot,
+        batch: 2, capacity: 1, packed_token_capacity: 0, prefill_capacity: 256,
+        prefill_slot: Some(prompt.slot as usize), work: 256, duration_ns: 30 * MS,
+        rate: ValueRate::new(30 * MS, 1.0, 1.0), feedback: false, cold_seed_prefill: false,
+    };
+    assert!(!s.candidate_services_age_priced_lane(&prompt_only_cand));
+
+    // A genuine decode-bearing Mixed candidate DOES qualify and its completion DOES clear backoff.
+    let decode_mixed_cand = Candidate {
+        mask: (1u64 << prompt.slot) | (1u64 << dec.slot),
+        ..prompt_only_cand
+    };
+    assert!(s.candidate_services_age_priced_lane(&decode_mixed_cand));
+    let decode_mixed_step = ScheduledStep {
+        mixed: Some(MixedStep { prefill_capacity: 256, prefill_row: Some(1), speculative: false }),
+        lanes: vec![
+            ScheduledLane { request: dec, start_position: 256, tokens: 1 },
+            ScheduledLane { request: prompt, start_position: 128, tokens: 256 },
+        ],
+        ..prompt_only_mixed
+    };
+    s.costs.observe(&decode_mixed_step, gpu_time(35 * MS));
+    assert!(
+        !s.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off,
+        "decode-bearing Mixed completion must clear cold-seed backoff"
+    );
+
+    // 2. Speculative-only decoder (no Decode graph in catalog): cold-seed backoff must yield to Speculative
+    //    and clear on Speculative completion.
+    let mut spec = engine(2, true);
+    spec.prefill_graphs(&[128, 512]).unwrap();
+    let mut sgraphs = super::tests::duration_graphs(2);
+    sgraphs.retain(|g| g.kind != GraphKind::Decode);
+    for g in &mut sgraphs {
+        if g.kind == GraphKind::Prefill {
+            g.estimated_duration_ns = 0;
+        }
+    }
+    spec.graph_durations(&sgraphs).unwrap();
+    set_cost(&mut spec, GraphKind::Init, 2, 1, MS);
+    set_cost(&mut spec, GraphKind::Snapshot, 2, 1, MS);
+    for &(batch, ref widths) in &spec.speculative_catalog.clone() {
+        for &w in widths {
+            let step = ScheduledStep {
+                kind: GraphKind::Speculative,
+                draft_tokens: w - 1,
+                batch_capacity: batch,
+                token_capacity: w,
+                packed_token_capacity: batch * w,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: false,
+            };
+            spec.costs.set_measured(&step, 20 * MS);
+        }
+    }
+    let sd = add(&mut spec, 1, 128, 64);
+    ready(&mut spec, &[sd]);
+    let sp = add(&mut spec, 2, 4096, 16);
+    initialize(&mut spec, sp);
+    let sp1 = spec.plan().unwrap();
+    assert_eq!((sp1.kind, sp1.token_capacity), (GraphKind::Prefill, 128));
+    let fs1 = Fence(spec.submitted.0 + 1);
+    spec.commit(&sp1, fs1).unwrap();
+    spec.advance_to(spec.now_ns + 40 * MS).unwrap();
+    complete_timed(&mut spec, &sp1, fs1, 0, true, ExecutionTiming::default());
+    assert!(spec.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+
+    let sp2 = spec.plan().unwrap();
+    assert_eq!(sp2.kind, GraphKind::Speculative, "backed-off cold seed must yield to Speculative decoder");
+    let fs2 = Fence(spec.submitted.0 + 1);
+    spec.commit(&sp2, fs2).unwrap();
+    spec.advance_to(spec.now_ns + 20 * MS).unwrap();
+    complete_timed(&mut spec, &sp2, fs2, 1, true, gpu_time(20 * MS));
+    assert!(!spec.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+
+    // 3. Terminal boundary-capture Snapshot (boundary_capture.resume == RequestPhase::Snapshot)
+    //    clears cold-seed backoff, whereas an interior-anchor Snapshot (resume == Prefill) does NOT.
+    let mut tb = engine(2, false);
+    set_cost(&mut tb, GraphKind::Snapshot, 2, 1, MS / 10);
+    set_cost(&mut tb, GraphKind::Snapshot, 1, 1, MS / 10);
+    let h_int = tb
+        .admit(RequestSpec {
+            prompt: vec![1; 1024],
+            message_boundaries: vec![512],
+            conditioning: vec![],
+            max_new_tokens: 16,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    execute_phase(&mut tb, GraphKind::Init, h_int);
+    let pre_int = tb.phase_plan(GraphKind::Prefill, Some(h_int));
+    let f_pre = Fence(tb.submitted.0 + 1);
+    tb.commit(&pre_int, f_pre).unwrap();
+    complete_timed(&mut tb, &pre_int, f_pre, 0, false, gpu_time(10 * MS));
+    assert_eq!(tb.request(h_int).unwrap().phase, RequestPhase::Snapshot);
+    assert_eq!(tb.request(h_int).unwrap().boundary_capture.unwrap().resume, RequestPhase::Prefill);
+    tb.costs.arm_cold_seed_backoff(GraphKind::Prefill);
+    let snap_int = tb.phase_plan(GraphKind::Snapshot, Some(h_int));
+    let f_si = Fence(tb.submitted.0 + 1);
+    tb.commit(&snap_int, f_si).unwrap();
+    complete_timed(&mut tb, &snap_int, f_si, 0, false, gpu_time(MS));
+    assert!(
+        tb.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off,
+        "interior-anchor Snapshot (resume == Prefill) must NOT clear cold-seed backoff"
+    );
+
+    let h_term = tb
+        .admit(RequestSpec {
+            prompt: vec![2; 128],
+            message_boundaries: vec![128],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: true,
+        })
+        .unwrap();
+    execute_phase(&mut tb, GraphKind::Init, h_term);
+    let pre_t = tb.phase_plan(GraphKind::Prefill, Some(h_term));
+    let f_pt = Fence(tb.submitted.0 + 1);
+    tb.commit(&pre_t, f_pt).unwrap();
+    complete_timed(&mut tb, &pre_t, f_pt, 1, true, gpu_time(10 * MS));
+    assert_eq!(tb.request(h_term).unwrap().phase, RequestPhase::Snapshot);
+    assert!(matches!(
+        tb.request(h_term).unwrap().boundary_capture.unwrap().resume,
+        RequestPhase::Snapshot | RequestPhase::Finishing
+    ));
+    tb.costs.arm_cold_seed_backoff(GraphKind::Prefill);
+    let snap_t = tb.phase_plan(GraphKind::Snapshot, Some(h_term));
+    let f_st = Fence(tb.submitted.0 + 1);
+    tb.commit(&snap_t, f_st).unwrap();
+    complete_timed(&mut tb, &snap_t, f_st, 0, true, gpu_time(MS));
+    assert!(
+        !tb.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off,
+        "terminal boundary-capture Snapshot must clear cold-seed backoff"
+    );
+}
+
+#[test]
+fn throughput_preset_with_terminal_cleanup_activates_cold_seed_and_backoff_yields() {
+    use crate::execution::GraphDescriptor;
+
+    let mut s = RequestScheduler::new(
+        [1; 32],
+        SchedulerLimits {
+            max_active: 8,
+            request_slots: 8,
+            max_sequence_tokens: 32_768,
+            prefill_chunk_size: 4096,
+            pages: 4096,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 1,
+            vocabulary: 1024,
+            page_tokens: 128,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.configure_policy(PolicyConfig::throughput()).unwrap();
+    s.prefill_graphs(&[128, 4096]).unwrap();
+    s.graph_durations(&[
+        GraphDescriptor {
+            name: "init-8".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "snap-8".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 8, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "decode-1".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 11, batch_capacity: 1, token_capacity: 1,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "prefill-128".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 101, batch_capacity: 1, token_capacity: 128,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+        GraphDescriptor {
+            name: "prefill-4096".into(), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+            confidence_width: 0, draft_tokens: 0, handle: 102, batch_capacity: 1, token_capacity: 4096,
+            packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+            input_bindings: vec![], tuned_bindings: vec![],
+        },
+    ])
+    .unwrap();
+    set_cost(&mut s, GraphKind::Init, 8, 1, MS);
+    set_cost(&mut s, GraphKind::Snapshot, 8, 1, 2 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+
+    // Advance one finished request cleanly into terminal Snapshot cleanup under
+    // PolicyConfig::throughput() (decode_age_price == 0.0, terminal_age_price == 1.0)
+    // with no active decoders and Prefill still unmeasured.
+    let cleanup = add(&mut s, 1, 128, 1);
+    execute_phase(&mut s, GraphKind::Init, cleanup);
+    let pre = s.phase_plan(GraphKind::Prefill, Some(cleanup));
+    let fp = Fence(s.submitted.0 + 1);
+    s.commit(&pre, fp).unwrap();
+    s.advance_to(s.now_ns + 10 * MS).unwrap();
+    complete_timed(&mut s, &pre, fp, 1, true, ExecutionTiming::default());
+    assert_eq!(s.request(cleanup).unwrap().phase, RequestPhase::Snapshot);
+    assert!(!s.costs.has_measured_prefill_peer(GraphKind::Prefill));
+    let prompt = add(&mut s, 2, 16_384, 16);
+    initialize(&mut s, prompt);
+
+    // Terminal cleanup keeps terminal_age_price = 1.0, so cold-seed discovery admits 128 rather than 4096.
+    let p1 = s.plan().unwrap();
+    assert_eq!(
+        (p1.kind, p1.token_capacity, p1.origin),
+        (GraphKind::Prefill, 128, PlanOrigin::Discovery),
+        "throughput preset with active terminal cleanup must seed 128 while terminal_age_price > 0"
+    );
+
+    // If that cold seed returns missing GPU timing, it yields to the terminal cleanup Snapshot,
+    // which completes, clears backoff, and lets prefill proceed on the next pass.
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&p1, f1).unwrap();
+    s.advance_to(s.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut s, &p1, f1, 0, true, ExecutionTiming::default());
+
+    let p2 = s.plan().unwrap();
+    assert_eq!(p2.kind, GraphKind::Snapshot, "backed-off cold seed must yield to waiting terminal cleanup");
+    let f2 = Fence(s.submitted.0 + 1);
+    s.commit(&p2, f2).unwrap();
+    s.advance_to(s.now_ns + 2 * MS).unwrap();
+    complete_timed(&mut s, &p2, f2, 0, true, gpu_time(2 * MS));
+    assert!(s.request(cleanup).is_err(), "terminal cleanup request should finish and retire");
+    assert!(
+        !s.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off,
+        "terminal endpoint Snapshot completion must clear cold-seed backoff"
+    );
+
+    // Once terminal cleanup retires, no age-priced lane remains under throughput preset,
+    // so natural-fit discovery (4096) applies directly.
+    let p3 = s.plan().unwrap();
+    assert_eq!((p3.kind, p3.token_capacity), (GraphKind::Prefill, 4096));
+}
+
+#[test]
+fn packed_prefill_honors_active_age_cold_seed_backoff_and_upward_secant_guard() {
+    use crate::execution::GraphDescriptor;
+
+    let build = |solo_caps: &[usize], packed_shapes: &[(GraphKind, usize, usize, usize)]| {
+        let mut s = RequestScheduler::new(
+            [1; 32],
+            SchedulerLimits {
+                max_active: 16,
+                request_slots: 16,
+                max_sequence_tokens: 16_384,
+                prefill_chunk_size: 2048,
+                pages: 4096,
+                snapshots: 64,
+            },
+            SchedulerCapabilities {
+                completion_token_capacity: 1,
+                vocabulary: 1024,
+                page_tokens: 128,
+                vision: crate::model::VisionCapabilities::disabled(),
+                draft_pages_per_request: 0,
+                completion_inputs: vec![],
+                speculative_allocations: vec![],
+                state_rows_per_request: None,
+                core_parameters: vec![],
+            },
+        )
+        .unwrap();
+        s.prefill_graphs(solo_caps).unwrap();
+        s.terminal_prefill_graphs(solo_caps).unwrap();
+        s.packed_prefill_graphs(packed_shapes).unwrap();
+        let mut graphs = vec![
+            GraphDescriptor {
+                name: "init-16".into(), kind: GraphKind::Init, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 1, batch_capacity: 16, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "snap-16".into(), kind: GraphKind::Snapshot, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 2, batch_capacity: 16, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+            GraphDescriptor {
+                name: "decode-2".into(), kind: GraphKind::Decode, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 12, batch_capacity: 2, token_capacity: 1,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            },
+        ];
+        for &c in solo_caps {
+            graphs.push(GraphDescriptor {
+                name: format!("prefill-{c}"), kind: GraphKind::Prefill, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 100 + c, batch_capacity: 1, token_capacity: c,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            });
+            graphs.push(GraphDescriptor {
+                name: format!("tprefill-{c}"), kind: GraphKind::TerminalPrefill, sampling_mode: SamplingMode::General,
+                confidence_width: 0, draft_tokens: 0, handle: 1000 + c, batch_capacity: 1, token_capacity: c,
+                packed_token_capacity: 0, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            });
+        }
+        for (idx, &(kind, batch, width, packed)) in packed_shapes.iter().enumerate() {
+            graphs.push(GraphDescriptor {
+                name: format!("packed-{idx}-{batch}-{width}-{packed}"), kind,
+                sampling_mode: SamplingMode::General, confidence_width: 0, draft_tokens: 0,
+                handle: 2000 + idx, batch_capacity: batch, token_capacity: width,
+                packed_token_capacity: packed, prefill_capacity: 0, estimated_duration_ns: 0,
+                input_bindings: vec![], tuned_bindings: vec![],
+            });
+        }
+        s.graph_durations(&graphs).unwrap();
+        set_cost(&mut s, GraphKind::Init, 16, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Snapshot, 16, 1, 2 * MS);
+        set_cost(&mut s, GraphKind::Decode, 2, 1, 45 * MS);
+        s
+    };
+
+    // 1. Active decoders + unmeasured solo & packed prefill: solo TerminalPrefill(128) seeds
+    //    instead of jumping directly to unmeasured packed (4, 128, 512) or (16, 128, 2048).
+    let packed_catalog = [
+        (GraphKind::TerminalPrefill, 4, 128, 512),
+        (GraphKind::TerminalPrefill, 8, 128, 1024),
+        (GraphKind::TerminalPrefill, 16, 128, 2048),
+    ];
+    let mut s = build(&[128, 256, 512, 2048], &packed_catalog);
+    let d0 = add(&mut s, 1, 256, 64);
+    let d1 = add(&mut s, 2, 256, 64);
+    let now = s.now_ns;
+    for h in [d0, d1] {
+        let r = s.request_mut(h).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 256;
+        r.scheduled_consumed = 256;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(now);
+    }
+    assert!(!s.costs.has_measured_prefill_peer(GraphKind::TerminalPrefill));
+    for id in 10..20 {
+        let p = add(&mut s, id, 128, 16);
+        initialize(&mut s, p);
+    }
+    let first = s.plan().unwrap();
+    assert_eq!(
+        (first.kind, first.batch_capacity, first.token_capacity, first.origin),
+        (GraphKind::TerminalPrefill, 1, 128, PlanOrigin::Discovery),
+        "cold start under active decoders must seed solo 128 before unmeasured packed shapes"
+    );
+
+    // Complete solo seed at 95ms -> upward secant prices packed 512 at 245ms and packed 2048 at 845ms.
+    let f1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, f1).unwrap();
+    s.advance_to(s.now_ns + 95 * MS).unwrap();
+    complete_timed(&mut s, &first, f1, 1, true, gpu_time(95 * MS));
+    assert!(s.costs.has_measured_prefill_peer(GraphKind::TerminalPrefill));
+
+    let mut next_packed = None;
+    for _ in 0..20 {
+        let plan = s.plan().unwrap();
+        if plan.kind == GraphKind::TerminalPrefill && plan.batch_capacity >= 2 {
+            next_packed = Some((plan.batch_capacity, plan.packed_token_capacity, plan.origin));
+            break;
+        }
+        let dur = if plan.kind == GraphKind::Decode { 45 * MS } else { 95 * MS };
+        let f = Fence(s.submitted.0 + 1);
+        s.commit(&plan, f).unwrap();
+        s.advance_to(s.now_ns + dur).unwrap();
+        complete_timed(&mut s, &plan, f, 1, true, gpu_time(dur));
+    }
+    let (chosen_b, chosen_p, chosen_origin) =
+        next_packed.expect("post-seed extrapolated packed prefill should be discovered");
+    assert_eq!(chosen_origin, PlanOrigin::Discovery);
+    assert!(
+        chosen_p <= 1024,
+        "upward secant must avoid unmeasured 2048-token packed stall while decoders wait (got B={chosen_b}, P={chosen_p})"
+    );
+
+    // 2. When a packed shape (2, 128, 256) is strictly smaller than solo (512), packed (2, 128, 256)
+    //    serves as the cold seed, arms backoff on missing GPU timing, prevents Init from inheriting
+    //    horizon=0, and yields to the waiting decoder.
+    let mut s_small = build(
+        &[512, 2048],
+        &[
+            (GraphKind::TerminalPrefill, 2, 128, 256),
+            (GraphKind::TerminalPrefill, 4, 128, 512),
+        ],
+    );
+    let sd0 = add(&mut s_small, 1, 256, 64);
+    {
+        let now = s_small.now_ns;
+        let r = s_small.request_mut(sd0).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 256;
+        r.scheduled_consumed = 256;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(now);
+    }
+    assert!(!s_small.costs.has_measured_prefill_peer(GraphKind::TerminalPrefill));
+    let sp0 = add(&mut s_small, 2, 256, 16);
+    let sp1 = add(&mut s_small, 3, 256, 16);
+    initialize(&mut s_small, sp0);
+    initialize(&mut s_small, sp1);
+    let p_seed = s_small.plan().unwrap();
+    assert_eq!(
+        (p_seed.kind, p_seed.batch_capacity, p_seed.packed_token_capacity, p_seed.origin),
+        (GraphKind::TerminalPrefill, 2, 256, PlanOrigin::Discovery),
+        "packed 256 strictly smaller than solo 512 must be selected as cold seed"
+    );
+    let fs = Fence(s_small.submitted.0 + 1);
+    s_small.commit(&p_seed, fs).unwrap();
+    s_small.advance_to(s_small.now_ns + 50 * MS).unwrap();
+    complete_timed(&mut s_small, &p_seed, fs, 0, true, ExecutionTiming::default());
+    assert!(s_small.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+
+    // Newcomer in Init must run with positive duration (not horizon=0) and not clear backoff;
+    // then Decode wins ahead of retrying the backed-off packed seed.
+    let sp2 = add(&mut s_small, 4, 256, 16);
+    let sp3 = add(&mut s_small, 5, 256, 16);
+    let p_init = s_small.plan().unwrap();
+    assert_eq!(p_init.kind, GraphKind::Init);
+    assert!(p_init.estimated_duration_ns() > 0, "Init must not inherit horizon=0 from backed-off packed seed");
+    let fi = Fence(s_small.submitted.0 + 1);
+    s_small.commit(&p_init, fi).unwrap();
+    s_small.advance_to(s_small.now_ns + 2 * MS).unwrap();
+    complete_timed(&mut s_small, &p_init, fi, 0, true, gpu_time(2 * MS));
+    assert!(s_small.costs.prefill_discovery_availability().ordinary_cold_seed_backed_off);
+    let _ = (sp2, sp3);
+    let p_dec = s_small.plan().unwrap();
+    assert_eq!(p_dec.kind, GraphKind::Decode, "backed-off packed cold seed must yield to waiting decoder");
+
+    // 3. Pure concurrent short-prompt burst (no active decoders, age_price == 0.0) still discovers
+    //    the full fitting packed shape immediately without cold-seed throttling.
+    let mut burst = build(&[128, 256, 512, 2048], &packed_catalog);
+    for id in 10..26 {
+        let p = add(&mut burst, id, 128, 16);
+        initialize(&mut burst, p);
+    }
+    let burst_plan = burst.plan().unwrap();
+    assert_eq!(
+        (burst_plan.kind, burst_plan.batch_capacity, burst_plan.packed_token_capacity),
+        (GraphKind::TerminalPrefill, 16, 2048),
+        "zero-age concurrent burst must preserve immediate full packed discovery"
+    );
 }

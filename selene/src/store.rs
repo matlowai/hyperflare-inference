@@ -20,6 +20,14 @@ pub struct JobId(pub u64);
 /// Upper bounds in milliseconds for completed DRAM retirement paths.
 pub const RETIREMENT_LATENCY_MS: [u64; 8] = [10, 50, 100, 500, 1000, 5000, 15000, 30000];
 
+/// Upper bound per blocking wait inside shutdown drain and close loops so
+/// `Duration::MAX` timeouts never overflow platform timers and periodic
+/// progress updates stay timely.
+pub(crate) const DRAIN_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Interval between periodic progress lines during multi-second shutdown drains.
+pub(crate) const DRAIN_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A GPU checkpoint the scheduler published, as the worker reports it to the store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublishedCheckpoint {

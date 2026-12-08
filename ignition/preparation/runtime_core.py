@@ -301,6 +301,26 @@ def _graphs(graphs, *, recorder=None):
         if type(min_compute_sms) is not int or min_compute_sms < 0:
             raise ValueError(f"graph {name!r} min_compute_sms must be a nonnegative integer")
         extra = {"min_compute_sms": min_compute_sms} if min_compute_sms > 0 else {}
+        raw_policies = getattr(graph, "_flare_cooperative_grid_policies", None)
+        if raw_policies is not None:
+            from ignition.runtime_patches.static_triton import COOPERATIVE_GRID_POLICIES
+
+            if not isinstance(raw_policies, dict):
+                raise ValueError(f"graph {name!r} cooperative_grid_policies must be a dict")
+            bindings = []
+            for fn_handle, policy in raw_policies.items():
+                if type(fn_handle) is not int or fn_handle <= 0:
+                    raise ValueError(
+                        f"graph {name!r} cooperative_grid_policies function handle must be a positive integer"
+                    )
+                if policy not in COOPERATIVE_GRID_POLICIES:
+                    raise ValueError(
+                        f"graph {name!r} unsupported cooperative_grid_policy {policy!r}"
+                    )
+                bindings.append({"function": fn_handle, "policy": policy})
+            if bindings:
+                bindings.sort(key=lambda item: item["function"])
+                extra["cooperative_grid_policies"] = bindings
         if isinstance(graph, RecordedExportGraph):
             if graph.recorder is not recorder:
                 raise ValueError(f"graph {name!r} metadata belongs to another native module recorder")
@@ -333,9 +353,12 @@ def _cache_options(cache, options=None):
             preparation_manifest=None if options is None else options.get('preparation_manifest'),
             rebuild_manifest=None if options is None else options.get('rebuild_manifest'),
         )
-    return dict(cache=None if cache is None else str(cache.cache), no_weights=False if cache is None else cache.no_weights,
+    return dict(cache=None if cache is None or cache.cache is None else str(cache.cache),
+                no_weights=False if cache is None else cache.no_weights,
                 remote_cache=False if cache is None else cache.remote_cache,
-                reuse_weights=reuse)
+                reuse_weights=reuse,
+                lcm_atom_dir=None if cache is None or cache.lcm_atom_dir is None else str(cache.lcm_atom_dir),
+                lcm_shards=None if cache is None else cache.lcm_shards)
 
 
 def _cupti_path():
@@ -440,6 +463,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
                 "channel": ch.name,
                 "directory": str(ch.extent_directory),
                 "segments": [str(segment) for segment in ch.extent_segments],
+                **({"segment_names": list(ch.extent_segment_names)} if ch.extent_segment_names else {}),
             }
             for ch in getattr(prepared, "async_transfers", ())
             if ch.extent_directory

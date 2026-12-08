@@ -174,7 +174,18 @@ impl Metadata {
                 self.primary.tensor(&location.tensor)?
             } else {
                 if !containers.contains_key(&location.file) {
-                    let (_, file) = container::open_relative(root, &location.file)?;
+                    let (_, file) = container::open_relative(root, &location.file).map_err(
+                        |error| {
+                            if location.external_repository_id != 0 {
+                                invalid(format!(
+                                    "external payload companion {} (repository hint {}) is not materialized locally: {error}",
+                                    location.file, location.external_repository_id
+                                ))
+                            } else {
+                                error
+                            }
+                        },
+                    )?;
                     containers.insert(location.file.clone(), Container::open_pinned(file)?);
                 }
                 let companion = &containers[&location.file];
@@ -497,6 +508,7 @@ mod tests {
                     version: schema::FORMAT_VERSION,
                     locations,
                     available_deployments: vec![],
+                    external_repositories: vec![],
                 }
                 .encode_to_vec(),
             ),
@@ -613,6 +625,7 @@ mod tests {
                 payload_id: id.as_bytes().to_vec(),
                 file: String::new(),
                 tensor: "weights.layer-000".into(),
+                external_repository_id: 0,
             }],
             Some(bytes.clone()),
         );
@@ -667,11 +680,13 @@ mod tests {
                     payload_id: id.as_bytes().to_vec(),
                     file: "layer.safetensors".into(),
                     tensor: container::COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: missing.as_bytes().to_vec(),
                     file: "missing.safetensors".into(),
                     tensor: container::COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
             ],
             None,
@@ -730,6 +745,7 @@ mod tests {
                 payload_id: id.as_bytes().to_vec(),
                 file: "weights/tp4/rank-0/layer.safetensors".into(),
                 tensor: container::COMPANION_TENSOR.into(),
+                external_repository_id: 0,
             }],
             None,
         );

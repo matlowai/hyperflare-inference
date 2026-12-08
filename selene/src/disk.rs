@@ -143,7 +143,7 @@ impl Faults {
             thread::sleep(Duration::from_millis(self.delay_ms));
         }
         if self.disk_full.as_ref().is_some_and(|path| path.exists()) {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
         }
         Ok(())
     }
@@ -342,6 +342,17 @@ pub struct Reply {
     pub payload: Option<Arc<Vec<u8>>>,
 }
 
+/// Outcome of [`DiskThread::wait_reply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitStatus {
+    /// One or more replies were collected from the worker.
+    Replied,
+    /// Blocked for the requested timeout without receiving a reply.
+    TimedOut,
+    /// Did not block because the worker was idle, disconnected, or timeout was zero.
+    Unavailable,
+}
+
 pub struct DiskThread {
     sender: Option<SyncSender<Job>>,
     receiver: Receiver<Reply>,
@@ -452,6 +463,34 @@ impl DiskThread {
             self.outstanding
                 .set(self.outstanding.get().saturating_sub(1));
             replies.push(reply);
+        }
+    }
+
+    /// Block up to `timeout` for at least one reply from the worker, then drain
+    /// every ready reply without blocking again.
+    pub fn wait_reply(
+        &self,
+        timeout: std::time::Duration,
+        replies: &mut Vec<Reply>,
+    ) -> WaitStatus {
+        let before = replies.len();
+        self.poll(replies);
+        if replies.len() > before {
+            return WaitStatus::Replied;
+        }
+        if self.is_idle() || timeout.is_zero() {
+            return WaitStatus::Unavailable;
+        }
+        match self.receiver.recv_timeout(timeout) {
+            Ok(reply) => {
+                self.outstanding
+                    .set(self.outstanding.get().saturating_sub(1));
+                replies.push(reply);
+                self.poll(replies);
+                WaitStatus::Replied
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => WaitStatus::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => WaitStatus::Unavailable,
         }
     }
 
@@ -872,6 +911,13 @@ impl Worker {
                         file.set_len(final_length)
                             .map_err(|e| io_failure("size record", e))?;
                         self.publish(&file, &temporary, &path, true)?;
+                        if span.offset == 0 {
+                            // SAFETY: The caller retains immutable input until this job completes.
+                            let bytes = unsafe { raw_slice(span.address, span.length) };
+                            if let Some(meta) = crate::record::Header::metadata_slice(bytes) {
+                                crate::shared::catalog::append_published(&path, &file, meta);
+                            }
+                        }
                     }
                     Ok(bytes)
                 })();
@@ -1195,6 +1241,8 @@ impl Worker {
             .set_len(writing.header.length(writing.row_required))
             .map_err(|e| io_failure("size record", e))?;
         self.publish(&writing.file, &writing.temporary, path, sync)?;
+        #[cfg(unix)]
+        crate::shared::catalog::append_published(path, &writing.file, &encoded);
         Ok(writing.bytes)
     }
 
@@ -1438,6 +1486,10 @@ impl Worker {
                 Err(e) => return Err(io_failure("create packed record file", e).into()),
             };
             self.publish(&file, &temporary, path, sync)?;
+            #[cfg(unix)]
+            if let Some(meta) = crate::record::Header::metadata_slice(metadata) {
+                crate::shared::catalog::append_published(path, &file, meta);
+            }
             Ok(total)
         })();
         if outcome.is_err() {
@@ -1819,17 +1871,28 @@ fn preallocate(_file: &File, _length: u64) -> io::Result<()> {
 }
 
 fn truncate(path: &Path, length: u64) -> Result<u64> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .write(true)
         .open(path)
-        .and_then(|file| file.set_len(length))
-        .map(|()| 0)
         .map_err(|error| {
             io_failure(
                 format!("truncate record file {} to {length} bytes", path.display()),
                 error,
             )
-        })
+        })?;
+    #[cfg(unix)]
+    let old_meta = file.metadata().ok();
+    file.set_len(length).map_err(|error| {
+        io_failure(
+            format!("truncate record file {} to {length} bytes", path.display()),
+            error,
+        )
+    })?;
+    #[cfg(unix)]
+    if let (Some(old), Ok(new)) = (old_meta, file.metadata()) {
+        crate::shared::catalog::append_stat_update(path, &old, &new);
+    }
+    Ok(0)
 }
 
 fn unlink(path: &Path) -> Result<u64> {
@@ -4009,8 +4072,9 @@ mod tests {
         assert_eq!(opened, committed_zero);
         writer.close(JobId(11)).unwrap();
 
-        // File truncated after a valid header retries the block-aligned remainder to confirm
-        // EOF, then falls back to reading the header block and fails reading checksums (4 chunks).
+        // File truncated after a valid header fails the combined read (Linux retries the
+        // block-aligned remainder to confirm EOF before falling back, submitting 4 chunks;
+        // Windows IOCP reports the short read directly, submitting 3 chunks).
         let truncated = directory.join("truncated.ckpt");
         fs::write(&truncated, committed_multi.encode().unwrap()).unwrap();
         writer.ring.submitted_chunks = 0;
@@ -4018,7 +4082,8 @@ mod tests {
             .open(JobId(12), truncated, multi_header)
             .unwrap_err();
         assert!(err.to_string().contains("short direct read"), "{err}");
-        assert_eq!(writer.ring.submitted_chunks, 4);
+        let expected_chunks = if cfg!(windows) { 3 } else { 4 };
+        assert_eq!(writer.ring.submitted_chunks, expected_chunks);
 
         drop(writer);
         fs::remove_dir_all(directory).unwrap();
@@ -4837,5 +4902,91 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         disk.close().unwrap();
+    }
+
+    #[test]
+    fn wait_reply_wakes_promptly_and_handles_idle_or_timeout() {
+        let (gate, ready, release) = IoGate::new();
+        let mut disk = DiskThread::start_with_faults(
+            "disk-wait-reply",
+            Faults {
+                io_gate: Some(gate),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut replies = Vec::new();
+        // Idle worker returns Unavailable immediately without sleeping for the timeout.
+        let idle_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Unavailable
+        );
+        assert!(idle_start.elapsed() < Duration::from_millis(200));
+        assert!(replies.is_empty());
+
+        let missing = std::env::temp_dir().join(format!(
+            "flare-disk-wait-reply-missing-{}",
+            std::process::id()
+        ));
+        disk.submit(Job::Unlink {
+            id: JobId(1),
+            path: missing.clone(),
+        })
+        .unwrap();
+        // Unlink does not trigger io_gate; wait_reply wakes far before the 5s timeout.
+        let wake_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Replied
+        );
+        assert!(wake_start.elapsed() < Duration::from_millis(500));
+        assert_eq!(replies.len(), 1);
+        succeeded(&replies[0]);
+        assert!(disk.is_idle());
+
+        // Zero timeout on an idle worker returns Unavailable immediately.
+        replies.clear();
+        assert_eq!(
+            disk.wait_reply(Duration::ZERO, &mut replies),
+            WaitStatus::Unavailable
+        );
+
+        // Blocked on IoGate: wait_reply returns TimedOut on short timeout, then Replied once released.
+        let dir = std::env::temp_dir().join(format!(
+            "flare-disk-wait-reply-dir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("record.ckpt");
+        fs::write(&target, b"0123456789").unwrap();
+        disk.submit(Job::Truncate {
+            id: JobId(2),
+            path: target.clone(),
+            length: 4,
+        })
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let timeout_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_millis(15), &mut replies),
+            WaitStatus::TimedOut
+        );
+        assert!(timeout_start.elapsed() >= Duration::from_millis(10));
+        assert!(timeout_start.elapsed() < Duration::from_millis(500));
+        release.send(()).unwrap();
+        let resume_start = Instant::now();
+        assert_eq!(
+            disk.wait_reply(Duration::from_secs(5), &mut replies),
+            WaitStatus::Replied
+        );
+        assert!(resume_start.elapsed() < Duration::from_millis(500));
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].id, JobId(2));
+        succeeded(&replies[0]);
+        assert_eq!(fs::metadata(&target).unwrap().len(), 4);
+        disk.close().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

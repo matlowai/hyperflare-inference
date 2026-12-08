@@ -75,9 +75,24 @@ class GraphSignature:
                 raise ValueError("draft depth requires a speculation-enabled graph")
         elif self.prefill_capacity:
             raise ValueError("only mixed graphs declare a separate prefill capacity")
-        if (type(self.packed_token_capacity) is not int or self.packed_token_capacity < 0
-                or (self.packed_token_capacity and (self.kind != "speculative"
-                    or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity))):
+        if type(self.packed_token_capacity) is not int or self.packed_token_capacity < 0:
+            raise ValueError("packed token capacity must be a nonnegative integer")
+        if self.kind in ("prefill", "terminal_prefill") and self.batch_capacity >= 2:
+            if (not 2 <= self.batch_capacity <= MAX_CONCURRENCY
+                    or self.packed_token_capacity < 64
+                    or self.packed_token_capacity % 64
+                    or self.packed_token_capacity >= 1 << 31
+                    or self.token_capacity > self.packed_token_capacity
+                    or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity):
+                raise ValueError(
+                    "packed prefill graphs require aligned total token capacity within the batch and per-request bounds"
+                )
+            if any(name in self.inputs for name in (
+                    "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right")):
+                raise ValueError("packed prefill graphs do not support vision inputs")
+        elif self.packed_token_capacity and (
+                self.kind != "speculative"
+                or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity):
             raise ValueError("packed verification capacity must fit the batch and per-request prefix bounds")
         if self.kind == "speculative":
             if "speculative_prefix_limits" in self.inputs and (
@@ -178,6 +193,7 @@ class AsyncTransferChannel:
     alignment: int = 4096
     extent_directory: str = ""
     extent_segments: tuple[str, ...] = ()
+    extent_segment_names: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name.strip():
@@ -224,6 +240,8 @@ class AsyncTransferChannel:
                 f"async transfer alignment {self.alignment} exceeds core container alignment 4096 "
                 "for external extents"
             )
+        if self.extent_segment_names and len(self.extent_segment_names) != len(self.extent_segments):
+            raise ValueError("async transfer extent_segment_names must match extent_segments length")
 
 
 @dataclass(frozen=True)
@@ -234,16 +252,35 @@ class StridedFieldSpec:
     destination_stride: int
     source_offset: int
     nbytes: int
+    inner_count: int = 1
+    inner_source_stride: int = 0
+    inner_destination_stride: int = 0
 
     def __post_init__(self):
         if type(self.address) is not int or self.address <= 0:
             raise ValueError("strided field address must be a positive integer")
         if type(self.nbytes) is not int or self.nbytes <= 0:
             raise ValueError("strided field nbytes must be a positive integer")
-        if type(self.destination_stride) is not int or self.destination_stride < self.nbytes:
-            raise ValueError("strided field destination_stride must be >= nbytes")
         if type(self.source_offset) is not int or self.source_offset < 0:
             raise ValueError("strided field source_offset must be nonnegative")
+        if type(self.inner_count) is not int or self.inner_count < 0:
+            raise ValueError("strided field inner_count must be a nonnegative integer")
+        if type(self.inner_source_stride) is not int or self.inner_source_stride < 0:
+            raise ValueError("strided field inner_source_stride must be nonnegative")
+        if type(self.inner_destination_stride) is not int or self.inner_destination_stride < 0:
+            raise ValueError("strided field inner_destination_stride must be nonnegative")
+        if self.inner_count <= 1:
+            if self.inner_source_stride != 0 or self.inner_destination_stride != 0:
+                raise ValueError("strided field inner strides must be 0 when inner_count <= 1")
+            inner_dst_span = self.nbytes
+        else:
+            if self.inner_source_stride < self.nbytes:
+                raise ValueError("strided field inner_source_stride must be >= nbytes")
+            if self.inner_destination_stride < self.nbytes:
+                raise ValueError("strided field inner_destination_stride must be >= nbytes")
+            inner_dst_span = (self.inner_count - 1) * self.inner_destination_stride + self.nbytes
+        if type(self.destination_stride) is not int or self.destination_stride < inner_dst_span:
+            raise ValueError("strided field destination_stride must cover its inner span")
 
 
 @dataclass(frozen=True)
@@ -269,7 +306,12 @@ class StridedInitializerSpec:
         if not self.fields or any(not isinstance(f, StridedFieldSpec) for f in self.fields):
             raise ValueError("strided initializer requires at least one StridedFieldSpec")
         for f in self.fields:
-            if f.source_offset + f.nbytes > self.record_stride:
+            inner_src_span = (
+                f.nbytes
+                if f.inner_count <= 1
+                else (f.inner_count - 1) * f.inner_source_stride + f.nbytes
+            )
+            if f.source_offset + inner_src_span > self.record_stride:
                 raise ValueError("strided field source range exceeds record_stride")
 
     def to_native_dict(self) -> dict[str, Any]:
@@ -284,6 +326,15 @@ class StridedInitializerSpec:
                     "destination_stride": f.destination_stride,
                     "source_offset": f.source_offset,
                     "nbytes": f.nbytes,
+                    **(
+                        {
+                            "inner_count": f.inner_count,
+                            "inner_source_stride": f.inner_source_stride,
+                            "inner_destination_stride": f.inner_destination_stride,
+                        }
+                        if f.inner_count > 1
+                        else {}
+                    ),
                 }
                 for f in self.fields
             ],

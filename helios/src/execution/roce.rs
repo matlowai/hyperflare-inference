@@ -61,6 +61,7 @@ unsafe extern "C" {
     ) -> *mut Context;
     fn roce_enable_ring(c: *mut Context) -> c_int;
     fn roce_enable_ring_open(c: *mut Context) -> c_int;
+    fn roce_set_hairpin_peers(c: *mut Context, peers: *const u8, n: c_int) -> c_int;
     fn roce_local_blob(c: *mut Context, out: *mut c_void, out_len: u64) -> c_int;
     fn roce_connect(
         c: *mut Context,
@@ -149,8 +150,11 @@ impl RoceTransport {
                 "core RoCE region differs from the proxy's layout for its geometry",
             ));
         }
-        if (topology.shape.relays() && !(2..=16).contains(&spec.world))
-            || topology.routes.len() != spec.world
+        topology.shape.validate_serving_world(spec.world)?;
+        topology
+            .shape
+            .validate_serving_collectives(spec.requires_closed_ring_proxy)?;
+        if topology.routes.len() != spec.world
             || !(1..=super::roce_fabric::MAX_RAILS).contains(&topology.rails)
         {
             return Err(failure(format!(
@@ -177,6 +181,20 @@ impl RoceTransport {
                     topology.hcas.len()
                 )));
             }
+        }
+        if topology.direct.len() != spec.world {
+            return Err(failure(format!(
+                "RoCE topology has {} direct-link flags for {} ranks",
+                topology.direct.len(),
+                spec.world
+            )));
+        }
+        if topology.hairpin_transit.len() != spec.world {
+            return Err(failure(format!(
+                "RoCE topology has {} hairpin-transit flags for {} ranks",
+                topology.hairpin_transit.len(),
+                spec.world
+            )));
         }
         if topology.gid_indices.len() != topology.hcas.len() {
             return Err(failure(format!(
@@ -228,6 +246,10 @@ impl RoceTransport {
         }
         let enabled = match topology.shape {
             Shape::Mesh => 0,
+            Shape::HairpinRing | Shape::HairpinChain => {
+                let transit = hairpin_transit_mask(topology, spec.rank);
+                unsafe { roce_set_hairpin_peers(context, transit.as_ptr(), transit.len() as c_int) }
+            }
             Shape::Ring => unsafe { roce_enable_ring(context) },
             Shape::Chain => unsafe { roce_enable_ring_open(context) },
         };
@@ -362,6 +384,18 @@ fn check_control(rank: usize, words: &[AtomicU32]) -> Result<()> {
     Ok(())
 }
 
+fn hairpin_transit_mask(topology: &Topology, rank: usize) -> Vec<u8> {
+    if !topology.shape.is_hairpin() {
+        return vec![0; topology.hairpin_transit.len()];
+    }
+    topology
+        .hairpin_transit
+        .iter()
+        .enumerate()
+        .map(|(peer, &transit)| u8::from(peer != rank && transit))
+        .collect()
+}
+
 impl Drop for RoceTransport {
     fn drop(&mut self) {
         // Stops the posting thread before releasing queue pairs and memory registrations.
@@ -393,6 +427,7 @@ mod tests {
             pipe_bytes: 4096,
             varlen_bytes: 4096,
             ctrl_offset: layout[3],
+            requires_closed_ring_proxy: false,
         };
         let topology = Topology {
             hcas: vec!["rail0".into(), "rail1".into()],
@@ -401,6 +436,7 @@ mod tests {
             rails: 2,
             routes: vec![vec![], vec![(0, 0), (1, 1)], vec![], vec![(0, 0), (1, 1)]],
             direct: vec![false; 4],
+            hairpin_transit: vec![false; 4],
             shape: Shape::Ring,
             links: super::super::roce_fabric::Links::All,
         };
@@ -438,6 +474,93 @@ mod tests {
     }
 
     #[test]
+    fn closed_ring_collective_core_rejected_for_hairpin_and_allowed_for_ring_proxy_at_same_abi() {
+        let (region, mut spec, mut topology) = specification();
+        // Same PROXY_ABI (14) for both a core emitting closed-ring 1-hop collectives
+        // (KIND_RING2_STEP1/2, KIND_RING_RS/AG/RSAG) and a mesh-compatible core.
+        assert_eq!(spec.proxy_abi, PROXY_ABI);
+        spec.requires_closed_ring_proxy = true;
+
+        // Every non-Ring shape must be rejected before modifying the live region, directing
+        // operators to `--roce-ring --roce-proxy`.
+        for (shape, routes) in [
+            (
+                Shape::HairpinRing,
+                vec![
+                    vec![],
+                    vec![(0, 0), (1, 1)],
+                    vec![(0, 0), (1, 1)],
+                    vec![(0, 0), (1, 1)],
+                ],
+            ),
+            (
+                Shape::HairpinChain,
+                vec![
+                    vec![],
+                    vec![(0, 0), (1, 1)],
+                    vec![(0, 0), (1, 1)],
+                    vec![(0, 0), (1, 1)],
+                ],
+            ),
+            (
+                Shape::Mesh,
+                vec![
+                    vec![],
+                    vec![(0, 0), (1, 1)],
+                    vec![(0, 0), (1, 1)],
+                    vec![(0, 0), (1, 1)],
+                ],
+            ),
+            (
+                Shape::Chain,
+                vec![vec![], vec![(0, 0), (1, 1)], vec![], vec![]],
+            ),
+        ] {
+            let mut topo = topology.clone();
+            topo.shape = shape;
+            topo.routes = routes;
+            // SAFETY: Collective validation fails before touching the live region.
+            let err = unsafe { RoceTransport::open(&spec, &topo) }
+                .err()
+                .expect("closed-ring core must not open without CPU ring proxy")
+                .to_string();
+            assert!(
+                err.contains("--roce-ring --roce-proxy"),
+                "{shape:?}: {err}"
+            );
+            assert!(region.iter().all(|byte| *byte == 0x5a));
+        }
+
+        // Under Shape::Ring (`--roce-ring --roce-proxy`), collective validation passes and
+        // subsequent null-address preflight runs instead.
+        let mut ring_spec = spec.clone();
+        ring_spec.region_address = 0;
+        let err = unsafe { RoceTransport::open(&ring_spec, &topology) }
+            .err()
+            .expect("null address must fail after collective check")
+            .to_string();
+        assert!(err.contains("region address is null"), "{err}");
+
+        // A mesh-compatible core at the SAME ABI (14) passes collective validation under
+        // Shape::HairpinRing and reaches null-address preflight instead.
+        let mut mesh_spec = spec;
+        mesh_spec.requires_closed_ring_proxy = false;
+        mesh_spec.region_address = 0;
+        topology.shape = Shape::HairpinRing;
+        topology.routes = vec![
+            vec![],
+            vec![(0, 0), (1, 1)],
+            vec![(0, 0), (1, 1)],
+            vec![(0, 0), (1, 1)],
+        ];
+        let err = unsafe { RoceTransport::open(&mesh_spec, &topology) }
+            .err()
+            .expect("null address must fail after collective check")
+            .to_string();
+        assert!(err.contains("region address is null"), "{err}");
+    }
+
+    #[test]
     fn peer_records_require_one_native_ring_protocol() {
         // SAFETY: This query has no arguments, device access, or allocation.
         let size = unsafe { roce_blob_bytes() } as usize;
@@ -468,7 +591,7 @@ mod tests {
     #[test]
     fn rejects_incompatible_core_and_routes_before_modifying_region() {
         let (region, spec, topology) = specification();
-        for case in 0..11 {
+        for case in 0..13 {
             let mut spec = spec.clone();
             let mut topology = topology.clone();
             match case {
@@ -487,6 +610,12 @@ mod tests {
                 10 => {
                     topology.gid_indices.pop();
                 }
+                11 => {
+                    topology.direct.pop();
+                }
+                12 => {
+                    topology.hairpin_transit.pop();
+                }
                 _ => unreachable!(),
             }
             // SAFETY: Every case fails preflight before accessing or registering the region.
@@ -498,6 +627,87 @@ mod tests {
             );
             assert!(region.iter().all(|byte| *byte == 0x5a));
         }
+    }
+
+    #[test]
+    fn hairpin_open_rejects_more_than_four_ranks_before_modifying_region() {
+        let mut layout = [0; 17];
+        // SAFETY: The C layout function writes exactly seventeen words and opens no devices.
+        assert_eq!(
+            unsafe { roce_layout(6, 4096, 4096, 4096, layout.as_mut_ptr()) },
+            0
+        );
+        let mut region = vec![0x5a; layout[4] as usize];
+        let spec = RoceSpec {
+            proxy_abi: PROXY_ABI,
+            world: 6,
+            rank: 0,
+            region_address: region.as_mut_ptr() as u64,
+            region_bytes: layout[4],
+            counters_address: 0,
+            counters_bytes: 0,
+            slot_bytes: 4096,
+            pipe_bytes: 4096,
+            varlen_bytes: 4096,
+            ctrl_offset: layout[3],
+            requires_closed_ring_proxy: false,
+        };
+        let full_routes = vec![
+            vec![],
+            vec![(0, 0), (1, 1)],
+            vec![(0, 0), (1, 1)],
+            vec![(0, 0), (1, 1)],
+            vec![(0, 0), (1, 1)],
+            vec![(0, 0), (1, 1)],
+        ];
+        for shape in [Shape::HairpinRing, Shape::HairpinChain] {
+            let topology = Topology {
+                hcas: vec!["rail0".into(), "rail1".into()],
+                gid_indices: vec![3, 3],
+                traffic_class: 0,
+                rails: 2,
+                routes: full_routes.clone(),
+                direct: vec![false; 6],
+                hairpin_transit: vec![false, false, true, true, true, false],
+                shape,
+                links: super::super::roce_fabric::Links::All,
+            };
+            // SAFETY: World-size validation fails before touching the live region.
+            let err = unsafe { RoceTransport::open(&spec, &topology) }
+                .err()
+                .expect("6-rank hairpin transport must be rejected")
+                .to_string();
+            assert!(err.contains("at most 4 ranks"), "{shape:?}: {err}");
+            assert!(err.contains("--roce-proxy"), "{shape:?}: {err}");
+            assert!(region.iter().all(|byte| *byte == 0x5a));
+        }
+
+        // CPU-proxy ring with 6 ranks passes world validation and reaches the null-address check.
+        let mut ring_spec = spec;
+        ring_spec.region_address = 0;
+        let ring_topology = Topology {
+            hcas: vec!["rail0".into(), "rail1".into()],
+            gid_indices: vec![3, 3],
+            traffic_class: 0,
+            rails: 2,
+            routes: vec![
+                vec![],
+                vec![(0, 0), (1, 1)],
+                vec![],
+                vec![],
+                vec![],
+                vec![(0, 0), (1, 1)],
+            ],
+            direct: vec![false; 6],
+            hairpin_transit: vec![false; 6],
+            shape: Shape::Ring,
+            links: super::super::roce_fabric::Links::All,
+        };
+        let err = unsafe { RoceTransport::open(&ring_spec, &ring_topology) }
+            .err()
+            .expect("null address must fail after world validation")
+            .to_string();
+        assert!(err.contains("region address is null"), "{err}");
     }
 
     #[test]
@@ -600,5 +810,113 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn hairpin_transit_mask_paces_only_multihop_peers_and_rejects_null_context() {
+        use super::super::roce_fabric::{Endpoint, Fabric, Links};
+
+        let endpoint = |name: &str, address: &str| {
+            let (ip, prefix) = address.split_once('/').unwrap();
+            Endpoint {
+                name: name.into(),
+                ipv4: Some((ip.parse().unwrap(), prefix.parse().unwrap())),
+                ..Default::default()
+            }
+        };
+        let topology_for =
+            |endpoints: &[Vec<Endpoint>], rank: usize, shape: Shape, links: Links| {
+                let fabric = Fabric {
+                    gid_indices: vec![3; endpoints[rank].len()],
+                    traffic_class: 0,
+                    endpoints: endpoints[rank].clone(),
+                };
+                fabric.topology(endpoints, rank, shape, links).unwrap()
+            };
+
+        // 4-rank cabled physical ring from rank 1: ranks 0 and 2 are 1-hop direct, rank 3 is 2-hop.
+        let ring4: Vec<Vec<Endpoint>> = (0..4)
+            .map(|rank| {
+                let prev = (rank + 3) % 4;
+                vec![
+                    endpoint("cw0", &format!("10.{}.0.1/30", rank + 1)),
+                    endpoint("cw1", &format!("10.{}.1.1/30", rank + 1)),
+                    endpoint("ccw0", &format!("10.{}.0.2/30", prev + 1)),
+                    endpoint("ccw1", &format!("10.{}.1.2/30", prev + 1)),
+                ]
+            })
+            .collect();
+        let topo = topology_for(&ring4, 1, Shape::HairpinRing, Links::All);
+        assert_eq!(hairpin_transit_mask(&topo, 1), vec![0, 0, 0, 1]);
+
+        // 2-rank cabled ring has only a 1-hop neighbor and needs no multi-hop pacing.
+        let ring2 = vec![
+            vec![
+                endpoint("d0", "10.1.0.1/30"),
+                endpoint("d1", "10.1.1.1/30"),
+            ],
+            vec![
+                endpoint("d0", "10.1.0.2/30"),
+                endpoint("d1", "10.1.1.2/30"),
+            ],
+        ];
+        let topo = topology_for(&ring2, 0, Shape::HairpinRing, Links::All);
+        assert_eq!(hairpin_transit_mask(&topo, 0), vec![0, 0]);
+
+        // 4-rank cabled open chain: rank 0 paces peers 2 and 3; rank 1 paces peer 3 only.
+        let chain4 = vec![
+            vec![
+                endpoint("r0", "10.1.0.1/30"),
+                endpoint("r1", "10.1.1.1/30"),
+            ],
+            vec![
+                endpoint("l0", "10.1.0.2/30"),
+                endpoint("l1", "10.1.1.2/30"),
+                endpoint("r0", "10.2.0.1/30"),
+                endpoint("r1", "10.2.1.1/30"),
+            ],
+            vec![
+                endpoint("l0", "10.2.0.2/30"),
+                endpoint("l1", "10.2.1.2/30"),
+                endpoint("r0", "10.3.0.1/30"),
+                endpoint("r1", "10.3.1.1/30"),
+            ],
+            vec![
+                endpoint("l0", "10.3.0.2/30"),
+                endpoint("l1", "10.3.1.2/30"),
+            ],
+        ];
+        let topo = topology_for(&chain4, 0, Shape::HairpinChain, Links::All);
+        assert_eq!(hairpin_transit_mask(&topo, 0), vec![0, 0, 1, 1]);
+        let topo = topology_for(&chain4, 1, Shape::HairpinChain, Links::All);
+        assert_eq!(hairpin_transit_mask(&topo, 1), vec![0, 0, 0, 1]);
+
+        // Ordinary 4-rank switch-only layout: every peer routes end to end on shared subnets, so
+        // no peer is marked as hairpin transit and no 2-segment pacing window is imposed.
+        let switched4: Vec<Vec<Endpoint>> = (0..4)
+            .map(|rank| {
+                vec![
+                    endpoint("f0", &format!("10.1.0.{}/24", rank + 1)),
+                    endpoint("f1", &format!("10.2.0.{}/24", rank + 1)),
+                ]
+            })
+            .collect();
+        for shape in [Shape::HairpinRing, Shape::HairpinChain] {
+            for links in [Links::All, Links::Shared] {
+                let topo = topology_for(&switched4, 0, shape, links);
+                assert_eq!(
+                    hairpin_transit_mask(&topo, 0),
+                    vec![0, 0, 0, 0],
+                    "{shape:?} {links:?}"
+                );
+            }
+        }
+
+        let mask = [0u8, 0, 0, 1];
+        // SAFETY: NULL context is rejected immediately before dereferencing either pointer.
+        assert_eq!(
+            unsafe { roce_set_hairpin_peers(std::ptr::null_mut(), mask.as_ptr(), 4) },
+            -1
+        );
     }
 }

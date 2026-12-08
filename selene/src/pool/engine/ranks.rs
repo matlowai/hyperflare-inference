@@ -12,7 +12,7 @@
 //! rank 0 (destination pages, pins) until every rank's `Done` is in: a rank whose drain can
 //! never be established is quarantined and stops the pool instead.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{Error, Result};
 
@@ -31,12 +31,14 @@ pub(crate) enum RankEvent {
         index: u32,
         result: std::result::Result<(), String>,
         sums: Option<SliceSums>,
+        excluded_wait: Duration,
     },
     Done {
         rank: usize,
         xfer: u64,
         result: std::result::Result<(), String>,
         quarantined: bool,
+        excluded_wait: Duration,
     },
     /// The rank's agent will not use the pool (for instance its registration was not
     /// approved).
@@ -57,6 +59,10 @@ pub(crate) struct PeerPart {
     pub(crate) shared: bool,
     /// The agent's `Done`: the rank has drained and covered its slice (or failed).
     pub(crate) done: Option<std::result::Result<(), String>>,
+    /// Instant rank 0 observed this peer's `Done`.
+    pub(crate) done_at: Option<std::time::Instant>,
+    /// Copier wait reported by this peer on successful `Done`.
+    pub(crate) excluded_wait: std::time::Duration,
     /// The agent could not prove it drained.
     pub(crate) quarantined: bool,
     pub(crate) cancelled: bool,
@@ -210,6 +216,8 @@ impl Ranks {
                 xfer,
                 shared,
                 done: None,
+                done_at: None,
+                excluded_wait: std::time::Duration::ZERO,
                 quarantined: false,
                 cancelled: false,
             });
@@ -465,6 +473,7 @@ impl Ranks {
                 ok,
                 error,
                 sums,
+                excluded_wait,
             } => {
                 let result = if ok { Ok(()) } else { Err(error) };
                 events.push(RankEvent::WindowDone {
@@ -473,6 +482,7 @@ impl Ranks {
                     index,
                     result,
                     sums,
+                    excluded_wait,
                 });
             }
             Msg::Done {
@@ -480,12 +490,14 @@ impl Ranks {
                 ok,
                 error,
                 quarantined,
+                excluded_wait,
             } => {
                 events.push(RankEvent::Done {
                     rank,
                     xfer,
                     result: if ok { Ok(()) } else { Err(error) },
                     quarantined,
+                    excluded_wait,
                 });
             }
             _ => self.lose(
@@ -551,7 +563,6 @@ mod tests {
         pool::rank::memory_links,
         shared::{Geometry, RankPlanes},
     };
-    use std::time::Duration;
 
     #[test]
     fn an_agent_is_bound_only_after_hello_names_the_pool() {

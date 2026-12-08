@@ -7,7 +7,7 @@
 use super::*;
 use std::collections::HashSet;
 
-type Projection = [u64; 14];
+type Projection = [u64; 16];
 type Action = [u64; 3];
 
 const MAX_SUBMISSIONS: u64 = 4;
@@ -61,6 +61,132 @@ fn completion_records(scheduler: &RequestScheduler, fence: Fence) -> Vec<Complet
 }
 
 impl Fixture {
+    fn new_packed_prefill() -> Self {
+        use crate::execution::{GraphDescriptor, SamplingMode};
+
+        let mut scheduler = tests::scheduler(2, 64, 16);
+        scheduler.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        scheduler
+            .terminal_prefill_graphs(&[64, 128, 256, 512])
+            .unwrap();
+        scheduler
+            .packed_prefill_graphs(&[
+                (GraphKind::Prefill, 2, 256, 512),
+                (GraphKind::TerminalPrefill, 2, 256, 512),
+            ])
+            .unwrap();
+        let mut graphs = tests::duration_graphs(2);
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+            for cap in [64usize, 128, 256, 512] {
+                if !graphs.iter().any(|g| {
+                    g.kind == kind
+                        && g.batch_capacity == 1
+                        && g.token_capacity == cap
+                        && g.packed_token_capacity == 0
+                }) {
+                    graphs.push(GraphDescriptor {
+                        name: format!("{kind:?}-1-{cap}"),
+                        kind,
+                        sampling_mode: SamplingMode::General,
+                        handle: 1,
+                        batch_capacity: 1,
+                        token_capacity: cap,
+                        prefill_capacity: 0,
+                        packed_token_capacity: 0,
+                        draft_tokens: 0,
+                        confidence_width: 0,
+                        estimated_duration_ns: 0,
+                        input_bindings: vec![],
+                        tuned_bindings: vec![],
+                    });
+                }
+            }
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-2-256-512"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 2,
+                token_capacity: 256,
+                prefill_capacity: 0,
+                packed_token_capacity: 512,
+                draft_tokens: 0,
+                confidence_width: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![],
+                tuned_bindings: vec![],
+            });
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+            for cap in [64usize, 128, 256, 512] {
+                let solo = ScheduledStep {
+                    draft_tokens: 0,
+                    kind,
+                    batch_capacity: 1,
+                    token_capacity: cap,
+                    packed_token_capacity: 0,
+                    mixed: None,
+                    lanes: vec![],
+                    requires_feedback: kind == GraphKind::TerminalPrefill,
+                };
+                scheduler
+                    .costs
+                    .set_measured(&solo, (cap as u64 / 64) * 5_000_000);
+            }
+            let packed = ScheduledStep {
+                draft_tokens: 0,
+                kind,
+                batch_capacity: 2,
+                token_capacity: 256,
+                packed_token_capacity: 512,
+                mixed: None,
+                lanes: vec![],
+                requires_feedback: kind == GraphKind::TerminalPrefill,
+            };
+            // Non-terminal packed Prefill skips LM head / sampling and is faster than TerminalPrefill.
+            let packed_ns = if kind == GraphKind::Prefill {
+                20_000_000
+            } else {
+                25_000_000
+            };
+            scheduler.costs.set_measured(&packed, packed_ns);
+        }
+        // 768-token prompts exceed the 512-token single-chunk solo limit so step 1 uses
+        // pipelined non-terminal packed Prefill (barrier = 0) and subsequent steps exercise
+        // feedback-exclusive packed TerminalPrefill (barrier = 1).
+        for slot in 0..2 {
+            let mut spec = tests::spec(768, 32);
+            spec.prompt[0] = 200 + slot as u32;
+            assert_eq!(scheduler.admit(spec).unwrap().slot as usize, slot);
+        }
+        for _ in 0..8 {
+            if scheduler
+                .slots
+                .iter()
+                .all(|slot| slot.request.as_ref().unwrap().phase == RequestPhase::Prefill)
+            {
+                let fence_origin = scheduler.submitted.0;
+                assert_eq!(scheduler.completed.0, fence_origin);
+                return Self {
+                    scheduler,
+                    fence_origin,
+                    last_plan: None,
+                };
+            }
+            let plan = scheduler
+                .plan()
+                .expect("packed-prefill warmup must complete Init");
+            let fence = Fence(scheduler.submitted.0 + 1);
+            scheduler.commit(&plan, fence).unwrap();
+            let records = completion_records(&scheduler, fence);
+            scheduler
+                .complete(fence, &records, Default::default())
+                .unwrap();
+        }
+        panic!("packed-prefill warmup did not reach two prefill requests");
+    }
+
     fn new() -> Self {
         let mut scheduler = tests::scheduler(2, 64, 16);
         for slot in 0..2 {
@@ -102,7 +228,7 @@ impl Fixture {
 
     fn projection(&self) -> Projection {
         let s = &self.scheduler;
-        let mut result = [0; 14];
+        let mut result = [0; 16];
         result[0] = self.logical_fence(s.submitted);
         result[1] = self.logical_fence(s.completed);
         for (index, slot) in s.slots.iter().enumerate() {
@@ -129,6 +255,11 @@ impl Fixture {
                         .map(|retired| retired.through)
                 })
                 .map_or(0, |fence| self.logical_fence(fence));
+            result[14 + index] = u64::from(
+                slot.request
+                    .as_ref()
+                    .is_some_and(|request| request.grammar_constrained),
+            );
         }
         for (index, (fence, submission)) in s.submissions.iter().enumerate() {
             assert!(index < 2);
@@ -329,7 +460,7 @@ impl Fixture {
                     if !request.paused_for_park
                         && request.pending == 0
                         && request.phase == RequestPhase::Decode
-                        && !request.grammar_constrained
+                        && (!request.grammar_constrained || s.completed.0 > self.fence_origin)
                     {
                         actions.push([9, 0, 0]);
                     }
@@ -573,6 +704,8 @@ struct Coverage {
     finished_for_park: bool,
     cancelled_while_paused: bool,
     toggled_grammar: bool,
+    toggled_grammar_off: bool,
+    grammar_feedback_barrier: bool,
     rejected_pause_idle: bool,
     rejected_toggle_pending: bool,
     rejected_finish_pending: bool,
@@ -796,7 +929,12 @@ fn scheduler_matches_lifecycle_model() {
             coverage.paused_for_park |= action[0] == 7;
             coverage.finished_for_park |= action[0] == 8;
             coverage.cancelled_while_paused |= action[0] == 4 && before[2 + action[1] as usize] == 3;
-            coverage.toggled_grammar |= action[0] == 9;
+            coverage.toggled_grammar |= action[0] == 9 && before[14 + action[1] as usize] == 0 && after[14 + action[1] as usize] == 1;
+            coverage.toggled_grammar_off |= action[0] == 9 && before[14 + action[1] as usize] == 1 && after[14 + action[1] as usize] == 0;
+            coverage.grammar_feedback_barrier |= action[0] == 2
+                && action[2] == 1
+                && ((action[1] & 1 != 0 && before[14] == 1)
+                    || (action[1] & 2 != 0 && before[15] == 1));
             edges.insert((before, action, after));
             let mut successor = path.clone();
             successor.push(action);
@@ -831,6 +969,8 @@ fn scheduler_matches_lifecycle_model() {
             && coverage.finished_for_park
             && coverage.cancelled_while_paused
             && coverage.toggled_grammar
+            && coverage.toggled_grammar_off
+            && coverage.grammar_feedback_barrier
             && coverage.rejected_pause_idle
             && coverage.rejected_toggle_pending
             && coverage.rejected_finish_pending,
@@ -841,6 +981,105 @@ fn scheduler_matches_lifecycle_model() {
     }
     println!(
         "LIFECYCLE_COVERAGE states={} edges={} depth={MAX_DEPTH} {coverage:?}",
+        visited.len(),
+        edges.len()
+    );
+}
+
+#[test]
+fn packed_prefill_scheduler_matches_lifecycle_model() {
+    const PACKED_MAX_DEPTH: usize = 7;
+    let mut pending = VecDeque::from([Vec::<Action>::new()]);
+    let mut visited = HashSet::new();
+    let mut edges = BTreeSet::new();
+    let mut coverage = Coverage::default();
+    let mut packed_non_terminal = false;
+    let mut packed_terminal = false;
+    let mut cancel_during_packed = false;
+    let mut stale_packed_plan = false;
+
+    while let Some(path) = pending.pop_front() {
+        let mut fixture = Fixture::new_packed_prefill();
+        for action in &path {
+            fixture.apply(*action);
+        }
+        if !visited.insert(fixture.state_key()) {
+            continue;
+        }
+        fixture.assert_ownership();
+        check_rejections(&mut fixture, &mut coverage);
+        if path.len() == PACKED_MAX_DEPTH {
+            continue;
+        }
+        let before = fixture.projection();
+        for action in fixture.actions() {
+            let mut candidate = Fixture::new_packed_prefill();
+            for previous in &path {
+                candidate.apply(*previous);
+            }
+            let planned = (action[0] == 2 || action[0] == 4)
+                .then(|| candidate.scheduler.plan())
+                .flatten();
+            if action[0] == 2
+                && let Some(plan) = &planned
+                && plan.batch_capacity >= 2
+                && plan.lanes.len() >= 2
+            {
+                if plan.kind == GraphKind::Prefill && action[2] == 0 {
+                    packed_non_terminal = true;
+                } else if plan.kind == GraphKind::TerminalPrefill && action[2] == 1 {
+                    packed_terminal = true;
+                }
+            }
+            if action[0] == 4
+                && candidate.scheduler.submissions.values().any(|sub| {
+                    sub.step.kind.is_prefill()
+                        && sub.step.batch_capacity >= 2
+                        && sub
+                            .lanes
+                            .iter()
+                            .any(|lane| u64::from(lane.request.slot) == action[1])
+                })
+            {
+                cancel_during_packed = true;
+            }
+            let stale_plan = (action[0] == 4)
+                .then_some(planned)
+                .flatten()
+                .filter(|plan| {
+                    plan.lanes
+                        .iter()
+                        .any(|lane| u64::from(lane.request.slot) == action[1])
+                });
+            candidate.apply(action);
+            let after = candidate.projection();
+            if let Some(plan) = stale_plan {
+                let state = candidate.state_key();
+                let fence = Fence(candidate.scheduler.submitted.0 + 1);
+                assert!(
+                    candidate.scheduler.commit(&plan, fence).is_err(),
+                    "cancelled packed-prefill request plan accepted"
+                );
+                assert_eq!(candidate.state_key(), state);
+                if plan.kind.is_prefill() && plan.batch_capacity >= 2 {
+                    stale_packed_plan = true;
+                }
+            }
+            edges.insert((before, action, after));
+            let mut successor = path.clone();
+            successor.push(action);
+            pending.push_back(successor);
+        }
+    }
+    assert!(
+        packed_non_terminal && packed_terminal && cancel_during_packed && stale_packed_plan,
+        "missing packed-prefill lifecycle coverage: non_terminal={packed_non_terminal} terminal={packed_terminal} cancel_during_packed={cancel_during_packed} stale_packed_plan={stale_packed_plan}"
+    );
+    for (before, action, after) in &edges {
+        println!("LIFECYCLE_EDGE [{before:?}, {action:?}, {after:?}]");
+    }
+    println!(
+        "PACKED_PREFILL_LIFECYCLE_COVERAGE states={} edges={} depth={PACKED_MAX_DEPTH}",
         visited.len(),
         edges.len()
     );

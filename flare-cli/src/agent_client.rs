@@ -84,6 +84,7 @@ impl Client {
             free_bytes: 0,
             executable: None,
             download_progress: true,
+            roce_hairpin: true,
         };
         let hello = exchange_hello(&mut session, &mine)?;
         if hello.kind != "node" {

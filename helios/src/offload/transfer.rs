@@ -1924,7 +1924,7 @@ mod tests {
         let gate_waiter = Arc::clone(&gate);
         let releaser = std::thread::spawn(move || {
             gate_waiter.wait_offload_waiting(2, Duration::from_secs(10));
-            std::thread::sleep(Duration::from_millis(160));
+            std::thread::sleep(Duration::from_millis(500));
             drop(peer_guard);
         });
         events.clear();
@@ -1942,11 +1942,11 @@ mod tests {
         );
 
         // Online restore admission pricing preserves wall-clock contention (#628):
-        // 6 MiB over >= 160 ms yields <= 39.3 MB/s, so estimated_seconds >= 0.16 s
-        // exceeds half of a 100 ms prefill.
+        // 6 MiB over >= 500 ms yields <= 12 MiB/s, so estimated_seconds >= 0.50 s
+        // exceeds half of a 400 ms prefill.
         let contended_hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
         assert!(
-            !flare_selene::worth_restore(contended_hit.estimated_seconds, 0.100),
+            !flare_selene::worth_restore(contended_hit.estimated_seconds, 0.400),
             "online admission pricing lost wall-clock gate wait: estimated_seconds={:.4}s (inbound_rate={} B/s)",
             contended_hit.estimated_seconds,
             store.stats().inbound_rate
@@ -1967,7 +1967,7 @@ mod tests {
             2,
             StateSlotId(3),
         );
-        cp_b.prefill_saved_ns = 100_000_000;
+        cp_b.prefill_saved_ns = 400_000_000;
         assert_eq!(store.store(&cp_b).unwrap(), StoreOutcome::Queued);
         poll_until_stats(
             &mut store,
@@ -2006,7 +2006,7 @@ mod tests {
         let Some(directory) = test_directory("disk-store", "issue741-standalone-gate-wait") else {
             return;
         };
-        let rank_geom = geometry(64, &[("kv", 1 << 20)], 1 << 20);
+        let rank_geom = geometry(64, &[("kv", 16 << 10)], 16 << 10);
         let geom = vec![rank_geom.clone(), rank_geom];
         let layout = Layout::new(&geom).unwrap();
         let fp = fingerprint(&geom);
@@ -2069,10 +2069,15 @@ mod tests {
                 },
             )
             .unwrap();
+        let (gate_hold_ms, prefill_saved_ms) = if cfg!(windows) {
+            (1500, 1200)
+        } else {
+            (500, 400)
+        };
         let gate_waiter = Arc::clone(&gate);
         let releaser = std::thread::spawn(move || {
             gate_waiter.wait_offload_waiting(2, Duration::from_secs(10));
-            std::thread::sleep(Duration::from_millis(160));
+            std::thread::sleep(Duration::from_millis(gate_hold_ms));
             drop(peer_guard);
         });
         events.clear();
@@ -2091,7 +2096,10 @@ mod tests {
 
         let contended_hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
         assert!(
-            !flare_selene::worth_restore(contended_hit.estimated_seconds, 0.100),
+            !flare_selene::worth_restore(
+                contended_hit.estimated_seconds,
+                prefill_saved_ms as f64 / 1000.0,
+            ),
             "standalone DiskStore online admission lost wall-clock wait: estimated_seconds={:.4}s (inbound_rate={} B/s)",
             contended_hit.estimated_seconds,
             store.stats().inbound_rate
@@ -2110,7 +2118,7 @@ mod tests {
             2,
             StateSlotId(3),
         );
-        cp_b.prefill_saved_ns = 100_000_000;
+        cp_b.prefill_saved_ns = prefill_saved_ms * 1_000_000;
         assert_eq!(store.store(&cp_b).unwrap(), StoreOutcome::Queued);
         poll_until_stats(
             &mut store,

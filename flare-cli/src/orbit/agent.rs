@@ -62,6 +62,12 @@ pub struct Hello {
     /// behavior instead of receiving frames they do not expect.
     #[serde(default)]
     pub download_progress: bool,
+    /// The sender understands `Grant.roce_hairpin` and emits `--roce-hairpin` for hairpin ring/chain
+    /// grants and `--roce-proxy` for CPU-proxy ring/chain grants. Omitted by pre-hairpin protocol-7
+    /// agents so controllers reject ring/chain rank launches rather than silently inverting
+    /// transport modes.
+    #[serde(default)]
+    pub roce_hairpin: bool,
 }
 
 impl Hello {
@@ -70,6 +76,17 @@ impl Hello {
             "agent does not advertise an installed Flare executable; update it with `flare agent install`, or supply a node-compatible build with --executable PATH"
                 .into()
         })
+    }
+
+    pub fn require_roce_hairpin(&self) -> Result<(), Failure> {
+        if self.roce_hairpin {
+            Ok(())
+        } else {
+            Err(
+                "agent does not support Grant.roce_hairpin (--roce-ring / --roce-chain); update it with `flare agent install`"
+                    .into(),
+            )
+        }
     }
 }
 
@@ -1082,6 +1099,7 @@ impl Agent {
             free_bytes: free_bytes(&self.core_cache),
             executable: Some(self.executable.clone()),
             download_progress: true,
+            roce_hairpin: true,
         })
     }
 
@@ -2242,16 +2260,24 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             });
     }
     if grant.roce_ring && grant.roce_chain {
-        return Err("grant selects both a ring and a chain".into());
+        return Err("grant selects both ring and chain".into());
+    }
+    if grant.roce_hairpin && !grant.roce_ring && !grant.roce_chain {
+        return Err("grant hardware hairpin requires ring or chain".into());
     }
     let strip_tp = grant.core.tensor_parallel.is_some();
+    let strip_deployment = grant.core.deployment_id.is_some();
     let mut skip_next = false;
     for arg in &grant.serving {
         if skip_next {
             skip_next = false;
             continue;
         }
-        if arg == "--roce-ring" || arg == "--roce-chain" {
+        if arg == "--roce-ring"
+            || arg == "--roce-chain"
+            || arg == "--roce-proxy"
+            || arg == "--roce-hairpin"
+        {
             continue;
         }
         if strip_tp {
@@ -2263,10 +2289,22 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
                 continue;
             }
         }
+        if strip_deployment {
+            if arg == "--deployment" {
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with("--deployment=") {
+                continue;
+            }
+        }
         command.arg(arg);
     }
     if let Some(tp) = grant.core.tensor_parallel {
         command.arg("--tensor-parallel").arg(tp.to_string());
+    }
+    if let Some(deployment_id) = &grant.core.deployment_id {
+        command.arg("--deployment").arg(deployment_id);
     }
     if rank == 0 {
         command.args(&grant.rank_zero);
@@ -2276,6 +2314,13 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     }
     if grant.roce_chain {
         command.arg("--roce-chain");
+    }
+    if grant.roce_ring || grant.roce_chain {
+        if grant.roce_hairpin {
+            command.arg("--roce-hairpin");
+        } else {
+            command.arg("--roce-proxy");
+        }
     }
     // The controller accepted the publisher at its own terminal; the rank still verifies the
     // core and matches the exact key and namespace before loading.
@@ -2573,6 +2618,7 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
                         "revision": gpu.revision,
                         "memory_total": gpu.memory_total,
                         "memory_free": gpu.memory_free,
+                        "integrated": gpu.integrated,
                         "group": holder,
                     })
                 })
@@ -2594,6 +2640,10 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
         "gpus_error": gpus_error,
         "cores": agent.cores(),
     });
+    if let Ok(host) = gpu::host_memory() {
+        reply["host_memory_total"] = host.total.into();
+        reply["host_memory_free"] = host.free.into();
+    }
     if let Some(toward) = request["toward"].as_str() {
         reply["address_toward"] = super::address_toward(toward)?.to_string().into();
     }
@@ -3015,6 +3065,7 @@ pub mod tests {
             revision: "gb10".into(),
             memory_total: 128 << 30,
             memory_free: 100 << 30,
+            integrated: true,
             utilization: Some(7),
             memory_utilization: Some(63),
             temperature: Some(41),
@@ -3033,6 +3084,7 @@ pub mod tests {
             free_bytes: 0,
             executable: None,
             download_progress: true,
+            roce_hairpin: true,
         }
     }
 
@@ -3115,6 +3167,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -3263,6 +3316,21 @@ pub mod tests {
         value.as_object_mut().unwrap().remove("download_progress");
         let old: Hello = serde_json::from_value(value).unwrap();
         assert!(!old.download_progress);
+    }
+
+    #[test]
+    fn roce_hairpin_is_negotiated_within_protocol_seven() {
+        let harness = harness(47);
+        let hello = harness.agent.hello().unwrap();
+        assert_eq!(hello.version, PROTOCOL_VERSION);
+        assert!(hello.roce_hairpin);
+        hello.require_roce_hairpin().unwrap();
+        let mut value = serde_json::to_value(&hello).unwrap();
+        value.as_object_mut().unwrap().remove("roce_hairpin");
+        let old: Hello = serde_json::from_value(value).unwrap();
+        assert!(!old.roce_hairpin);
+        let err = old.require_roce_hairpin().unwrap_err().to_string();
+        assert!(err.contains("Grant.roce_hairpin"), "{err}");
     }
 
     #[test]
@@ -3602,6 +3670,14 @@ pub mod tests {
             serde_json::from_slice(&session.request(frame::STATUS, &json!({})).unwrap()).unwrap();
         assert_eq!(status["group"]["running"], false);
         assert_eq!(status["group"]["exit"], 3);
+        assert_eq!(status["gpus"][0]["integrated"], true);
+        let host_total = status["host_memory_total"]
+            .as_u64()
+            .expect("STATUS must report host_memory_total");
+        let host_free = status["host_memory_free"]
+            .as_u64()
+            .expect("STATUS must report host_memory_free");
+        assert!(host_total > 0 && host_free <= host_total);
         let stopped: Value = serde_json::from_slice(
             &session
                 .request(frame::STOP, &json!({"group": "test-group"}))
@@ -3702,6 +3778,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4155,6 +4232,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4258,7 +4336,8 @@ pub mod tests {
                 rank_zero: vec![],
                 roce_ring: ring,
                 roce_chain: false,
-                transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false).unwrap()),
+                roce_hairpin: false,
+                transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap()),
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4373,7 +4452,7 @@ pub mod tests {
 
             // A dead next hop never falls back to the management address. Cache hits need no hop.
             grant.transfer_fabric =
-                Some(fabric::plan(&nodes, &records, ring, false, false).unwrap());
+                Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap());
             let closed = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = closed.local_addr().unwrap().port();
             drop(closed);
@@ -4461,6 +4540,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4674,6 +4754,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now().saturating_sub(120),
                 expires: now().saturating_sub(1),
@@ -4775,6 +4856,7 @@ pub mod tests {
                 rank_zero: vec![],
                 roce_ring: false,
                 roce_chain: true,
+                roce_hairpin: false,
                 transfer_fabric: None,
                 single_host: false,
                 issued: now(),
@@ -4795,6 +4877,92 @@ pub mod tests {
         );
         assert!(!joined.contains("--roce-ring"), "{joined}");
         assert_eq!(joined.matches("--roce-chain").count(), 1, "{joined}");
+        assert_eq!(joined.matches("--roce-proxy").count(), 1, "{joined}");
+        assert!(!joined.contains("--roce-hairpin"), "{joined}");
+    }
+
+    #[test]
+    fn hairpin_grant_passes_explicit_roce_hairpin_so_pre_hairpin_executable_fails() {
+        let harness = harness(49);
+        assert!(harness.agent.hello().unwrap().roce_hairpin);
+        let mut session = pair_accept_first(&harness);
+        // Simulate a pre-hairpin protocol-7 executable uploaded via --executable: accepts bare
+        // --roce-ring/--roce-chain (interpreting them as CPU relay) but rejects --roce-hairpin
+        // and --roce-proxy as unknown CLI flags.
+        let pre_hairpin_bin = b"#!/bin/sh
+for arg in \"$@\"; do
+  case \"$arg\" in
+    --roce-hairpin|--roce-proxy)
+      echo \"error: unexpected argument '$arg' found\" >&2
+      exit 2
+      ;;
+  esac
+done
+echo \"legacy-cpu-relay: $*\"
+exit 0
+";
+        let bin_name = cache::binary_name(pre_hairpin_bin);
+        put(&mut session, "binary", &bin_name, pre_hairpin_bin, None);
+        let core_bytes = b"core";
+        let core_name = format!("exp-{}/model.safetensors", core_bytes.len());
+        put(&mut session, "core", &core_name, core_bytes, None);
+
+        for (roce_ring, roce_chain) in [(true, false), (false, true)] {
+            let grant = Signed::sign(
+                &harness.controller,
+                &Grant {
+                    group: format!("hairpin-{roce_ring}-{roce_chain}"),
+                    name: "hairpin".into(),
+                    core: Core {
+                        export: "exp".into(),
+                        length: core_bytes.len() as u64,
+                        files: vec!["model.safetensors".into()],
+                        source: None,
+                        envelope_digest: [0u8; 32],
+                        tensor_parallel: None,
+                        deployment_id: None,
+                    },
+                    members: vec![
+                        Member {
+                            rank: 0,
+                            name: "n0".into(),
+                            public_key: harness.agent.key.public().to_hex(),
+                            address: harness.address.clone(),
+                            gpus: vec![],
+                        },
+                        Member {
+                            rank: 1,
+                            name: "n1".into(),
+                            public_key: "11".repeat(32),
+                            address: "127.0.0.1:29901".into(),
+                            gpus: vec![],
+                        },
+                    ],
+                    rendezvous: "127.0.0.1:29800".into(),
+                    serving: vec![],
+                    rank_zero: vec![],
+                    roce_ring,
+                    roce_chain,
+                    roce_hairpin: true,
+                    transfer_fabric: None,
+                    single_host: false,
+                    issued: now(),
+                    expires: now() + 60,
+                },
+            )
+            .unwrap();
+            let mut run_sess = connect(&harness, &harness.controller);
+            run_sess
+                .request(frame::RUN, &run_request(&grant, 0, &bin_name))
+                .unwrap();
+            let (lines, exit) = collect(&mut run_sess);
+            assert_eq!(exit, 2, "pre-hairpin executable must reject --roce-hairpin: {lines:?}");
+            let joined = lines.join("\n");
+            assert!(
+                joined.contains("unexpected argument '--roce-hairpin'"),
+                "{joined}"
+            );
+        }
     }
 
     #[test]
@@ -5100,7 +5268,8 @@ pub mod tests {
                                     0,
                                     weights.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id,
                                 tensor: None,
                             }],
@@ -5245,6 +5414,7 @@ pub mod tests {
                     transfer_fabric: None,
                     single_host: true,
                     roce_chain: false,
+                    roce_hairpin: false,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -5407,6 +5577,7 @@ pub mod tests {
                 transfer_fabric: None,
                 single_host: false,
                 roce_chain: false,
+                roce_hairpin: false,
                 issued: now(),
                 expires: now() + 60,
             },
@@ -5458,5 +5629,95 @@ pub mod tests {
         let tp_count = args.matches("--tensor-parallel").count();
         assert_eq!(tp_count, 1, "expected exactly one --tensor-parallel: {args}");
         assert!(args.contains("--tensor-parallel 2"), "{args}");
+        assert!(
+            !args.contains("--deployment"),
+            "omitted grant.core.deployment_id must not pass --deployment: {args}"
+        );
+
+        // 3. When grant.core.deployment_id is set, RUN forwards `--deployment <ID>` exactly once
+        //    and strips any stale `--deployment` / `--deployment=` values from `grant.serving`.
+        let pinned_grant = Signed::sign(
+            &zero.controller,
+            &Grant {
+                group: "multi-pinned".into(),
+                name: "multi-pinned".into(),
+                core: Core {
+                    export: "multi-export".into(),
+                    length: files[0].1,
+                    files: files.iter().map(|(n, _)| n.clone()).collect(),
+                    source: Some(Source {
+                        public_key: zero.agent.key.public().to_hex(),
+                        path: primary.display().to_string(),
+                    }),
+                    envelope_digest: envelope,
+                    tensor_parallel: Some(2),
+                    deployment_id: Some("sm120-tp2".into()),
+                },
+                members: vec![
+                    Member {
+                        rank: 0,
+                        name: "zero".into(),
+                        public_key: zero.agent.key.public().to_hex(),
+                        address: zero.address.clone(),
+                        gpus: vec![],
+                    },
+                    Member {
+                        rank: 1,
+                        name: "peer".into(),
+                        public_key: peer.agent.key.public().to_hex(),
+                        address: peer.address.clone(),
+                        gpus: vec![],
+                    },
+                ],
+                rendezvous: "127.0.0.1:29801".into(),
+                serving: vec![
+                    "--tensor-parallel=1".into(),
+                    "--deployment".into(),
+                    "stale-dep".into(),
+                    "--deployment=other-stale".into(),
+                    "--max-concurrency".into(),
+                    "8".into(),
+                ],
+                rank_zero: vec!["--port".into(), "8012".into()],
+                roce_ring: false,
+                transfer_fabric: None,
+                single_host: false,
+                roce_chain: false,
+                roce_hairpin: false,
+                issued: now(),
+                expires: now() + 60,
+            },
+        )
+        .unwrap();
+        let mut pinned_session = connect(&zero, &zero.controller);
+        pinned_session
+            .request(
+                frame::RUN,
+                &json!({"grant": pinned_grant, "rank": 0, "binary": Value::Null, "publisher": publisher}),
+            )
+            .unwrap();
+        let (lines, code) = collect(&mut pinned_session);
+        assert_eq!(code, 0, "{lines:?}");
+        let pinned_args = lines.join(" ");
+        assert_eq!(
+            pinned_args.matches("--deployment").count(),
+            1,
+            "expected exactly one --deployment: {pinned_args}"
+        );
+        assert!(
+            pinned_args.contains("--deployment sm120-tp2"),
+            "{pinned_args}"
+        );
+        assert!(
+            !pinned_args.contains("stale-dep") && !pinned_args.contains("other-stale"),
+            "{pinned_args}"
+        );
+        assert_eq!(
+            pinned_args.matches("--tensor-parallel").count(),
+            1,
+            "expected exactly one --tensor-parallel: {pinned_args}"
+        );
+        assert!(pinned_args.contains("--tensor-parallel 2"), "{pinned_args}");
+        assert!(pinned_args.contains("--max-concurrency 8"), "{pinned_args}");
     }
 }

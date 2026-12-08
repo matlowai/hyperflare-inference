@@ -833,3 +833,704 @@ fn speculative_agreement_applies_to_speculative_and_speculative_mixed_graphs() {
     manifest.graphs[0].token_capacity = 1;
     assert!(uses_speculative_agreement(&manifest.graphs[0]));
 }
+
+mod coordinator_tests {
+    use super::*;
+    use crate::execution::watchdog::WedgeReason;
+    use std::sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    };
+
+    #[derive(Default)]
+    struct FakeTrace {
+        submitted: Mutex<Vec<Fence>>,
+        closed: AtomicBool,
+        abandoned: Mutex<Option<String>>,
+    }
+
+    type SubmitHook = Box<dyn FnMut(Fence, usize) -> Result<()> + Send>;
+    type CompleteHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + Send>;
+    type ParkHook = Box<dyn FnMut() + Send>;
+    type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
+
+    struct FakeParallelEngine {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        in_flight: VecDeque<(Fence, usize)>,
+        release_fence: Arc<AtomicU64>,
+        trace: Arc<FakeTrace>,
+        on_submit: Option<SubmitHook>,
+        on_complete: Option<CompleteHook>,
+        on_close: Option<CloseHook>,
+        closed: bool,
+    }
+
+    impl FakeParallelEngine {
+        fn new(manifest: ExecutionManifest, release_fence: Arc<AtomicU64>) -> (Self, Arc<FakeTrace>) {
+            let trace = Arc::new(FakeTrace::default());
+            (
+                Self {
+                    manifest,
+                    next_fence: 1,
+                    in_flight: VecDeque::new(),
+                    release_fence,
+                    trace: Arc::clone(&trace),
+                    on_submit: None,
+                    on_complete: None,
+                    on_close: None,
+                    closed: false,
+                },
+                trace,
+            )
+        }
+    }
+
+    fn ok_completion(manifest: &ExecutionManifest, fence: Fence, graph: usize) -> FrameCompletion {
+        let empty_vector = (manifest.completion_token_capacity > 0).then(|| {
+            crate::execution::TokenVector {
+                tokens: vec![-1; manifest.completion_token_capacity],
+                ..Default::default()
+            }
+        });
+        let mut records: Vec<CompletionRecord> = (0..manifest.request_capacity())
+            .map(|_| CompletionRecord {
+                vector: empty_vector.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let active_vector = (manifest.completion_token_capacity > 0).then(|| {
+            let mut tokens = vec![-1; manifest.completion_token_capacity];
+            tokens[0] = 42;
+            crate::execution::TokenVector {
+                emitted_count: 1,
+                tokens,
+                ..Default::default()
+            }
+        });
+        records[0] = CompletionRecord {
+            generation: 1,
+            submission_sequence: fence.0 as i64,
+            consumed_tokens: 16 + fence.0 as i64,
+            generated_tokens: fence.0 as i64,
+            token_id: 42,
+            status: 1,
+            error_code: 0,
+            reserved: 0,
+            vector: active_vector,
+        };
+        FrameCompletion {
+            fence,
+            graph_index: graph,
+            records: records.into(),
+            logprobs: None,
+            prompt_logprobs: None,
+            proposal_confidence: None,
+            speculative_survival: None,
+            timing: Default::default(),
+        }
+    }
+
+    impl ParallelRankEngine for FakeParallelEngine {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn outstanding(&self) -> usize {
+            self.in_flight.len()
+        }
+        fn park(&self) -> bool {
+            // Hooks that simulate blocking inside CUDA park live behind interior mutability
+            // in tests using on_park; here park() is a no-op unless wrapped.
+            false
+        }
+        fn can_submit(&self, grammar: bool) -> bool {
+            !self.closed && (self.in_flight.len() < 2 && (!grammar || self.in_flight.is_empty()))
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence))
+        }
+        fn validate_submission(
+            &mut self,
+            _graph: usize,
+            _uploads: &[Upload<'_>],
+            grammar: bool,
+        ) -> Result<Option<Fence>> {
+            if !self.can_submit(grammar) {
+                return Ok(None);
+            }
+            Ok(Some(Fence(self.next_fence)))
+        }
+        fn submit(
+            &mut self,
+            graph: usize,
+            _uploads: &[Upload<'_>],
+            grammar: bool,
+        ) -> Result<Option<Fence>> {
+            if !self.can_submit(grammar) {
+                return Ok(None);
+            }
+            let fence = Fence(self.next_fence);
+            if let Some(hook) = &mut self.on_submit {
+                hook(fence, graph)?;
+            }
+            self.next_fence += 1;
+            self.in_flight.push_back((fence, graph));
+            self.trace.submitted.lock().unwrap().push(fence);
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            let Some(&(fence, graph)) = self.in_flight.front() else {
+                return Ok(None);
+            };
+            if self.release_fence.load(Ordering::Acquire) < fence.0 {
+                return Ok(None);
+            }
+            self.in_flight.pop_front();
+            if let Some(hook) = &mut self.on_complete {
+                return hook(fence, graph).map(Some);
+            }
+            Ok(Some(ok_completion(&self.manifest, fence, graph)))
+        }
+        fn close(&mut self) -> Shutdown {
+            self.closed = true;
+            self.trace.closed.store(true, Ordering::Release);
+            if let Some(hook) = &mut self.on_close {
+                return hook();
+            }
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+        fn abandon(&mut self, error: Error) -> Shutdown {
+            self.closed = true;
+            *self.trace.abandoned.lock().unwrap() = Some(error.to_string());
+            Shutdown {
+                drained: false,
+                error: Some(error),
+            }
+        }
+    }
+
+    struct BlockingParkEngine {
+        inner: FakeParallelEngine,
+        park_gate: Option<Arc<Mutex<Option<ParkHook>>>>,
+    }
+
+    impl ParallelRankEngine for BlockingParkEngine {
+        fn manifest(&self) -> &ExecutionManifest {
+            self.inner.manifest()
+        }
+        fn outstanding(&self) -> usize {
+            self.inner.outstanding()
+        }
+        fn park(&self) -> bool {
+            if let Some(gate) = &self.park_gate
+                && let Some(mut hook) = gate.lock().unwrap().take()
+            {
+                hook();
+                return true;
+            }
+            false
+        }
+        fn can_submit(&self, grammar: bool) -> bool {
+            self.inner.can_submit(grammar)
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            self.inner.next_fence()
+        }
+        fn validate_submission(
+            &mut self,
+            graph: usize,
+            uploads: &[Upload<'_>],
+            grammar: bool,
+        ) -> Result<Option<Fence>> {
+            self.inner.validate_submission(graph, uploads, grammar)
+        }
+        fn submit(
+            &mut self,
+            graph: usize,
+            uploads: &[Upload<'_>],
+            grammar: bool,
+        ) -> Result<Option<Fence>> {
+            self.inner.submit(graph, uploads, grammar)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            self.inner.poll()
+        }
+        fn close(&mut self) -> Shutdown {
+            self.inner.close()
+        }
+        fn abandon(&mut self, error: Error) -> Shutdown {
+            self.inner.abandon(error)
+        }
+    }
+
+    fn spawn_peer<E: ParallelRankEngine + Send + 'static>(
+        mut engine: E,
+        socket: RankStream,
+        watchdog_state: Arc<WatchdogState>,
+        timeout: Duration,
+    ) -> std::thread::JoinHandle<Shutdown> {
+        std::thread::spawn(move || {
+            let mut channel = Channel::new(socket).unwrap();
+            let mut leases = crate::offload::PeerGraphLeases::default();
+            let result = serve_rank_loop(
+                &mut engine,
+                &mut channel,
+                &mut leases,
+                &watchdog_state,
+                timeout,
+            );
+            if let Err(error) = &result {
+                watchdog_state.begin_close();
+                let _ = channel.nonblocking(false);
+                let _ = channel.send(FAILED, error.to_string().as_bytes());
+            }
+            watchdog_state.begin_close();
+            let shutdown = match result {
+                Ok(()) => engine.close(),
+                Err(error) => engine.abandon(error),
+            };
+            leases.clear();
+            shutdown
+        })
+    }
+
+    fn poll_until<E: ParallelRankEngine>(
+        coord: &mut ParallelCoordinator<E>,
+        timeout: Duration,
+    ) -> Result<FrameCompletion> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(completion) = coord.poll()? {
+                return Ok(completion);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for parallel coordinator completion"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn parallel_coordinator_and_serve_rank_pipeline_with_blocking_cross_rank_barrier() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        // Blocking 3-rank barrier inside submit() proves rank zero dispatches COMMIT to every
+        // peer before launching its own local collective; inverting the order deadlocks here.
+        let commit_barrier = Arc::new(Barrier::new(3));
+
+        let (mut local, local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let b0 = Arc::clone(&commit_barrier);
+        local.on_submit = Some(Box::new(move |_fence, _graph| {
+            b0.wait();
+            Ok(())
+        }));
+
+        let (mut peer1, peer1_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let b1 = Arc::clone(&commit_barrier);
+        peer1.on_submit = Some(Box::new(move |_fence, _graph| {
+            b1.wait();
+            Ok(())
+        }));
+
+        let (mut peer2, peer2_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let b2 = Arc::clone(&commit_barrier);
+        peer2.on_submit = Some(Box::new(move |_fence, _graph| {
+            b2.wait();
+            Ok(())
+        }));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let watchdog_state = Arc::new(WatchdogState::new());
+        let (wd_tx, wd_rx) = mpsc::channel();
+        let watchdog = RankWedgeWatchdog::spawn(
+            "test-parallel-wd",
+            || false,
+            Arc::clone(&watchdog_state),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            move |reason| {
+                let _ = wd_tx.send(reason);
+            },
+        )
+        .unwrap();
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![
+                Peer { channel: Channel::new(root1).unwrap() },
+                Peer { channel: Channel::new(root2).unwrap() },
+            ],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state,
+            watchdog: Some(watchdog),
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        // Submit frame 1, drive READY -> COMMIT -> barrier-synchronized submit on all 3 ranks.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.pending[0].committed {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Pipeline frame 2 while frame 1 is still in flight.
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.pending[1].committed {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(coord.outstanding(), 2);
+
+        release.store(1, Ordering::Release);
+        let c1 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+        assert_eq!(c1.fence, Fence(1));
+        assert_eq!(coord.outstanding(), 1);
+
+        // Release frame 2 and let close() drain both pending work and peer sockets cleanly.
+        release.store(2, Ordering::Release);
+        let shutdown = coord.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+        assert!(wd_rx.try_recv().is_err());
+
+        let peer1_shutdown = peer1_handle.join().unwrap();
+        let peer2_shutdown = peer2_handle.join().unwrap();
+        assert!(peer1_shutdown.drained && peer1_shutdown.error.is_none());
+        assert!(peer2_shutdown.drained && peer2_shutdown.error.is_none());
+        assert_eq!(*local_trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2)]);
+        assert_eq!(*peer1_trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2)]);
+        assert_eq!(*peer2_trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2)]);
+        assert!(local_trace.closed.load(Ordering::Acquire));
+        assert!(peer1_trace.closed.load(Ordering::Acquire));
+        assert!(peer2_trace.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn poisoned_close_with_empty_pending_drains_idle_peers_and_withholds_release() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(1));
+        let (local, local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let (peer1, peer1_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer2, peer2_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let m2 = manifest.clone();
+        peer2.on_complete = Some(Box::new(move |fence, graph| {
+            let mut c = ok_completion(&m2, fence, graph);
+            c.records[0].consumed_tokens += 99;
+            Ok(c)
+        }));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, sock2) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+        let peer2_handle = spawn_peer(peer2, sock2, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![
+                Peer { channel: Channel::new(root1).unwrap() },
+                Peer { channel: Channel::new(root2).unwrap() },
+            ],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let err = poll_until(&mut coord, Duration::from_secs(5))
+            .expect_err("disagreeing rank 2 record must poison coordinator");
+        assert!(err.to_string().contains("rank 2:"), "unexpected error: {err}");
+        assert_eq!(coord.outstanding(), 0);
+
+        // With pending empty and poison set, close() must still DRAIN both idle peers so their
+        // local streams synchronize, while abandoning local and withholding RELEASE.
+        let shutdown = coord.close();
+        assert!(!shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("rank 2:")),
+            "expected preserved agreement error, got {shutdown:?}"
+        );
+        assert!(!local_trace.closed.load(Ordering::Acquire));
+        assert!(local_trace.abandoned.lock().unwrap().is_some());
+
+        let peer1_shutdown = peer1_handle.join().unwrap();
+        let peer2_shutdown = peer2_handle.join().unwrap();
+        assert!(
+            peer1_trace.closed.load(Ordering::Acquire),
+            "idle peer 1 must drain local streams on poisoned close"
+        );
+        assert!(
+            peer2_trace.closed.load(Ordering::Acquire),
+            "idle peer 2 must drain local streams on poisoned close"
+        );
+        assert!(
+            !peer1_shutdown.drained && !peer2_shutdown.drained,
+            "RELEASE must not be sent on poisoned close so peers retain IPC ownership"
+        );
+    }
+
+    #[test]
+    fn poisoned_close_with_empty_pending_still_drains_healthy_peer_when_sibling_disconnected() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let (local, local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let (peer1, peer1_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let (root2, dead_peer_sock) = crate::execution::rank_stream::test_pair().unwrap();
+        drop(dead_peer_sock);
+        let peer1_handle = spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![
+                Peer { channel: Channel::new(root2).unwrap() },
+                Peer { channel: Channel::new(root1).unwrap() },
+            ],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            poison: Some(invalid("prior agreement failure")),
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        let shutdown = coord.close();
+        assert!(!shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("prior agreement failure"))
+        );
+        assert!(local_trace.abandoned.lock().unwrap().is_some());
+
+        let peer1_shutdown = peer1_handle.join().unwrap();
+        assert!(
+            peer1_trace.closed.load(Ordering::Acquire),
+            "healthy idle sibling must still receive DRAIN even when peer 0 socket is dead"
+        );
+        assert!(!peer1_shutdown.drained);
+    }
+
+    #[test]
+    fn poisoned_close_with_nonempty_pending_does_not_drain_or_release_peers() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+        let (local, local_trace) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let (peer1, peer1_trace) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+
+        let (root1, sock1) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer1_handle =
+            spawn_peer(peer1, sock1, Arc::new(WatchdogState::new()), Duration::from_secs(5));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![Peer { channel: Channel::new(root1).unwrap() }],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: Arc::new(WatchdogState::new()),
+            watchdog: None,
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.pending[0].committed {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Poison while frame 1 is still uncompleted in pending.
+        coord.poison = Some(invalid("injected mid-flight poison"));
+        let shutdown = coord.close();
+        assert!(!shutdown.drained);
+        assert!(
+            shutdown
+                .error
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("injected mid-flight poison"))
+        );
+        assert!(local_trace.abandoned.lock().unwrap().is_some());
+        assert!(!local_trace.closed.load(Ordering::Acquire));
+
+        let peer1_shutdown = peer1_handle.join().unwrap();
+        assert!(!peer1_shutdown.drained);
+        assert!(
+            !peer1_trace.closed.load(Ordering::Acquire),
+            "poisoned close with in-flight frames must not send DRAIN to peers"
+        );
+    }
+
+    #[test]
+    fn parallel_coordinator_and_serve_rank_watchdogs_detect_stalls_and_stay_silent_when_idle() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(0));
+
+        // 1. Peer watchdog stays silent while idle in channel.wait(true), then fires
+        //    CoordinatorStalled when serve_rank_loop wedges inside executor.park().
+        let park_release = Arc::new(Barrier::new(2));
+        let park_entered = Arc::new(Barrier::new(2));
+        let (peer_inner, _peer_trace) =
+            FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        let pe = Arc::clone(&park_entered);
+        let pr = Arc::clone(&park_release);
+        let peer_engine = BlockingParkEngine {
+            inner: peer_inner,
+            park_gate: Some(Arc::new(Mutex::new(Some(Box::new(move || {
+                pe.wait();
+                pr.wait();
+            }))))),
+        };
+
+        let (root_sock, peer_sock) = crate::execution::rank_stream::test_pair().unwrap();
+        let peer_wd_state = Arc::new(WatchdogState::new());
+        let (peer_wd_tx, peer_wd_rx) = mpsc::channel();
+        let peer_wd = RankWedgeWatchdog::spawn(
+            "test-peer-wd",
+            || false,
+            Arc::clone(&peer_wd_state),
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            move |reason| {
+                let _ = peer_wd_tx.send(reason);
+            },
+        )
+        .unwrap();
+        let peer_handle = spawn_peer(
+            peer_engine,
+            peer_sock,
+            Arc::clone(&peer_wd_state),
+            Duration::from_secs(5),
+        );
+
+        let coord_wd_state = Arc::new(WatchdogState::new());
+        let (coord_wd_tx, coord_wd_rx) = mpsc::channel();
+        let coord_wd = RankWedgeWatchdog::spawn(
+            "test-coord-wd",
+            || false,
+            Arc::clone(&coord_wd_state),
+            Duration::from_millis(40),
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            move |reason| {
+                let _ = coord_wd_tx.send(reason);
+            },
+        )
+        .unwrap();
+        let (mut local, _local_trace) =
+            FakeParallelEngine::new(manifest, Arc::clone(&release));
+        let close_entered = Arc::new(Barrier::new(2));
+        let close_release = Arc::new(Barrier::new(2));
+        let ce = Arc::clone(&close_entered);
+        let cr = Arc::clone(&close_release);
+        local.on_close = Some(Box::new(move || {
+            ce.wait();
+            cr.wait();
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }));
+
+        let mut coord = ParallelCoordinator {
+            local,
+            peers: vec![Peer { channel: Channel::new(root_sock).unwrap() }],
+            pending: VecDeque::with_capacity(2),
+            watchdog_state: coord_wd_state,
+            watchdog: Some(coord_wd),
+            poison: None,
+            shutdown: None,
+            timeout: Duration::from_secs(5),
+        };
+
+        // Both watchdogs must remain completely silent while idle past stall_timeout.
+        std::thread::sleep(Duration::from_millis(75));
+        assert!(peer_wd_rx.try_recv().is_err(), "idle peer watchdog must not fire");
+        assert!(coord_wd_rx.try_recv().is_err(), "idle coordinator watchdog must not fire");
+
+        // Submit frame 1 -> peer commits and wedges inside park().
+        assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !coord.pending[0].committed {
+            assert!(coord.poll().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        park_entered.wait();
+        let peer_reason = peer_wd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("peer watchdog must detect serve_rank wedged in executor.park()");
+        assert!(
+            matches!(peer_reason, WedgeReason::CoordinatorStalled { .. }),
+            "unexpected peer wedge reason: {peer_reason:?}"
+        );
+        // Coordinator watchdog also fires while frame 1 stays stalled with no progress.
+        let coord_reason = coord_wd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coordinator watchdog must detect stalled in-flight frame");
+        assert!(
+            matches!(coord_reason, WedgeReason::CoordinatorStalled { .. }),
+            "unexpected coordinator wedge reason: {coord_reason:?}"
+        );
+
+        // Unblock peer park, complete frame 1, and verify CloseStalled fires when close() wedges.
+        park_release.wait();
+        drop(peer_wd);
+        release.store(1, Ordering::Release);
+        assert_eq!(poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence, Fence(1));
+
+        drop(coord.watchdog.take());
+        coord.watchdog_state = Arc::new(WatchdogState::new());
+        let (close_wd_tx, close_wd_rx) = mpsc::channel();
+        coord.watchdog = Some(
+            RankWedgeWatchdog::spawn(
+                "test-close-wd",
+                || false,
+                Arc::clone(&coord.watchdog_state),
+                Duration::from_millis(40),
+                Duration::from_secs(5),
+                Duration::from_millis(5),
+                move |reason| {
+                    let _ = close_wd_tx.send(reason);
+                },
+            )
+            .unwrap(),
+        );
+        let closer = std::thread::spawn(move || coord.close());
+        close_entered.wait();
+        let close_reason = close_wd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coordinator watchdog must detect stalled close()");
+        assert!(
+            matches!(close_reason, WedgeReason::CloseStalled { .. }),
+            "unexpected close wedge reason: {close_reason:?}"
+        );
+        close_release.wait();
+        let shutdown = closer.join().unwrap();
+        assert!(shutdown.drained);
+        assert!(peer_handle.join().unwrap().drained);
+    }
+}

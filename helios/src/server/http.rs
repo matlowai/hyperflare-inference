@@ -83,11 +83,11 @@ fn rejection_details(state: &HttpState, failure: Error) -> (StatusCode, String) 
     };
     (status(&failure), message)
 }
-pub(super) fn decode_body(
+fn decode_json_body(
     bytes: &[u8],
     encoding: &str,
     limit: usize,
-) -> std::result::Result<Value, (StatusCode, String)> {
+) -> std::result::Result<(Value, Vec<u8>), (StatusCode, String)> {
     let invalid = |e: std::io::Error| {
         (
             StatusCode::BAD_REQUEST,
@@ -122,12 +122,42 @@ pub(super) fn decode_body(
             "decoded request exceeds body limit".into(),
         ));
     }
-    serde_json::from_slice(&decoded).map_err(|e| {
+    let body = serde_json::from_slice(&decoded).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             format!("invalid JSON request: {e}"),
         )
-    })
+    })?;
+    Ok((body, decoded))
+}
+
+pub(super) fn decode_body(
+    bytes: &[u8],
+    encoding: &str,
+    limit: usize,
+) -> std::result::Result<Value, (StatusCode, String)> {
+    decode_json_body(bytes, encoding, limit).map(|(body, _)| body)
+}
+
+fn decode_request(
+    protocol: Protocol,
+    bytes: &[u8],
+    encoding: &str,
+    limit: usize,
+    count: bool,
+) -> std::result::Result<protocol::Decoded, PreparationError> {
+    let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
+        .map_err(|(status, message)| PreparationError::Http(status, message))?;
+    let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+    if decoded.request.tools.iter().any(|tool| tool.strict) {
+        protocol::attach_raw_strict_tool_parameters(
+            protocol,
+            &decoded_bytes,
+            &mut decoded.request.tools,
+        )
+        .map_err(preparation_error)?;
+    }
+    Ok(decoded)
 }
 enum PreparationError {
     Http(StatusCode, String),
@@ -222,9 +252,8 @@ pub(super) async fn generate(
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let body = decode_body(&bytes, &encoding, prepare_state.max_body_bytes)
-            .map_err(|(status, message)| PreparationError::Http(status, message))?;
-        let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+        let mut decoded =
+            decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
         if protocol != Protocol::Completions {
             decoded.request.options.thinking_budget =
                 decoded.request.options.thinking_budget.or(prepare_state
@@ -274,9 +303,11 @@ pub(super) async fn generate(
         } else {
             None
         };
-        let strict_validators =
-            request::compile_strict_validators(&prepare_state.grammar, &decoded.request)
-                .map_err(preparation_error)?;
+        let strict_validators = request::compile_strict_validators_requiring_raw(
+            &prepare_state.grammar,
+            &decoded.request,
+        )
+        .map_err(preparation_error)?;
         let mut prepared = Vec::with_capacity(size);
         for index in 0..size {
             prepared.push(
@@ -1151,6 +1182,154 @@ mod tests {
                 PreparationError::Failure(failure) => {
                     panic!("expected HTTP 400 invalid_request_error, got typed failure: {failure}");
                 }
+            }
+        }
+    }
+    #[test]
+    fn strict_raw_decimal_bounds_fail_with_http_400_on_chat_and_responses() {
+        let compiler = crate::grammar::GrammarCompiler::new(
+            &crate::grammar::tests::byte_tokenizer(),
+            320,
+            &[256, 257],
+            &[],
+        )
+        .unwrap();
+
+        let admit = |protocol: Protocol,
+                     raw_body: &str|
+         -> std::result::Result<_, PreparationError> {
+            let decoded = decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false)?;
+            request::compile_strict_validators_requiring_raw(&compiler, &decoded.request)
+                .map_err(preparation_error)
+        };
+
+        let chat_bad = r#"{
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "ping"}},
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "quote",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["price"],
+                            "properties": {"price": {"type": "number", "minimum": 0.30000000000000001}}
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let responses_bad = r#"{
+            "input": "hi",
+            "tools": [
+                {"type": "custom", "name": "notes", "format": {"type": "text"}},
+                {
+                    "type": "function",
+                    "name": "quote",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["count"],
+                        "properties": {"count": {"type": "integer", "minimum": 9007199254740992.5}}
+                    }
+                }
+            ]
+        }"#;
+        let responses_ns_bad = r#"{
+            "input": "hi",
+            "tools": [{
+                "type": "namespace",
+                "name": "math",
+                "tools": [
+                    {"type": "function", "name": "noop"},
+                    {
+                        "type": "function",
+                        "name": "quote",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["price"],
+                            "properties": {"price": {"type": "number", "maximum": -0.30000000000000001}}
+                        }
+                    }
+                ]
+            }]
+        }"#;
+
+        for (protocol, raw_body) in [
+            (Protocol::Chat, chat_bad),
+            (Protocol::Responses, responses_bad),
+            (Protocol::Responses, responses_ns_bad),
+        ] {
+            match admit(protocol, raw_body) {
+                Err(PreparationError::Failure(failure)) => {
+                    assert_eq!(status(&failure), StatusCode::BAD_REQUEST);
+                    assert_eq!(error_code(&failure), "invalid_grammar");
+                }
+                Err(PreparationError::Http(code, msg)) => {
+                    panic!("expected typed invalid_grammar failure, got HTTP {code}: {msg}");
+                }
+                Ok(_) => panic!("unrepresentable raw decimal bound must be rejected"),
+            }
+        }
+
+        // Mixed strict + non-strict + custom tools with exact bounds succeed.
+        let chat_ok = r#"{
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"type": "function", "function": {"name": "ping"}},
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "quote",
+                        "strict": true,
+                        "parameters": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["price"],
+                            "properties": {"price": {"type": "number", "minimum": 0.30}}
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let validators = admit(Protocol::Chat, chat_ok)
+            .ok()
+            .expect("exact raw decimal bound must admit");
+        let grammar = validators.get("quote").unwrap();
+        grammar.validate(r#"{"price":0.3}"#).unwrap();
+        assert!(
+            grammar
+                .validate(r#"{"price":0.29999999999999999}"#)
+                .is_err()
+        );
+
+        // Missing raw_parameters on the HTTP compilation path fails closed with HTTP 400.
+        let mut missing_raw = decode_request(
+            Protocol::Chat,
+            chat_ok.as_bytes(),
+            "identity",
+            65_536,
+            false,
+        )
+        .ok()
+        .expect("valid chat request must decode");
+        missing_raw.request.tools[1].raw_parameters = None;
+        let err = request::compile_strict_validators_requiring_raw(&compiler, &missing_raw.request)
+            .err()
+            .expect("missing raw_parameters must fail closed");
+        match preparation_error(err) {
+            PreparationError::Failure(failure) => {
+                assert_eq!(status(&failure), StatusCode::BAD_REQUEST);
+                assert_eq!(error_code(&failure), "invalid_grammar");
+            }
+            PreparationError::Http(code, msg) => {
+                panic!("expected typed invalid_grammar failure, got HTTP {code}: {msg}");
             }
         }
     }

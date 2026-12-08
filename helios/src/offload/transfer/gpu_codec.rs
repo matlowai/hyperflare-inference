@@ -676,10 +676,11 @@ mod imp {
 
         /// Encode one unit directly from GPU cache plane spans and pass the resulting pinned DMA
         /// slice directly to `f` without heap allocation.
+        #[cfg(test)]
         pub fn encode_from_device_with<F, R>(
             &mut self,
             plan: &GpuPlan,
-            mut unit: PackedUnit,
+            unit: PackedUnit,
             profile: &[u8; 32],
             spans: &[DeviceSpan],
             stream: &Stream,
@@ -687,6 +688,28 @@ mod imp {
             f: F,
         ) -> Result<R>
         where
+            F: FnOnce(PackedUnit, &[u8]) -> R,
+        {
+            self.encode_from_device_with_release(plan, unit, profile, spans, stream, event, || {}, f)
+        }
+
+        /// Encode one unit directly from GPU cache plane spans, invoke `on_d2h_complete` once
+        /// the final D2H DMA has synchronized on `stream`, and then compute any literal host
+        /// checksum and pass the pinned DMA slice to `f`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_from_device_with_release<G, F, R>(
+            &mut self,
+            plan: &GpuPlan,
+            mut unit: PackedUnit,
+            profile: &[u8; 32],
+            spans: &[DeviceSpan],
+            stream: &Stream,
+            event: &Event,
+            on_d2h_complete: G,
+            f: F,
+        ) -> Result<R>
+        where
+            G: FnOnce(),
             F: FnOnce(PackedUnit, &[u8]) -> R,
         {
             let n = plan.original_bytes();
@@ -909,6 +932,7 @@ mod imp {
                         .map_err(io_err)?;
                 }
                 sync_stream(stream, event)?;
+                on_d2h_complete();
                 unit.representation = Representation::Literal as i32;
                 unit.profile.clear();
                 unit.stored_length = n as u64;
@@ -924,6 +948,7 @@ mod imp {
                         .map_err(io_err)?;
                 }
                 sync_stream(stream, event)?;
+                on_d2h_complete();
                 unit.representation = Representation::Packet as i32;
                 unit.profile = profile.to_vec();
                 unit.stored_length = total_pkt as u64;
@@ -1662,6 +1687,72 @@ mod imp {
                     Self::emit_encoded_batch(&saved_meta, pinned, batches[b].0, n, profile, &mut f);
             }
             Ok(stored_total)
+        }
+
+        /// Encode one batch of up to `page_batch_cap` non-matrix KV pages on GPU, synchronize
+        /// its D2H DMA on `stream`, invoke `on_d2h_complete` once Copy Engine activity has
+        /// finished, and then emit encoded slices to `f` while the caller retains `self`.
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_pages_batch_with_release<G, F>(
+            &mut self,
+            plan: &GpuPlan,
+            units: &[PackedUnit],
+            profile: &[u8; 32],
+            spans_per_page: &[Vec<DeviceSpan>],
+            stream: &Stream,
+            event: &Event,
+            on_d2h_complete: G,
+            mut f: F,
+        ) -> Result<u64>
+        where
+            G: FnOnce(),
+            F: FnMut(PackedUnit, &[u8]),
+        {
+            if units.is_empty() {
+                on_d2h_complete();
+                return Ok(0);
+            }
+            if units.len() != spans_per_page.len() {
+                return Err(invalid("GPU page batch unit/span count mismatch"));
+            }
+            let n = plan.original_bytes();
+            let mut saved_meta = [0u8; BATCH_OFF_TOTAL_BYTES + 8];
+            let pinned_cap = self.h_pinned.bytes().len();
+
+            self.launch_encode_pages_batch_kernels(plan, spans_per_page, stream)?;
+            sync_stream(stream, event)?;
+            saved_meta.copy_from_slice(&self.h_batch_meta.bytes()[..BATCH_OFF_TOTAL_BYTES + 8]);
+            let total_batch_bytes = u64::from_le_bytes(
+                saved_meta[BATCH_OFF_TOTAL_BYTES..BATCH_OFF_TOTAL_BYTES + 8]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            if total_batch_bytes > pinned_cap {
+                return Err(invalid("GPU batch output exceeds pinned staging buffer"));
+            }
+            if total_batch_bytes > 0 {
+                unsafe {
+                    stream
+                        .copy_dtoh_async(
+                            self.h_pinned.address() as _,
+                            self.buf_b.ptr(),
+                            total_batch_bytes,
+                        )
+                        .map_err(io_err)?;
+                }
+                stream.record(&self.d2h_event).map_err(io_err)?;
+                self.d2h_event.synchronize().map_err(io_err)?;
+            }
+            on_d2h_complete();
+            let pinned = &self.h_pinned.bytes()[..total_batch_bytes];
+            Ok(Self::emit_encoded_batch(
+                &saved_meta,
+                pinned,
+                units,
+                n,
+                profile,
+                &mut f,
+            ))
         }
 
         /// Encode a batch of up to `page_batch_cap` non-matrix KV pages in one GPU wave
@@ -2592,6 +2683,7 @@ mod imp {
                 "GPU KV codec requires Linux with CUDA",
             ))
         }
+        #[cfg(test)]
         pub fn encode_from_device_with<F, R>(
             &mut self,
             _: &GpuPlan,
@@ -2603,6 +2695,27 @@ mod imp {
             _: F,
         ) -> Result<R>
         where
+            F: FnOnce(PackedUnit, &[u8]) -> R,
+        {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_from_device_with_release<G, F, R>(
+            &mut self,
+            _: &GpuPlan,
+            _: PackedUnit,
+            _: &[u8; 32],
+            _: &[DeviceSpan],
+            _: &Stream,
+            _: &Event,
+            _: G,
+            _: F,
+        ) -> Result<R>
+        where
+            G: FnOnce(),
             F: FnOnce(PackedUnit, &[u8]) -> R,
         {
             Err(Error::new(
@@ -2640,6 +2753,27 @@ mod imp {
             _: F,
         ) -> Result<u64>
         where
+            F: FnMut(PackedUnit, &[u8]),
+        {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn encode_pages_batch_with_release<G, F>(
+            &mut self,
+            _: &GpuPlan,
+            _: &[PackedUnit],
+            _: &[u8; 32],
+            _: &[Vec<DeviceSpan>],
+            _: &Stream,
+            _: &Event,
+            _: G,
+            _: F,
+        ) -> Result<u64>
+        where
+            G: FnOnce(),
             F: FnMut(PackedUnit, &[u8]),
         {
             Err(Error::new(

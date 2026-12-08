@@ -163,7 +163,8 @@ fn build_signed_repository_core(
                         0,
                         weights.len() as u64,
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                     id,
                 }],
                 resources: vec![publish::PublishResource {
@@ -319,6 +320,7 @@ fn parse_orbit_run_options(
         roce_ring: run.roce_ring,
         transfer_streams: run.transfer_streams,
         roce_chain: run.roce_chain,
+        roce_proxy: run.roce_proxy,
         executable: run.executable.clone(),
         detach: run.detach,
         verify_weights: run.serving.verify_weights,
@@ -659,7 +661,7 @@ fn relative_core_cache_normalizes_for_download_and_stat() {
     let agent = Agent::with_fakes(
         AgentDir::new(scratch.path().join("agent")),
         scratch.path().join("aux-cache"),
-        Box::new(|_, _, _, _, _| Ok(None)),
+        Box::new(|_, _, _, _, _, _| Ok(None)),
         Box::new(|| Ok(fake_gpus())),
     )
     .unwrap()
@@ -678,7 +680,7 @@ fn relative_core_cache_normalizes_for_download_and_stat() {
     let default_cache_agent = Agent::with_fakes(
         AgentDir::new(scratch.path().join("rel-agent")),
         rel_aux,
-        Box::new(|_, _, _, _, _| Ok(None)),
+        Box::new(|_, _, _, _, _, _| Ok(None)),
         Box::new(|| Ok(fake_gpus())),
     )
     .unwrap();
@@ -800,6 +802,7 @@ fn controller_rejects_relative_and_parent_traversal_download_replies() {
                     free_bytes: 1 << 40,
                     executable: Some("/bin/true".into()),
                     download_progress: false,
+                    roce_hairpin: false,
                 };
                 exchange_hello(&mut session, &hello).unwrap();
                 let (tag, len) = session.read_header().unwrap();

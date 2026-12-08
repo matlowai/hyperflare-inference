@@ -46,7 +46,8 @@ def main():
     from torch._dynamo.aot_compile import AOTCompileUnpickler
     from torch._inductor.async_compile import CompiledTritonKernels
     from ignition.preparation.aot import BoundForward, StorageBackend, _guard_code_cache, _load_inductor
-    from ignition.preparation.device_binding import bind_device
+    from ignition.preparation.device_binding import (
+        _triton_call_args, _validate_async_compile_ast, bind_device)
     from ignition.preparation.inductor_tuning import InductorSelections, _kernel_globals
 
     torch.set_num_threads(1)
@@ -67,11 +68,14 @@ def main():
         static = ({} if graph._triton_bundle is None else
                   {item.cache_key: item for item in graph._triton_bundle.static_autotuners})
         generated = {}
-        for node in ast.walk(ast.parse(graph.source_code)):
+        tree = ast.parse(graph.source_code)
+        _validate_async_compile_ast(tree, graph.source_code)
+        for node in ast.walk(tree):
             if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
                     and ast.unparse(node.value.func) == 'async_compile.triton'):
                 name, = node.targets
-                source = ast.literal_eval(node.value.args[1])
+                _, source_arg = _triton_call_args(node.value)
+                source = source_arg.value
                 generated[name.id] = CompiledTritonKernels.key(source)
         report = dict(artifact=str(path), graph_key=graph.cache_key, frozen=frozen,
             generated=len(generated), static_entries=len(static),
@@ -79,15 +83,15 @@ def main():
             unused_static=[dict(name=item.kernel_name, source_key=key)
                            for key, item in static.items() if key not in generated.values()])
         if args.load:
-            ordinal, = graph.device_idxs
-            with (torch.no_grad(), torch._inductor.config.patch(compile_threads=1),
-                  bind_device('cuda:0'), _guard_code_cache(path.parent / 'guards')):
-                artifact, _ = _load_inductor(compiled, torch.device('cuda', ordinal), frozen=frozen)
-            loaded = artifact._flare_graph
-            module = _kernel_globals(loaded) if generated else {}
-            report['live_bindings'] = {name: f'{type(module.get(name)).__module__}.{type(module.get(name)).__qualname__}'
-                                       for name in generated}
             try:
+                ordinal, = graph.device_idxs
+                with (torch.no_grad(), torch._inductor.config.patch(compile_threads=1),
+                      bind_device('cuda:0'), _guard_code_cache(path.parent / 'guards')):
+                    artifact, _ = _load_inductor(compiled, torch.device('cuda', ordinal), frozen=frozen)
+                loaded = artifact._flare_graph
+                module = _kernel_globals(loaded) if generated else {}
+                report['live_bindings'] = {name: f'{type(module.get(name)).__module__}.{type(module.get(name)).__qualname__}'
+                                           for name in generated}
                 backend = SimpleNamespace(artifact=artifact)
                 holder = SimpleNamespace(_artifacts=SimpleNamespace(compiled_fn=backend))
                 InductorSelections('cuda:0').register(BoundForward(holder, None, True))

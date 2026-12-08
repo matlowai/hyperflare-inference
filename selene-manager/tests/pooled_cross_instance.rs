@@ -1340,6 +1340,7 @@ fn start_tcp_manager() -> (Manager, String) {
     manager.config.listen_data = Some(free_address());
     manager.config.metrics = Some(free_address());
     manager.run();
+    let listen = manager.config.listen.unwrap();
     (manager, listen.to_string())
 }
 

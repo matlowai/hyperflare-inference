@@ -2766,14 +2766,10 @@ impl Worker {
             .settings
             .load_options(&name_refs)
             .unwrap_or_default();
-        let capability_selection = Some(flare_helios::runtime_core::CapabilitySelection {
-            devices: flare_helios::runtime_core::NativeResources::visible_device_capabilities(
-                &[0],
-            )
-            .unwrap_or_default(),
-            host_ram: None,
-            options: load_options,
-        });
+        let capability_selection = Some(desktop_capability_selection(
+            self.settings.runtime.gpu,
+            load_options,
+        ));
         let review = store
             .review_trust(
                 &source,
@@ -3471,6 +3467,39 @@ impl Worker {
     }
 }
 
+fn desktop_capability_selection(
+    gpu: i32,
+    options: flare_helios::runtime_core::LoadOptions,
+) -> flare_helios::runtime_core::CapabilitySelection {
+    desktop_capability_selection_with(
+        gpu,
+        options,
+        crate::hardware::desktop_cuda_ordinal,
+        flare_helios::runtime_core::NativeResources::visible_device_capabilities,
+        flare_helios::runtime_core::host_ram_bytes,
+    )
+}
+
+fn desktop_capability_selection_with(
+    gpu: i32,
+    options: flare_helios::runtime_core::LoadOptions,
+    resolve_ordinal: impl FnOnce(i32) -> std::result::Result<i32, Box<dyn std::error::Error>>,
+    probe_devices: impl FnOnce(
+        &[i32],
+    ) -> flare_helios::Result<Vec<flare_helios::runtime_core::DeviceCapability>>,
+    probe_host_ram: impl FnOnce() -> Option<flare_helios::runtime_core::MemorySnapshot>,
+) -> flare_helios::runtime_core::CapabilitySelection {
+    let devices = resolve_ordinal(gpu)
+        .ok()
+        .and_then(|ordinal| probe_devices(&[ordinal]).ok())
+        .unwrap_or_default();
+    flare_helios::runtime_core::CapabilitySelection {
+        devices,
+        host_ram: probe_host_ram(),
+        options,
+    }
+}
+
 #[cfg(test)]
 mod runtime_settings_tests {
     use super::*;
@@ -3805,5 +3834,60 @@ mod download_root_workflow_tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn desktop_capability_selection_uses_configured_gpu_ordinal_and_real_host_ram() {
+        use flare_helios::runtime_core::{DeviceCapability, LoadOptions, MemorySnapshot};
+
+        let target = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 31 << 30,
+                total: 32 << 30,
+            },
+            multi_processor_count: Some(170),
+        };
+        let mut probed = Vec::new();
+        let selection = desktop_capability_selection_with(
+            1,
+            LoadOptions::default(),
+            |gpu| {
+                assert_eq!(gpu, 1);
+                Ok(2)
+            },
+            |ordinals| {
+                probed.extend_from_slice(ordinals);
+                Ok(vec![target])
+            },
+            flare_helios::runtime_core::host_ram_bytes,
+        );
+        assert_eq!(probed, vec![2]);
+        assert_eq!(selection.devices, vec![target]);
+        let ram = selection
+            .host_ram
+            .expect("host_ram_bytes must report host memory");
+        assert!(ram.total > 0 && ram.free <= ram.total, "{ram:?}");
+
+        // Unavailable GPU selection must leave devices empty rather than falling back to GPU 0.
+        let mut fallback_called = false;
+        let expected_ram = MemorySnapshot {
+            free: 64 << 30,
+            total: 128 << 30,
+        };
+        let unavailable = desktop_capability_selection_with(
+            5,
+            LoadOptions::default(),
+            |_| Err("Serving GPU 5 is unavailable".into()),
+            |_| {
+                fallback_called = true;
+                Ok(vec![target])
+            },
+            || Some(expected_ram),
+        );
+        assert!(!fallback_called);
+        assert!(unavailable.devices.is_empty());
+        assert_eq!(unavailable.host_ram, Some(expected_ram));
     }
 }

@@ -17,13 +17,14 @@ const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
 /// Hardware attributes and memory snapshot observed for one CUDA device before context creation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceCapability {
     pub architecture: [i32; 2],
     pub integrated: bool,
     pub memory: MemorySnapshot,
     /// Multiprocessor count when queried through the CUDA driver; `None` on the pre-context NVML
     /// fast path where NVML does not expose SM count without initializing CUDA.
+    #[serde(default)]
     pub multi_processor_count: Option<u32>,
 }
 

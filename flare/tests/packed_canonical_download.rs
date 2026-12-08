@@ -75,7 +75,8 @@ fn publish_with_source(scratch: &Path, source: &[u8], with_derivation: bool) -> 
             0,
             nbytes,
         )
-        .unwrap(),
+        .unwrap()
+        .into(),
         id,
     };
     let runtime = flare_helios::runtime_core::wire::ServingContract {
@@ -167,7 +168,8 @@ fn publish_with_source(scratch: &Path, source: &[u8], with_derivation: bool) -> 
                 0,
                 tokenizer.len() as u64,
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
             id: tokenizer_id,
         }],
         deployments: vec![export::PublishDeployment {
@@ -342,7 +344,8 @@ fn signed_cache_install_materializes_a_transitive_chain_and_ignores_unselected_h
             0,
             nbytes,
         )
-        .unwrap(),
+        .unwrap()
+        .into(),
         id,
     };
     let contract = flare_helios::runtime_core::wire::ServingContract {

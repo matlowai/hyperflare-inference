@@ -75,6 +75,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     flare_helios::raise_open_file_limit(STARTUP_OPEN_FILE_LIMIT);
     let matches = cli::Cli::command().get_matches();
     let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if let cli::Command::DeviceCapabilities { ordinals } = &parsed.command {
+        let probed = hardware::probe_capabilities(ordinals);
+        println!("{}", serde_json::to_string(&probed)?);
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     let home = environment::home_directory()?;
     let config_path = parsed
         .config
@@ -116,6 +121,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             environment::configure(&devices)?;
             println!("{}", hardware::detect(gpu_count as usize)?);
             return Ok(std::process::ExitCode::SUCCESS);
+        }
+        cli::Command::DeviceCapabilities { .. } => {
+            return Err("device-capabilities must be dispatched before config load".into());
         }
         #[cfg(unix)]
         cli::Command::CheckpointTransport { socket } => {
@@ -230,15 +238,26 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         _lease = received.lease;
         (received.authorized, Some(received.membership))
     } else {
-        let (root, authorized, publisher, lease) =
+        let (root, authorized, publisher, lease, rank0_capability) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         _lease = lease;
-        if flare_helios::runtime_core::core_cluster(&authorized).is_some() && !args.stage_only {
+        if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
+            && !args.stage_only
+        {
             cluster::require_transport()?;
+            let shape = cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy);
+            shape
+                .validate_serving_world(world)
+                .map_err(|e| e.to_string())?;
+            shape
+                .validate_serving_collectives(
+                    flare_helios::runtime_core::core_requires_closed_ring_proxy(&authorized),
+                )
+                .map_err(|e| e.to_string())?;
         }
         if !args.hosts.is_empty() {
             launched = Some(
@@ -246,16 +265,22 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     .map_err(|e| e.to_string())?,
             );
         }
-        let membership = match (
+        let (authorized, membership) = match (
             flare_helios::runtime_core::core_cluster(&authorized),
             args.rendezvous.as_ref(),
         ) {
             (Some(_), Some(_)) => {
                 args.rank = Some(0);
-                Some(
-                    distribution::root(&authorized, &publisher, &root, &args, &progress)
-                        .map_err(|e| e.to_string())?,
+                let (authorized, membership) = distribution::root(
+                    authorized,
+                    &publisher,
+                    &root,
+                    &args,
+                    &progress,
+                    rank0_capability,
                 )
+                .map_err(|e| e.to_string())?;
+                (authorized, Some(membership))
             }
             (Some(_), None) => {
                 return Err("a multi-host core requires --rendezvous HOST:PORT or --hosts".into());
@@ -265,9 +290,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             }
             (None, None) => {
                 if args.roce_ring || args.roce_chain {
-                    return Err("--roce-ring and --roce-chain require a multi-host core".into());
+                    return Err(
+                        "--roce-ring and --roce-chain require a multi-host core".into(),
+                    );
                 }
-                None
+                (authorized, None)
             }
         };
         (authorized, membership)
@@ -277,7 +304,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         flare_helios::runtime_core::AuthorizedCore,
         Option<flare_helios::core::cache::Entry>,
     ) = {
-        let (_, authorized, _, lease) =
+        let (_, authorized, _, lease, _) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
@@ -301,7 +328,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let local_devices: Vec<i32> = (0..args.gpus.len() as i32).collect();
     let bypass_performance_check = args.bypass_performance_check;
     let routing = cluster::Routing {
-        shape: cluster::Shape::from_flags(args.roce_ring, args.roce_chain),
+        shape: cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy),
         links: cluster::Links::from_switch_only(args.serving.roce_switch_only),
     };
     let rendezvous = args.rendezvous;
@@ -500,6 +527,7 @@ fn load_core_with_config(
         flare_helios::runtime_core::AuthorizedCore,
         flare_helios::runtime_core::Publisher,
         Option<flare_helios::core::cache::Entry>,
+        flare_helios::runtime_core::RankCapability,
     ),
     Box<dyn std::error::Error>,
 > {
@@ -511,7 +539,7 @@ fn load_core_with_config(
         trust_store: args.trust_store.clone(),
         rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
         tensor_parallel: None,
-        deployment_id: None,
+        deployment_id: args.deployment.clone(),
         capability_selection: None,
     };
     if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
@@ -524,9 +552,9 @@ fn load_core_with_config(
             progress.with_animation_paused(|| environment::configure(&args.gpus))?;
         }
     }
-    let (authorized, publisher) =
+    let (authorized, publisher, rank0_capability) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
-    Ok((root, authorized, publisher, lease))
+    Ok((root, authorized, publisher, lease, rank0_capability))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -543,7 +571,7 @@ fn load_core(
     Box<dyn std::error::Error>,
 > {
     let (root, origin, lease) = resolve_core_path(args, progress)?;
-    let (authorized, publisher) =
+    let (authorized, publisher, _) =
         trust::load_for_run(&root, args, progress, origin.as_deref())?;
     Ok((root, authorized, publisher, lease))
 }
@@ -604,6 +632,7 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
                     roce_ring: run.roce_ring,
                     transfer_streams: run.transfer_streams,
                     roce_chain: run.roce_chain,
+                    roce_proxy: run.roce_proxy,
                     executable: run.executable.clone(),
                     detach: run.detach,
                     verify_weights: run.serving.verify_weights,

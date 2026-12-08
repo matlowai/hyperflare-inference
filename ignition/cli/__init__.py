@@ -113,7 +113,15 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                            help="public publisher profile authenticating the cached weight source")
     exporting.add_argument("--repo-id", metavar="NAMESPACE/REPOSITORY",
                            help="Hugging Face target used to organize local exports (default: recipe target)")
+    exporting.add_argument("--tp", metavar="N[,N...]",
+                           help="comma-separated tensor-parallel sizes to export into one shared core, e.g. 1,2,4")
+    exporting.add_argument("--fail-on-divergence", action="store_true",
+                           help="fail unified multi-TP export if any shared or partitioned tensor diverges across deployments")
     exporting.add_argument("--_export-destination", dest="export_destination", type=Path,
+                           help=argparse.SUPPRESS)
+    exporting.add_argument("--_lcm-shards", dest="lcm_shards", type=int,
+                           help=argparse.SUPPRESS)
+    exporting.add_argument("--_lcm-atom-dir", dest="lcm_atom_dir", type=Path,
                            help=argparse.SUPPRESS)
     _add_preparation_base_arguments(exporting, command="export", recipes=recipes, prog=prog,
                                     recipe=recipe, checkpoint=checkpoint)
@@ -178,14 +186,26 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     editing.add_argument("--publisher-keys", type=Path, action="append", default=[],
                          help="public publisher profiles authenticating the source; repeatable")
     editing.add_argument("--development-publisher", type=Path, help="source development public profile (default: beside config)")
-    combining = command("combine", publishing.combine, "combine prepared TP cores into one signed core")
-    combining.add_argument("sources", nargs="+", type=Path, help="prepared payload-format cores")
-    combining.add_argument("--output", required=True, type=Path, help="destination core directory; must not exist")
-    combining.add_argument("--signing-key", type=Path, help="Ed25519 PEM key (default: publishing.signing_key)")
-    combining.add_argument("--namespace", help="publisher namespace (default: publishing.namespace)")
-    combining.add_argument("--official-source", help="published repository URL (default: publishing.official_source)")
-    combining.add_argument("--publisher-keys", type=Path, action="append", default=[],
-                           help="trusted public publisher profiles of the sources; repeatable")
+    relocating = command(
+        "relocate-weights",
+        publishing.relocate_weights,
+        "keylessly rewrite unsigned flare.locations to reference weights in another Hub commit or repository",
+    )
+    relocating.add_argument("core", type=Path, help="signed payload core directory")
+    relocating.add_argument(
+        "--weight-repo",
+        required=True,
+        metavar="[ORG/NAME]@COMMIT",
+        help="pinned target Hugging Face repository and 40-character lowercase commit SHA "
+             "(omit ORG/NAME to reference another commit in the same repository)",
+    )
+    relocating.add_argument("--output", required=True, type=Path, help="destination thin core directory; must not exist")
+    relocating.add_argument(
+        "--prefix",
+        default="weights/",
+        metavar="PREFIX",
+        help="relative companion path prefix to relocate (default: weights/)",
+    )
     converting = command("convert", publishing.convert, "convert a core to the selected canonical container form")
     converting.add_argument("core", type=Path, help="existing signed core file or directory, including a cache entry")
     converting.add_argument("--output", type=Path, help="standalone destination (default: shared model cache entry)")

@@ -246,16 +246,124 @@ pub enum Destination<'a> {
     ),
 }
 
-/// One payload supplied by the caller as pinned stored bytes.
+/// Stored byte source for a published payload.
 ///
-/// Length is the slice length: there is no separate path/nbytes pair, so the
-/// bytes hashed for verification are exactly the bytes published.
+/// [`PayloadSource::Slice`] holds an already-opened pinned slice; [`PayloadSource::Path`]
+/// opens its file lazily only while verifying or installing that single payload so large
+/// publications retain an `O(1)` number of open file descriptors.
+#[derive(Clone)]
+pub enum PayloadSource {
+    Slice(Slice),
+    Path {
+        path: PathBuf,
+        offset: u64,
+        nbytes: u64,
+    },
+}
+
+impl std::fmt::Debug for PayloadSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Slice(slice) => formatter
+                .debug_struct("PayloadSource::Slice")
+                .field("offset", &slice.offset())
+                .field("nbytes", &slice.len())
+                .finish(),
+            Self::Path {
+                path,
+                offset,
+                nbytes,
+            } => formatter
+                .debug_struct("PayloadSource::Path")
+                .field("path", path)
+                .field("offset", offset)
+                .field("nbytes", nbytes)
+                .finish(),
+        }
+    }
+}
+
+impl From<Slice> for PayloadSource {
+    fn from(slice: Slice) -> Self {
+        Self::Slice(slice)
+    }
+}
+
+impl PayloadSource {
+    /// Construct a lazy path-backed source covering `[offset, offset + nbytes)`.
+    pub fn from_path(path: impl Into<PathBuf>, offset: u64, nbytes: u64) -> Self {
+        Self::Path {
+            path: path.into(),
+            offset,
+            nbytes,
+        }
+    }
+
+    /// Construct a lazy path-backed source covering `[0, nbytes)` of a raw file.
+    pub fn from_file(path: impl Into<PathBuf>, nbytes: u64) -> Self {
+        Self::from_path(path, 0, nbytes)
+    }
+
+    /// Byte length declared for this source.
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Slice(slice) => slice.len(),
+            Self::Path { nbytes, .. } => *nbytes,
+        }
+    }
+
+    /// Whether this source declares zero bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Open a pinned [`Slice`] covering this source's declared byte range.
+    ///
+    /// For [`PayloadSource::Path`], the descriptor closes as soon as the returned
+    /// [`Slice`] is dropped.
+    pub fn open_slice(&self) -> Result<Slice, crate::Error> {
+        match self {
+            Self::Slice(slice) => Ok(slice.clone()),
+            Self::Path {
+                path,
+                offset,
+                nbytes,
+            } => {
+                let file = File::open(path).map_err(|e| io("open payload", e))?;
+                Slice::new(std::sync::Arc::new(file), *offset, *nbytes)
+            }
+        }
+    }
+
+    /// Compute the SHA-256 identity of these payload bytes.
+    pub fn digest(&self) -> Result<PayloadId, crate::Error> {
+        self.open_slice()?.digest()
+    }
+
+    /// Stream these payload bytes into `output`.
+    pub fn copy_to(&self, output: &mut impl Write) -> Result<(), crate::Error> {
+        self.open_slice()?.copy_to(output)
+    }
+
+    /// Borrow the already-pinned [`Slice`] when this source holds one.
+    pub fn as_slice(&self) -> Option<&Slice> {
+        match self {
+            Self::Slice(slice) => Some(slice),
+            Self::Path { .. } => None,
+        }
+    }
+}
+
+/// One payload supplied by the caller as stored bytes.
+///
+/// Length comes from `source.len()`: the bytes hashed for verification are
+/// the bytes published from that source range.
 #[derive(Clone)]
 pub struct PublishPayload {
     pub role: wire::PayloadRole,
     /// Core-relative companion path, or empty when the primary holds it.
     pub relative: String,
-    pub source: Slice,
+    pub source: PayloadSource,
     /// Identity the caller assigned from these bytes; publish refuses a mismatch.
     pub id: PayloadId,
     /// Primary tensor name for core-scoped payloads such as frontend assets.
@@ -417,6 +525,7 @@ fn publish_inner(
                 payload_id: id.as_bytes().to_vec(),
                 file: String::new(),
                 tensor: tensor.clone(),
+                external_repository_id: 0,
             });
         }
         published.entry(id).or_insert(PublishedPayload {
@@ -532,6 +641,7 @@ fn publish_inner(
                         payload_id: id.as_bytes().to_vec(),
                         file: relative.clone(),
                         tensor: container::COMPANION_TENSOR.to_string(),
+                        external_repository_id: 0,
                     });
                     located.insert(id, ());
                 } else if published.get(&id).is_none_or(|payload| payload.nbytes != payload_len) {
@@ -713,6 +823,7 @@ fn publish_inner(
             .iter()
             .map(|deployment| deployment.body.deployment_id.clone())
             .collect(),
+        external_repositories: vec![],
     };
     schema::validate_locations(&set)?;
     let primary_nbytes = match &mut destination {
@@ -1009,20 +1120,46 @@ fn executable_role(kind: wire::ExecutableKind) -> i32 {
 }
 
 impl PublishPayload {
-    fn nbytes(&self) -> u64 {
-        self.source.len()
+    /// Construct a lazy path-backed [`PublishPayload`] without opening a file descriptor.
+    pub fn from_path(
+        role: wire::PayloadRole,
+        relative: impl Into<String>,
+        path: impl Into<PathBuf>,
+        offset: u64,
+        nbytes: u64,
+        id: PayloadId,
+        tensor: Option<String>,
+    ) -> Self {
+        Self {
+            role,
+            relative: relative.into(),
+            source: PayloadSource::from_path(path, offset, nbytes),
+            id,
+            tensor,
+        }
     }
 
-    fn reader(&self) -> SliceReader<'_> {
-        SliceReader {
-            slice: &self.source,
-            position: 0,
-        }
+    fn nbytes(&self) -> u64 {
+        self.source.len()
     }
 
     fn digest(&self) -> Result<PayloadId, crate::Error> {
         self.source.digest()
     }
+}
+
+fn verify_slice(
+    slice: &Slice,
+    expected: PayloadId,
+    relative: &str,
+) -> Result<PayloadId, crate::Error> {
+    let actual = slice.digest()?;
+    if actual != expected {
+        return Err(invalid(format!(
+            "payload {relative} bytes do not match the assigned identity"
+        )));
+    }
+    Ok(actual)
 }
 
 fn verify_payload_source(payload: &PublishPayload) -> Result<PayloadId, crate::Error> {
@@ -1243,6 +1380,7 @@ fn install_phase_payloads(
                 payload_id: payload.id.as_bytes().to_vec(),
                 file: payload.relative.clone(),
                 tensor: container::COMPANION_TENSOR.to_string(),
+                external_repository_id: 0,
             });
         }
     }
@@ -1295,9 +1433,15 @@ fn install_cache_phase_payloads(
                     installs[index].then(|| object.clone())
                 }
                 None => {
-                    verify_payload_source(payload)?;
+                    let slice = payload.source.open_slice()?;
+                    verify_slice(&slice, payload.id, &payload.relative)?;
                     if installs[index] {
-                        Some(resolve_cache_object(root, payload, no_weights && is_weight(payload))?)
+                        Some(resolve_cache_object_from_slice(
+                            root,
+                            payload,
+                            &slice,
+                            no_weights && is_weight(payload),
+                        )?)
                     } else {
                         None
                     }
@@ -1321,6 +1465,7 @@ fn install_cache_phase_payloads(
                 payload_id: payload.id.as_bytes().to_vec(),
                 file: payload.relative.clone(),
                 tensor: container::COMPANION_TENSOR.to_string(),
+                external_repository_id: 0,
             });
             located.insert(payload.id, ());
         }
@@ -1335,9 +1480,20 @@ fn is_weight(payload: &PublishPayload) -> bool {
 /// The cache object for a payload whose source was already hashed: an existing
 /// object is checked against its identity, a missing one is inserted unless the
 /// export omits weights, which must already be cached.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_cache_object(
     root: &crate::core::cache::Root,
     payload: &PublishPayload,
+    cached_only: bool,
+) -> Result<crate::core::cache::PayloadObject, crate::Error> {
+    let slice = payload.source.open_slice()?;
+    resolve_cache_object_from_slice(root, payload, &slice, cached_only)
+}
+
+fn resolve_cache_object_from_slice(
+    root: &crate::core::cache::Root,
+    payload: &PublishPayload,
+    source_slice: &Slice,
     cached_only: bool,
 ) -> Result<crate::core::cache::PayloadObject, crate::Error> {
     match root.payload(payload.id)? {
@@ -1350,7 +1506,7 @@ fn resolve_cache_object(
             }
             // The object name is not evidence: hash the cached bytes, unless
             // they are the very source bytes just hashed against this identity.
-            if !same_bytes(object.slice(), &payload.source) && object.slice().digest()? != payload.id {
+            if !same_bytes(object.slice(), source_slice) && object.slice().digest()? != payload.id {
                 return Err(invalid(format!(
                     "cached payload {} bytes do not match their identity",
                     payload.id,
@@ -1363,7 +1519,11 @@ fn resolve_cache_object(
             payload.id, payload.relative,
         ))),
         None => {
-            let object = root.insert_payload(payload.id, payload.nbytes(), payload.reader())?;
+            let reader = SliceReader {
+                slice: source_slice,
+                position: 0,
+            };
+            let object = root.insert_payload(payload.id, payload.nbytes(), reader)?;
             if object.id() != payload.id {
                 return Err(invalid("cache payload identity differs from the signed identity"));
             }
@@ -1405,12 +1565,18 @@ fn reused_weight<'a>(
     if !weights.iter().any(|object| object.id() == payload.id) {
         return Ok(None);
     }
+    let Some(source_slice) = payload.source.as_slice() else {
+        return Err(invalid(format!(
+            "reused weight {} does not reference its leased cache object",
+            payload.relative,
+        )));
+    };
     let object = weights
         .iter()
         .find(|object| {
             object.id() == payload.id
-                && std::sync::Arc::ptr_eq(object.file(), payload.source.file())
-                && object.slice().offset() == payload.source.offset()
+                && std::sync::Arc::ptr_eq(object.file(), source_slice.file())
+                && object.slice().offset() == source_slice.offset()
                 && object.length() == payload.nbytes()
         })
         .ok_or_else(|| {
@@ -1439,6 +1605,7 @@ fn reuse_weight(
             payload_id: payload.id.as_bytes().to_vec(),
             file: payload.relative.clone(),
             tensor: container::COMPANION_TENSOR.to_string(),
+            external_repository_id: 0,
         });
     }
     Ok(true)
@@ -1487,6 +1654,7 @@ fn install_payload(
                     payload_id: payload.id.as_bytes().to_vec(),
                     file: payload.relative.clone(),
                     tensor: container::COMPANION_TENSOR.to_string(),
+                    external_repository_id: 0,
                 });
             }
             Destination::Directory(_) => {
@@ -1501,6 +1669,7 @@ fn install_payload(
             payload_id: payload.id.as_bytes().to_vec(),
             file: payload.relative.clone(),
             tensor: container::COMPANION_TENSOR.to_string(),
+            external_repository_id: 0,
         });
     }
     Ok(payload.id)
@@ -1517,7 +1686,7 @@ fn install_path_bytes(
     let payload = PublishPayload {
         role: wire::PayloadRole::Kernels,
         relative: relative.to_string(),
-        source: pin_file(source, nbytes)?,
+        source: PayloadSource::from_file(source, nbytes),
         id,
         tensor: None,
     };
@@ -1531,7 +1700,8 @@ fn install_payload_bytes(
     match destination {
         Destination::Directory(root) => install_directory_payload(root, payload)?,
         Destination::Cache(root, staging) => {
-            verify_payload_source(payload)?;
+            let slice = payload.source.open_slice()?;
+            verify_slice(&slice, payload.id, &payload.relative)?;
             // Reuse an already installed object instead of capturing a duplicate
             // wrapper. The caller's fresh bytes are still hashed, so a cache hit
             // never substitutes for verification of the payload being published.
@@ -1554,8 +1724,11 @@ fn install_payload_bytes(
                     object
                 }
                 None => {
-                    let object =
-                        root.insert_payload(payload.id, payload.nbytes(), payload.reader())?;
+                    let reader = SliceReader {
+                        slice: &slice,
+                        position: 0,
+                    };
+                    let object = root.insert_payload(payload.id, payload.nbytes(), reader)?;
                     if object.id() != payload.id {
                         return Err(invalid(
                             "cache payload identity differs from the signed identity",
@@ -1573,11 +1746,12 @@ fn install_payload_bytes(
 /// Install one payload into a directory core, verifying the published bytes.
 fn install_directory_payload(root: &Path, payload: &PublishPayload) -> Result<(), crate::Error> {
     let path = root.join(&payload.relative);
-    if container::link_companion(&payload.source, payload.id, &path, &payload.relative)? {
+    let slice = payload.source.open_slice()?;
+    if container::link_companion(&slice, payload.id, &path, &payload.relative)? {
         return Ok(());
     }
-    verify_payload_source(payload)?;
-    write_verified_companion(root, &payload.relative, payload)
+    verify_slice(&slice, payload.id, &payload.relative)?;
+    write_verified_companion(root, &payload.relative, payload.id, &slice)
 }
 
 /// Stream one payload into its companion wrapper, then verify the bytes that
@@ -1586,15 +1760,18 @@ fn install_directory_payload(root: &Path, payload: &PublishPayload) -> Result<()
 fn write_verified_companion(
     directory: &Path,
     relative: &str,
-    payload: &PublishPayload,
+    id: PayloadId,
+    source: &Slice,
 ) -> Result<(), crate::Error> {
-    let nbytes = payload.nbytes();
-    let id = payload.id;
+    let nbytes = source.len();
     let path = directory.join(relative);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io("create payload directory", e))?;
     }
-    let mut input = payload.reader();
+    let mut input = SliceReader {
+        slice: source,
+        position: 0,
+    };
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1747,11 +1924,14 @@ mod tests {
         let payload = PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: "deployments/sm120-tp1/shared/table.safetensors".into(),
-            source: object.slice().clone(),
+            source: object.slice().clone().into(),
             id,
             tensor: None,
         };
-        assert!(same_bytes(root.payload(id).unwrap().unwrap().slice(), &payload.source));
+        assert!(same_bytes(
+            root.payload(id).unwrap().unwrap().slice(),
+            payload.source.as_slice().unwrap()
+        ));
         let (resolved, read) = container::count_payload_reads(&[object.path().to_path_buf()], || {
             resolve_cache_object(&root, &payload, false)
         });
@@ -2061,7 +2241,7 @@ mod tests {
         let payload = PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: "weights/weight.safetensors".into(),
-            source: pin_file(&path, bytes.len() as u64).unwrap(),
+            source: pin_file(&path, bytes.len() as u64).unwrap().into(),
             id,
             tensor: None,
         };
@@ -2087,7 +2267,7 @@ mod tests {
         let state_payload = PublishPayload {
             role: wire::PayloadRole::InitialState,
             relative: "state/initial.safetensors".into(),
-            source: pin_file(&state_path, state.len() as u64).unwrap(),
+            source: pin_file(&state_path, state.len() as u64).unwrap().into(),
             id: state_id,
             tensor: None,
         };
@@ -2119,7 +2299,7 @@ mod tests {
         let payload = PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: "weights/weight.safetensors".into(),
-            source,
+            source: source.into(),
             id,
             tensor: None,
         };
@@ -2195,7 +2375,8 @@ mod tests {
             source: container::Container::open_pinned(file)
                 .unwrap()
                 .tensor(container::COMPANION_TENSOR)
-                .unwrap(),
+                .unwrap()
+                .into(),
             id,
             tensor: None,
         }
@@ -2250,7 +2431,7 @@ mod tests {
         let payload = PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: "weights/raw.safetensors".into(),
-            source: pin_file(&source_path, bytes.len() as u64).unwrap(),
+            source: pin_file(&source_path, bytes.len() as u64).unwrap().into(),
             id,
             tensor: None,
         };
@@ -2303,7 +2484,7 @@ mod tests {
         let payload = |relative: &str, path: &Path| PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: relative.into(),
-            source: pin_file(path, bytes.len() as u64).unwrap(),
+            source: pin_file(path, bytes.len() as u64).unwrap().into(),
             id,
             tensor: None,
         };
@@ -2415,7 +2596,7 @@ mod tests {
         let payload = |role, path: &std::path::PathBuf, id, bytes: &[u8]| PublishPayload {
             role,
             relative: format!("weights/{}", path.file_name().unwrap().to_string_lossy()),
-            source: pin_file(path, bytes.len() as u64).unwrap(),
+            source: pin_file(path, bytes.len() as u64).unwrap().into(),
             id,
             tensor: None,
         };
@@ -2545,7 +2726,7 @@ mod tests {
         let weight = request.deployments[0].ranks[0].payloads.iter_mut()
             .find(|payload| payload.role == wire::PayloadRole::Weights).unwrap();
         let live_source = weight.source.clone();
-        weight.source = object.slice().clone();
+        weight.source = object.slice().clone().into();
         let mut fast = root.stage("model", "reuse").unwrap();
         publish_reusing_cached_weights(&request, &key, Destination::Cache(&root, &mut fast), &[object.clone()]).unwrap();
 
@@ -2556,7 +2737,7 @@ mod tests {
         assert!(error.to_string().contains("leased cache object"), "{error}");
 
         request.deployments[0].ranks[0].payloads.iter_mut()
-            .find(|payload| payload.role == wire::PayloadRole::Weights).unwrap().source = object.slice().clone();
+            .find(|payload| payload.role == wire::PayloadRole::Weights).unwrap().source = object.slice().clone().into();
         std::fs::write(&state_path, vec![0xff; state_bytes.len()]).unwrap();
         let mut changed_state = root.stage("model", "changed-state").unwrap();
         let error = publish_reusing_cached_weights(&request, &key, Destination::Cache(&root, &mut changed_state), &[object]).unwrap_err();
@@ -2664,7 +2845,7 @@ mod tests {
                     payloads: vec![PublishPayload {
                         role: wire::PayloadRole::Weights,
                         relative: "weights/layer-000.safetensors".into(),
-                        source: pin_file(&path, bytes.len() as u64).unwrap(),
+                        source: pin_file(&path, bytes.len() as u64).unwrap().into(),
                         id: PayloadId::of(b"other"),
                         tensor: None,
                     }],
@@ -2885,7 +3066,7 @@ mod tests {
             payloads: vec![PublishPayload {
                 role: wire::PayloadRole::Frontend,
                 relative: String::new(),
-                source: pin_file(&frontend_path, tokenizer.len() as u64).unwrap(),
+                source: pin_file(&frontend_path, tokenizer.len() as u64).unwrap().into(),
                 id: frontend_id,
                 tensor: Some("frontend.tokenizer".into()),
             }],
@@ -2903,7 +3084,7 @@ mod tests {
                     payloads: vec![PublishPayload {
                         role: wire::PayloadRole::Weights,
                         relative: "weights/layer-000.safetensors".into(),
-                        source: pin_file(&weight_path, weight_bytes.len() as u64).unwrap(),
+                        source: pin_file(&weight_path, weight_bytes.len() as u64).unwrap().into(),
                         id,
                         tensor: None,
                     }],
@@ -3342,5 +3523,258 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(multi_panic, "multi panic caught");
+    }
+
+    #[test]
+    fn lazy_path_sources_publish_1500_companions_with_o1_open_fds() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let work = scratch("lazy-1500-path-sources");
+        let raw_dir = work.join("raw");
+        let wrapped_dir = work.join("wrapped");
+        let out_dir = work.join("out");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        std::fs::create_dir_all(&wrapped_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        #[cfg(target_os = "linux")]
+        let canonical_work = std::fs::canonicalize(&work).unwrap();
+        #[cfg(target_os = "linux")]
+        fn open_fds_in_work(prefix: &Path) -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| {
+                            std::fs::read_link(entry.path())
+                                .is_ok_and(|target| target.starts_with(prefix))
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        }
+
+        let total = 1_500usize;
+        let payload_len = 64u64;
+        let mut payloads = Vec::with_capacity(total);
+        let mut initializers = Vec::with_capacity(total);
+        let mut expected_bytes: Vec<(String, PayloadId, Option<PathBuf>)> = Vec::with_capacity(total);
+
+        for idx in 0..total {
+            let mut bytes = vec![0u8; payload_len as usize];
+            let idx_bytes = (idx as u64).to_le_bytes();
+            bytes[..8].copy_from_slice(&idx_bytes);
+            for (b_idx, slot) in bytes[8..].iter_mut().enumerate() {
+                *slot = ((idx.wrapping_mul(131) ^ (idx >> 8) + b_idx * 17 + 7) & 0xff) as u8;
+            }
+            let id = PayloadId::of(&bytes);
+            let relative = format!("weights/shard-{:02}/atom-{:04}.safetensors", idx % 4, idx);
+            if idx % 2 == 0 {
+                // Pre-wrapped single-tensor companion: exercised through hardlink fast path.
+                let wrapped_path = wrapped_dir.join(format!("atom-{idx:04}.safetensors"));
+                let mut file = File::create(&wrapped_path).unwrap();
+                let mut writer = ContainerWriter::new(&mut file, container::PAYLOAD_FORMAT).unwrap();
+                writer
+                    .add(
+                        container::COMPANION_TENSOR,
+                        payload_len,
+                        Source::Bytes(bytes),
+                    )
+                    .unwrap();
+                writer.finish().unwrap();
+                drop(file);
+                let offset = container_base(&wrapped_path).unwrap();
+                payloads.push(PublishPayload::from_path(
+                    wire::PayloadRole::Weights,
+                    relative.clone(),
+                    wrapped_path.clone(),
+                    offset,
+                    payload_len,
+                    id,
+                    None,
+                ));
+                expected_bytes.push((relative, id, Some(wrapped_path)));
+            } else {
+                // Raw byte file: exercised through streaming companion-wrap path.
+                let raw_path = raw_dir.join(format!("atom-{idx:04}.bin"));
+                std::fs::write(&raw_path, &bytes).unwrap();
+                payloads.push(PublishPayload::from_path(
+                    wire::PayloadRole::Weights,
+                    relative.clone(),
+                    raw_path,
+                    0,
+                    payload_len,
+                    id,
+                    None,
+                ));
+                expected_bytes.push((relative, id, None));
+            }
+            initializers.push(wire::Initializer {
+                allocation: "device-0".into(),
+                destination_offset: (idx as u64) * payload_len,
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: payload_len,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+            });
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let held_fds = open_fds_in_work(&canonical_work);
+            assert_eq!(
+                held_fds, 0,
+                "constructing 1,500 PayloadSource::Path payloads must hold zero open FDs in the workspace"
+            );
+        }
+
+        let graph_path = work.join("graph.bin");
+        std::fs::write(&graph_path, b"lazy-graph").unwrap();
+
+        let key_bytes =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(key_bytes.as_ref()).unwrap();
+        let public_key: [u8; 32] = ring::signature::KeyPair::public_key(&key)
+            .as_ref()
+            .try_into()
+            .unwrap();
+
+        let request = PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "example/lazy-path-1500".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/lazy".into(),
+                    license_name: "Example".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: "sm120-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(crate::runtime_core::wire::ServingContract::default()),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: wire::RankBody {
+                        rank: 0,
+                        deployment_id: "sm120-tp1".into(),
+                        context: Some(Default::default()),
+                        allocations: vec![wire::Allocation {
+                            name: "device-0".into(),
+                            nbytes: (total as u64) * payload_len,
+                            alignment: 4096,
+                            ..Default::default()
+                        }],
+                        initializers,
+                        graphs: vec![wire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    payloads,
+                    resources: vec![PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph_path,
+                        nbytes: 10,
+                    }],
+                }],
+                payloads: vec![],
+            }],
+            core_id: [91u8; 32],
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+
+        let stop_monitor = Arc::new(AtomicBool::new(false));
+        let peak_fds = Arc::new(AtomicUsize::new(0));
+        #[cfg(target_os = "linux")]
+        let monitor = {
+            let stop = stop_monitor.clone();
+            let peak = peak_fds.clone();
+            let prefix = canonical_work.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let count = open_fds_in_work(&prefix);
+                    peak.fetch_max(count, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            })
+        };
+
+        let published = publish(&request, &key, Destination::Directory(&out_dir)).unwrap();
+        stop_monitor.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        {
+            monitor.join().unwrap();
+            let peak = peak_fds.load(Ordering::Relaxed);
+            let max_expected_fds = MAX_PAYLOAD_INSTALL_WORKERS * 4;
+            assert!(
+                peak <= max_expected_fds,
+                "publishing 1,500 lazy path payloads must stay O(1) in open FDs (peak={peak}, limit={max_expected_fds})"
+            );
+            assert_eq!(
+                open_fds_in_work(&canonical_work),
+                0,
+                "all companion file descriptors must be dropped after publish completes"
+            );
+        }
+
+        // All 1,500 weight companions + 1 graph companion published.
+        assert_eq!(published.payloads.len(), total + 1);
+        for (idx, (relative, expected_id, wrapped_src)) in expected_bytes.iter().enumerate() {
+            let dest = out_dir.join(relative);
+            assert!(dest.is_file(), "missing companion #{idx}: {relative}");
+            // Verify hardlink inode sharing for pre-wrapped companions on Linux, and SHA-256 on sample + boundaries.
+            #[cfg(target_os = "linux")]
+            if let Some(src) = wrapped_src {
+                use std::os::unix::fs::MetadataExt;
+                let src_meta = std::fs::metadata(src).unwrap();
+                let dst_meta = std::fs::metadata(&dest).unwrap();
+                assert_eq!(
+                    (src_meta.dev(), src_meta.ino()),
+                    (dst_meta.dev(), dst_meta.ino()),
+                    "pre-wrapped companion #{idx} must be hardlinked"
+                );
+            }
+            if idx < 16 || idx >= total - 16 || idx % 61 == 0 {
+                let container = container::Container::open(&dest).unwrap();
+                let slice = container.tensor(container::COMPANION_TENSOR).unwrap();
+                assert_eq!(slice.digest().unwrap(), *expected_id);
+            }
+        }
+
+        // Verify lazy PayloadSource::Path rejects a mutated source file on publish.
+        let bad_dir = work.join("out-corrupt");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let mutated_raw = raw_dir.join("atom-0001.bin");
+        let mut bad_bytes = std::fs::read(&mutated_raw).unwrap();
+        bad_bytes[0] ^= 0xff;
+        std::fs::write(&mutated_raw, &bad_bytes).unwrap();
+        let err = publish(&request, &key, Destination::Directory(&bad_dir))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("do not match"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

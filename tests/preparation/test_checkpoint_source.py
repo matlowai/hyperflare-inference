@@ -8,7 +8,6 @@ from array import array
 from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import queue
 import socket
 import struct
@@ -577,3 +576,89 @@ def test_peer_export_keeps_the_remote_owner_for_cleanup(tmp_path, monkeypatch, f
         with path.open("rb") as stream:
             stream.seek(offset)
             assert stream.read(size) == b"synthetic weights"
+
+
+@pytest.mark.parametrize("carrier_has_frontend", [True, False])
+def test_single_file_carrier_overlay_works_under_remote_source_peer_rank(tmp_path, carrier_has_frontend):
+    from ignition.declaration import CheckpointOverlay
+    from ignition.preparation.checkpoint import check_overlay, checkpoint_assets_root
+    from ignition.preparation.frontend import prepare_frontend
+
+    overlay = CheckpointOverlay(
+        manifest="overlay-manifest.json",
+        schema="example.remote-single.v1",
+        assets_subdir="carrier",
+        required_files=("meta/transform.json",),
+    )
+    original = tmp_path / "overlay-origin"
+    carrier = original / "carrier"
+    carrier.mkdir(parents=True)
+    selected = bytes(range(32))
+    header = json.dumps({"selected": {"dtype": "U8", "shape": [4, 8], "data_offsets": [0, 32]}}).encode()
+    carrier_file = carrier / "model.safetensors"
+    carrier_file.write_bytes(struct.pack("<Q", len(header)) + header + selected)
+    carrier_size = carrier_file.stat().st_size
+    if carrier_has_frontend:
+        (carrier / "config.json").write_text(json.dumps({"architectures": ["SynthModelForCausalLM"]}))
+        (carrier / "tokenizer_config.json").write_text(json.dumps({"bos_token": "<s>", "eos_token": "</s>"}))
+    (original / "meta").mkdir()
+    (original / "meta" / "transform.json").write_text("{}")
+    (original / "parts").mkdir()
+    sidecar_header = json.dumps({"side": {"dtype": "U8", "shape": [8], "data_offsets": [0, 8]}}).encode()
+    sidecar_file = original / "parts" / "layer-0.safetensors"
+    sidecar_file.write_bytes(struct.pack("<Q", len(sidecar_header)) + sidecar_header + b"\x05" * 8)
+    sidecar_size = sidecar_file.stat().st_size
+    (original / overlay.manifest).write_text(json.dumps({
+        "schema": overlay.schema,
+        "files": [{"path": "parts/layer-0.safetensors", "bytes": sidecar_size}],
+    }))
+
+    description = SimpleNamespace(repository=str(original), revision="immutable")
+    root = transport.RootSource(original, description)
+    sender, receiver = socket.socketpair()
+    sender.settimeout(5)
+    receiver.settimeout(5)
+    server = transport.SourceServer(root, sender, b"k" * 32, 1, "code")
+    server.thread.start()
+    client = None
+    try:
+        client = transport.RemoteSource(receiver, b"k" * 32, 1, "code", description, directory=tmp_path)
+        server.wait_ready()
+        assert not (client.snapshot / "carrier" / "model.safetensors").exists()
+        assert not (client.snapshot / "parts" / "layer-0.safetensors").exists()
+        if not carrier_has_frontend:
+            assert not (client.snapshot / "carrier").exists()
+
+        # Outside client.activate(), marked remote snapshot access must fail closed.
+        with pytest.raises(RuntimeError, match="active source owner"):
+            checkpoint_assets_root(client.snapshot, overlay)
+
+        with client.activate():
+            assets = checkpoint_assets_root(client.snapshot, overlay)
+            assert assets == client.snapshot / "carrier"
+            checked_assets, stored = check_overlay(client.snapshot, overlay, complete=True)
+            assert checked_assets == client.snapshot / "carrier"
+            assert stored == carrier_size + sidecar_size
+            manifest = inspect_indexed_checkpoint(assets)
+            assert manifest.tensors["selected"].shape == (4, 8)
+            assert manifest.tensors["selected"].offset == len(header) + 8
+            values = transport.read_small_tensor(manifest, "selected", limit=64)
+            assert values.reshape(-1).tolist() == list(range(32))
+            if carrier_has_frontend:
+                frontend = prepare_frontend(client.snapshot, eos_token_ids=[2], overlay=overlay)
+                assert frontend["eos_token_ids"] == [2]
+
+        client.finish()
+        server.join()
+    finally:
+        receiver.close()
+        try:
+            sender.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        server.thread.join(5)
+        assert not server.thread.is_alive()
+        sender.close()
+        if client is not None:
+            client.close()
+        root.close()

@@ -1076,81 +1076,6 @@ pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result
     Ok(host_pool_budget_from(available, total, future, apply_reserve))
 }
 
-#[cfg(unix)]
-fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
-    proc_self_cgroup.lines().find_map(|line| {
-        let rest = line.strip_prefix("0::")?;
-        Some(rest.trim())
-    })
-}
-
-#[cfg(unix)]
-fn parse_cgroup_inactive_file(memory_stat: &str) -> u64 {
-    memory_stat
-        .lines()
-        .find_map(|line| {
-            let mut fields = line.split_whitespace();
-            (fields.next()? == "inactive_file").then_some(())?;
-            fields.next()?.parse::<u64>().ok()
-        })
-        .unwrap_or(0)
-}
-
-#[cfg(unix)]
-fn clamp_to_cgroup_v2_limit(
-    available: u64,
-    total: u64,
-    max_text: &str,
-    current_text: &str,
-    stat_text: Option<&str>,
-) -> (u64, u64) {
-    let Ok(limit) = max_text.trim().parse::<u64>() else {
-        return (available, total);
-    };
-    let Ok(current) = current_text.trim().parse::<u64>() else {
-        return (available, total);
-    };
-    let reclaimable = stat_text.map_or(0, parse_cgroup_inactive_file);
-    let used = current.saturating_sub(reclaimable);
-    let cgroup_available = limit.saturating_sub(used);
-    (available.min(cgroup_available), total.min(limit))
-}
-
-#[cfg(unix)]
-fn apply_linux_cgroup_memory_limit(mut available: u64, mut total: u64) -> (u64, u64) {
-    let Ok(cgroup_text) = std::fs::read_to_string("/proc/self/cgroup") else {
-        return (available, total);
-    };
-    let Some(rel) = parse_cgroup_v2_path(&cgroup_text) else {
-        return (available, total);
-    };
-    let root = std::path::Path::new("/sys/fs/cgroup");
-    let mut current = root.join(rel.trim_start_matches('/'));
-    loop {
-        if let (Ok(max_text), Ok(current_text)) = (
-            std::fs::read_to_string(current.join("memory.max")),
-            std::fs::read_to_string(current.join("memory.current")),
-        ) {
-            let stat_text = std::fs::read_to_string(current.join("memory.stat")).ok();
-            (available, total) = clamp_to_cgroup_v2_limit(
-                available,
-                total,
-                &max_text,
-                &current_text,
-                stat_text.as_deref(),
-            );
-        }
-        if current == root {
-            break;
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        current = parent.to_path_buf();
-    }
-    (available, total)
-}
-
 fn host_memory_bytes() -> Result<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -1167,7 +1092,7 @@ fn host_memory_bytes() -> Result<(u64, u64)> {
                 crate::Error::new("Linux MemTotal is required to budget local intake memory")
             })?;
         let available = available_memory(&info, usize::MAX)? as u64;
-        Ok(apply_linux_cgroup_memory_limit(available, total))
+        Ok(flare_eos::clamp_cgroup_memory(available, total))
     }
     #[cfg(windows)]
     unsafe {

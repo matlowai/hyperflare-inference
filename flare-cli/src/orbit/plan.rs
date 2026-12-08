@@ -743,6 +743,7 @@ mod tests {
             revision: revision.into(),
             memory_total: 256 * GIBIBYTE,
             memory_free: free_gib * GIBIBYTE,
+            integrated: None,
             group: holder.map(Into::into),
         }
     }
@@ -776,6 +777,8 @@ mod tests {
             gpus_error: None,
             cores,
             address_toward: None,
+            host_memory_total: None,
+            host_memory_free: None,
         };
         (name.into(), status)
     }

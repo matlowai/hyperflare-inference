@@ -1102,7 +1102,8 @@ mod tests {
                             0,
                             (bytes.len() as u64) as u64,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         id,
                     }],
                     resources: vec![export::PublishResource {
@@ -1272,7 +1273,8 @@ mod tests {
                             0,
                             (bytes.len() as u64) as u64,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         id,
                     }],
                     resources: vec![export::PublishResource {
@@ -1482,7 +1484,8 @@ mod tests {
                                 0,
                                 (weights.len() as u64) as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id: weight_id,
                         },
                         export::PublishPayload {
@@ -1494,7 +1497,8 @@ mod tests {
                                 0,
                                 (target.len() as u64) as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id: target_id,
                         },
                     ],
@@ -1691,7 +1695,8 @@ mod tests {
                     0,
                     nbytes as u64,
                 )
-                .unwrap(),
+                .unwrap()
+                .into(),
                 id,
             };
         let request = export::PublishRequest {

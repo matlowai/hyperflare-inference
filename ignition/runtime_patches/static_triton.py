@@ -3,9 +3,125 @@
 
 """Preserve Triton's cooperative launch ABI in static Inductor launchers."""
 
+from contextlib import contextmanager
 from functools import cached_property
+import sys
+import threading
 
 from . import _replace
+
+COOPERATIVE_GRID_POLICIES = ("clamp_largest_axis", "fixed")
+_CAPTURE_COOPERATIVE_POLICIES_LOCAL = threading.local()
+
+
+@contextmanager
+def track_capture_cooperative_policies():
+    """Track per-function cooperative grid policies launched during graph capture."""
+    stack = getattr(_CAPTURE_COOPERATIVE_POLICIES_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _CAPTURE_COOPERATIVE_POLICIES_LOCAL.stack = stack
+    entry: dict[int, str] = {}
+    stack.append(entry)
+    succeeded = False
+    try:
+        yield entry
+        succeeded = True
+    finally:
+        stack.pop()
+    if succeeded and stack:
+        parent = stack[-1]
+        for function, policy in entry.items():
+            previous = parent.get(function)
+            if previous is not None and previous != policy:
+                raise ValueError(
+                    f"conflicting cooperative_grid_policy for function {function:#x}: "
+                    f"{previous!r} vs {policy!r}"
+                )
+        parent.update(entry)
+
+
+def record_cooperative_grid_policy(function: int, policy: str) -> None:
+    """Record a cooperative grid-scaling policy on any active capture tracker."""
+    if policy not in COOPERATIVE_GRID_POLICIES:
+        raise ValueError(f"unsupported cooperative_grid_policy {policy!r}")
+    if type(function) is not int or function <= 0:
+        raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
+    stack = getattr(_CAPTURE_COOPERATIVE_POLICIES_LOCAL, "stack", None)
+    if not stack:
+        return
+    entry = stack[-1]
+    previous = entry.get(function)
+    if previous is not None and previous != policy:
+        raise ValueError(
+            f"conflicting cooperative_grid_policy for function {function:#x}: "
+            f"{previous!r} vs {policy!r}"
+        )
+    entry[function] = policy
+
+
+def _has_active_cooperative_policy_tracker() -> bool:
+    stack = getattr(_CAPTURE_COOPERATIVE_POLICIES_LOCAL, "stack", None)
+    return bool(stack)
+
+
+def _has_active_min_compute_sms_tracker() -> bool:
+    device_mod = sys.modules.get("b12x._lib.utils.device")
+    if device_mod is None:
+        return False
+    local = getattr(device_mod, "_CAPTURE_MIN_COMPUTE_SMS_LOCAL", None)
+    return bool(getattr(local, "stack", None))
+
+
+def _query_cooperative_blocks_per_sm(function: int, block_threads: int, shared_bytes: int) -> int:
+    from cuda.bindings import driver as cuda
+
+    err, blocks_per_sm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+        cuda.CUfunction(int(function)),
+        int(block_threads),
+        int(shared_bytes),
+    )
+    if err != cuda.CUresult.CUDA_SUCCESS or int(blocks_per_sm) <= 0:
+        raise RuntimeError(
+            "cuOccupancyMaxActiveBlocksPerMultiprocessor failed for cooperative Triton kernel "
+            f"(status={err}, blocks_per_sm={blocks_per_sm}, threads={block_threads}, shared={shared_bytes})"
+        )
+    return int(blocks_per_sm)
+
+
+def _record_cooperative_capture(self, function, grid_x, grid_y, grid_z) -> None:
+    policy_active = _has_active_cooperative_policy_tracker()
+    min_sms_active = _has_active_min_compute_sms_tracker()
+    if not policy_active and not min_sms_active:
+        return
+    total_ctas = int(grid_x) * int(grid_y) * int(grid_z)
+    if total_ctas <= 0:
+        return
+    function_handle = int(function)
+    if function_handle <= 0:
+        raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
+    if policy_active:
+        entry = _CAPTURE_COOPERATIVE_POLICIES_LOCAL.stack[-1]
+        previous = entry.get(function_handle)
+        if previous is not None and previous != "fixed":
+            raise ValueError(
+                f"conflicting cooperative_grid_policy for function {function_handle:#x}: "
+                f"{previous!r} vs 'fixed'"
+            )
+    required_sms = None
+    if min_sms_active:
+        blocks_per_sm = _query_cooperative_blocks_per_sm(
+            function_handle,
+            int(self.num_warps) * 32,
+            int(self.shared),
+        )
+        required_sms = (total_ctas + blocks_per_sm - 1) // blocks_per_sm
+    if policy_active:
+        record_cooperative_grid_policy(function_handle, "fixed")
+    if required_sms is not None:
+        from b12x._lib.utils.device import record_min_compute_sms
+
+        record_min_compute_sms(required_sms)
 
 
 def _cooperative_launcher(self):
@@ -37,6 +153,7 @@ def _run_cooperative(self, function, grid_x, grid_y, grid_z, stream, args):
         (self.num_warps, 1, self.shared), None, None, None, None, None,
         annotations, signature, args,
     )
+    _record_cooperative_capture(self, function, grid_x, grid_y, grid_z)
 
 
 def _cuda_getstate(self):

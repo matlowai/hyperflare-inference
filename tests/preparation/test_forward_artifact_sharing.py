@@ -493,3 +493,435 @@ def test_cached_catalog_releases_restoration_owners_before_rebinding(tmp_path, d
         process.join(timeout=60)
         assert process.exitcode == 0
     assert results == {rank: list("abcd") for rank in range(3)}
+
+
+def _probe_heartbeat_intervals(store, outcome):
+    from datetime import timedelta
+
+    import torch
+    import torch.distributed as dist
+
+    from ignition.preparation.aot import _compilation_timeouts, _group_timeout_seconds
+
+    try:
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=0, world_size=1,
+                                timeout=timedelta(seconds=2))
+        try:
+            world_timeout = _group_timeout_seconds(dist.group.WORLD)
+            world_pair = _compilation_timeouts(dist.group.WORLD)
+            default_timeout = _group_timeout_seconds(None)
+            default_pair = _compilation_timeouts(None)
+            direct_backend = dist.group.WORLD._get_backend(torch.device("cpu"))
+            direct_timeout = _group_timeout_seconds(direct_backend)
+            direct_pair = _compilation_timeouts(direct_backend)
+            long_group = dist.new_group([0], backend="gloo", timeout=timedelta(hours=2))
+            long_timeout = _group_timeout_seconds(long_group)
+            long_pair = _compilation_timeouts(long_group)
+            outcome.put((
+                "ok",
+                world_timeout, world_pair,
+                default_timeout, default_pair,
+                direct_timeout, direct_pair,
+                long_timeout, long_pair,
+            ))
+        finally:
+            dist.destroy_process_group()
+    except Exception:  # noqa: BLE001 - Report child probe failures to parent.
+        import traceback
+
+        outcome.put(("error", traceback.format_exc()))
+
+
+def test_compilation_heartbeat_interval_tracks_gloo_timeout(tmp_path):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from ignition.preparation.aot import (
+        _COMPILATION_HEARTBEAT_SECONDS,
+        _compilation_timeouts,
+        _group_timeout_seconds,
+    )
+    from ignition.preparation.rank_group import _PREPARATION_TIMEOUT
+
+    assert _group_timeout_seconds(object()) is None
+    assert _compilation_timeouts(object()) == (_COMPILATION_HEARTBEAT_SECONDS, _PREPARATION_TIMEOUT.total_seconds())
+    synthetic = SimpleNamespace(options=SimpleNamespace(_timeout=timedelta(seconds=8)))
+    assert _compilation_timeouts(synthetic) == (pytest.approx(2.0), pytest.approx(8.0))
+    synthetic_tiny = SimpleNamespace(options=SimpleNamespace(_timeout=timedelta(milliseconds=2)))
+    assert _compilation_timeouts(synthetic_tiny) == (pytest.approx(0.0005), pytest.approx(0.002))
+
+    context = multiprocessing.get_context("fork")
+    outcome = context.Queue()
+    process = context.Process(target=_probe_heartbeat_intervals, args=(tmp_path / "store", outcome))
+    process.start()
+    try:
+        result = outcome.get(timeout=30)
+        process.join(timeout=30)
+        assert process.exitcode == 0
+        assert result[0] == "ok", result
+        (
+            _,
+            world_timeout, world_pair,
+            default_timeout, default_pair,
+            direct_timeout, direct_pair,
+            long_timeout, long_pair,
+        ) = result
+        assert world_timeout == pytest.approx(2.0)
+        assert world_pair == (pytest.approx(0.5), pytest.approx(2.0))
+        assert default_timeout == pytest.approx(2.0)
+        assert default_pair == (pytest.approx(0.5), pytest.approx(2.0))
+        assert direct_timeout == pytest.approx(2.0)
+        assert direct_pair == (pytest.approx(0.5), pytest.approx(2.0))
+        assert long_timeout == pytest.approx(7200.0)
+        assert long_pair == (_COMPILATION_HEARTBEAT_SECONDS, pytest.approx(7200.0))
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=30)
+
+
+def _heartbeat_rank(rank, world, store, root, outcome, *, mode, timeout_seconds, release_peer=None):
+    from concurrent.futures import Future, ThreadPoolExecutor
+    from contextlib import nullcontext
+    from datetime import timedelta
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    import torch.distributed as dist
+
+    from ignition.preparation import aot, compile_pool
+
+    messages = []
+    submitted = []
+    closed_event = threading.Event()
+    close_entered = None
+    close_exited = None
+    started = None
+    try:
+        real_compile_pool = compile_pool.CompilePool
+
+        class HeartbeatPool(_Pool):
+            def __init__(self, device, **kwargs):
+                super().__init__(device, **kwargs)
+                self._executor = ThreadPoolExecutor(max_workers=self.workers)
+                self._real_pool = None
+                if mode == "peer_failure_abort" and rank == 2:
+                    from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
+
+                    self._real_pool = real_compile_pool(device, workers=self.workers)
+                    self._real_pool.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
+
+            def __exit__(self, *args):
+                nonlocal close_entered, close_exited
+                close_entered = None if started is None else time.monotonic() - started
+                if mode == "slow_shutdown_after_failure" and rank == 1:
+                    time.sleep(2.8)
+                if mode == "wedged_close_dead_peer" and rank in (0, 2):
+                    threading.Event().wait(20)
+                if mode in ("wedged_close_healthy", "wedged_close_after_failure") and rank == 1:
+                    threading.Event().wait(20)
+                closed_event.set()
+                if self._real_pool is not None:
+                    self._real_pool.__exit__(*args)
+                self._executor.shutdown(wait=True)
+                close_exited = None if started is None else time.monotonic() - started
+
+            def submit_payload(self, payload, path):
+                submitted.append(str(path))
+                if mode == "slow_healthy" and rank in (1, 2):
+                    # Steady per-forward progress: rank 1 finishes (~2.4 s) while rank 2 compiles past 3.0 s.
+                    delay = 0.6 if rank == 1 else 1.2
+
+                    def compile_slow():
+                        time.sleep(delay)
+                        super(HeartbeatPool, self).submit_payload(payload, path).result()
+
+                    return self._executor.submit(compile_slow)
+                if mode == "peer_failure_abort":
+                    if rank == 1:
+                        future = Future()
+                        future.set_exception(RuntimeError("worker failure on rank 1"))
+                        return future
+                    if rank == 2:
+                        return self._real_pool.pool.submit(time.sleep, 30)
+                if mode == "slow_shutdown_after_failure":
+                    if rank == 1:
+                        future = Future()
+                        future.set_exception(RuntimeError("worker failure on rank 1"))
+                        return future
+                    if rank == 2:
+                        def wait_for_abort():
+                            assert closed_event.wait(20), "busy rank did not close compiler after peer failure"
+                            super(HeartbeatPool, self).submit_payload(payload, path).result()
+
+                        return self._executor.submit(wait_for_abort)
+                if mode == "wedged_close_after_failure" and rank == 1:
+                    future = Future()
+                    future.set_exception(RuntimeError("worker failure on rank 1"))
+                    return future
+                if mode == "dead_peer":
+                    if rank == 1:
+                        def crash_rank():
+                            time.sleep(0.2)
+                            os._exit(1)
+
+                        return self._executor.submit(crash_rank)
+                    if rank == 2:
+                        def block_until_close():
+                            closed_event.wait(20)
+
+                        return self._executor.submit(block_until_close)
+                if mode == "wedged_close_dead_peer":
+                    if rank == 1:
+                        def crash_rank():
+                            time.sleep(0.2)
+                            os._exit(1)
+
+                        return self._executor.submit(crash_rank)
+                    if rank == 2:
+                        # Unresolved Future keeps rank 2 mid-compile without blocking ThreadPoolExecutor atexit.
+                        return Future()
+                if mode == "wedged_worker" and rank == 1:
+                    return Future()
+                if mode == "hung_peer" and rank == 1:
+                    assert release_peer is not None
+                    release_peer.wait(20)
+                return super().submit_payload(payload, path)
+
+        compile_pool.CompilePool = HeartbeatPool
+        _replace_gpu_preparation()
+        if mode in ("slow_healthy", "slow_shutdown_after_failure", "dead_peer"):
+            capacity = int(rank in (1, 2))
+        elif mode in ("hung_peer", "wedged_worker", "wedged_close_healthy", "wedged_close_after_failure"):
+            capacity = int(rank == 1)
+        else:
+            capacity = 1
+        compile_pool.compiler_resources = lambda *args, **kwargs: compile_pool.CompilerResources(
+            capacity, 128 << 30, 16, 32 << 30, 8 << 30)
+        aot.ForwardCache._load = lambda self, forward, path, required=False, before_run=None: aot.BoundForward(
+            _Artifact(lambda owner: None, Path(path).read_bytes()), forward, True)
+        aot.ForwardCache._allocation_sizes = lambda self, path: ()
+        dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world,
+                                timeout=timedelta(seconds=timeout_seconds))
+        cache = aot.ForwardCache.__new__(aot.ForwardCache)
+        cache.root, cache.device, cache.headroom_bytes, cache.options = root, "cpu", 0, aot.MappingProxyType({})
+        cache.compile_workers = None
+        cache.lock_gpu_clocks = False
+        variant = "sample" if rank == 0 else "consume"
+        functions = {name: _Forward(variant) for name in "abcd"}
+        for forward in functions.values():
+            forward.rank = rank
+        coordinator = SimpleNamespace(
+            group=dist.group.WORLD, ranks=tuple(range(world)), hosts=("host",) * world,
+            spans_hosts=False, local_ranks=world,
+            barrier=lambda key, ranks: dist.monitored_barrier(group=dist.group.WORLD),
+        )
+        started = time.monotonic()
+        selected = cache._prepare_ranks(functions, {name: name for name in functions}, coordinator,
+                                        progress=messages.append,
+                                        materialize=lambda: None, warmup=nullcontext, before_run=None)
+        outcome.put((rank, ("ok", sorted(selected), time.monotonic() - started, len(submitted))))
+    except Exception:  # noqa: BLE001 - The parent inspects every rank's failure.
+        import traceback
+
+        elapsed = 0.0 if started is None else time.monotonic() - started
+        outcome.put((rank, ("error", traceback.format_exc(), messages, len(submitted),
+                            closed_event.is_set(), elapsed, close_entered, close_exited)))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _run_heartbeat_ranks(tmp_path, *, world, mode, timeout_seconds, expected_results=None,
+                         result_timeout=45, use_release_event=False):
+    context = multiprocessing.get_context("fork")
+    root = tmp_path / "forwards"
+    root.mkdir()
+    outcome = context.Queue()
+    release_peer = context.Event() if use_release_event else None
+    processes = [
+        context.Process(
+            target=_heartbeat_rank,
+            args=(rank, world, tmp_path / "store", root, outcome),
+            kwargs={"mode": mode, "timeout_seconds": timeout_seconds, "release_peer": release_peer},
+        )
+        for rank in range(world)
+    ]
+    count = world if expected_results is None else expected_results
+    try:
+        for process in processes:
+            process.start()
+        results = dict(outcome.get(timeout=result_timeout) for _ in range(count))
+        if release_peer is not None:
+            release_peer.set()
+        for process in processes:
+            process.join(timeout=30)
+        exitcodes = [process.exitcode for process in processes]
+        return root, results, exitcodes
+    finally:
+        if release_peer is not None:
+            release_peer.set()
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=30)
+
+
+def test_long_healthy_compilation_exceeding_gloo_timeout_completes(tmp_path):
+    root, results, exitcodes = _run_heartbeat_ranks(
+        tmp_path, world=3, mode="slow_healthy", timeout_seconds=3.0,
+    )
+    assert exitcodes == [0, 0, 0]
+    for rank in range(3):
+        status, selected, elapsed, submitted_count = results[rank]
+        assert status == "ok", results[rank]
+        assert selected == list("abcd")
+        assert elapsed >= 4.2
+        assert (submitted_count == 0) if rank == 0 else (submitted_count > 0)
+    assert len(list(root.glob("*.bin"))) == 8
+    assert not list(root.rglob("*.forward"))
+    assert not list(root.rglob("*.tmp"))
+
+
+def test_peer_compiler_failure_aborts_busy_rank_and_propagates_collectively(tmp_path):
+    root, results, exitcodes = _run_heartbeat_ranks(
+        tmp_path, world=3, mode="peer_failure_abort", timeout_seconds=6.0,
+    )
+    assert exitcodes == [0, 0, 0]
+    for rank in range(3):
+        status, failure, messages, submitted_count, closed, elapsed, _, _ = results[rank]
+        assert status == "error", results[rank]
+        assert "forward compilation failed: [(1, 'RuntimeError: worker failure on rank 1')]" in failure
+        assert "timed out" not in failure.lower()
+        assert elapsed < 15.0
+        assert any(message.startswith("Compile model forwards failed in") for message in messages)
+        assert not any(message.startswith("Compile model forwards complete in") for message in messages)
+        if rank == 2:
+            # Real SubprocPool shutdown terminates the 30 s in-flight job without adding a spurious error.
+            assert submitted_count == 1
+            assert closed
+    assert not list(root.rglob("*.forward"))
+    assert not list(root.rglob("*.tmp"))
+
+
+def test_slow_compiler_shutdown_after_failure_keeps_heartbeating_and_aborts_peers(tmp_path):
+    root, results, exitcodes = _run_heartbeat_ranks(
+        tmp_path, world=3, mode="slow_shutdown_after_failure", timeout_seconds=4.0,
+    )
+    assert exitcodes == [0, 0, 0]
+    for rank in range(3):
+        status, failure, messages, submitted_count, closed, elapsed, _, _ = results[rank]
+        assert status == "error", results[rank]
+        assert "forward compilation failed: [(1, 'RuntimeError: worker failure on rank 1')]" in failure
+        assert "timed out" not in failure.lower()
+        assert elapsed >= 2.5
+        assert any(message.startswith("Compile model forwards failed in") for message in messages)
+        assert not any(message.startswith("Compile model forwards complete in") for message in messages)
+        if rank == 2:
+            assert submitted_count == 1
+            assert closed
+    rank1_close_exited = results[1][7]
+    rank2_close_entered = results[2][6]
+    assert rank1_close_exited is not None and rank2_close_entered is not None
+    # Rank two must observe failing status and begin closing well before rank one finishes shutting down.
+    assert rank2_close_entered < rank1_close_exited - 1.0
+    assert not list(root.rglob("*.forward"))
+    assert not list(root.rglob("*.tmp"))
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_error"),
+    [
+        ("wedged_close_healthy", "TimeoutError: compiler shutdown timed out after 2.0s"),
+        ("wedged_close_after_failure", "RuntimeError: worker failure on rank 1"),
+    ],
+)
+def test_wedged_compiler_shutdown_times_out_and_fails_collectively(tmp_path, mode, expected_error):
+    root, results, exitcodes = _run_heartbeat_ranks(
+        tmp_path, world=2, mode=mode, timeout_seconds=2.0, result_timeout=20,
+    )
+    assert exitcodes == [0, 0]
+    for rank in range(2):
+        status, failure, messages, _, _, elapsed, _, _ = results[rank]
+        assert status == "error", results[rank]
+        assert f"forward compilation failed: [(1, '{expected_error}')]" in failure
+        assert 1.8 <= elapsed < 10.0
+        assert any(message.startswith("Compile model forwards failed in") for message in messages)
+        assert not any(message.startswith("Compile model forwards complete in") for message in messages)
+    assert not list(root.rglob("*.forward"))
+    assert not list(root.rglob("*.tmp"))
+
+
+def test_dead_peer_during_compilation_is_detected_by_idle_and_busy_ranks(tmp_path):
+    root, results, exitcodes = _run_heartbeat_ranks(
+        tmp_path, world=3, mode="dead_peer", timeout_seconds=6.0, expected_results=2, result_timeout=30,
+    )
+    assert set(results) == {0, 2}
+    assert exitcodes == [0, 1, 0]
+    for rank in (0, 2):
+        status, failure, messages, _, closed, elapsed, _, _ = results[rank]
+        assert status == "error", results[rank]
+        assert "RuntimeError:" in failure
+        assert "timed out" not in failure.lower()
+        assert "compiler shutdown failed" not in failure
+        assert elapsed < 4.5
+        assert any(message.startswith("Compile model forwards failed in") for message in messages)
+        assert not any(message.startswith("Compile model forwards complete in") for message in messages)
+        if rank == 2:
+            assert closed
+    assert not list(root.rglob("*.forward"))
+    assert not list(root.rglob("*.tmp"))
+
+
+def test_dead_peer_during_wedged_compiler_close_bounds_join(tmp_path):
+    root, results, exitcodes = _run_heartbeat_ranks(
+        tmp_path, world=3, mode="wedged_close_dead_peer", timeout_seconds=6.0, expected_results=2, result_timeout=20,
+    )
+    assert set(results) == {0, 2}
+    assert exitcodes == [0, 1, 0]
+    # Rank 0 hits the dead peer during close heartbeats; rank 2 hits it during compilation.
+    for rank in (0, 2):
+        status, failure, messages, _, _, elapsed, _, _ = results[rank]
+        assert status == "error", results[rank]
+        assert "RuntimeError:" in failure
+        assert "compiler shutdown still running" in failure
+        assert elapsed < 5.5
+        assert any(message.startswith("Compile model forwards failed in") for message in messages)
+        assert not any(message.startswith("Compile model forwards complete in") for message in messages)
+    assert not list(root.rglob("*.forward"))
+    assert not list(root.rglob("*.tmp"))
+
+
+def test_unresponsive_peer_still_hits_gloo_timeout(tmp_path):
+    root, results, exitcodes = _run_heartbeat_ranks(
+        tmp_path, world=2, mode="hung_peer", timeout_seconds=2.5,
+        expected_results=1, result_timeout=15, use_release_event=True,
+    )
+    assert set(results) == {0}
+    assert exitcodes == [0, 0]
+    status, failure, messages, _, _, elapsed, _, _ = results[0]
+    assert status == "error"
+    assert "RuntimeError:" in failure
+    assert "timed out" in failure.lower() or "timeout" in failure.lower()
+    assert 2.0 <= elapsed < 10.0
+    assert any(message.startswith("Compile model forwards failed in") for message in messages)
+    assert not any(message.startswith("Compile model forwards complete in") for message in messages)
+    assert not list(root.rglob("*.forward"))
+    assert not list(root.rglob("*.tmp"))
+
+
+def test_wedged_compiler_worker_fails_when_no_progress_exceeds_timeout(tmp_path):
+    root, results, exitcodes = _run_heartbeat_ranks(
+        tmp_path, world=2, mode="wedged_worker", timeout_seconds=2.0, result_timeout=20,
+    )
+    assert exitcodes == [0, 0]
+    for rank in range(2):
+        status, failure, messages, _, _, elapsed, _, _ = results[rank]
+        assert status == "error", results[rank]
+        assert "forward compilation failed: [(1, 'TimeoutError: forward compilation made no progress for 2.0s')]" in failure
+        assert 1.8 <= elapsed < 10.0
+        assert any(message.startswith("Compile model forwards failed in") for message in messages)
+        assert not any(message.startswith("Compile model forwards complete in") for message in messages)
+    assert not list(root.rglob("*.forward"))
+    assert not list(root.rglob("*.tmp"))

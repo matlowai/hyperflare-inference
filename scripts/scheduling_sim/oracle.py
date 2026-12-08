@@ -59,6 +59,16 @@ class Decision:
     graph: Graph
     prefill: int | None = None
     decodes: tuple[int, ...] = ()
+    prefills: tuple[int, ...] = ()
+
+    def __post_init__(self):
+        if self.prefill is not None and self.prefills:
+            raise ValueError("specify either prefill or prefills, not both")
+
+    def prefill_lanes(self) -> tuple[int, ...]:
+        if self.prefills:
+            return self.prefills
+        return (self.prefill,) if self.prefill is not None else ()
 
 
 @dataclass(frozen=True)
@@ -136,6 +146,13 @@ class Oracle:
             return ()
         choices = []
         for graph in self.graphs:
+            if graph.prefill_batch_capacity >= 2:
+                for count in range(2, min(len(prefills), graph.prefill_batch_capacity) + 1):
+                    for cohort in combinations(prefills, count):
+                        total = sum(min(state[i].prefill, graph.prefill_capacity) for i in cohort)
+                        if total <= graph.packed_token_capacity:
+                            choices.append(Decision(graph, prefills=cohort))
+                continue
             for count in range(min(len(decodes), graph.decode_capacity) + 1):
                 for cohort in combinations(decodes, count):
                     for prefill in (None, *prefills) if graph.prefill_capacity else (None,):
@@ -175,8 +192,9 @@ class Oracle:
                                  p.done) for p in state)
         branches = [(1.0, updated)]
         prefill_work = output_work = 0.0
+        prefill_lanes = set(action.prefill_lanes())
         for index, before in enumerate(state):
-            tokens = min(before.prefill, action.graph.prefill_capacity) if action.prefill == index else 0
+            tokens = min(before.prefill, action.graph.prefill_capacity) if index in prefill_lanes else 0
             if tokens:
                 prefill_work += self.jobs[index].weight * tokens
             emits = index in action.decodes or (tokens > 0 and tokens == before.prefill)

@@ -17,6 +17,10 @@ pub const CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED: c_int = 99;
 pub const CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED: c_int = 116;
 pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_int = 134;
 pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM: c_int = 141;
+/// `CU_MEMORYTYPE_HOST`: host memory pointer for `CUDA_MEMCPY2D_v2`.
+pub const CU_MEMORYTYPE_HOST: c_uint = 1;
+/// `CU_MEMORYTYPE_DEVICE`: device memory pointer for `CUDA_MEMCPY2D_v2`.
+pub const CU_MEMORYTYPE_DEVICE: c_uint = 2;
 
 #[repr(C)]
 pub struct KernelParams {
@@ -63,6 +67,28 @@ pub struct CopyParams {
     pub width: usize,
     pub height: usize,
     pub depth: usize,
+}
+
+/// `CUDA_MEMCPY2D_v2`: 2D memory copy descriptor for `cuMemcpy2DAsync_v2`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Copy2D {
+    pub src_x_in_bytes: usize,
+    pub src_y: usize,
+    pub src_memory_type: c_uint,
+    pub src_host: *const c_void,
+    pub src_device: u64,
+    pub src_array: Handle,
+    pub src_pitch: usize,
+    pub dst_x_in_bytes: usize,
+    pub dst_y: usize,
+    pub dst_memory_type: c_uint,
+    pub dst_host: Handle,
+    pub dst_device: u64,
+    pub dst_array: Handle,
+    pub dst_pitch: usize,
+    pub width_in_bytes: usize,
+    pub height: usize,
 }
 
 #[repr(C, align(64))]
@@ -321,6 +347,7 @@ driver! {
     host_free: "cuMemFreeHost"(Handle);
     upload: "cuMemcpyHtoD_v2"(u64, *const c_void, usize);
     upload_async: "cuMemcpyHtoDAsync_v2"(u64, *const c_void, usize, Handle);
+    upload_2d_async: "cuMemcpy2DAsync_v2"(*const Copy2D, Handle);
     stream_create: "cuStreamCreate"(*mut Handle, c_uint);
     stream_create_with_priority: "cuStreamCreateWithPriority"(*mut Handle, c_uint, c_int);
     stream_wait_event: "cuStreamWaitEvent"(Handle, Handle, c_uint);
@@ -446,5 +473,20 @@ mod tests {
             },
         };
         assert_eq!(resource.sm().unwrap().sm_count, 144);
+    }
+
+    #[test]
+    fn copy_2d_layout_matches_cuda_abi() {
+        assert_eq!(std::mem::size_of::<Copy2D>(), 128);
+        assert_eq!(std::mem::align_of::<Copy2D>(), 8);
+        assert_eq!(std::mem::offset_of!(Copy2D, src_memory_type), 16);
+        assert_eq!(std::mem::offset_of!(Copy2D, src_host), 24);
+        assert_eq!(std::mem::offset_of!(Copy2D, src_pitch), 48);
+        assert_eq!(std::mem::offset_of!(Copy2D, dst_x_in_bytes), 56);
+        assert_eq!(std::mem::offset_of!(Copy2D, dst_memory_type), 72);
+        assert_eq!(std::mem::offset_of!(Copy2D, dst_device), 88);
+        assert_eq!(std::mem::offset_of!(Copy2D, dst_pitch), 104);
+        assert_eq!(std::mem::offset_of!(Copy2D, width_in_bytes), 112);
+        assert_eq!(std::mem::offset_of!(Copy2D, height), 120);
     }
 }

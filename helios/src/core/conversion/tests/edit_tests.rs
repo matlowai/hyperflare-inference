@@ -67,6 +67,7 @@ fn editable_fixture(
         payload_id: id.as_bytes().to_vec(),
         file: String::new(),
         tensor: "frontend.chat-template".into(),
+        external_repository_id: 0,
     });
     let temp = source.directory.join("replacement");
     let mut writer = Writer::new(File::create(&temp).unwrap(), container::PAYLOAD_FORMAT).unwrap();

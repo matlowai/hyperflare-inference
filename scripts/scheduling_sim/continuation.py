@@ -131,11 +131,12 @@ class SerialReference:
     def expected_after(self, state: State, action: Decision) -> Metrics:
         features = []
         duration = action.graph.duration_ms
+        prefill_lanes = set(action.prefill_lanes())
         for i, p in enumerate(state):
             if p.done:
                 features.append(Features())
                 continue
-            tokens = min(p.prefill, action.graph.prefill_capacity) if action.prefill == i else 0
+            tokens = min(p.prefill, action.graph.prefill_capacity) if i in prefill_lanes else 0
             emits = i in action.decodes or (tokens > 0 and tokens == p.prefill)
             if emits:
                 width = action.graph.width if i in action.decodes else 1
@@ -152,6 +153,7 @@ class SerialReference:
     def immediate_metrics(self, state: State, action: Decision) -> Metrics:
         duration = action.graph.duration_ms
         prefill = output = first_wait = unfinished = age = 0.0
+        prefill_lanes = set(action.prefill_lanes())
         for i, (job, p) in enumerate(zip(self.oracle.jobs, state)):
             if p.done:
                 continue
@@ -161,7 +163,7 @@ class SerialReference:
                 first_wait += w * duration
             else:
                 age += w * (p.age_ms * duration + duration * duration / 2)
-            tokens = min(p.prefill, action.graph.prefill_capacity) if action.prefill == i else 0
+            tokens = min(p.prefill, action.graph.prefill_capacity) if i in prefill_lanes else 0
             prefill += w * tokens
             if i in action.decodes or (tokens > 0 and tokens == p.prefill):
                 width = action.graph.width if i in action.decodes else 1

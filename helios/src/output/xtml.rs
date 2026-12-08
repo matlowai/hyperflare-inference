@@ -315,6 +315,25 @@ fn attributes<'a>(text: &'a str, tag: &str) -> Result<(Map<String, Value>, &'a s
     Ok((attributes, rest))
 }
 
+fn parse_typed_argument(kind: &str, text: String) -> Result<Value> {
+    let expected: fn(&Value) -> bool = match kind {
+        "string" => return Ok(Value::String(text)),
+        "number" => Value::is_number,
+        "boolean" => Value::is_boolean,
+        "object" => Value::is_object,
+        "array" => Value::is_array,
+        "null" => Value::is_null,
+        _ => return Err("XTML argument types must match values and keys must be unique".into()),
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) if expected(&value) => Ok(value),
+        Ok(_) => Err("XTML argument types must match values and keys must be unique".into()),
+        // Retain non-JSON text as a string so clients receive a well-formed argument object
+        // and can return a tool error, matching tagged and DeepSeek string="false" parameters.
+        Err(_) => Ok(Value::String(text)),
+    }
+}
+
 fn parse_call(body: &str) -> Result<(String, String, usize)> {
     let (attrs, rest) = attributes(body, "call")?;
     let name = attrs
@@ -355,22 +374,8 @@ fn parse_call(body: &str) -> Result<(String, String, usize)> {
             let (raw, tail) = raw
                 .split_once("<|close|>argument<|sep|>")
                 .ok_or("unterminated XTML argument")?;
-            let value: Value = if kind == "string" {
-                Value::String(unescape(raw))
-            } else {
-                serde_json::from_str(&unescape(raw))
-                    .map_err(|error| format!("invalid XTML JSON argument: {error}"))?
-            };
-            let valid = match kind {
-                "string" => value.is_string(),
-                "number" => value.is_number(),
-                "boolean" => value.is_boolean(),
-                "object" => value.is_object(),
-                "array" => value.is_array(),
-                "null" => value.is_null(),
-                _ => false,
-            };
-            if !valid || arguments.insert(key.into(), value).is_some() {
+            let value = parse_typed_argument(kind, unescape(raw))?;
+            if arguments.insert(key.into(), value).is_some() {
                 return Err("XTML argument types must match values and keys must be unique".into());
             }
             rest = tail;
@@ -593,5 +598,214 @@ mod tests {
                 .unwrap();
             assert_eq!(parser.finish(cause).is_err(), cause == Termination::Eos);
         }
+    }
+
+    #[test]
+    fn non_json_typed_arguments_are_retained_as_strings() {
+        let call = |args: &str| {
+            format!("<|open|>call tool=\"lookup\" index=\"1\"<|sep|>{args}{CALL_CLOSE}")
+        };
+        let arg = |key: &str, kind: &str, value: &str| {
+            format!(
+                "<|open|>argument key=\"{key}\" type=\"{kind}\"<|sep|>{value}<|close|>argument<|sep|>"
+            )
+        };
+        for (kind, raw) in [
+            ("number", "12px"),
+            ("boolean", "yes"),
+            ("object", r#"{"cmd":"echo "hi""}"#),
+            ("object", r#"{"path":"C:\users\app"}"#),
+            ("array", "[1, 2"),
+            ("null", ""),
+        ] {
+            let (name, args, index) = parse_call(&call(&arg("x", kind, raw))).unwrap();
+            assert_eq!(name, "lookup");
+            assert_eq!(index, 1);
+            let parsed: Value = serde_json::from_str(&args).unwrap();
+            assert_eq!(parsed, json!({"x": raw}), "kind={kind} raw={raw:?}");
+        }
+
+        // Mix valid typed values, malformed non-JSON typed values across all five non-string
+        // XTML kinds, and a following string argument across every character split and
+        // character-by-character streaming.
+        let body = format!(
+            concat!(
+                "<|close|>response<|sep|><|open|>tools<|sep|>{}",
+                "<|close|>tools<|sep|><|close|>message<|sep|><|end_of_msg|>"
+            ),
+            call(&format!(
+                "{}{}{}{}{}{}{}{}{}{}",
+                arg("ok_num", "number", "42"),
+                arg("bad_num", "number", "42px"),
+                arg("ok_bool", "boolean", "true"),
+                arg("bad_bool", "boolean", "yes"),
+                arg("bad_obj", "object", r#"{"cmd":"echo "hi""}"#),
+                arg("bad_arr", "array", "[1, 2"),
+                arg("ok_null", "null", "null"),
+                arg("bad_null", "null", ""),
+                arg("bad_escape", "object", r#"{"p":"C:\users\app"}"#),
+                arg("tail", "string", "after &amp; ok"),
+            ))
+        );
+        let expected = json!({
+            "ok_num": 42,
+            "bad_num": "42px",
+            "ok_bool": true,
+            "bad_bool": "yes",
+            "bad_obj": r#"{"cmd":"echo "hi""}"#,
+            "bad_arr": "[1, 2",
+            "ok_null": null,
+            "bad_null": "",
+            "bad_escape": r#"{"p":"C:\users\app"}"#,
+            "tail": "after & ok",
+        });
+        let run = |chunks: Vec<&str>| {
+            let mut parser = XtmlOutput::new(
+                OutputConfig {
+                    structured: false,
+                    start: crate::output::tagged::OutputStart::Content,
+                    tools: vec![json!({"function":{"name":"lookup"}})],
+                },
+                vec![],
+            );
+            let mut output = Accumulator::new("request".into());
+            for chunk in chunks {
+                output.apply(parser.push_encoded(chunk).unwrap()).unwrap();
+            }
+            output
+                .apply(parser.finish(Termination::Eos).unwrap())
+                .unwrap();
+            output.finish().unwrap();
+            let message = output.message();
+            assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1);
+            serde_json::from_str::<Value>(
+                message["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(run(vec![&body]), expected);
+        for split in body.char_indices().map(|(offset, _)| offset) {
+            assert_eq!(run(vec![&body[..split], &body[split..]]), expected);
+        }
+        let chars: Vec<&str> = body
+            .char_indices()
+            .map(|(i, c)| &body[i..i + c.len_utf8()])
+            .collect();
+        assert_eq!(run(chars), expected);
+    }
+
+    #[test]
+    fn non_json_typed_arguments_preserve_literal_markers_through_token_framing() {
+        let markers = [(101, "<|open|>"), (102, "<|close|>"), (103, "<|sep|>")];
+        let mut parser = XtmlOutput::new(
+            OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Content,
+                tools: vec![json!({"function":{"name":"run"}})],
+            },
+            markers
+                .iter()
+                .map(|(id, text)| (*id, (*text).into()))
+                .collect(),
+        );
+        let mut output = Accumulator::new("request".into());
+        let mut push = |control: Option<u32>, text: &str| {
+            if let Some(id) = control {
+                output
+                    .apply(parser.push(Input::Token(id)).unwrap())
+                    .unwrap();
+            }
+            output
+                .apply(parser.push(Input::Text(text)).unwrap())
+                .unwrap();
+        };
+
+        // Close response, open tools, open call.
+        push(Some(102), "<|close|>");
+        push(None, "response");
+        push(Some(103), "<|sep|>");
+        push(Some(101), "<|open|>");
+        push(None, "tools");
+        push(Some(103), "<|sep|>");
+        push(Some(101), "<|open|>");
+        push(None, r#"call tool="run" index="1""#);
+        push(Some(103), "<|sep|>");
+
+        // Malformed object argument containing literal `<`, `&`, and `<|close|>argument<|sep|>`.
+        let literal_malformed = r#"{"cmd":"a < b && echo "hi" <|close|>argument<|sep|>"}"#;
+        push(Some(101), "<|open|>");
+        push(None, r#"argument key="spec" type="object""#);
+        push(Some(103), "<|sep|>");
+        push(None, literal_malformed);
+        push(Some(102), "<|close|>");
+        push(None, "argument");
+        push(Some(103), "<|sep|>");
+
+        // Trailing string argument to verify stream framing stays intact.
+        push(Some(101), "<|open|>");
+        push(None, r#"argument key="note" type="string""#);
+        push(Some(103), "<|sep|>");
+        push(None, "done");
+        push(Some(102), "<|close|>");
+        push(None, "argument");
+        push(Some(103), "<|sep|>");
+
+        // Close call, tools, message.
+        push(Some(102), "<|close|>");
+        push(None, "call");
+        push(Some(103), "<|sep|>");
+        push(Some(102), "<|close|>");
+        push(None, "tools");
+        push(Some(103), "<|sep|>");
+        push(Some(102), "<|close|>");
+        push(None, "message");
+        push(Some(103), "<|sep|>");
+
+        output
+            .apply(parser.finish(Termination::Eos).unwrap())
+            .unwrap();
+        output.finish().unwrap();
+        let message = output.message();
+        let args: Value = serde_json::from_str(
+            message["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args, json!({"spec": literal_malformed, "note": "done"}));
+    }
+
+    #[test]
+    fn non_json_retention_still_rejects_unknown_type_duplicates_and_bad_json_doc() {
+        let call = |args: &str| {
+            format!("<|open|>call tool=\"lookup\" index=\"1\"<|sep|>{args}{CALL_CLOSE}")
+        };
+        let arg = |key: &str, kind: &str, value: &str| {
+            format!(
+                "<|open|>argument key=\"{key}\" type=\"{kind}\"<|sep|>{value}<|close|>argument<|sep|>"
+            )
+        };
+        // Unknown type with non-JSON text must still fail.
+        assert!(parse_call(&call(&arg("x", "unknown", "not-json"))).is_err());
+        // Duplicate keys must still fail even when values are retained non-JSON strings.
+        assert!(
+            parse_call(&call(&format!(
+                "{}{}",
+                arg("x", "object", "{bad"),
+                arg("x", "number", "also-bad")
+            )))
+            .is_err()
+        );
+        // Invalid JSON in a whole `<|open|>json` argument document must still fail.
+        let bad_doc = call("<|open|>json type=\"object\"<|sep|>{not-json}<|close|>json<|sep|>");
+        assert!(
+            parse_call(&bad_doc)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid XTML JSON arguments")
+        );
     }
 }

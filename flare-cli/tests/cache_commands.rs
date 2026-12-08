@@ -151,7 +151,8 @@ fn install_named(
                         0,
                         payload.len() as u64,
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                     id,
                 }],
                 resources: vec![export::PublishResource {

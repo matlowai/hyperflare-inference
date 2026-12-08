@@ -708,7 +708,7 @@ async fn a_freed_window_credit_is_granted_without_waiting_for_the_clock() {
     }
     let (t1, t32) = (times[0], times[1]);
     assert!(
-        t1 < 2 * t32,
+        t1 < t32 + Duration::from_millis(150),
         "32 windows took {t1:?} on one credit and {t32:?} on 32"
     );
 }

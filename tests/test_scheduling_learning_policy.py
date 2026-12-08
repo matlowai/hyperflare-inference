@@ -1717,3 +1717,272 @@ def test_interpolated_prefill_discovery_preserves_native_baseline_when_zero_age_
     assert s_nat.action == s_int.action
     assert s_nat.category == s_int.category == "bootstrap"
     assert s_nat.reason == s_int.reason == "initial_unknown_graph"
+
+
+def test_interpolated_prefill_upward_extrapolation_and_cold_seed_under_active_age():
+    graphs = (
+        GraphSpec("prefill-128", prefill_capacity=128),
+        GraphSpec("prefill-256", prefill_capacity=256),
+        GraphSpec("prefill-512", prefill_capacity=512),
+        GraphSpec("prefill-1024", prefill_capacity=1024),
+        GraphSpec("prefill-4096", prefill_capacity=4096),
+        GraphSpec("decode-2", decode_capacity=2),
+    )
+    # 1. Cold start with measured decode and ZERO measured prefills seeds smallest prefill-128.
+    cold = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(cold, "decode-2", 45.0)
+    views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("d1", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("prompt", 16_384, 64, (0.0,) * 7, last_service_ms=0.0),
+    ]
+    d_cold = cold.choose(views, 100.0)
+    assert d_cold.action.graph.name == "prefill-128"
+    assert d_cold.category == "bootstrap"
+    assert d_cold.reason == "initial_unknown_graph"
+
+    # 2. After short warmup (prefill-256 measured at 145ms, decode-2 at 45ms), upward secant
+    # extrapolates prefill-512=245ms and prefill-4096=1645ms, preventing a 4096-token stall.
+    warm = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(warm, "decode-2", 45.0)
+    seed(warm, "prefill-256", 145.0)
+    means = warm._means(100.0)
+    assert warm._interpolated_prefill_duration(graphs[2], means) == pytest.approx(245.0)
+    assert warm._interpolated_prefill_duration(graphs[4], means) == pytest.approx(1645.0)
+    d_warm = warm.choose(views, 100.0)
+    assert d_warm.action.graph.prefill_capacity <= 512
+
+    # 3. Two smaller peers (128 @ 95ms, 256 @ 155ms) take precedence over decode_floor.
+    two_peers = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(two_peers, "decode-2", 45.0)
+    seed(two_peers, "prefill-128", 95.0)
+    seed(two_peers, "prefill-256", 155.0)
+    means2 = two_peers._means(100.0)
+    assert two_peers._interpolated_prefill_duration(graphs[2], means2) == pytest.approx(275.0)
+
+    # 4. Below-floor smaller peer (t_lo <= decode_floor) returns None rather than trapping discovery.
+    fast_graphs = (
+        GraphSpec("prefill-64", prefill_capacity=64),
+        GraphSpec("prefill-4096", prefill_capacity=4096),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+    below = scheduler("retained-refresh", catalog=fast_graphs, initial_discovery="interpolated")
+    seed(below, "decode-1", 15.0)
+    seed(below, "prefill-64", 3.0)
+    assert below._interpolated_prefill_duration(fast_graphs[1], below._means(100.0)) is None
+
+    # 5. Zero age_price and solo prefill still discover nat_fit (4096) directly even with zero measured prefills.
+    zero_age = UtilityConfig(16, 4, 100, 0.0, "service")
+    sched_zero = LearningScheduler(Value(64), zero_age, graphs,
+                                   PolicyConfig(policy="retained-refresh", initial_discovery="interpolated"), seed=7)
+    seed(sched_zero, "decode-2", 45.0)
+    assert sched_zero.choose(views, 100.0).action.graph.name == "prefill-4096"
+
+    solo = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(solo, "decode-2", 45.0)
+    assert solo.choose([View("prompt", 16_384, 64, (0.0,) * 7, last_service_ms=0.0)], 100.0).action.graph.name == "prefill-4096"
+
+
+def test_jitter_honors_interpolated_discovery_and_preserves_expiry_reprobe():
+    graphs = (
+        GraphSpec("prefill-128", prefill_capacity=128),
+        GraphSpec("prefill-256", prefill_capacity=256),
+        GraphSpec("prefill-4096", prefill_capacity=4096),
+        GraphSpec("decode-1", decode_capacity=1),
+    )
+    views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("prompt", 16_384, 64, (0.0,) * 7, last_service_ms=0.0),
+    ]
+
+    # 0. Baseline ttl with default initial_discovery="productive" is unchanged (dispatches 4096 as probe).
+    base_ttl = scheduler("ttl", catalog=graphs)
+    seed(base_ttl, "decode-1", 20.0)
+    d_base = base_ttl.choose(views, 100.0)
+    assert d_base.action.graph.name == "prefill-4096"
+    assert d_base.category == "probe"
+    assert d_base.reason == "expired_or_unobserved"
+
+    # 0b. jitter with initial_discovery="native" routes never-measured discovery to native_unknown bootstrap.
+    nat_jitter = scheduler("jitter", catalog=graphs, initial_discovery="native")
+    seed(nat_jitter, "decode-1", 20.0)
+    d_nat = nat_jitter.choose(views, 100.0)
+    assert d_nat.action.graph.name == "prefill-4096"
+    assert d_nat.category == "bootstrap"
+    assert d_nat.reason == "initial_unknown_graph"
+
+    # 1. With freshly measured decode and unknown pure-prefill capacities 128, 256, and 4096,
+    # jitter + initial_discovery="interpolated" must seed prefill-128, not dispatch prefill-4096 as a probe.
+    sched = scheduler("jitter", catalog=graphs, initial_discovery="interpolated")
+    seed(sched, "decode-1", 20.0)
+    d1 = sched.choose(views, 100.0)
+    assert d1.action.graph.name == "prefill-128"
+    assert d1.category == "bootstrap"
+    assert d1.reason == "initial_unknown_graph"
+
+    # 2. Miss #1 (missing GPU timing) backs off so waiting decoder gets serviced, then retries prefill-128;
+    # Miss #2 (zero GPU timing) yields once more and then escalates to natural-fit prefill-4096.
+    sched.commit(d1, "op-1")
+    sched.complete(
+        "op-1",
+        TimingObservation("prefill-128", 100.0, 140.0, None, 0.0),
+        [{"request": "prompt", "prefill": 128, "emitted": 0}],
+    )
+    views_1 = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("prompt", 16_256, 64, (0.0,) * 7, last_service_ms=140.0),
+    ]
+    d2 = sched.choose(views_1, 140.0)
+    assert d2.action.graph.name == "decode-1"
+    assert d2.category == "ordinary"
+    sched.commit(d2, "op-2")
+    sched.complete(
+        "op-2",
+        TimingObservation("decode-1", 140.0, 160.0, 20.0, 0.0),
+        [{"request": "d0", "prefill": 0, "emitted": 1}],
+    )
+    views_2 = [
+        View("d0", 0, 127, (0.0,) * 7, last_service_ms=160.0),
+        View("prompt", 16_256, 64, (0.0,) * 7, last_service_ms=140.0),
+    ]
+    d3 = sched.choose(views_2, 160.0)
+    assert d3.action.graph.name == "prefill-128"
+    assert d3.category == "bootstrap"
+    assert d3.reason == "initial_unknown_graph"
+    sched.commit(d3, "op-3")
+    sched.complete(
+        "op-3",
+        TimingObservation("prefill-128", 160.0, 200.0, 0.0, 0.0),
+        [{"request": "prompt", "prefill": 128, "emitted": 0}],
+    )
+    views_3 = [
+        View("d0", 0, 127, (0.0,) * 7, last_service_ms=160.0),
+        View("prompt", 16_128, 64, (0.0,) * 7, last_service_ms=200.0),
+    ]
+    d4 = sched.choose(views_3, 200.0)
+    assert d4.action.graph.name == "decode-1"
+    assert d4.category == "ordinary"
+    sched.commit(d4, "op-4")
+    sched.complete(
+        "op-4",
+        TimingObservation("decode-1", 200.0, 220.0, 20.0, 0.0),
+        [{"request": "d0", "prefill": 0, "emitted": 1}],
+    )
+    views_4 = [
+        View("d0", 0, 126, (0.0,) * 7, last_service_ms=220.0),
+        View("prompt", 16_128, 64, (0.0,) * 7, last_service_ms=200.0),
+    ]
+    d5 = sched.choose(views_4, 220.0)
+    assert d5.action.graph.name == "prefill-4096"
+    assert d5.category == "bootstrap"
+    assert d5.reason == "initial_unknown_graph"
+
+    # 3. Once a previously observed graph (prefill-256, distinct from cold seed prefill-128) expires,
+    # jitter + initial_discovery="interpolated" re-probes expired prefill-256 as ("probe", "expired_or_unobserved").
+    exp_sched = scheduler("jitter", catalog=graphs, initial_discovery="interpolated")
+    seed(exp_sched, "decode-1", 20.0)
+    seed(exp_sched, "prefill-256", 90.0)
+    expired_now = exp_sched.config.ttl_ms * 1.5
+    exp_sched.seed_observation(TimingObservation("decode-1", expired_now - 20.0, expired_now, 20.0, 0.0))
+    d_exp = exp_sched.choose(views, expired_now)
+    assert d_exp.action.graph.name == "prefill-256"
+    assert d_exp.category == "probe"
+    assert d_exp.reason == "expired_or_unobserved"
+
+    # 4. Combined expired prefill-256 + armed cold-seed backoff: after a failed cold seed
+    # on a short prompt while prefill-256 is expired, an arriving longer prompt must still
+    # yield to decode-1 BEFORE re-probing expired prefill-256.
+    combo = scheduler("jitter", catalog=graphs, initial_discovery="interpolated")
+    seed(combo, "decode-1", 20.0)
+    seed(combo, "prefill-256", 90.0)
+    exp_t = combo.config.ttl_ms * 1.5
+    combo.seed_observation(TimingObservation("decode-1", exp_t - 20.0, exp_t, 20.0, 0.0))
+    short_views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=exp_t - 20.0),
+        View("short_p", 128, 16, (0.0,) * 7, last_service_ms=exp_t),
+    ]
+    dc1 = combo.choose(short_views, exp_t)
+    assert dc1.action.graph.name == "prefill-128"
+    assert dc1.category == "bootstrap"
+    combo.commit(dc1, "c-1")
+    combo.complete(
+        "c-1",
+        TimingObservation("prefill-128", exp_t, exp_t + 30.0, None, 0.0),
+        [{"request": "short_p", "prefill": 128, "emitted": 0}],
+    )
+    long_views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=exp_t - 20.0),
+        View("long_p", 16_384, 64, (0.0,) * 7, last_service_ms=exp_t + 30.0),
+    ]
+    dc2 = combo.choose(long_views, exp_t + 30.0)
+    assert dc2.action.graph.name == "decode-1"
+    assert dc2.category == "ordinary"
+    combo.commit(dc2, "c-2")
+    combo.complete(
+        "c-2",
+        TimingObservation("decode-1", exp_t + 30.0, exp_t + 50.0, 20.0, 0.0),
+        [{"request": "d0", "prefill": 0, "emitted": 1}],
+    )
+    long_views_2 = [
+        View("d0", 0, 127, (0.0,) * 7, last_service_ms=exp_t + 50.0),
+        View("long_p", 16_384, 64, (0.0,) * 7, last_service_ms=exp_t + 30.0),
+    ]
+    dc3 = combo.choose(long_views_2, exp_t + 50.0)
+    assert dc3.action.graph.name == "prefill-256"
+    assert dc3.category == "probe"
+    assert dc3.reason == "expired_or_unobserved"
+
+
+def test_interpolated_discovery_guards_packed_prefill_and_exploratory_policies():
+    graphs = (
+        GraphSpec("prefill-128", prefill_capacity=128),
+        GraphSpec("prefill-256", prefill_capacity=256),
+        GraphSpec("packed-4-128-512", prefill_capacity=128, prefill_batch_capacity=4, packed_token_capacity=512),
+        GraphSpec("packed-16-128-2048", prefill_capacity=128, prefill_batch_capacity=16, packed_token_capacity=2048),
+        GraphSpec("decode-2", decode_capacity=2),
+    )
+    views = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("d1", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        *[View(f"p{i}", 128, 32, (0.0,) * 7, last_service_ms=0.0) for i in range(16)],
+    ]
+    # 1. Cold start under active decoders suppresses packed-4-128-512 / packed-16-128-2048
+    #    in favor of solo seed prefill-128.
+    cold = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(cold, "decode-2", 45.0)
+    d_cold = cold.choose(views, 100.0)
+    assert d_cold.action.graph.name == "prefill-128"
+    assert d_cold.category == "bootstrap"
+
+    # 2. Once prefill-128 is measured at 95ms, packed-4-128-512 (245ms) and
+    #    packed-16-128-2048 (845ms) both receive upward-secant estimates instead of 0ms discovery.
+    warm = scheduler("retained-refresh", catalog=graphs, initial_discovery="interpolated")
+    seed(warm, "decode-2", 45.0)
+    seed(warm, "prefill-128", 95.0)
+    means = warm._means(100.0)
+    assert warm._interpolated_prefill_duration(graphs[2], means) == pytest.approx(245.0)
+    assert warm._interpolated_prefill_duration(graphs[3], means) == pytest.approx(845.0)
+    d_warm = warm.choose(views, 100.0)
+    assert "packed-4-128-512" in d_warm.metadata["interpolated_costs_ms"]
+    assert "packed-16-128-2048" in d_warm.metadata["interpolated_costs_ms"]
+
+    # 3. Exploratory policies (e.g. optimism/targeted) with initial_discovery="interpolated"
+    #    do not nominate suppressed unmeasured pure-prefill graphs during armed cold-seed backoff.
+    exp = scheduler("optimism", catalog=graphs, initial_discovery="interpolated", funded=False)
+    seed(exp, "decode-2", 45.0)
+    d1 = exp.choose(views, 100.0)
+    assert d1.action.graph.name == "prefill-128"
+    exp.commit(d1, "op-e1")
+    exp.complete(
+        "op-e1",
+        TimingObservation("prefill-128", 100.0, 140.0, None, 0.0),
+        [{"request": d1.action.lanes[0].name, "prefill": 128, "emitted": 0}],
+    )
+    views_next = [
+        View("d0", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        View("d1", 0, 128, (0.0,) * 7, last_service_ms=0.0),
+        *[View(f"p{i}", 128, 32, (0.0,) * 7, last_service_ms=0.0) for i in range(1, 16)],
+    ]
+    d2 = exp.choose(views_next, 140.0)
+    assert d2.action.graph.name == "decode-2"
+    assert d2.category == "ordinary"

@@ -17,25 +17,42 @@ class GraphSpec:
     prefill_capacity: int = 0
     decode_capacity: int = 0
     width: int = 1
+    prefill_batch_capacity: int = 1
+    packed_token_capacity: int = 0
 
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
             raise ValueError("a graph requires a name")
-        if any(type(v) is not int for v in (self.prefill_capacity, self.decode_capacity, self.width)):
+        if any(type(v) is not int for v in (
+                self.prefill_capacity, self.decode_capacity, self.width,
+                self.prefill_batch_capacity, self.packed_token_capacity)):
             raise ValueError("graph capacities and width must be integers")
-        if min(self.prefill_capacity, self.decode_capacity) < 0 or self.width < 1:
+        if (min(self.prefill_capacity, self.decode_capacity, self.packed_token_capacity) < 0
+                or self.width < 1 or self.prefill_batch_capacity < 1):
             raise ValueError("invalid graph capacities")
         if not self.prefill_capacity and not self.decode_capacity:
             raise ValueError("a graph must have a prefill or decode lane")
         if not self.decode_capacity and self.width != 1:
             raise ValueError("prefill-only graphs cannot have speculative lanes")
+        if self.prefill_batch_capacity >= 2:
+            if not self.prefill_capacity or self.decode_capacity or self.width != 1:
+                raise ValueError("packed prefill graphs must be prefill-only with width 1")
+            if not (max(self.prefill_batch_capacity, self.prefill_capacity)
+                    <= self.packed_token_capacity
+                    <= self.prefill_batch_capacity * self.prefill_capacity):
+                raise ValueError("invalid packed prefill token capacity")
+        elif self.packed_token_capacity != 0:
+            raise ValueError("packed_token_capacity requires prefill_batch_capacity >= 2")
 
     @classmethod
     def from_graph(cls, graph: Graph) -> "GraphSpec":
-        return cls(graph.name, graph.prefill_capacity, graph.decode_capacity, graph.width)
+        return cls(graph.name, graph.prefill_capacity, graph.decode_capacity, graph.width,
+                   graph.prefill_batch_capacity, graph.packed_token_capacity)
 
     @property
     def family(self) -> str:
+        if self.prefill_batch_capacity >= 2:
+            return "packed_prefill"
         if self.prefill_capacity and self.decode_capacity:
             return "mixed"
         return "prefill" if self.prefill_capacity else "decode"

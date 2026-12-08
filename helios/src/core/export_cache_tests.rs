@@ -29,7 +29,7 @@ impl Scratch {
         PublishPayload {
             role,
             relative: format!("weights/{name}.safetensors"),
-            source: pin_file(&path, bytes.len() as u64).unwrap(),
+            source: pin_file(&path, bytes.len() as u64).unwrap().into(),
             id: PayloadId::of(bytes),
             tensor: None,
         }
@@ -351,7 +351,7 @@ fn explicit_weight_reuse_requires_every_occurrence_to_reference_the_exact_lease(
         .capture_payload(bytes.len() as u64, bytes.as_slice())
         .unwrap();
     let mut correct = scratch.payload("correct", bytes, wire::PayloadRole::Weights);
-    correct.source = object.slice().clone();
+    correct.source = object.slice().clone().into();
     let wrong = scratch.payload("wrong-arc", bytes, wire::PayloadRole::Weights);
     let mut staging = root.stage("model", "wrong-lease").unwrap();
     let mut locations = Vec::new();
@@ -396,7 +396,7 @@ fn authorized_weight_reuse_keeps_fresh_state_verification_and_byte_accounting() 
         .capture_payload(bytes.len() as u64, bytes.as_slice())
         .unwrap();
     let mut weight = scratch.payload("weight", bytes, wire::PayloadRole::Weights);
-    weight.source = object.slice().clone();
+    weight.source = object.slice().clone().into();
     let state = scratch.payload("state", b"valid state", wire::PayloadRole::InitialState);
     let mut staging = root.stage("model", "reuse").unwrap();
     let mut locations = Vec::new();
@@ -423,7 +423,7 @@ fn authorized_weight_reuse_keeps_fresh_state_verification_and_byte_accounting() 
     );
 
     let mut weight = scratch.payload("reused-again", bytes, wire::PayloadRole::Weights);
-    weight.source = object.slice().clone();
+    weight.source = object.slice().clone().into();
     let mut state = scratch.payload(
         "corrupt-state",
         b"modified state",
@@ -646,7 +646,7 @@ fn verify_actual_tp16_cached_payloads() {
             payloads.push(PublishPayload {
                 role,
                 relative: location.file.clone(),
-                source: files.get(&descriptor.id).unwrap().clone(),
+                source: files.get(&descriptor.id).unwrap().clone().into(),
                 id,
                 tensor: None,
             });

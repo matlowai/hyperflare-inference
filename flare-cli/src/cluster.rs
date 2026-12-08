@@ -100,6 +100,8 @@ fn connected(transport: &RoceTransport) -> String {
             Shape::Mesh => "peer",
             Shape::Ring => "neighbor (experimental CPU relay ring)",
             Shape::Chain => "neighbor (experimental CPU relay chain)",
+            Shape::HairpinRing => "peer (experimental hardware-hairpin ring)",
+            Shape::HairpinChain => "peer (experimental hardware-hairpin chain)",
         },
         match topology.links {
             Links::All => "",
@@ -110,8 +112,8 @@ fn connected(transport: &RoceTransport) -> String {
 }
 
 /// The transport shape a rank was started with and the links it may route over, as the ranks
-/// exchange them before planning routes: `mesh`, `ring` or `chain`, followed by ` switch-only`
-/// when direct cables are excluded.
+/// exchange them before planning routes: `mesh`, `ring`, `chain`, `hairpin-ring`, or
+/// `hairpin-chain`, followed by ` switch-only` when direct cables are excluded.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", feature = "roce")))]
 fn shape_record(routing: Routing) -> Vec<u8> {
     let links = match routing.links {
@@ -357,6 +359,13 @@ mod routing_tests {
         };
         assert_eq!(shape_record(mesh), b"mesh");
         assert_eq!(shape_record(switched), b"mesh switch-only");
+        let hairpin = Routing {
+            shape: Shape::HairpinRing,
+            links: Links::All,
+        };
+        assert_eq!(shape_record(hairpin), b"hairpin-ring");
+        assert!(agree_shape(&vec![shape_record(hairpin); 4], hairpin).is_ok());
+        assert!(agree_shape(&[shape_record(hairpin), shape_record(mesh)], hairpin).is_err());
         assert!(agree_shape(&vec![shape_record(switched); 2], switched).is_ok());
         let error = agree_shape(&[shape_record(mesh), shape_record(switched)], mesh)
             .unwrap_err()

@@ -2,458 +2,276 @@
 
 Ignition prepares weights, tunes operators, plans storage, compiles forwards,
 and captures graphs before Helios serves them. Follow
-[repository guidance](../AGENTS.md) and the relevant
-[core preparation design](core-design.md#2-model-preparation) sections.
-For running preparation, use [model preparation and serving](model-preparation.md).
-Recipe and execution-component changes also require
-[model development](model-development.md).
+[repository guidance](../AGENTS.md) and
+[the preparation boundary](runtime-core-design.md#2-the-preparation-boundary).
+For running preparation, see [model preparation and serving](model-preparation.md);
+for recipe and frontend contracts, see [model development](model-development.md).
 
 ## Recipe parameters and preparation manifests
 
-Each recipe declares its preparation contract by binding a frozen
-`RecipeParameters` instance (`ignition/parameters.py`) on `Recipe.parameters`.
-`RecipeParameters` is both compositional and subclassable:
-
-- Core `ignition` defines the universal preparation fields (`max_concurrency`,
-  `prefill_chunk`, `autotune_effort`, `compile_workers`, `lock_gpu_clocks`,
-  `compiled_forwards`, `roce_ring`, `roce_chain`) and four optional Helios
-  `GraphOperation` ABI groups (`SpeculationParameters`, `VisionParameters`,
-  `PromptLogprobsParameters`, `MixedPrefillParameters`).
-- External recipe packages define shared `ParameterGroup` components and
-  recipe-specific `RecipeParameters` subclasses without adding model names or
-  model flags to core `ignition`.
-- Each parameter field declares its CLI spelling, bounds or choices, help
-  metadata, `ParameterScope` (`DEPLOYMENT`, `COMBINE`, `TARGET_WEIGHT`,
-  `DRAFT_WEIGHT`), manifest key, and status summary label via `param(...)`.
-- `ignition.cli.parse_args` resolves the selected recipe offline (without
-  importing PyTorch or touching the network) and registers only that recipe's
-  flags for parsing and `MODEL --help`. Bare `ignition export --help` prints
-  universal core flags and the declared recipe table.
-- `planning.Plan` carries the resolved `parameters` instance directly and
-  invokes its `validate`, `filter_world_sizes`, `adjust_weights_bytes`,
-  `adjust_rank_costs`, `adjust_page_tokens`, `adjust_context`,
-  `capacity_relief_options`, `status_parts`, `to_dict`, `manifest_parameters`,
-  and `reproduction_args` hooks.
-- `ignition.preparation.rebuild_manifest.from_plan` constructs
-  `PreparationManifest` (`parameters` and `reproduction_args`) exclusively by
-  serializing `plan.parameters` alongside checkpoint provenance, emitting only
-  parameters declared by the selected recipe.
-- `BasePreparationConfig` (`ignition/preparation/bootstrap.py`) embeds
-  `parameters` directly so recipe `PreparationConfig` classes forward universal
-  and ABI properties from `plan.parameters` through `common_preparation_kwargs`.
+Each recipe declares its contract by binding a frozen `RecipeParameters`
+(`ignition/parameters.py`) on `Recipe.parameters`. Core `ignition` defines
+universal fields (`max_concurrency`, `prefill_chunk`, `autotune_effort`,
+`compile_workers`, `lock_gpu_clocks`, `compiled_forwards`, `roce_ring`,
+`roce_chain`) and four optional Helios `GraphOperation` ABI groups
+(`SpeculationParameters`, `VisionParameters`, `PromptLogprobsParameters`,
+`MixedPrefillParameters`); external recipes add `ParameterGroup` components and
+subclasses via `param(...)` (CLI spelling, bounds, `ParameterScope`, manifest
+key, status label) without adding model flags to core `ignition`.
+`ignition.cli.parse_args` resolves the recipe offline without PyTorch and
+registers only its flags. `planning.Plan` dispatches validation, sizing, and
+manifest hooks to `plan.parameters`, `ignition.preparation.rebuild_manifest.from_plan`
+serializes `PreparationManifest` exclusively from `plan.parameters` and
+checkpoint provenance
+([preparation metadata](runtime-core-design.md#preparation-metadata)), and
+`BasePreparationConfig` (`ignition/preparation/bootstrap.py`) forwards universal
+and ABI fields via `common_preparation_kwargs`.
 
 ## Operator declaration, tuning, and binding
 
-- Use b12x's autotuning and warmup facilities during preparation. Do not pin
-  kernel plans or tuning choices without a demonstrated requirement.
-- Constructors declare b12x requests through `ignition.preparation.tuning.declare`;
-  they must not compile or prime default plans. Submit all operators across the
-  complete serving shape catalog to one preparation batch, then bind selected
-  plans through `register_finalizer`. Scratch sizing and serving bindings must
-  follow tuning.
+Constructors declare b12x requests via `ignition.preparation.tuning.declare`
+without compiling or priming default plans. Submit the complete serving shape
+catalog in one preparation batch, bind selected plans via `register_finalizer`,
+and size scratch and bindings after tuning; never pin kernel plans without a
+demonstrated requirement.
 
-`RecordedPreparationSession` uses `PreparationSession(prime=False)`. Selected
-plans materialize, construct prepare-call bindings, retain owners, and
-run restore/close hooks, but skip the call's reset, activation production, and
-execution. Factories must construct required resources without depending on
-those execution hooks. Tuning candidates and retained benchmark calls prime.
-Complete-forward warmup in `capture_forwards` runs every selected variant
-before the session's capture guard forbids further kernel resolution.
+`RecordedPreparationSession` uses `PreparationSession(prime=False)`: selected
+plans materialize, build prepare-call bindings, retain owners, and run
+restore/close hooks, skipping reset, activation production, and execution;
+factories must not depend on those hooks. Tuning candidates and retained
+benchmark calls prime, and complete-forward warmup in `capture_forwards` runs
+every selected variant before the capture guard locks kernel resolution.
 
 ## Startup progress
 
-- Show startup work through `ignition.progress.phase`. Weight loading and kernel
-  preparation retain a phase activity bar while their detailed b12x panels are
-  transient and share the phase's Rich console. Use `DirectWeightLoader` for
-  loading progress, including draft-model weights. Only the root TP rank
-  renders progress.
-- Heliopause reports native export phases on stderr without the Flare banner,
-  including scanned, hashed, copied, installed, and reused byte counts. Capture
-  and frontend rows render only on rank zero. The enclosing Python export phase
-  uses `live=False` while native rows animate and retains its elapsed result.
-  Keep bulk export progress in native code so transfers do not call back into
-  Python.
+Report startup phases via `ignition.progress.phase` on rank zero only; weight
+loading and kernel preparation retain phase bars while transient b12x panels
+share their Rich console. Heliopause renders native export phases (scanned,
+hashed, copied, installed, reused bytes) on stderr while the enclosing Python
+phase uses `live=False`, keeping bulk transfers free of Python callbacks.
 
 ## Complete-forward compilation and capture
 
-- **Compile complete prepared forwards.** Use
-  [capture_forwards](../ignition/preparation/capture.py), which restores compiled
-  forwards before tracing and compiles missing variants with static shapes and
-  autotuning. Workers perform Dynamo tracing, storage lowering, and Inductor
-  compilation from tensor and selected-plan metadata; CUDA resources remain in
-  the owning rank. Preserve native mutations, storage aliases, and stream dependencies;
-  bind process-local kernel handles and caller-owned tensors at startup. Complete
-  b12x preparation, tuning, binding refresh, and compiled warmup before capturing
-  each serving graph. Warm the complete selected catalog before retaining a serving graph.
-  When `capture_forwards` receives `warmup_storage`, the preparation's
-  `CoreStorage` (`ignition/preparation/core_storage.py`), eager warmups allocate
-  from its transient pools and release them before capture, so
-  their workspaces do not coexist with retained graph intermediates, while
-  cuBLAS warmup workspaces are seeded into `CoreStorage.warmup_pool()` so they
-  stay outside transient and graph pools while remaining inside declared core
-  mappings. Entering `CoreStorage` binds `b12x`'s device-constant allocator hook
-  (`b12x._lib.device_constants.persistent_constant_allocator`, when present) to
-  route immutable `b12x` device constants into persistent VMM storage
-  (`persistent_empty`), isolating them from process-global caches and clearing
-  the scope before persistent mappings unmap on `CoreStorage.close()`. Ranks
-  synchronize before each warmup and each capture. Retain compiled kernel owners
-  until native replay has drained. Compiled forwards retain Inductor memory-pool
-  planning, storage reuse, and default peak-memory operation reordering; callers
-  with asymmetric auxiliary-stream forks can pass an explicit `compile_options`
-  override mapping (for example, `{'reorder_for_peak_memory': False}`) through
-  `capture_forwards` to `ForwardCache`, where it merges over the module defaults
-  without mutating them.
-- **Reuse repeated layer patterns through staged forward compilation.** A
-  prepared forward may implement `compiled_stages()` returning an ordered
-  sequence of `CompiledStage` entries (`ignition/preparation/aot.py`) that
-  `ForwardCache` deduplicates by `(key, variant, namespace_exclude, signature)`,
-  compiles once per unique template, warms together through
-  `CompiledCompositeForward` / `InductorSelections.warm_composite`, and captures
-  as a single whole-forward CUDA graph. Stages taking runtime carry tensors from
-  earlier stages declare zero-VRAM `StageTensorSpec` placeholders in
-  `example_args` and rebase per-layer slice views to `storage_offset=0` via
-  `rebase_view` so matching layers share one template signature. Slot wiring
-  uses `reads`, `writes`, and `drop_slots`: `writes=None` writes the default
-  `"carry"` slot and contributes to carry-byte estimation while keeping
-  `memory_pool="combined"`; `writes=()` denotes in-place carry updates with no
-  new carry slot allocation; and explicit named slot targets (`str` or a tuple
-  of `(slot_name, count)` pairs) set `CompiledStage.isolate_outputs` so
-  compilation switches `memory_pool="combined"` to `"intermediates"` and keeps
-  live inter-stage carry tensors from pinning upstream intermediate pools in the
-  shared CUDA graph pool. When a catalog includes staged forwards with positive
-  carry allocation estimates, `capture_forwards` primes the shared CUDA graph
-  pool once with disjoint work, carry, and 32 MiB stream-workspace segments
-  before capturing the first graph.
-- **Separate tuning and forward cache namespaces.** Put settings that change
-  only compiled forwards (such as tiered MoE offload mode) in
-  `RecordedPreparationSession.forward_namespace` rather than `session.namespace`
-  so b12x kernel tuning entries stay shared across export modes; `trial_session`
-  propagates `forward_namespace` extras into child composition trials. Forwards
-  and stages independent of forward-only keys declare
-  `compilation_namespace_exclude` or `CompiledStage.namespace_exclude` to share
-  compiled artifacts under the filtered sibling cache root, and
-  `ForwardCache._publication_lock` acquires locks across every distinct touched
-  cache root in sorted path order.
+[`capture_forwards`](../ignition/preparation/capture.py) restores cached
+compiled forwards and compiles missing variants with static shapes and
+autotuning. Workers run Dynamo tracing, lowering, and Inductor compilation from
+tensor and plan metadata while CUDA resources stay in the owning rank. Preserve
+native mutations, aliases, and stream dependencies; under Inductor
+functionalization, use byte storage for mixed-dtype aliases and typed storage
+for single-dtype aliases. Bind process-local kernel handles and caller-owned
+tensors at startup, synchronize ranks before each warmup and capture, warm the
+complete catalog before retaining any serving graph, and keep kernel owners
+alive until native replay drains.
+
+When `warmup_storage` (`CoreStorage` in `ignition/preparation/core_storage.py`)
+is supplied, eager warmups allocate from transient pools and release them
+before capture so warmup workspaces never coexist with graph intermediates,
+while cuBLAS warmup workspaces are seeded in `CoreStorage.warmup_pool()` inside
+declared core mappings. Entering `CoreStorage` binds
+`b12x._lib.device_constants.persistent_constant_allocator` (when present) to
+route immutable b12x device constants into persistent VMM storage
+(`persistent_empty`), clearing the scope before unmapping in
+`CoreStorage.close()`. Callers with asymmetric auxiliary-stream forks may pass
+a `compile_options` override (for example, `{'reorder_for_peak_memory': False}`)
+through `capture_forwards` to `ForwardCache`, merging over defaults without
+mutating them.
+
+**Staged forward compilation.** A prepared forward may implement
+`compiled_stages()` returning `CompiledStage` entries
+(`ignition/preparation/aot.py`) deduplicated by
+`(key, variant, namespace_exclude, signature)`, compiled once per template,
+warmed via `CompiledCompositeForward` / `InductorSelections.warm_composite`,
+and captured as one whole-forward CUDA graph. Stages taking runtime carries
+declare zero-VRAM `StageTensorSpec` placeholders in `example_args` and rebase
+per-layer views to `storage_offset=0` with `rebase_view`. Slot wiring uses
+`reads`, `writes`, and `drop_slots`: `writes=None` writes the default `"carry"`
+slot with `memory_pool="combined"`; `writes=()` updates carry in place without
+allocating; explicit named slot targets (`str` or `(slot_name, count)` pairs)
+set `CompiledStage.isolate_outputs`, switching `memory_pool` to
+`"intermediates"` so live carries do not pin upstream intermediate pools. When
+staged forwards declare positive carry estimates, `capture_forwards` primes the
+shared CUDA graph pool once with disjoint work, carry, and 32 MiB
+stream-workspace segments before the first capture.
+
+**Separate tuning and forward namespaces.** Place forward-only settings in
+`RecordedPreparationSession.forward_namespace` rather than `session.namespace`
+so b12x tuning entries stay shared across export modes (`trial_session`
+propagates `forward_namespace` extras). Forwards or stages independent of
+forward-only keys declare `compilation_namespace_exclude` or
+`CompiledStage.namespace_exclude` to share filtered cache roots;
+`ForwardCache._publication_lock` locks touched roots in sorted path order.
+
+### Runtime patches
 
 `ignition.runtime_patches.apply()` installs process-local Dynamo, Inductor, and
-Triton fixes after dependency environment setup and before compilation or artifact
-loading. It requires Torch 2.14.1+cu132 and Triton 3.8.0, checks replacement source
-contexts, and leaves dependency files unchanged. Spawned preparation ranks and
-tuning replicas install the fixes before GPU setup. Dependency worker hooks cover
-b12x's offline compiler initializer, Inductor's subprocess sidecar and job workers,
-and direct spawned Inductor workers, and place `sys.path` ahead of
-`torch_package_root` in Inductor subprocess `PYTHONPATH` so workspace and
-virtual-environment packages are not shadowed. The lightweight Triton bootstrap
-does not import Torch or initialize CUDA.
-
-The runtime patches defer mutation-region recomputation during single-node
-auto-functionalization decomposition, directly construct eligible no-clone
-custom-op decompositions, avoid scheduler membership-set copies, and defer
-input-mutation stream checks until a trace records an event. Event recording
-restarts tracing with complete mutation checks. Required clones and stream
-ordering checks remain active.
-
-Static Triton launchers preserve cooperative CUDA attributes and discard
-process-local launcher bindings when serialized. Their cache filenames follow
-Triton's 150-character limit without truncating CUDA symbol names. Scheduler
-template replacement rebuilds dependencies after mutation renaming, and Triton
-helper compilation derives host identity without launching a subprocess.
-
-The runtime patch implementation contributes to both Ignition forward cache
-keys and Torch's compiler cache tag. Changing it invalidates compiled forwards
-and Torch graph caches. Exported cores execute independently of these Python
-patches.
+Triton fixes after dependency setup and before Torch/CUDA initialization,
+compilation, or artifact loading (`apply_triton()` installs only the Triton
+helper fix without importing Torch or initializing CUDA). It enforces
+`torch==2.14.1+cu132`, `triton==3.8.0`, and source-context checks (accepting
+already source-patched installs) while leaving dependency and wheel-cache files
+untouched. Spawned ranks, tuning replicas, b12x compiler workers, and Inductor
+sidecar/job/spawned workers install required fixes; Inductor subprocess
+`PYTHONPATH` puts `sys.path` ahead of `torch_package_root` so workspace and
+venv packages are not shadowed. Patch sources hash into Ignition forward cache
+keys and `torch.compiler.config.cache_key_tag`; exported cores execute natively
+without these patches.
 
 ## Runtime core export
 
-`ignition.preparation.runtime_core` hands live graph handles, typed storage
-and execution metadata, tensor-view roles, compiler signatures, frontend assets,
-and retained owners to `flare_heliopause`. Recipes describe file-backed table
-ranges and generated frontend text without creating core files or payload
-offsets. Heliopause records CUPTI resources, traverses graphs and pointer-bearing
-storage, downloads retained bytes, serializes resources, and owns asset writes,
-hashing, zstd level-3 executable compression, signing, conversion, rank payload
-transfer, and publication. Each executable resource is one zstd level-3 frame
-with a signed decoded length and compressed-chunk commitments.
-Ordinary export retains CUDA templates and instantiated executables, including
-their external memory pools and captured kernel owners, until native export
-has drained. Budget preparation memory for those executables across the serving
-graph catalog. Native export copies nodes, argument bytes, attributes, and
-annotated edges, then resolves allocations and validates their bindings.
-Diagnostic captures can copy the same metadata through post-instantiation hooks
-before PyTorch releases their templates. The core stores graph descriptions,
-not the Python executables; Helios creates executable instances at load time.
-Keep captured buffers, contexts, metadata, pool owners, kernel owners, and graph
-handles alive until native work confirms a drain; an unsuccessful drain retains
-their owners.
-
-Native transfer pools size file-buffer concurrency from available host memory
-and preparation rank count, accounting for pinned CUDA download storage. Each
-rank can allocate at least one file buffer; low available RAM does not reject
-export before an allocation is attempted. Preserve direct bulk I/O,
-exact unaligned tails, cache verification before reuse, and hash-before-write
-publication. `--no-weights` must fail on any missing exact stored-data blob;
-correctness and cache checks remain required. See
-[runtime core transfers](runtime-core-design.md#native-export-transfers-and-progress)
-for the transfer budget and progress contract.
-
-`--reuse-weights` pins the cached default core and its weight objects through
-publication. Native export authenticates its metadata, checks preparation inputs
-and named weight layouts, and rebinds the stored weight initializers to compatible
-allocation placements. Only declared numeric weight ranges may bypass live
-storage reads; pointer-bearing storage and undeclared initial state retain their
-normal capture and export path. Cached weight objects are linked without reading
-or hashing their payload bytes; export checks their container lengths and pinned
-file identities against the authenticated metadata. This mode trusts the cached
-weight contents and does not detect preexisting payload corruption. Missing or
-incompatible metadata is an error, with no live-weight fallback.
+`ignition.preparation.runtime_core` passes live graph handles, typed storage
+and execution metadata, tensor-view roles, compiler signatures, frontend
+assets, and retained owners to `flare_heliopause`, which owns CUPTI recording,
+pointer traversal, downloads, serialization, zstd level-3 compression, signing,
+conversion, rank transfers, and publication. Retain graph templates,
+instantiated executables, pools, kernel owners, and buffers until native drain
+confirms (failed drains retain owners). `--reuse-weights` pins and authenticates
+the cached default core and rebinds declared numeric weight ranges only
+(pointer-bearing storage and undeclared initial state keep live export);
+`--no-weights` requires exact cached stored-data blobs; neither falls back on
+missing or incompatible metadata. See
+[native export transfers](runtime-core-design.md#native-export-transfers-and-progress).
 
 ## Persistent model tensor storage
 
-Model weights and immutable constants use the packed destinations in
-`ignition.preparation.persistent`. `persistent_empty`, `persistent_zeros`,
-`persistent_copy`, and `persistent_cat` place final tensors in a persistent
-arena owned by `CoreStorage`, with aligned, disjoint storage descriptors.
-Intentional aliases remain views of the same parent tensor. The arena grows its
-physical backing at the device's allocation granularity while preserving every
-tensor address.
+Weights and immutable constants use `persistent_empty`, `persistent_zeros`,
+`persistent_copy`, and `persistent_cat` (`ignition/preparation/persistent.py`),
+placing aligned, disjoint descriptors in `CoreStorage`'s persistent arena, which
+grows physically at device allocation granularity without moving addresses.
+Shared loaders target it by default; pass `temporary=True` for discarded
+conversion inputs, and pass allocation callbacks for retained quantized output
+planes while keeping conversion arithmetic transient. Never move bound tensors
+or place disposable outputs in the persistent arena. Outliving library caches
+must keep their own storage and never hold pointers into the model arena.
+Placement does not classify a tensor as numeric weight data; immutable pointer
+tables keep opaque metadata and relocation handling. `PreparedModel.close()`
+releases the arena after confirmed drain and graph cleanup (failed drains
+retain mappings).
 
-Shared checkpoint loaders allocate final destinations there by default. Pass
-`temporary=True` for inputs discarded by concatenation, quantization, or another
-conversion. Packing and quantization helpers accept an allocation callback for
-their retained output planes; intermediate arithmetic stays in transient storage.
-Do not move already-bound tensors or put disposable conversion outputs in the
-persistent arena. Outside core preparation, the helpers use ordinary Torch
-storage for standalone loading.
-
-Library caches that outlive a model retain their own storage and must not hold
-pointers into its packed arena. Storage placement does not classify a tensor as
-numeric weight data; immutable pointer tables retain opaque metadata and pointer
-relocation handling.
-
-The arena exports through fixed device allocations and remains alive through
-native replay. `PreparedModel.close()` releases it after confirmed drain and graph
-cleanup. Leaving the allocation context does not release model-owned storage.
-Preparation failures before that ownership transfer drain and release their
-mappings; a failed drain retains them. Tensor-allocation accounting includes the
-arena's used bytes, and physical memory accounting includes its mapped backing.
+`ignition/preparation/quantization.py` validates compressed NVFP4 expert-scale
+declarations (`csf` slab and `csf_32x2_v1` tiled encodings; `quant_algo="NVFP4"`,
+`group_size=16`). Packed FP4 weights and calibration stay TP-independent while
+preparation and replay expand native scales into reusable scratch.
 
 ## Serving temporaries and concurrent lifetimes
 
-Recipes with compiler-planned temporaries allocate intermediate tensors inside
-prepared forwards and pass them explicitly between components. Activations,
-packed batch metadata, sampling intermediates, CSF expansion planes, and operator
-workspaces follow this rule. Prepared components retain selected plans, weights,
-geometry, and workspace requirements. Their functional calls accept invocation
-tensors and return tensors or structured tensor records.
+Allocate graph-local activations, packed metadata, sampling intermediates,
+expanded scales, and operator workspaces inside prepared forwards and pass them
+explicitly. Custom operators take destination and workspace tensors and declare
+reads, mutations, and aliases so Inductor plans pool reuse; opaque internal
+allocations cannot participate. Constructor-retained tensors appear as external
+inputs kept alive across variants.
 
-Expose every temporary input, output, workspace, and alias to compilation.
-Custom operators receive their destination and workspace tensors as arguments
-and declare their reads and mutations. Allocate those tensors with ordinary
-Torch operations in the forward. Inductor's static memory planner uses their
-dependencies to reuse storage within a combined pool. A temporary allocated
-inside an opaque operator cannot participate in that planning.
-Tensors retained by constructors appear as external storage inputs to compilation.
-Their owners keep those allocations alive across graph variants.
+Cloned temporaries mutated by opaque operations retain an explicit
+materialization boundary whenever their source is offset, non-contiguous,
+sliced, shared, or persistent so views address zero-based clone storage; clones
+of single-use, contiguous, zero-offset full-storage temporaries and clones
+mutated only by deferred copies omit it.
 
-Cloned temporaries mutated by opaque operations retain an explicit materialization
-boundary during compilation whenever their source is offset, non-contiguous, sliced,
-shared, or persistent. Their views address the clone's zero-based storage instead of
-folding into a source whose offset or layout would invalidate mutable operands.
-Clones of single-use, contiguous, zero-offset full-storage temporaries and clones
-mutated only by deferred copies omit the extra boundary.
+Constructors share declaration examples via
+[`ignition/preparation/examples.py`](../ignition/preparation/examples.py) keyed
+by semantic role, dtype, and device: declare capacities largest-to-smallest so
+smaller layouts slice larger allocations, give simultaneously live operands
+distinct roles, and clear the example dictionary after finalizers and CUDA
+drain. Synchronize CUDA work and call `ScratchArena.release_preparation()`
+before compiling forwards, dropping examples from fields, argument tuples,
+closures, priming owners, and library buffers (including expanded CSF scale
+examples).
 
-Constructors use example tensors to declare layouts and prepare kernels.
-The [declaration tensor helper](../ignition/preparation/examples.py) shares examples
-by semantic role, dtype, and device. Declare capacities from largest to smallest
-so smaller layouts use contiguous views of the larger allocation. Repeated
-requests for the same shape retain tensor identity. Give simultaneously live
-operands distinct roles. Clear the example dictionary after binding finalizers complete
-and CUDA work drains.
-`ScratchArena` supplies preparation workspace for candidate tuning and binding
-finalizers. After tuning and finalization, synchronize CUDA work and call
-`arena.release_preparation()` before compiling forwards. Drop example tensors
-from component fields, prepared argument tuples, closures, and retained priming
-owners. Release callbacks discard library declaration buffers, including expanded
-CSF scale examples. Keep immutable layout metadata needed to bind invocation
-tensors.
+Weights, rotary tables, fixed page indices, and scalar quantization constants
+use [persistent tensor storage](#persistent-model-tensor-storage); native
+inputs, completion frames, request state, cache history, snapshots, saved hidden
+vectors, image features, and transport buffers keep explicit storage across
+graph boundaries.
 
-Weights, rotary frequencies, fixed page indices, and scalar quantization
-constants use [persistent tensor storage](#persistent-model-tensor-storage).
-Native batch inputs, completion frames, request state, cache history, snapshots,
-saved hidden vectors, image features, and registered transport buffers retain
-explicit storage. Their lifetimes extend beyond one forward or include native
-consumers outside its dependency graph. Write escaping results into that storage
-before the graph completes.
+For auxiliary-stream overlap, pass every live source, output, encoded plane, and
+workspace in an explicit pending record: the fork waits for input production,
+and the join receives the pending operands plus the preceding main-stream
+dependency before waiting for the auxiliary stream. `ScratchArena.register_parallel`
+sizes simultaneous preparation workspaces and enforces cooperative SM floors
+(`reserve_sms`) against plans registered with `register_cooperative_plan`.
 
-For auxiliary-stream work, pass every live source, output, encoded plane, and
-workspace through an explicit pending record. The fork waits for input
-production. The join receives the pending operands and the main-stream result
-that must precede it, then waits for the auxiliary stream. Custom operators
-declare these dependencies so Inductor keeps storage live through the join.
-`ScratchArena.register_parallel` sizes simultaneous preparation workspaces and
-enforces cooperative SM reservation floors (`reserve_sms`) against plans
-registered with `register_cooperative_plan`.
-Serving overlap uses invocation-local tensors.
+Capture serialized variants (prefill, decode, speculative, maintenance, vision)
+in one shared CUDA graph pool via `capture_forwards`, warming and capturing
+compiled forwards in descending order of largest compiler-planned allocation
+(tie-breaking by total planned bytes, then catalog order, using maximum sizes
+across TP ranks; uncompiled forwards follow in catalog order). Escaping values
+belong in explicit storage, and pools, kernel owners, graph executables, and
+library allocations must survive drain.
 
-Capture serialized graph variants with the same CUDA graph pool through
-`capture_forwards`. Prefill, decode, speculative, maintenance, and vision graphs
-reuse that pool after all work from the preceding graph has joined. Every value
-that survives a graph boundary belongs to explicit external storage. Retain the
-pool, compiled kernels, graph executables, and native resources until replay
-drains. CUDA libraries can retain allocations referenced by captured kernel
-arguments without Python tensor owners. Preserve those resources through drain.
-
-Warm and capture compiled forwards in descending order of their largest
-compiler-planned allocation, with total planned bytes breaking ties. This lets
-smaller requests reuse transient and graph backing retained by larger variants.
-Tensor-parallel ranks agree on one order using the maximum request sizes across
-ranks. Uncompiled forwards follow in catalog order. Compiler metadata does not
-include allocations inside opaque operators, and the ordering does not guarantee
-optimal packing for forwards with multiple allocations. Keep temporary
-destinations explicit so the compiler can plan them.
-
-Recipes that retain graph-buffer pools keep their caller-owned scratch until
-their serving forwards expose the required reads, writes, and dependencies.
-
-Every serving graph writes each scratch value before reading it. Export
-zeros storage declared disposable and omits its preparation-time contents
-from the core. Derive constant bounds from tensor geometry, rewrite them
-in each graph, or retain the constant in persistent storage. Native replay
-must be checked with disposable scratch zeroed; debug serving alone does
-not establish this property.
-
-The diagnostic `--no-compile` path executes the same prepared functional calls
-during warmup and capture. CUDA graph capture retains their local allocations
-without Inductor's lifetime planning. Native replay executes the captured work
-without Python calls or steady-state allocations.
+Every serving graph writes scratch before reading it; export zeros disposable
+storage and omits preparation contents. Derive constants from geometry, rewrite
+them per graph, or store them persistently, and validate native replay with
+disposable scratch zeroed (debug serving alone does not prove this). Diagnostic
+`--no-compile` runs the same prepared calls without Inductor lifetime planning.
 
 ## Physical cache backing and preparation memory
 
-- **Bound preparation cache backing by tuning and capture needs.** Keep virtual
-  serving capacity separate from physical preparation backing. Back only the
-  KV pages touched by tuning and capture, plus the null row, simultaneously live
-  request/verification rows, and disjoint snapshot destinations. Do not physically
-  allocate the planned prefix-cache capacity or fill remaining VRAM with KV during
-  export; Helios sizes serving caches after graph upload. Check every fixture,
-  state-clear operation, and snapshot/restore path against the backed extent.
-  Describe the full virtual shapes with CUDA tensor metadata while compiling. Pass a
-  `materialize` callback to `capture_forwards` to bind a bounded physical working
-  set after compiler workers exit and before warmup and capture. Validate compiled
-  guards against those tensors. Helios sizes the serving cache independently;
-  temporary compiler contexts must not reduce its budget.
-- **Release preparation temporaries after their consumers finish.** Retire loading,
-  conversion, tuning, and warmup pools when their temporary owners are gone;
-  retain graph pools and captured addresses through export and replay. A live
-  tensor can pin otherwise unused space in a shared allocator segment; retiring
-  a pool cannot release a segment that still holds a weight. Account for
-  simultaneous scratch, cached allocator segments, physical cache backing,
-  and graph-executable/driver allocations. Report allocated and reserved tensor
-  bytes separately from device-free memory. Validate the complete requested graph
-  catalog near capacity; a smaller concurrency does not establish builder fit.
-- **Derive preparation memory policy from hardware.** Shared preparation code
-  detects integrated GPUs and budgets compiler workers and tuning races against
-  available system RAM. Recipes pass byte headroom, not hardware flags. Forward
-  compilation uses memory-bounded parallel workers on both integrated and discrete
-  GPUs; artifact binding starts no additional compiler pool.
-  Kernel tuning admits candidates under one scratch limit shared by participating
-  ranks, after reserving headroom, tuning growth, and pending persistent storage.
-  Envelope sizing and candidate races use the same admissible configurations;
-  concurrent branches retain their combined scratch requirement.
+Separate virtual serving capacity from physical preparation backing: describe
+full virtual shapes with CUDA metadata during compilation, then pass a
+`materialize` callback to `capture_forwards` to bind only the physical working
+set (touched KV pages, null row, simultaneously live request/verification rows,
+disjoint snapshot destinations) after compiler workers exit and before warmup
+and capture, validating guards against those tensors. Never physically allocate
+planned prefix-cache capacity during export; Helios sizes serving caches after
+graph upload.
 
-Compiled-forward warmup reuses one transient Torch pool across the graph catalog.
-Torch can split and recycle its free blocks between synchronized forwards. Normal
-exit from `CoreStorage.transient()`—and teardown of `retain_transient_backing()`
-before retiring its shared pool—verifies that no active allocation remains pinned
-in the transient pool, raising `RuntimeError` if one does. Outside physical
-retention, callers whose fixtures intentionally survive pool retirement until
-explicit release (such as retired-pool tuning fixtures in
-`RecordedPreparationSession.benchmark_resource`) pass `allow_pinned=True`;
-`allow_pinned=True` is rejected inside `retain_transient_backing()`. The
-pool is retired before native physical-retention references are released;
-allocations with surviving owners keep their complete mapped segments.
+Retire loading, conversion, tuning, and warmup pools once their owners drop
+(a surviving tensor pins its allocator segment). Derive worker and race budgets
+from hardware in `ignition/preparation/host_memory.py` and admit tuning
+candidates under one shared rank scratch limit. Warmup reuses one transient
+Torch pool: normal exit from `CoreStorage.transient()` and teardown of
+`retain_transient_backing()` raise `RuntimeError` if any allocation stays
+pinned. `allow_pinned=True` is allowed only outside `retain_transient_backing()`
+(for retired-pool fixtures in `RecordedPreparationSession.benchmark_resource`);
+retire the pool before releasing native physical-retention references.
 
 ## Tensor-parallel compilation
 
-PCIe communication declarations participate in b12x preparation alongside local
-kernels. Components submit the actual operation, shape, dtypes, layouts, and
-serving bindings. b12x owns the candidate benchmark operands, resets, arithmetic
-checks, captured timing, and selection cache. Equivalent declarations share a
-winner; component names do not identify separate tuning workloads.
+PCIe collective declarations tune alongside local kernels in b12x.
+`CollectivePreparation` relays collective tuning in TP rank order (scored by
+slowest rank). When ranks hold unequal local catalogs on identical devices with
+matching scratch limits, `RecordedPreparationSession._mixed_tuning_batches`
+exchanges dependency-closed local keys and candidate materialization
+fingerprints via `CollectivePreparation.gather_tuning_metadata`, running shared
+local groups first as a sharded batch before remainder batches (non-local ranks
+still join completion and failure relays). `ReplicaPreparation` scopes
+exchanges within each serving TP replica while sharding independent candidates
+across corresponding ranks of replicas.
 
-`CollectivePreparation` relays b12x's collective tuning contributions in TP rank
-order. Each candidate executes on the whole TP group and is scored by the slowest
-rank. When ranks hold unequal local catalogs on identical devices with matching
-scratch limits, `RecordedPreparationSession._mixed_tuning_batches` exchanges
-dependency-closed local component keys and per-candidate materialization
-fingerprints via `CollectivePreparation.gather_tuning_metadata`. Components
-present identically on every rank run first as a sharded batch across all ranks
-(restoring the singleton shard afterward); remaining rank-private or collective
-requests run in a follow-up collective or independent remainder batch where
-ranks without local remainders still join completion and failure relays.
-`ReplicaPreparation` keeps these exchanges within each serving TP replica;
-independent kernel candidates retain corresponding-rank sharding across replicas.
-Preparation-time search ends before graph handoff.
+Pass the preparation coordinator to `capture_forwards` so each variant compiles
+once across ranks (borrowing idle host workers before closing compiler pools and
+exchanging missing artifacts across hosts). While any rank compiles or closes
+its compiler pool, all ranks exchange compact heartbeat status tokens on the
+Gloo control group well below its timeout so multi-forward compilations do not
+expire waiting peers while preserving stall bounds, failure propagation, and
+dead-peer detection. All ranks bind local tensors and
+handles and warm/capture in the agreed descending order. At each
+complete-forward boundary, ranks adopt the first canonical Inductor selection
+per generated source and candidate contract (normalizing only CUDA ordinal).
+When a bound forward or stage is unfrozen or reconciled selections change on
+any rank, a second warmup verifies frozen selections and persists the frozen
+artifact; matching frozen cache hits skip replay and rewrites. Keep shard
+offsets and native handles in runtime bindings, use `compilation_variant` for
+distinct rank behavior, and never retrace on a binding mismatch.
 
-- **Compile tensor-parallel forwards once, sharded across ranks.** Pass the
-  preparation coordinator to `capture_forwards`. Each forward variant compiles
-  once, on a rank that selects it, from that rank's own forward; on one host, a
-  rank without variants left, or without room for a compiler, compiles another
-  rank's variant from that rank's traced forward metadata. Compiler pools are
-  budgeted for their host's ranks and close when their local and borrowed work
-  finishes, before ranks exchange completion results. Ranks on one host share its cache directory;
-  ranks on other hosts receive the artifacts they lack. Every rank loads the same
-  artifacts, binds its tensors and native handles, and participates in ordered
-  warmup and local capture. Inductor's first owner-process warmup may tune the
-  same generated kernel independently on several ranks. At each complete-forward
-  boundary, ranks adopt one measured selection and compiled kernel for each exact
-  generated source and candidate contract, with only the CUDA ordinal normalized.
-  The first canonical selection remains authoritative across the complete catalog.
-  When a bound forward or stage is unfrozen or its kernel selections change
-  during registration or reconciliation on any rank, a second warmup verifies
-  the frozen selections before capture and persists the frozen artifact to
-  cache; frozen cache hits whose selections already match across ranks skip the
-  redundant replay and disk rewrite. No selection
-  exchange occurs inside a forward or a native collective. Keep shard offsets and native handles in runtime
-  bindings when they do not change the computation. For distinct rank behavior,
-  select a variant key through `compilation_variant` on each rank. Every
-  selected variant must compile before collective warmup; ranks must not retrace
-  or compile on a binding mismatch.
-  Load, warm, freeze, and save one forward at a time in descending order of
-  largest compiler-planned CUDA allocation (breaking ties by total planned bytes,
-  then catalog order, using the maximum request sizes across ranks). Release
-  its portable compiler state, generated source, bundled tuning metadata, and
-  tuning registration after the cache write;
-  retain canonical kernel selections, execution guards, live kernel owners, and
-  bound storage. Standalone guards retain their full check tree and callbacks;
-  discard the unused Dynamo diff tree and duplicate debug lists. Artifact loading
-  omits guard construction stacks and Inductor diagnostic graph text and line maps;
-  executable guard predicates, generated source, and launchers remain intact. Guard wrappers
-  retain their invalidation managers; object finalizers refer to those managers
-  weakly, so discarding every wrapper owner releases the guard tree and runtime
-  globals even while guarded types remain alive.
-  Complete warmup for the entire catalog before capturing any graph.
-  After successful capture and any required instantiation, release the compiled
-  Python wrapper and guards while retaining graph, kernel, and storage owners
-  through drain. Recipes exposing eager forwards retain guarded callables.
+Warm, freeze, and save one forward at a time, then drop portable compiler
+state, generated source, and bundled tuning metadata while retaining canonical
+selections, executable guards, live kernel owners, and bound storage. Loading
+strips Dynamo diff trees, duplicate debug lists, guard construction stacks, and
+Inductor diagnostic graph text. Guard invalidation managers are referenced
+weakly by object finalizers so discarding wrapper owners releases guard trees
+and globals even while guarded types stay alive. Complete catalog warmup before
+capturing any graph, then drop compiled Python wrappers and guards after
+capture unless eager forwards are retained.
 
 ## Shape and graph-transition validation
 
-Packed verification catalogs declare physical row capacities independently of
-logical per-request widths. Use `packed_speculative_shapes` in
-`ignition/components/capacity.py` to distribute a
-graph-count budget across the request buckets while preserving each bucket's
-physical endpoints. Size target workspaces from the largest physical capacity
-and sampling/state workspaces from their declared logical widths. Validate
-capacities that are not multiples of batch size, including a single aggregate
-draft row, inactive lanes, and replay transitions between physical capacities.
-
-- **Prepare the whole serving shape range.** Include batch-one decode, packed
-  decode, partial/inactive rows, and configurable chunked prefill through at
-  least 4096 tokens. Test alternating graph variants in a shared CUDA graph pool and
-  changing cache/recurrent state. Small-batch success does not establish stride,
-  alias, or workspace correctness for prefill.
-
-Follow [model development](model-development.md#speculative-decode) for width-one
-speculative execution and [GPU performance work](performance-work.md) for complete
-GPU-step measurements and repeated native replay checks.
+Packed speculative catalogs decouple physical target rows from logical widths;
+use `packed_speculative_shapes` (`ignition/components/capacity.py`) to
+distribute the graph budget across buckets while preserving bucket endpoints.
+Size target workspaces from maximum physical capacity and sampling/state
+workspaces from logical widths. Validate non-multiple capacities, single
+aggregate draft rows, inactive lanes, alternating variants in the shared CUDA
+graph pool, and chunked prefill through >= 4,096 tokens. See
+[speculative execution](mtp-design.md) and
+[GPU performance work](performance-work.md).

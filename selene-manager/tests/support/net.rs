@@ -49,9 +49,10 @@ impl Net {
         net.listen = Some(address);
         net.listen_data = Some(data);
         tweak(&mut net);
-        let data = net.data_address().unwrap().unwrap();
         let mut manager = Manager::open_config(net);
         manager.run();
+        let address = manager.config.listen.unwrap();
+        let data = manager.config.data_address().unwrap().unwrap();
         Self {
             socket,
             address,

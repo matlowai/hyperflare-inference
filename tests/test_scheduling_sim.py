@@ -319,3 +319,34 @@ def test_cli_writes_scores_and_request_metrics(tmp_path):
     trace = [json.loads(line) for line in (tmp_path / "trace.jsonl").read_text().splitlines()]
     assert trace[0]["graph"] == "prefill-64"
     assert (tmp_path / "requests.csv").exists()
+
+
+def test_packed_prefill_packs_burst_and_respects_lane_and_token_budgets():
+    solo = catalog(packed_prefill=False)
+    packed = catalog(packed_prefill=True)
+    burst = [Request(f"p{i}", 512, 1) for i in range(4)]
+
+    solo_res = run(burst, solo, Value(64), horizon_ms=5000)
+    packed_res = run(burst, packed, Value(64), horizon_ms=5000)
+    assert solo_res.summary["unfinished"] == 0
+    assert packed_res.summary["unfinished"] == 0
+    assert any(e["graph"].startswith("packed-prefill-") for e in packed_res.trace)
+    assert packed_res.summary["elapsed_ms"] < solo_res.summary["elapsed_ms"]
+    for event in packed_res.trace:
+        prefill_lanes = [lane for lane in event["lanes"] if lane["prefill"]]
+        assert len(prefill_lanes) <= event["prefill_batch_capacity"]
+        assert all(lane["prefill"] <= event["prefill_capacity"] for lane in prefill_lanes)
+        budget = event["packed_token_capacity"] or event["prefill_capacity"]
+        assert sum(lane["prefill"] for lane in prefill_lanes) <= budget
+
+    # Solo prompt never uses B >= 2 packed prefill.
+    solo_choice = choose([prefill(512)], packed, Value(64))
+    assert solo_choice.graph.prefill_batch_capacity == 1
+    assert len(solo_choice.lanes) == 1
+
+    # Packed token budget caps aggregate work across lanes.
+    tight = (Graph("packed-b4-w512-p1024", 10.0, prefill_capacity=512,
+                   prefill_batch_capacity=4, packed_token_capacity=1024),)
+    tight_choice = choose([prefill(512, f"r{i}") for i in range(4)], tight, Value(64))
+    assert len(tight_choice.lanes) == 2
+    assert sum(lane.prefill for lane in tight_choice.lanes) == 1024

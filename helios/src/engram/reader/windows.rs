@@ -225,18 +225,8 @@ mod tests {
                 .collect();
             std::fs::write(&path, &bytes).unwrap();
             let planes = Planes::two(
-                Plane {
-                    file: 0,
-                    offset: first as u64,
-                    nbytes: rows * width,
-                    row_bytes: width,
-                },
-                Plane {
-                    file: 0,
-                    offset: second as u64,
-                    nbytes: rows * scale,
-                    row_bytes: scale,
-                },
+                Plane::single(0, first as u64, rows * width, width),
+                Plane::single(0, second as u64, rows * scale, scale),
             );
             let ids: Vec<i64> = (0..1025)
                 .map(|i| {
@@ -272,7 +262,7 @@ mod tests {
                             if id < 0 {
                                 expected.extend(std::iter::repeat_n(0, plane.row_bytes));
                             } else {
-                                let begin = plane.offset as usize + id as usize * plane.row_bytes;
+                                let begin = plane.segments[0].offset as usize + id as usize * plane.row_bytes;
                                 expected.extend_from_slice(&bytes[begin..begin + plane.row_bytes]);
                             }
                         }
@@ -320,18 +310,8 @@ mod tests {
         let width = 4109;
         let offset = 4093;
         let planes = Planes::two(
-            Plane {
-                file: 0,
-                offset: offset as u64,
-                nbytes: rows * width,
-                row_bytes: width,
-            },
-            Plane {
-                file: 1,
-                offset: offset as u64,
-                nbytes: rows * width,
-                row_bytes: width,
-            },
+            Plane::single(0, offset as u64, rows * width, width),
+            Plane::single(1, offset as u64, rows * width, width),
         );
         let paths: Vec<_> = (0..2)
             .map(|file| {
@@ -377,7 +357,7 @@ mod tests {
                             expected.extend(std::iter::repeat_n(0, width));
                         } else {
                             let start = offset + id as usize * width;
-                            expected.extend_from_slice(&bytes[plane.file][start..start + width]);
+                            expected.extend_from_slice(&bytes[plane.segments[0].file][start..start + width]);
                         }
                     }
                 }

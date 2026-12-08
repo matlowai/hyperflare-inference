@@ -52,9 +52,16 @@ impl Drop for DiskExtent {
 
 #[cfg(any(test, feature = "test-support"))]
 pub use flare_selene::shared::disk::{Faults, IoGate};
+pub struct RecoveredRecord {
+    pub header: Header,
+    pub row: bool,
+    pub modified: std::time::SystemTime,
+    pub extent: Arc<DiskExtent>,
+}
+
 pub struct Recovered {
     pub descriptor: Descriptor,
-    pub records: Vec<(Header, bool, Arc<DiskExtent>)>,
+    pub records: Vec<RecoveredRecord>,
 }
 
 pub fn recover(root: &Path, pool_name: &str) -> Result<Vec<Recovered>> {
@@ -70,11 +77,23 @@ pub fn recover(root: &Path, pool_name: &str) -> Result<Vec<Recovered>> {
         let mut header = None;
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() || entry.path().extension().is_none_or(|e| e != "ckpt")
+            if !entry.file_type()?.is_file()
+                || entry.path().extension().is_none_or(|e| e != "ckpt")
             {
                 continue;
             }
-            let block = match Header::read_metadata(File::open(entry.path())?) {
+            let file = match flare_selene::shared::record::open_read_nofollow_nonblock(&entry.path())
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                #[cfg(unix)]
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => continue,
+                Err(e) => return Err(e),
+            };
+            if !file.metadata()?.is_file() {
+                continue;
+            }
+            let block = match Header::read_metadata(file) {
                 Ok(block) => block,
                 Err(e)
                     if matches!(
@@ -117,7 +136,12 @@ pub fn recover(root: &Path, pool_name: &str) -> Result<Vec<Recovered>> {
                 },
                 records: records
                     .into_iter()
-                    .map(|r| (r.header, r.row, Arc::new(DiskExtent::new(r.path))))
+                    .map(|r| RecoveredRecord {
+                        header: r.header,
+                        row: r.row,
+                        modified: r.modified,
+                        extent: Arc::new(DiskExtent::new(r.path)),
+                    })
                     .collect(),
             });
         }

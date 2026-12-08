@@ -30,8 +30,10 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
+#[cfg(test)]
+use std::time::SystemTime;
 
 // Stay above NO_PROGRESS (3 s) so a stalled blocking put is cleaned up before its waiter expires.
 const PUT_INFLIGHT_WAIT: Duration = Duration::from_secs(5);
@@ -791,10 +793,11 @@ impl Store {
         for recovered in recovered {
             let mut namespace = store.new_namespace(recovered.descriptor)?;
             let id = namespace.descriptor.namespace_id();
-            for (header, row, extent) in recovered.records {
-                let modified = fs::metadata(&extent.path)?
-                    .modified()
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
+            for record in recovered.records {
+                let header = record.header;
+                let row = record.row;
+                let modified = record.modified;
+                let extent = record.extent;
                 recovered_age.push((modified, id, header.key));
                 let bytes = header.length(row);
                 namespace

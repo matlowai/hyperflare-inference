@@ -446,3 +446,70 @@ def test_strided_initializer_spec_validates_geometry_and_serializes():
     execution = _execution(strided_initializers=(spec,), deployment_id="gb202-tp1-fixed")
     assert execution.strided_initializers == (spec,)
     assert execution.deployment_id == "gb202-tp1-fixed"
+
+
+def test_packed_prefill_signature_validates_geometry_and_rejects_vision(monkeypatch):
+    for kind in ("prefill", "terminal_prefill"):
+        sig = GraphSignature(kind, 4, 128, ("tokens",), packed_token_capacity=512)
+        assert (sig.batch_capacity, sig.token_capacity, sig.packed_token_capacity) == (4, 128, 512)
+        partial = GraphSignature(kind, 8, 256, ("tokens",), packed_token_capacity=1024)
+        assert partial.packed_token_capacity == 1024
+        execution = _execution(graphs={f"{kind}_b4": object()}, signatures={f"{kind}_b4": sig})
+        spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1)]
+        monkeypatch.setattr(execution, "_validate_resources", lambda: (9, [11], spans))
+        graph = execution.manifest()["graphs"][0]
+        assert (graph["batch_capacity"], graph["token_capacity"], graph["packed_token_capacity"]) == (4, 128, 512)
+
+    for bad in (
+        dict(kind="prefill", batch_capacity=1, token_capacity=128, packed_token_capacity=128),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=0),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=96),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=256, packed_token_capacity=128),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=64, packed_token_capacity=320),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             draft_tokens=1),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("token_ids", "vision_feature_slot")),
+        dict(kind="prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("token_ids", "vision_token_indices")),
+        dict(kind="scored_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("prompt_target_tokens",)),
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            GraphSignature(**bad)
+
+
+def test_prepared_model_rejects_packed_prefill_exceeding_prefill_chunk_size():
+    from ignition.preparation.model import PreparedModel
+
+    sig = GraphSignature("terminal_prefill", 4, 256, ("tokens",), packed_token_capacity=1024)
+    ok = _execution(
+        model_class=PreparedModel,
+        graphs={"tp_b4": object()},
+        signatures={"tp_b4": sig},
+        max_active=4,
+        server_config={"prefill_chunk_size": 1024},
+        memory_report={},
+        session=None,
+    )
+    assert ok.server_config["prefill_chunk_size"] == 1024
+    with pytest.raises(ValueError, match="exceeds prefill_chunk_size"):
+        _execution(
+            model_class=PreparedModel,
+            graphs={"tp_b4": object()},
+            signatures={"tp_b4": sig},
+            max_active=4,
+            server_config={"prefill_chunk_size": 512},
+            memory_report={},
+            session=None,
+        )
+    with pytest.raises(ValueError, match="exceeds prefill_chunk_size"):
+        _execution(
+            model_class=PreparedModel,
+            graphs={"tp_b4": object()},
+            signatures={"tp_b4": sig},
+            max_active=4,
+            server_config={},
+            memory_report={},
+            session=None,
+        )

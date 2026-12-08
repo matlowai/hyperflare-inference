@@ -17,7 +17,7 @@ use crate::{
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-pub(crate) use reader::{Plane, Planes};
+pub(crate) use reader::{Plane, PlaneSegment, Planes};
 #[cfg(feature = "server")]
 use std::fmt::Write;
 use std::{
@@ -51,116 +51,148 @@ pub(crate) struct Stats {
 }
 
 impl Stats {
-    #[cfg(feature = "server")]
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn record_for_test(
+        &self,
+        gathers: u64,
+        cache_bytes: u64,
+        prefetch_rows_loaded: u64,
+        prefetch_errors: u64,
+    ) {
+        self.gathers.store(gathers, Ordering::Relaxed);
+        self.cache_bytes.store(cache_bytes, Ordering::Relaxed);
+        self.prefetch_rows_loaded
+            .store(prefetch_rows_loaded, Ordering::Relaxed);
+        self.prefetch_errors
+            .store(prefetch_errors, Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, feature = "server"))]
     pub(crate) fn render(&self, text: &mut String) {
-        for (name, kind, help, counter) in [
+        Self::render_iter(std::iter::once(self), text);
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn render_all(stores: &[Arc<Self>], text: &mut String) {
+        if stores.is_empty() {
+            return;
+        }
+        Self::render_iter(stores.iter().map(Arc::as_ref), text);
+    }
+
+    #[cfg(feature = "server")]
+    fn render_iter<'a>(stores: impl Iterator<Item = &'a Self> + Clone, text: &mut String) {
+        type Field = fn(&Stats) -> &AtomicU64;
+        for (name, kind, help, field) in [
             (
                 "gathers_total",
                 "counter",
                 "Embedding row gathers, excluding the wait for GPU-produced IDs.",
-                &self.gathers,
+                (|s: &Self| &s.gathers) as Field,
             ),
             (
                 "gather_nanoseconds_total",
                 "counter",
                 "Wall time staging embedding row gathers before signaling readiness, excluding deferred row-cache insertion.",
-                &self.gather_ns,
+                (|s: &Self| &s.gather_ns) as Field,
             ),
             (
                 "row_cache_hits_total",
                 "counter",
                 "Cached row hits; duplicate IDs within one gather count once.",
-                &self.hits,
+                (|s: &Self| &s.hits) as Field,
             ),
             (
                 "row_cache_misses_total",
                 "counter",
                 "Cached row misses; duplicate IDs within one gather count once.",
-                &self.misses,
+                (|s: &Self| &s.misses) as Field,
             ),
             (
                 "row_cache_evictions_total",
                 "counter",
                 "Resident rows replaced by other row IDs.",
-                &self.evictions,
+                (|s: &Self| &s.evictions) as Field,
             ),
             (
                 "row_cache_resident_rows",
                 "gauge",
                 "Rows held in the embedding row cache.",
-                &self.resident_rows,
+                (|s: &Self| &s.resident_rows) as Field,
             ),
             (
                 "row_cache_capacity_rows",
                 "gauge",
                 "Maximum rows held in the embedding row cache.",
-                &self.capacity_rows,
+                (|s: &Self| &s.capacity_rows) as Field,
             ),
             (
                 "row_cache_bytes",
                 "gauge",
                 "Allocated embedding row payload, usage counters, index and bounded miss workspace bytes.",
-                &self.cache_bytes,
+                (|s: &Self| &s.cache_bytes) as Field,
             ),
             (
                 "resident_scale_bytes",
                 "gauge",
                 "Resident scale-plane allocation bytes for disk-backed embedding tables, separate from the row cache.",
-                &self.resident_scale_bytes,
+                (|s: &Self| &s.resident_scale_bytes) as Field,
             ),
             (
                 "disk_reads_total",
                 "counter",
                 "Direct-I/O embedding read requests queued.",
-                &self.disk_reads,
+                (|s: &Self| &s.disk_reads) as Field,
             ),
             (
                 "disk_bytes_total",
                 "counter",
                 "Bytes requested by direct-I/O embedding reads.",
-                &self.disk_bytes,
+                (|s: &Self| &s.disk_bytes) as Field,
             ),
             (
                 "disk_plan_nanoseconds_total",
                 "counter",
                 "Wall time building, sorting and coalescing disk row reads.",
-                &self.disk_plan_ns,
+                (|s: &Self| &s.disk_plan_ns) as Field,
             ),
             (
                 "disk_submit_nanoseconds_total",
                 "counter",
                 "Cumulative worker wall time preparing and issuing disk read batches; Linux kernel submission is included in wait time.",
-                &self.disk_submit_ns,
+                (|s: &Self| &s.disk_submit_ns) as Field,
             ),
             (
                 "disk_wait_nanoseconds_total",
                 "counter",
                 "Cumulative worker wall time in disk completion waits, including Linux io_uring submission.",
-                &self.disk_wait_ns,
+                (|s: &Self| &s.disk_wait_ns) as Field,
             ),
             (
                 "disk_complete_nanoseconds_total",
                 "counter",
                 "Cumulative worker wall time processing disk completions and copying rows, excluding completion waits.",
-                &self.disk_complete_ns,
+                (|s: &Self| &s.disk_complete_ns) as Field,
             ),
             (
                 "prefetch_rows_loaded_total",
                 "counter",
                 "Row-cache misses loaded from disk by advisory warming before a real gather requested them.",
-                &self.prefetch_rows_loaded,
+                (|s: &Self| &s.prefetch_rows_loaded) as Field,
             ),
             (
                 "prefetch_errors_total",
                 "counter",
                 "Disk errors ignored by advisory warming; real gathers still report storage failures.",
-                &self.prefetch_errors,
+                (|s: &Self| &s.prefetch_errors) as Field,
             ),
         ] {
+            let total = stores.clone().fold(0u64, |acc, stats| {
+                acc.saturating_add(field(stats).load(Ordering::Relaxed))
+            });
             let _ = writeln!(
                 text,
-                "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {}",
-                counter.load(Ordering::Relaxed)
+                "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {total}"
             );
         }
     }
@@ -699,7 +731,7 @@ impl Shared {
             );
             let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
             let buffers = staging.clone();
-            let planes = table.planes;
+            let planes = table.planes.clone();
             let cancelled = Arc::new(AtomicBool::new(false));
             let stop = cancelled.clone();
             let prefetch_cap = if prefetch {
@@ -1012,7 +1044,7 @@ impl Transfers {
                     rows * table.planes.weights.row_bytes,
                 )?;
                 if let (Some(scales_dst), Some(scales_plane)) =
-                    (transfer.scales, table.planes.scales)
+                    (transfer.scales, &table.planes.scales)
                 {
                     transfer.stream.upload(
                         scales_dst,
@@ -1064,8 +1096,8 @@ mod tests {
     fn staging_budget_covers_two_payloads_and_ready_flags_per_table() {
         let table = Table {
             planes: Planes::two(
-                Plane { file: 0, offset: 0, nbytes: 1024, row_bytes: 64 },
-                Plane { file: 0, offset: 1024, nbytes: 128, row_bytes: 8 },
+                Plane::single(0, 0, 1024, 64),
+                Plane::single(0, 1024, 128, 8),
             ),
             partition: None,
             heads: 4, weights: "weights".into(), scales: Some("scales".into()),
@@ -1248,18 +1280,8 @@ mod tests {
             .collect();
         std::fs::write(&path, &bytes).unwrap();
         let planes = Planes::two(
-            Plane {
-                file: 0,
-                offset: 0,
-                nbytes: rows * 80,
-                row_bytes: 80,
-            },
-            Plane {
-                file: 0,
-                offset: (rows * 80) as u64,
-                nbytes: rows * 10,
-                row_bytes: 10,
-            },
+            Plane::single(0, 0, rows * 80, 80),
+            Plane::single(0, (rows * 80) as u64, rows * 10, 10),
         );
         let stats = Arc::new(Stats::default());
         let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
@@ -1390,18 +1412,8 @@ mod tests {
             .collect();
         std::fs::write(&path, &bytes).unwrap();
         let planes = Planes::two(
-            Plane {
-                file: 0,
-                offset: 0,
-                nbytes: rows * 80,
-                row_bytes: 80,
-            },
-            Plane {
-                file: 0,
-                offset: (rows * 80) as u64,
-                nbytes: rows * 10,
-                row_bytes: 10,
-            },
+            Plane::single(0, 0, rows * 80, 80),
+            Plane::single(0, (rows * 80) as u64, rows * 10, 10),
         );
         let stats = Arc::new(Stats::default());
         let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
@@ -1491,18 +1503,8 @@ mod tests {
             .collect();
         std::fs::write(&path, &bytes).unwrap();
         let planes = Planes::two(
-            Plane {
-                file: 0,
-                offset: 0,
-                nbytes: rows * 80,
-                row_bytes: 80,
-            },
-            Plane {
-                file: 0,
-                offset: (rows * 80) as u64,
-                nbytes: rows * 10,
-                row_bytes: 10,
-            },
+            Plane::single(0, 0, rows * 80, 80),
+            Plane::single(0, (rows * 80) as u64, rows * 10, 10),
         );
         let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
 
@@ -1666,5 +1668,440 @@ mod tests {
         assert_eq!(worker_stats.prefetch_rows_loaded.load(Ordering::Relaxed), 0);
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn render_all_sums_distinct_stores_and_matches_single_store_render() {
+        let mut empty = String::new();
+        Stats::render_all(&[], &mut empty);
+        assert!(empty.is_empty());
+
+        let stores: Vec<Arc<Stats>> = (1u64..=4)
+            .map(|rank| {
+                let s = Arc::new(Stats::default());
+                s.gathers.store(rank * 10, Ordering::Relaxed);
+                s.gather_ns.store(rank * 100, Ordering::Relaxed);
+                s.hits.store(rank * 3, Ordering::Relaxed);
+                s.misses.store(rank * 5, Ordering::Relaxed);
+                s.evictions.store(rank * 7, Ordering::Relaxed);
+                s.resident_rows.store(rank * 11, Ordering::Relaxed);
+                s.capacity_rows.store(rank * 13, Ordering::Relaxed);
+                s.cache_bytes.store(rank * 1024, Ordering::Relaxed);
+                s.resident_scale_bytes.store(rank * 256, Ordering::Relaxed);
+                s.disk_reads.store(rank * 17, Ordering::Relaxed);
+                s.disk_bytes.store(rank * 4096, Ordering::Relaxed);
+                s.disk_plan_ns.store(rank * 19, Ordering::Relaxed);
+                s.disk_submit_ns.store(rank * 23, Ordering::Relaxed);
+                s.disk_wait_ns.store(rank * 29, Ordering::Relaxed);
+                s.disk_complete_ns.store(rank * 31, Ordering::Relaxed);
+                s.prefetch_rows_loaded.store(rank * 37, Ordering::Relaxed);
+                s.prefetch_errors.store(rank * 2, Ordering::Relaxed);
+                s
+            })
+            .collect();
+
+        let mut single = String::new();
+        stores[0].render(&mut single);
+        let mut single_all = String::new();
+        Stats::render_all(&stores[..1], &mut single_all);
+        assert_eq!(single_all, single);
+
+        let mut aggregated = String::new();
+        Stats::render_all(&stores, &mut aggregated);
+        let expected_metrics = [
+            ("flare_engram_gathers_total", "counter", 100u64),
+            ("flare_engram_gather_nanoseconds_total", "counter", 1000),
+            ("flare_engram_row_cache_hits_total", "counter", 30),
+            ("flare_engram_row_cache_misses_total", "counter", 50),
+            ("flare_engram_row_cache_evictions_total", "counter", 70),
+            ("flare_engram_row_cache_resident_rows", "gauge", 110),
+            ("flare_engram_row_cache_capacity_rows", "gauge", 130),
+            ("flare_engram_row_cache_bytes", "gauge", 10240),
+            ("flare_engram_resident_scale_bytes", "gauge", 2560),
+            ("flare_engram_disk_reads_total", "counter", 170),
+            ("flare_engram_disk_bytes_total", "counter", 40960),
+            ("flare_engram_disk_plan_nanoseconds_total", "counter", 190),
+            ("flare_engram_disk_submit_nanoseconds_total", "counter", 230),
+            ("flare_engram_disk_wait_nanoseconds_total", "counter", 290),
+            (
+                "flare_engram_disk_complete_nanoseconds_total",
+                "counter",
+                310,
+            ),
+            ("flare_engram_prefetch_rows_loaded_total", "counter", 370),
+            ("flare_engram_prefetch_errors_total", "counter", 20),
+        ];
+        assert_eq!(aggregated.lines().count(), expected_metrics.len() * 3);
+        let mut prev_pos = 0usize;
+        for (metric, kind, expected) in expected_metrics {
+            let type_line = format!("# TYPE {metric} {kind}\n");
+            let val_line = format!("{metric} {expected}\n");
+            let pos = aggregated[prev_pos..]
+                .find(&type_line)
+                .unwrap_or_else(|| panic!("missing `{type_line}` in order:\n{aggregated}"));
+            prev_pos += pos + type_line.len();
+            assert!(
+                aggregated[prev_pos..].starts_with(&val_line),
+                "expected `{val_line}` after `{type_line}` in:\n{aggregated}"
+            );
+            prev_pos += val_line.len();
+        }
+
+        // Saturating addition avoids wrapping on extreme counter values.
+        let a = Arc::new(Stats::default());
+        let b = Arc::new(Stats::default());
+        a.disk_bytes.store(u64::MAX - 5, Ordering::Relaxed);
+        b.disk_bytes.store(100, Ordering::Relaxed);
+        let mut sat = String::new();
+        Stats::render_all(&[a, b], &mut sat);
+        assert!(sat.contains(&format!("flare_engram_disk_bytes_total {}\n", u64::MAX)));
+    }
+
+    #[test]
+    fn four_rank_partitioned_workers_warm_advisory_mailboxes_and_aggregate_metrics() {
+        use std::io::Write as _;
+
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        // Ensures worker threads wake and exit cleanly even if an assertion panics inside
+        // `thread::scope` before the normal shutdown point.
+        struct SenderGuard<'a> {
+            senders: Vec<mpsc::SyncSender<Job>>,
+            stops: &'a [AtomicBool],
+        }
+        impl Drop for SenderGuard<'_> {
+            fn drop(&mut self) {
+                for stop in self.stops {
+                    stop.store(true, Ordering::Release);
+                }
+                self.senders.clear();
+            }
+        }
+
+        const RANKS: usize = 4;
+        const ROWS: usize = 64;
+        const W_BYTES: usize = 80;
+        const S_BYTES: usize = 10;
+        const ROW_BYTES: usize = W_BYTES + S_BYTES;
+
+        static UNIQUE_ID: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let run_id = UNIQUE_ID.fetch_add(1, Ordering::Relaxed);
+        // Declared before `rank_readers` so readers close handles before temp files unlink.
+        let mut files_guard = Vec::with_capacity(RANKS);
+        let mut rank_bytes = Vec::with_capacity(RANKS);
+        let mut rank_readers = Vec::with_capacity(RANKS);
+        let mut rank_stats = Vec::with_capacity(RANKS);
+        let planes = Planes::two(
+            Plane::single(0, 0, ROWS * W_BYTES, W_BYTES),
+            Plane::single(0, (ROWS * W_BYTES) as u64, ROWS * S_BYTES, S_BYTES),
+        );
+
+        for rank in 0..RANKS {
+            let mut attempt = 0u64;
+            let (path, mut created) = loop {
+                let candidate = std::env::temp_dir().join(format!(
+                    "helios-engram-4rank-warm-{pid}-{run_id}-{attempt}-r{rank}.bin"
+                ));
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => break (candidate, file),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+                    Err(e) => panic!("create temp file {}: {e}", candidate.display()),
+                }
+            };
+            // Register cleanup guard immediately after exclusive creation, before writing or
+            // opening the direct reader, so any later failure still unlinks the file.
+            files_guard.push(TempFile(path.clone()));
+            let bytes: Vec<u8> = (0..ROWS * ROW_BYTES)
+                .map(|i| ((i * 31 + rank * 17 + 5) & 0xff) as u8)
+                .collect();
+            created.write_all(&bytes).unwrap();
+            drop(created);
+            let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+            let stats = Arc::new(Stats::default());
+            let reader = reader::Reader::from_files_with_depth(
+                std::slice::from_ref(&file),
+                &planes,
+                false,
+                1 << 20,
+                16,
+                stats.clone(),
+                1,
+                false,
+                4,
+            )
+            .unwrap();
+            rank_bytes.push(bytes);
+            rank_readers.push(reader);
+            rank_stats.push(stats);
+        }
+
+        // Run four independent rank worker threads: step 1 gathers rank-local demand rows and
+        // publishes rank-local advisory lookahead IDs for step 2; step 2 gathers those warmed
+        // rows with zero additional misses across all four ranks; step 3 triggers an advisory
+        // disk read failure on rank 2 only and verifies fault isolation.
+        let mut rank_frame0 = vec![vec![0xa5u8; 2 * ROW_BYTES]; RANKS];
+        let mut rank_frame1 = vec![vec![0x5au8; 2 * ROW_BYTES]; RANKS];
+        let ready: [[AtomicU32; STAGING_FRAMES]; RANKS] =
+            std::array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]);
+        let errors: [[Mutex<Option<Error>>; STAGING_FRAMES]; RANKS] =
+            std::array::from_fn(|_| std::array::from_fn(|_| Mutex::new(None)));
+        let stops: [AtomicBool; RANKS] = std::array::from_fn(|_| AtomicBool::new(false));
+
+        let step1_ids: [[i64; 2]; RANKS] = [[1, 2], [5, 6], [9, 10], [13, 14]];
+        let step2_ids: [[i64; 2]; RANKS] = [[21, 22], [25, 26], [29, 30], [33, 34]];
+        let step3_fault_advisory: [i64; 4] = [49, 50, 2, 3];
+        let step1_flags: [AtomicU64; RANKS] = std::array::from_fn(|_| AtomicU64::new(1));
+        let step2_flags: [AtomicU64; RANKS] = std::array::from_fn(|_| AtomicU64::new(2));
+        let step3_flag_r2 = AtomicU64::new(3);
+        let step1_advisory: [[i64; 4]; RANKS] =
+            std::array::from_fn(|r| [step2_ids[r][0], step2_ids[r][1], 2, 1]);
+
+        let frame_ptrs: [(usize, usize, usize, usize); RANKS] = std::array::from_fn(|r| {
+            (
+                rank_frame0[r].as_mut_ptr() as usize,
+                rank_frame0[r].len(),
+                rank_frame1[r].as_mut_ptr() as usize,
+                rank_frame1[r].len(),
+            )
+        });
+
+        let wait_until = |cond: &dyn Fn() -> bool, label: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !cond() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {label}"
+                );
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+
+        thread::scope(|scope| {
+            let mut senders = Vec::with_capacity(RANKS);
+            let mut receivers = Vec::with_capacity(RANKS);
+            for _ in 0..RANKS {
+                let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+                senders.push(tx);
+                receivers.push(rx);
+            }
+            let mut handles = Vec::with_capacity(RANKS);
+            for (rank, (mut reader, rx)) in rank_readers
+                .into_iter()
+                .zip(receivers.into_iter())
+                .enumerate()
+            {
+                let stop_ref = &stops[rank];
+                let ready_ref = &ready[rank];
+                let err_ref = &errors[rank];
+                let (p0, l0, p1, l1) = frame_ptrs[rank];
+                let rank_planes = planes.clone();
+                handles.push(scope.spawn(move || {
+                    let frames = [
+                        WorkerFrame {
+                            data: p0,
+                            data_bytes: l0,
+                            ready: &ready_ref[0],
+                            error: &err_ref[0],
+                        },
+                        WorkerFrame {
+                            data: p1,
+                            data_bytes: l1,
+                            ready: &ready_ref[1],
+                            error: &err_ref[1],
+                        },
+                    ];
+                    run_reader_worker(&mut reader, rank_planes, 4, 2, frames, &rx, stop_ref);
+                }));
+            }
+            let sender_guard = SenderGuard {
+                senders,
+                stops: &stops,
+            };
+
+            for (rank, sender) in sender_guard.senders.iter().enumerate() {
+                let adv = AdvisoryMailbox {
+                    address: step1_advisory[rank].as_ptr() as usize,
+                    count: unsafe { step1_advisory[rank].as_ptr().add(2) } as usize,
+                    flag: unsafe { step1_advisory[rank].as_ptr().add(3) } as usize,
+                    max_rows: 2,
+                };
+                sender
+                    .send(Job {
+                        frame: 0,
+                        generation: 1,
+                        requests: Requests::Device {
+                            address: step1_ids[rank].as_ptr() as usize,
+                            flag: &step1_flags[rank] as *const AtomicU64 as usize,
+                            sequence: 1,
+                            rows: 2,
+                            advisory: Some(adv),
+                        },
+                    })
+                    .unwrap();
+            }
+
+            for (rank, (rank_ready, stats)) in ready.iter().zip(&rank_stats).enumerate() {
+                wait_until(
+                    &|| {
+                        rank_ready[0].load(Ordering::Acquire) == 1
+                            && stats.prefetch_rows_loaded.load(Ordering::Relaxed) == 2
+                    },
+                    &format!("rank {rank} step 1 advisory warm"),
+                );
+                assert_eq!(stats.misses.load(Ordering::Relaxed), 2);
+                assert_eq!(stats.hits.load(Ordering::Relaxed), 0);
+            }
+
+            for (rank, sender) in sender_guard.senders.iter().enumerate() {
+                sender
+                    .send(Job {
+                        frame: 1,
+                        generation: 2,
+                        requests: Requests::Device {
+                            address: step2_ids[rank].as_ptr() as usize,
+                            flag: &step2_flags[rank] as *const AtomicU64 as usize,
+                            sequence: 2,
+                            rows: 2,
+                            advisory: None,
+                        },
+                    })
+                    .unwrap();
+            }
+            for (rank, ((rank_ready, stats), rank_err)) in
+                ready.iter().zip(&rank_stats).zip(&errors).enumerate()
+            {
+                wait_until(
+                    &|| rank_ready[1].load(Ordering::Acquire) == 2,
+                    &format!("rank {rank} step 2 cached gather"),
+                );
+                assert_eq!(stats.gathers.load(Ordering::Relaxed), 2);
+                assert_eq!(stats.misses.load(Ordering::Relaxed), 2);
+                assert_eq!(stats.hits.load(Ordering::Relaxed), 2);
+                assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 4);
+                assert!(rank_err[0].lock().unwrap().is_none());
+                assert!(rank_err[1].lock().unwrap().is_none());
+            }
+
+            // Fault isolation: truncate rank 2's file after its cached rows are warm, then run
+            // a cached gather on rank 2 with uncached advisory rows [49, 50]. Advisory warming
+            // must record prefetch_errors == 1 without stopping or poisoning frame 0, while
+            // ranks 0, 1, and 3 remain unaffected.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&files_guard[2].0)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
+            let fault_adv = AdvisoryMailbox {
+                address: step3_fault_advisory.as_ptr() as usize,
+                count: unsafe { step3_fault_advisory.as_ptr().add(2) } as usize,
+                flag: unsafe { step3_fault_advisory.as_ptr().add(3) } as usize,
+                max_rows: 2,
+            };
+            sender_guard.senders[2]
+                .send(Job {
+                    frame: 0,
+                    generation: 3,
+                    requests: Requests::Device {
+                        address: step1_ids[2].as_ptr() as usize,
+                        flag: &step3_flag_r2 as *const AtomicU64 as usize,
+                        sequence: 3,
+                        rows: 2,
+                        advisory: Some(fault_adv),
+                    },
+                })
+                .unwrap();
+            wait_until(
+                &|| {
+                    ready[2][0].load(Ordering::Acquire) == 3
+                        && rank_stats[2].prefetch_errors.load(Ordering::Relaxed) == 1
+                },
+                "rank 2 advisory error recording",
+            );
+            assert!(!stops[2].load(Ordering::Acquire));
+            assert!(errors[2][0].lock().unwrap().is_none());
+
+            drop(sender_guard);
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        for ((bytes, frame1), ids) in rank_bytes.iter().zip(&rank_frame1).zip(&step2_ids) {
+            let [r0, r1] = [ids[0] as usize, ids[1] as usize];
+            assert_eq!(&frame1[..W_BYTES], &bytes[r0 * W_BYTES..(r0 + 1) * W_BYTES]);
+            assert_eq!(
+                &frame1[W_BYTES..2 * W_BYTES],
+                &bytes[r1 * W_BYTES..(r1 + 1) * W_BYTES]
+            );
+            assert_eq!(
+                &frame1[2 * W_BYTES..2 * W_BYTES + S_BYTES],
+                &bytes[ROWS * W_BYTES + r0 * S_BYTES..ROWS * W_BYTES + (r0 + 1) * S_BYTES]
+            );
+            assert_eq!(
+                &frame1[2 * W_BYTES + S_BYTES..2 * ROW_BYTES],
+                &bytes[ROWS * W_BYTES + r1 * S_BYTES..ROWS * W_BYTES + (r1 + 1) * S_BYTES]
+            );
+        }
+
+        #[cfg(feature = "server")]
+        {
+            assert_eq!(rank_stats[0].prefetch_errors.load(Ordering::Relaxed), 0);
+            let mut text = String::new();
+            Stats::render_all(&rank_stats, &mut text);
+            let expected_cache_bytes: u64 = rank_stats
+                .iter()
+                .map(|s| s.cache_bytes.load(Ordering::Relaxed))
+                .sum();
+            let expected_capacity: u64 = rank_stats
+                .iter()
+                .map(|s| s.capacity_rows.load(Ordering::Relaxed))
+                .sum();
+            assert!(expected_cache_bytes > 0 && expected_capacity > 0);
+            assert!(text.contains("flare_engram_gathers_total 9\n"), "{text}");
+            assert!(
+                text.contains("flare_engram_row_cache_hits_total 10\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("flare_engram_row_cache_misses_total 8\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("flare_engram_row_cache_resident_rows 16\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "flare_engram_row_cache_capacity_rows {expected_capacity}\n"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "flare_engram_row_cache_bytes {expected_cache_bytes}\n"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains("flare_engram_prefetch_rows_loaded_total 8\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("flare_engram_prefetch_errors_total 1\n"),
+                "{text}"
+            );
+        }
     }
 }

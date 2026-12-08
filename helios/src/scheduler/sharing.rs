@@ -241,10 +241,6 @@ impl RequestScheduler {
     /// the supply is free storage, storage awaiting retirement fences, and
     /// what eviction could still reclaim with `id` pinned. Read-only.
     pub fn export_fits(&self, id: CheckpointId, next: Option<NextAdmission>) -> bool {
-        let Ok(reclaimable) = self.cache.reclaimable_if_pinned(id) else {
-            return false;
-        };
-        let (backing, retiring) = self.pending_backing(&reclaimable);
         let decode = self.decode_growth_pages();
         // Admission can need one snapshot id for an inbound restore.
         let (pages, snapshots) = next.map_or((0, 0), |next| {
@@ -252,8 +248,23 @@ impl RequestScheduler {
                 self.admission_pages(next.prompt_tokens, next.max_new_tokens, next.growable, 0);
             (pages, 1)
         });
-        self.projected_fits(&backing, &retiring, decode + pages, snapshots)
+        let need_pages = decode + pages;
+        if snapshots == 0 && self.free_pages.len() >= need_pages {
+            #[cfg(test)]
+            EXPORT_FITS_FAST_PATH_HITS.set(EXPORT_FITS_FAST_PATH_HITS.get() + 1);
+            return self.cache.checkpoint(id).is_ok();
+        }
+        let Ok(reclaimable) = self.cache.reclaimable_if_pinned(id) else {
+            return false;
+        };
+        self.projected_fits_after(&reclaimable, need_pages, snapshots)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPORT_FITS_FAST_PATH_HITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

@@ -152,6 +152,7 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
                     payload_id: id,
                     file: String::new(),
                     tensor: tensor.clone(),
+                    external_repository_id: 0,
                 });
                 replacement = Some((tensor, bytes.to_vec()));
             }

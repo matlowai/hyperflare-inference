@@ -2054,6 +2054,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     shared: 0,
                     arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
                     attributes: vec![],
+                    cooperative_grid_policy: 0,
                 })),
             }
             .encode_to_vec(),
@@ -2106,6 +2107,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                             relocations: vec![],
                         }),
                     }],
+                    cooperative_grid_policy: 0,
                 })),
             }
             .encode_to_vec(),
@@ -2145,6 +2147,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
                             relocations: vec![],
                         }),
                     }],
+                    cooperative_grid_policy: 0,
                 })),
             }
             .encode_to_vec(),
@@ -2576,6 +2579,7 @@ extern "C" __global__ void step_emit_completion(
                     shared: 0,
                     arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
                     attributes: vec![],
+                    cooperative_grid_policy: 0,
                 })),
             }
             .encode_to_vec(),
@@ -2596,6 +2600,7 @@ extern "C" __global__ void step_emit_completion(
                         ptr_blob("io_buf", 768),
                     ],
                     attributes: vec![],
+                    cooperative_grid_policy: 0,
                 })),
             }
             .encode_to_vec(),
@@ -2617,6 +2622,7 @@ extern "C" __global__ void step_emit_completion(
                         ptr_blob("io_buf", 1024),
                     ],
                     attributes: vec![],
+                    cooperative_grid_policy: 0,
                 })),
             }
             .encode_to_vec(),
@@ -2919,6 +2925,7 @@ extern "C" __global__ void worker_ignore_stop(
                 // Deliberately wait on offset 4 (`release_flag`) while stop_flag is at offset 0.
                 arguments: vec![ptr_blob("worker_ctrl", 4), ptr_blob("worker_ctrl", 64)],
                 attributes: vec![],
+                cooperative_grid_policy: 0,
             })),
         }
         .encode_to_vec();
@@ -3234,6 +3241,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                     shared: 0,
                     arguments: vec![ptr_blob("worker_ctrl", 0), ptr_blob("worker_ctrl", 64)],
                     attributes: vec![],
+                    cooperative_grid_policy: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3283,6 +3291,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                             relocations: vec![],
                         }),
                     }],
+                    cooperative_grid_policy: 0,
                 })),
             }
             .encode_to_vec(),
@@ -3863,6 +3872,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                             relocations: vec![],
                         }),
                     }],
+                    cooperative_grid_policy: 0,
                 })),
             }
             .encode_to_vec(),
@@ -4302,5 +4312,310 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
 
             let _ = (driver.primary_ctx_release)(device);
         }
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU with Green Context support and nvcc"]
+    fn cuda_unpartitioned_sm_bounds_and_fixed_cooperative_policy_fail_closed() {
+        use super::super::{
+            NativeResources,
+            format::{Allocation, Context, Core, Function, Graph, Memory, Module},
+            protobuf::wire,
+        };
+        use prost::Message;
+        use std::collections::HashMap;
+
+        let driver = Driver::load().unwrap();
+        let (major, minor, total_sms, max_smem_per_sm, max_smem_optin) = unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let attr = |code: i32| {
+                let mut val = 0;
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(&mut val, code, device),
+                    )
+                    .unwrap();
+                val
+            };
+            (attr(75), attr(76), attr(16), attr(81), attr(97))
+        };
+        assert!(driver.green_ctx.is_some());
+        assert!(total_sms >= 16);
+        let one_block_smem = ((max_smem_per_sm as u32) / 2 + 4096).min(max_smem_optin as u32);
+
+        let nvcc = ["/usr/local/cuda-13.2/bin/nvcc", "/opt/cuda/bin/nvcc"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .unwrap_or("nvcc");
+        let arch = if (major, minor) == (10, 3) {
+            format!("-arch=sm_{major}{minor}a")
+        } else {
+            format!("-arch=sm_{major}{minor}")
+        };
+        let unique = format!(
+            "flare-fixed-coop-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+        let cu_path = std::env::temp_dir().join(format!("{unique}.cu"));
+        let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+        let cu_source = r#"
+extern "C" __global__ void record_coop_grid(int* out, int slot) {
+    extern __shared__ unsigned int dyn_smem[];
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        dyn_smem[0] = gridDim.x;
+        out[slot] = static_cast<int>(dyn_smem[0]);
+    }
+}
+"#;
+        std::fs::write(&cu_path, cu_source).unwrap();
+        let compiled = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                cu_path.to_str().unwrap(),
+                "-o",
+                cubin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to execute nvcc");
+        assert!(
+            compiled.status.success(),
+            "nvcc failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let cubin_bytes = std::fs::read(&cubin_path).unwrap();
+        let _ = std::fs::remove_file(&cu_path);
+        let _ = std::fs::remove_file(&cubin_path);
+
+        let encode_record = |bytes: Vec<u8>, dst: &mut Vec<u8>| {
+            dst.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            dst.extend_from_slice(&bytes);
+        };
+        let ptr_blob = |allocation: &str, offset: u64| wire::Blob {
+            data: vec![0u8; 8],
+            relocations: vec![wire::Relocation {
+                offset: 0,
+                target: Some(wire::Reference {
+                    allocation: allocation.into(),
+                    offset,
+                }),
+                kind: wire::RelocationKind::Pointer as i32,
+            }],
+        };
+        let coop_attr = || wire::Attribute {
+            id: 2,
+            value: Some(wire::Blob {
+                data: {
+                    let mut bytes = vec![0u8; 64];
+                    bytes[0] = 1;
+                    bytes
+                },
+                relocations: vec![],
+            }),
+        };
+        let make_kernel = |grid_x: u32, slot: i32, policy: i32| {
+            wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 0,
+                    grid: vec![grid_x, 1, 1],
+                    block: vec![256, 1, 1],
+                    shared: one_block_smem,
+                    arguments: vec![
+                        ptr_blob("out", 0),
+                        wire::Blob {
+                            data: slot.to_le_bytes().to_vec(),
+                            relocations: vec![],
+                        },
+                    ],
+                    attributes: vec![coop_attr()],
+                    cooperative_grid_policy: policy,
+                })),
+            }
+            .encode_to_vec()
+        };
+
+        let mut fixed_oversized_records = Vec::new();
+        encode_record(
+            make_kernel(
+                total_sms as u32,
+                0,
+                wire::CooperativeGridPolicy::Fixed as i32,
+            ),
+            &mut fixed_oversized_records,
+        );
+        let mut mixed_records = Vec::new();
+        encode_record(
+            make_kernel(
+                total_sms as u32,
+                0,
+                wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+            ),
+            &mut mixed_records,
+        );
+        encode_record(
+            make_kernel(16, 1, wire::CooperativeGridPolicy::Fixed as i32),
+            &mut mixed_records,
+        );
+        encode_record(
+            wire::Edge {
+                source: 0,
+                destination: 1,
+                data: vec![0; 8],
+            }
+            .encode_to_vec(),
+            &mut mixed_records,
+        );
+
+        let mut blobs = HashMap::new();
+        blobs.insert("fixed_coop.cubin".to_string(), cubin_bytes);
+        blobs.insert("g_fixed_oversized".to_string(), fixed_oversized_records);
+        blobs.insert("g_mixed".to_string(), mixed_records);
+        let files = TestFiles(blobs);
+
+        let make_core =
+            |resource: &str, node_count: usize, edge_count: usize, min_sms: u32, max_cluster: u32| {
+                Core {
+                    resources: HashMap::new(),
+                    architecture: [major, minor],
+                    strided_initializers: vec![],
+                    allocations: vec![Allocation {
+                        name: "out".into(),
+                        nbytes: 2 << 20,
+                        alignment: 2 << 20,
+                        file: None,
+                        data_spans: vec![],
+                        sources: vec![],
+                        relocations: vec![],
+                        address: None,
+                        memory: Memory::Device,
+                        sizing: None,
+                    }],
+                    modules: vec![Module {
+                        name: "m".into(),
+                        file: "fixed_coop.cubin".into(),
+                        globals: vec![],
+                    }],
+                    functions: vec![Function {
+                        id: 0,
+                        module: "m".into(),
+                        symbol: "record_coop_grid".into(),
+                        parameter_sizes: vec![8, 4],
+                        attributes: vec![],
+                    }],
+                    events: vec![],
+                    graphs: vec![Graph {
+                        name: "step".into(),
+                        flags: 0,
+                        resource: resource.into(),
+                        node_count,
+                        edge_count,
+                        functions: vec![0],
+                        min_compute_sms: min_sms,
+                        max_cluster_size: max_cluster,
+                    }],
+                    context: Context {
+                        flags: 0x08,
+                        cache: 0,
+                        limits: vec![],
+                    },
+                    reservations: vec![],
+                    execution: None,
+                    external_extents: vec![],
+                }
+            };
+
+        // 1. min_compute_sms > device_sms fails unconditionally even without Green Contexts.
+        let too_many_sms = make_core("g_fixed_oversized", 1, 0, total_sms as u32 + 1, 0);
+        let err_min = match unsafe { NativeResources::initialize_with_options(&too_many_sms, 0, false) } {
+            Ok(_) => panic!("min_compute_sms > device_sms must fail without Green Context"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err_min.contains("requires at least") && err_min.contains("but device has"),
+            "unexpected unpartitioned min_compute_sms error: {err_min}"
+        );
+
+        // 2. max_cluster_size > device_sms fails unconditionally even without Green Contexts.
+        let too_large_cluster = make_core("g_fixed_oversized", 1, 0, 0, total_sms as u32 + 1);
+        let err_cluster = match unsafe {
+            NativeResources::initialize_with_options(&too_large_cluster, 0, false)
+        } {
+            Ok(_) => panic!("max_cluster_size > device_sms must fail without Green Context"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err_cluster.contains("declares cluster size") && err_cluster.contains("exceeding device SM count"),
+            "unexpected unpartitioned max_cluster_size error: {err_cluster}"
+        );
+
+        // 3. FIXED cooperative kernel exceeding a 2-way Green Context partition fails closed
+        //    instead of silently clamping grid.x, even when graph.min_compute_sms is 0.
+        let fixed_core = make_core("g_fixed_oversized", 1, 0, 0, 0);
+        let phase = crate::startup::StartupProgress::silent().phase("Fixed reject", None);
+        let mut owner =
+            unsafe { NativeResources::initialize_with_options(&fixed_core, 0, true).unwrap() };
+        unsafe {
+            owner.reserve(&fixed_core).unwrap();
+            owner.allocate(&fixed_core, &phase).unwrap();
+            owner.load_payload(&files, &fixed_core, &phase, 1).unwrap();
+            owner
+                .prepare_kernels(&files, &fixed_core, &phase, None, true)
+                .unwrap();
+        }
+        let err_fixed = unsafe {
+            owner
+                .prepare_graphs(&files, &fixed_core, &phase)
+                .expect_err("fixed cooperative kernel exceeding Green Context partition must fail")
+        }
+        .to_string();
+        assert!(
+            err_fixed.contains("fixed-grid cooperative kernel record_coop_grid")
+                && err_fixed.contains("--lossless-kv-compression cpu"),
+            "unexpected fixed cooperative rejection: {err_fixed}"
+        );
+        drop(owner);
+
+        // 4. Mixed graph: ClampLargestAxis clamps to compute_sm_count while Fixed(16) keeps 16.
+        let mixed_core = make_core("g_mixed", 2, 1, 16, 0);
+        let phase_mixed = crate::startup::StartupProgress::silent().phase("Mixed coop", None);
+        let mut mixed_owner =
+            unsafe { NativeResources::initialize_with_options(&mixed_core, 0, true).unwrap() };
+        unsafe {
+            mixed_owner.reserve(&mixed_core).unwrap();
+            mixed_owner.allocate(&mixed_core, &phase_mixed).unwrap();
+            mixed_owner
+                .load_payload(&files, &mixed_core, &phase_mixed, 1)
+                .unwrap();
+            mixed_owner
+                .prepare_kernels(&files, &mixed_core, &phase_mixed, None, true)
+                .unwrap();
+            mixed_owner
+                .prepare_graphs(&files, &mixed_core, &phase_mixed)
+                .unwrap();
+        }
+        let compute_sms = mixed_owner.green_partition.as_ref().unwrap().compute_sm_count;
+        assert!(compute_sms < total_sms as u32 && compute_sms >= 16);
+        let worker = unsafe { crate::ReplayWorker::new(mixed_owner.graph_bundle(), 1).unwrap() };
+        worker.submit(0, 1).unwrap();
+        let result = worker
+            .poll(std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let out_bytes = mixed_owner.download("out").unwrap();
+        let slot0 = i32::from_le_bytes(out_bytes[0..4].try_into().unwrap());
+        let slot1 = i32::from_le_bytes(out_bytes[4..8].try_into().unwrap());
+        assert_eq!(slot0, compute_sms as i32, "clampable kernel should clamp to partition SMs");
+        assert_eq!(slot1, 16, "fixed cooperative kernel must retain exact captured grid");
+        assert!(worker.close().drained);
+        drop(mixed_owner);
     }
 }

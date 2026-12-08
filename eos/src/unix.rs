@@ -211,6 +211,28 @@ fn parse_thp_enabled(contents: &str) -> ThpEnabled {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_thp_shmem_denied(contents: &str) -> bool {
+    parse_active_sysfs_token(contents) == Some("deny")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn thp_defrag_nonblocking(defrag: ThpDefrag) -> bool {
+    matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_advise_hugepage_nonblocking(enabled: ThpEnabled, defrag: ThpDefrag) -> bool {
+    // Conservatively require known `always` or `madvise` (failing closed on `Unknown`),
+    // unlike `select_population_mode` which falls back eagerly when sysfs is unrecognized.
+    matches!(enabled, ThpEnabled::Always | ThpEnabled::Madvise) && thp_defrag_nonblocking(defrag)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn should_advise_shared_hugepage_nonblocking(shmem_denied: bool, defrag: ThpDefrag) -> bool {
+    !shmem_denied && thp_defrag_nonblocking(defrag)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_thp_defrag(contents: &str) -> ThpDefrag {
     match parse_active_sysfs_token(contents) {
         Some("always") => ThpDefrag::Always,
@@ -261,7 +283,7 @@ fn select_population_mode(
     if hpage_pmd_size.is_none() || enabled == ThpEnabled::Never {
         return PopulationMode::BasePages;
     }
-    if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+    if thp_defrag_nonblocking(defrag) {
         return PopulationMode::EagerHugepage;
     }
     if enabled == ThpEnabled::Always
@@ -778,6 +800,79 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     })
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn population_mode_allows_nonblocking_thp_prefault(mode: PopulationMode) -> bool {
+    matches!(
+        mode,
+        PopulationMode::EagerHugepage | PopulationMode::KernelDefaultOpportunistic
+    )
+}
+
+/// Reports whether Linux transparent huge page faults are non-blocking and active on this host,
+/// meaning eager hugepage-strided pre-faulting can populate PMDs without triggering synchronous
+/// direct reclaim or compaction stalls. Always returns `false` on non-Linux targets.
+pub fn thp_prefault_is_nonblocking() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        population_mode_allows_nonblocking_thp_prefault(detect_thp_policy().mode)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Advise Linux `MADV_HUGEPAGE` on `[address, address + bytes)` only when
+/// Linux THP `defrag` is non-blocking (`defer` or `never`) and THP is not
+/// disabled for this mapping kind.
+///
+/// For private anonymous mappings (`shared = false`), requires `enabled` in
+/// `{always, madvise}` and `defrag` in `{defer, never}`. For shared
+/// shmem/tmpfs mappings (`shared = true`), requires `defrag` in `{defer, never}`
+/// and additionally skips when `shmem_enabled` is `[deny]` (named tmpfs mounts
+/// follow their per-mount `huge=` option rather than `shmem_enabled` except for
+/// the global `deny`/`force` overrides; if `shmem_enabled` is absent, only
+/// `defrag` gates advice, and on non-tmpfs filesystems `shmem_enabled=deny`
+/// conservatively skips advice too).
+///
+/// # Safety
+///
+/// When `address != 0` and `bytes > 0`, `[address, address + bytes)` must be a
+/// page-aligned mapping accessible to the calling process.
+pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, shared: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        if address == 0 || bytes == 0 {
+            return;
+        }
+        let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+            .map(|contents| parse_thp_defrag(&contents))
+            .unwrap_or(ThpDefrag::Unknown);
+        if !thp_defrag_nonblocking(defrag) {
+            return;
+        }
+        let permit = if shared {
+            let shmem_denied =
+                std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+                    .map(|contents| is_thp_shmem_denied(&contents))
+                    .unwrap_or(false);
+            should_advise_shared_hugepage_nonblocking(shmem_denied, defrag)
+        } else {
+            let enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+                .map(|contents| parse_thp_enabled(&contents))
+                .unwrap_or(ThpEnabled::Unknown);
+            should_advise_hugepage_nonblocking(enabled, defrag)
+        };
+        if permit {
+            advise_range(address as *mut u8, bytes, libc::MADV_HUGEPAGE);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (address, bytes, shared);
+    }
+}
+
 /// # Safety
 ///
 /// `address` and `bytes` must describe a mapping made by `map_host` that nothing else
@@ -838,6 +933,197 @@ pub fn raise_open_file_limit(desired: u64) -> Option<u64> {
         }
     }
     Some(current)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::").map(str::trim))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_v1_memory_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let hierarchy = parts.next()?;
+        let controllers = parts.next()?;
+        let path = parts.next()?;
+        if hierarchy == "0" || !controllers.split(',').any(|controller| controller == "memory") {
+            return None;
+        }
+        Some(path.trim())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_limit_bytes(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    let limit = trimmed.parse::<u64>().ok()?;
+    (limit > 0).then_some(limit)
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_descendant(root: &Path, relative: &str) -> Option<std::path::PathBuf> {
+    let mut path = root.to_path_buf();
+    for component in Path::new(relative.trim_start_matches('/')).components() {
+        match component {
+            std::path::Component::Normal(part) => path.push(part),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_cgroup_stat_field(memory_stat: &str, key: &str) -> u64 {
+    memory_stat
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next()? == key).then_some(())?;
+            fields.next()?.parse::<u64>().ok()
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_cgroup_entry(
+    available: u64,
+    total: u64,
+    limit_text: &str,
+    current_text: Option<&str>,
+    stat_text: Option<&str>,
+    inactive_file_key: &str,
+) -> (u64, u64) {
+    let Some(limit) = parse_cgroup_limit_bytes(limit_text) else {
+        return (available.min(total), total);
+    };
+    let next_total = total.min(limit);
+    let next_available = match current_text.and_then(|text| text.trim().parse::<u64>().ok()) {
+        Some(current) => {
+            let reclaimable =
+                stat_text.map_or(0, |text| parse_cgroup_stat_field(text, inactive_file_key));
+            let used = current.saturating_sub(reclaimable);
+            available.min(limit.saturating_sub(used))
+        }
+        None => available,
+    };
+    (next_available.min(next_total), next_total)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+fn clamp_cgroup_hierarchy_memory(
+    mut available: u64,
+    mut total: u64,
+    root: &Path,
+    relative: &str,
+    limit_file: &str,
+    current_file: &str,
+    stat_file: &str,
+    inactive_file_key: &str,
+) -> (u64, u64) {
+    let Some(mut current) = cgroup_descendant(root, relative) else {
+        return (available.min(total), total);
+    };
+    loop {
+        if let Ok(limit_text) = std::fs::read_to_string(current.join(limit_file)) {
+            let current_text = std::fs::read_to_string(current.join(current_file)).ok();
+            let stat_text = std::fs::read_to_string(current.join(stat_file)).ok();
+            (available, total) = clamp_cgroup_entry(
+                available,
+                total,
+                &limit_text,
+                current_text.as_deref(),
+                stat_text.as_deref(),
+                inactive_file_key,
+            );
+        }
+        if current == root {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(root) {
+            break;
+        }
+        current = parent.to_path_buf();
+    }
+    (available.min(total), total)
+}
+
+#[cfg(target_os = "linux")]
+fn clamp_linux_cgroup_memory_at(
+    available: u64,
+    total: u64,
+    proc_self_cgroup: &str,
+    cgroup_root: &Path,
+) -> (u64, u64) {
+    let (mut available, mut total) = (available.min(total), total);
+    if let Some(rel) = parse_cgroup_v2_path(proc_self_cgroup) {
+        (available, total) = clamp_cgroup_hierarchy_memory(
+            available,
+            total,
+            cgroup_root,
+            rel,
+            "memory.max",
+            "memory.current",
+            "memory.stat",
+            "inactive_file",
+        );
+    }
+    if let Some(rel) = parse_cgroup_v1_memory_path(proc_self_cgroup) {
+        let v1_root = cgroup_root.join("memory");
+        (available, total) = clamp_cgroup_hierarchy_memory(
+            available,
+            total,
+            &v1_root,
+            rel,
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            "memory.stat",
+            "total_inactive_file",
+        );
+    }
+    (available.min(total), total)
+}
+
+/// Clamp host `(available, total)` memory bytes to active Linux cgroup v1 and v2 memory limits.
+///
+/// Accounts for reclaimable file cache (`inactive_file` on cgroup v2, `total_inactive_file` on
+/// cgroup v1) when usage counters are readable. On non-Linux Unix systems, returns
+/// `(available.min(total), total)`.
+pub fn clamp_cgroup_memory(available: u64, total: u64) -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cgroup_text) = std::fs::read_to_string("/proc/self/cgroup") {
+            return clamp_linux_cgroup_memory_at(
+                available,
+                total,
+                &cgroup_text,
+                Path::new("/sys/fs/cgroup"),
+            );
+        }
+    }
+    (available.min(total), total)
+}
+
+/// Total physical host memory in bytes, clamped to active Linux cgroup memory limits when smaller.
+pub fn total_host_memory() -> Option<u64> {
+    // SAFETY: `sysconf` is thread-safe and reads OS configuration constants.
+    let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+    let page_bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if pages <= 0 || page_bytes <= 0 {
+        return None;
+    }
+    let physical = (pages as u64).checked_mul(page_bytes as u64)?;
+    Some(clamp_cgroup_memory(physical, physical).1)
 }
 
 #[cfg(test)]
@@ -1362,5 +1648,351 @@ VmFlags: rd wr mr mw me ac hg sd
             }
         }
         unsafe { unmap_host(base_addr, bytes) };
+    }
+
+    #[test]
+    fn is_thp_shmem_denied_recognizes_deny_and_other_tokens() {
+        assert!(is_thp_shmem_denied(
+            "always within_size advise never [deny] force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "[always] within_size advise never deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always [within_size] advise never deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always within_size [advise] never deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always within_size advise [never] deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always within_size advise never deny [force]\n"
+        ));
+        assert!(!is_thp_shmem_denied(
+            "always within_size advise never deny force\n"
+        ));
+        assert!(!is_thp_shmem_denied("[unexpected]\n"));
+    }
+
+    #[test]
+    fn nonblocking_hugepage_advice_policy_matrix() {
+        let anon_cases = [
+            (ThpEnabled::Always, ThpDefrag::Always, false),
+            (ThpEnabled::Always, ThpDefrag::Defer, true),
+            (ThpEnabled::Always, ThpDefrag::DeferPlusMadvise, false),
+            (ThpEnabled::Always, ThpDefrag::Madvise, false),
+            (ThpEnabled::Always, ThpDefrag::Never, true),
+            (ThpEnabled::Always, ThpDefrag::Unknown, false),
+            (ThpEnabled::Madvise, ThpDefrag::Always, false),
+            (ThpEnabled::Madvise, ThpDefrag::Defer, true),
+            (ThpEnabled::Madvise, ThpDefrag::DeferPlusMadvise, false),
+            (ThpEnabled::Madvise, ThpDefrag::Madvise, false),
+            (ThpEnabled::Madvise, ThpDefrag::Never, true),
+            (ThpEnabled::Madvise, ThpDefrag::Unknown, false),
+            (ThpEnabled::Never, ThpDefrag::Always, false),
+            (ThpEnabled::Never, ThpDefrag::Defer, false),
+            (ThpEnabled::Never, ThpDefrag::DeferPlusMadvise, false),
+            (ThpEnabled::Never, ThpDefrag::Madvise, false),
+            (ThpEnabled::Never, ThpDefrag::Never, false),
+            (ThpEnabled::Never, ThpDefrag::Unknown, false),
+            (ThpEnabled::Unknown, ThpDefrag::Always, false),
+            (ThpEnabled::Unknown, ThpDefrag::Defer, false),
+            (ThpEnabled::Unknown, ThpDefrag::DeferPlusMadvise, false),
+            (ThpEnabled::Unknown, ThpDefrag::Madvise, false),
+            (ThpEnabled::Unknown, ThpDefrag::Never, false),
+            (ThpEnabled::Unknown, ThpDefrag::Unknown, false),
+        ];
+        for (enabled, defrag, expected) in anon_cases {
+            assert_eq!(
+                should_advise_hugepage_nonblocking(enabled, defrag),
+                expected,
+                "enabled={enabled:?}, defrag={defrag:?}"
+            );
+        }
+
+        let shared_cases = [
+            (false, ThpDefrag::Always, false),
+            (false, ThpDefrag::Defer, true),
+            (false, ThpDefrag::DeferPlusMadvise, false),
+            (false, ThpDefrag::Madvise, false),
+            (false, ThpDefrag::Never, true),
+            (false, ThpDefrag::Unknown, false),
+            (true, ThpDefrag::Always, false),
+            (true, ThpDefrag::Defer, false),
+            (true, ThpDefrag::DeferPlusMadvise, false),
+            (true, ThpDefrag::Madvise, false),
+            (true, ThpDefrag::Never, false),
+            (true, ThpDefrag::Unknown, false),
+        ];
+        for (shmem_denied, defrag, expected) in shared_cases {
+            assert_eq!(
+                should_advise_shared_hugepage_nonblocking(shmem_denied, defrag),
+                expected,
+                "shmem_denied={shmem_denied}, defrag={defrag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn thp_prefault_is_nonblocking_only_for_nonblocking_hugepage_modes() {
+        assert!(population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::EagerHugepage
+        ));
+        assert!(population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::KernelDefaultOpportunistic
+        ));
+        assert!(!population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::BasePages
+        ));
+        assert!(!population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::AdaptiveHugepage {
+                fallback_needs_nohugepage: false,
+            }
+        ));
+        assert!(!population_mode_allows_nonblocking_thp_prefault(
+            PopulationMode::AdaptiveHugepage {
+                fallback_needs_nohugepage: true,
+            }
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn advise_hugepage_if_nonblocking_matches_host_thp_policy() {
+        unsafe {
+            advise_hugepage_if_nonblocking(0, 4096, false);
+            advise_hugepage_if_nonblocking(4096, 0, true);
+        }
+
+        let bytes = 2 << 20;
+        let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+            .map(|contents| parse_thp_defrag(&contents))
+            .unwrap_or(ThpDefrag::Unknown);
+        let anon_enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .map(|contents| parse_thp_enabled(&contents))
+            .unwrap_or(ThpEnabled::Unknown);
+        let expected_anon = should_advise_hugepage_nonblocking(anon_enabled, defrag);
+
+        let thp_present =
+            std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").is_ok();
+        let anon = MappingGuard::map(bytes).unwrap();
+        let addr = anon.ptr() as usize;
+        unsafe { advise_hugepage_if_nonblocking(addr, bytes, false) };
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let vmas = parse_smaps_intersecting_vmas(&smaps, addr, addr + bytes);
+            assert_eq!(vmas.len(), 1);
+            if let Some(flags) = &vmas[0].vm_flags {
+                if !expected_anon {
+                    assert!(
+                        !flags.iter().any(|f| f == "hg"),
+                        "unexpected hg flag under synchronous or disabled THP: {flags:?}"
+                    );
+                } else if thp_present {
+                    assert!(
+                        flags.iter().any(|f| f == "hg"),
+                        "expected hg flag when nonblocking advice is permitted: {flags:?}"
+                    );
+                }
+            }
+        }
+        drop(anon);
+
+        // Directly verify that `advise_range(..., MADV_HUGEPAGE)` sets `hg` on a fresh mapping
+        // regardless of the host kernel THP defrag policy.
+        let direct_anon = MappingGuard::map(bytes).unwrap();
+        let direct_addr = direct_anon.ptr() as usize;
+        if thp_present {
+            advise_range(direct_addr as *mut u8, bytes, libc::MADV_HUGEPAGE);
+            if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+                let vmas = parse_smaps_intersecting_vmas(&smaps, direct_addr, direct_addr + bytes);
+                assert_eq!(vmas.len(), 1);
+                if let Some(flags) = &vmas[0].vm_flags {
+                    assert!(
+                        flags.iter().any(|f| f == "hg"),
+                        "expected hg after advise_range MADV_HUGEPAGE: {flags:?}"
+                    );
+                }
+            }
+        }
+        drop(direct_anon);
+
+        let shmem_denied =
+            std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+                .map(|contents| is_thp_shmem_denied(&contents))
+                .unwrap_or(false);
+        let expected_shared = should_advise_shared_hugepage_nonblocking(shmem_denied, defrag);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let filename = format!("flare-eos-thp-test-{}-{stamp}.bin", std::process::id());
+        let open_temp = |dir: std::path::PathBuf| {
+            let path = dir.join(&filename);
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .map(|file| (path, file))
+        };
+        let (path, file) = open_temp(std::path::PathBuf::from("/dev/shm"))
+            .or_else(|_| open_temp(std::env::temp_dir()))
+            .unwrap();
+        struct Unlink(std::path::PathBuf);
+        impl Drop for Unlink {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Unlink(path);
+        file.set_len(bytes as u64).unwrap();
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        struct UnmapGuard(*mut libc::c_void, usize);
+        impl Drop for UnmapGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::munmap(self.0, self.1);
+                }
+            }
+        }
+        let _unmap = UnmapGuard(ptr, bytes);
+        let shared_addr = ptr as usize;
+        unsafe { advise_hugepage_if_nonblocking(shared_addr, bytes, true) };
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let vmas = parse_smaps_intersecting_vmas(&smaps, shared_addr, shared_addr + bytes);
+            assert_eq!(vmas.len(), 1);
+            if let Some(flags) = &vmas[0].vm_flags {
+                if !expected_shared {
+                    assert!(
+                        !flags.iter().any(|f| f == "hg"),
+                        "unexpected hg flag on shared mapping under synchronous or denied THP: {flags:?}"
+                    );
+                } else if thp_present {
+                    assert!(
+                        flags.iter().any(|f| f == "hg"),
+                        "expected hg flag on shared mapping when nonblocking advice is permitted: {flags:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn total_host_memory_clamps_cgroup_v2_and_v1_hierarchies() {
+        let root = std::env::temp_dir().join(format!("eos-cgroup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let gib = 1u64 << 30;
+        let physical = 64 * gib;
+
+        // cgroup v2: parent sets 12 GiB, leaf sets "max" -> clamps to parent 12 GiB.
+        let v2_parent = root.join("slice");
+        let v2_leaf = v2_parent.join("leaf");
+        std::fs::create_dir_all(&v2_leaf).unwrap();
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", 12 * gib)).unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, "0::/slice/leaf\n", &root),
+            (12 * gib, 12 * gib)
+        );
+
+        // cgroup v2 with reclaimable inactive_file: 32 GiB limit using 10 GiB (6 GiB anon +
+        // 4 GiB reclaimable inactive_file) exposes 26 GiB available out of 32 GiB total.
+        std::fs::write(v2_parent.join("memory.max"), "max\n").unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", 32 * gib)).unwrap();
+        std::fs::write(v2_leaf.join("memory.current"), format!("{}\n", 10 * gib)).unwrap();
+        std::fs::write(
+            v2_leaf.join("memory.stat"),
+            format!("anon {}\ninactive_file {}\n", 6 * gib, 4 * gib),
+        )
+        .unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(200 * gib, 256 * gib, "0::/slice/leaf\n", &root),
+            (26 * gib, 32 * gib)
+        );
+        // Host pressure tighter than cgroup ceiling keeps the tighter host value.
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(8 * gib, 256 * gib, "0::/slice/leaf\n", &root),
+            (8 * gib, 32 * gib)
+        );
+
+        // Leaf tighter than parent (8 GiB < 12 GiB) -> clamps to 8 GiB.
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", 12 * gib)).unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", 8 * gib)).unwrap();
+        let _ = std::fs::remove_file(v2_leaf.join("memory.current"));
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, "0::/slice/leaf\n", &root).1,
+            8 * gib
+        );
+
+        // Limit above physical RAM never exceeds physical RAM.
+        std::fs::write(v2_parent.join("memory.max"), format!("{}\n", 128 * gib)).unwrap();
+        std::fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, "0::/slice/leaf\n", &root),
+            (physical, physical)
+        );
+
+        // cgroup v1: finite memory.limit_in_bytes clamps physical RAM and usage/reclaimable file
+        // cache clamps available bytes; kernel unlimited sentinel does not clamp.
+        let v1_leaf = root.join("memory/docker/container");
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+        std::fs::write(
+            root.join("memory/docker/memory.limit_in_bytes"),
+            "9223372036854771712\n",
+        )
+        .unwrap();
+        std::fs::write(v1_leaf.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+        let v1_proc = "5:cpu,cpuacct:/docker/container\n4:memory:/docker/container\n";
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, v1_proc, &root),
+            (physical, physical)
+        );
+
+        std::fs::write(v1_leaf.join("memory.limit_in_bytes"), format!("{}\n", 10 * gib)).unwrap();
+        std::fs::write(v1_leaf.join("memory.usage_in_bytes"), format!("{}\n", 4 * gib)).unwrap();
+        std::fs::write(
+            v1_leaf.join("memory.stat"),
+            format!("total_inactive_file {}\n", 1 * gib),
+        )
+        .unwrap();
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, v1_proc, &root),
+            (7 * gib, 10 * gib)
+        );
+
+        // Hybrid v1 + v2 takes the tightest limit across both hierarchies.
+        std::fs::write(v2_leaf.join("memory.max"), format!("{}\n", 14 * gib)).unwrap();
+        let hybrid_proc = "4:memory:/docker/container\n0::/slice/leaf\n";
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, hybrid_proc, &root),
+            (7 * gib, 10 * gib)
+        );
+
+        // Traversal path in /proc/self/cgroup is ignored safely.
+        assert_eq!(
+            clamp_linux_cgroup_memory_at(physical, physical, "0::/../../etc\n", &root),
+            (physical, physical)
+        );
+
+        // Live OS query returns a positive value bounded by physical sysconf RAM.
+        let live = total_host_memory().expect("Linux reports host memory");
+        assert!(live > 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1444,14 +1444,17 @@ mod tests {
                     payload_id: layer_id.as_bytes().to_vec(),
                     file: layer_rel.into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: graph_id.as_bytes().to_vec(),
                     file: graph_rel.into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
             ],
             available_deployments: vec![],
+            external_repositories: vec![],
         };
         let locations_bytes = locations.encode_to_vec();
 

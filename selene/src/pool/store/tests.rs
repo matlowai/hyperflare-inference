@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use super::*;
 use crate::{
@@ -60,6 +60,8 @@ struct LocalState {
     copies_in_flight: usize,
     /// Records a shutdown drain finds resident and never sees retire.
     drain_records: Option<usize>,
+    /// Opt-in decrement of `drain_records` inside `retired` for end-to-end drain tests.
+    decrement_drain_on_retire: bool,
     /// Retained clean L1 records that stay in `memory_records` without blocking drain.
     clean_records: usize,
     /// Offered slices passed to `retired`, in order.
@@ -176,6 +178,11 @@ impl crate::store::TierStore for FakeLocal {
         state.retired.push((key, how));
         let keys = offered.iter().map(|r| r.key).collect();
         state.retired_offered.push((key, how, keys));
+        if state.decrement_drain_on_retire
+            && let Some(left) = &mut state.drain_records
+        {
+            *left = left.saturating_sub(1);
+        }
     }
 }
 
@@ -221,6 +228,14 @@ struct PoolState {
     puts: Vec<(u64, PutRequest)>,
     /// Refuse every put as a pool whose command queue is full does.
     put_error: bool,
+    /// Complete every accepted put immediately with `Stored` for drain-loop tests.
+    auto_complete_puts: bool,
+    /// Number of times `PoolPort::wait_events` was invoked.
+    wait_calls: usize,
+    /// Optional condvar signaled when a delayed background thread pushes events.
+    event_ready: Option<Arc<Condvar>>,
+    /// Optional channel notified with each submitted put id for async test drivers.
+    put_tx: Option<std::sync::mpsc::Sender<u64>>,
 }
 
 #[derive(Clone)]
@@ -266,6 +281,18 @@ impl PoolPort for FakePool {
         }
         let id = state.puts.len() as u64 + 1;
         state.puts.push((id, request));
+        if state.auto_complete_puts {
+            state.events.push(PoolEvent::Put {
+                id,
+                outcome: stored(),
+            });
+            if let Some(cv) = &state.event_ready {
+                cv.notify_all();
+            }
+        }
+        if let Some(tx) = &state.put_tx {
+            let _ = tx.send(id);
+        }
         Ok(id)
     }
     fn cancel_put(&mut self, _: u64) {}
@@ -281,6 +308,25 @@ impl PoolPort for FakePool {
     }
     fn ready(&self) -> bool {
         self.0.lock().unwrap().ready
+    }
+    fn wait_events(&self, timeout: Duration) -> bool {
+        let mut state = self.0.lock().unwrap();
+        state.wait_calls += 1;
+        if let Some(cv) = state.event_ready.clone() {
+            if !state.events.is_empty() || timeout.is_zero() {
+                return !state.events.is_empty();
+            }
+            let (guard, _) = cv
+                .wait_timeout_while(state, timeout, |s| s.events.is_empty())
+                .unwrap();
+            return !guard.events.is_empty();
+        }
+        if state.events.is_empty() && !timeout.is_zero() {
+            drop(state);
+            std::thread::sleep(timeout.min(Duration::from_millis(1)));
+            return false;
+        }
+        !state.events.is_empty()
     }
     fn close(&mut self) -> Result<()> {
         Ok(())
@@ -1924,4 +1970,96 @@ fn pooled_store_forwards_gpu_evictions_and_loss_to_inner_store() {
     let state = rig.local.0.lock().unwrap();
     assert_eq!(state.evicted, vec![(evicted, Some(heir.key))]);
     assert_eq!(state.evictions_lost, 1);
+}
+
+#[test]
+fn shutdown_drain_advances_without_sleeping_when_puts_complete() {
+    let mut rig = rig();
+    rig.ready(true);
+    rig.pool.lock().unwrap().auto_complete_puts = true;
+    let total = 20u64;
+    let retiring: Vec<_> = (1..=total)
+        .map(|n| {
+            let mut r = rig.retiring(n);
+            r.tier = Tier::Dram;
+            r
+        })
+        .collect();
+    {
+        let mut local = rig.local.0.lock().unwrap();
+        local.drain_records = Some(total as usize);
+        local.decrement_drain_on_retire = true;
+        local.retiring = retiring;
+    }
+    rig.store.drain_on_shutdown = Duration::from_secs(10);
+    let started = Instant::now();
+    rig.store.close().unwrap();
+    let elapsed = started.elapsed();
+    let pool = rig.pool.lock().unwrap();
+    assert_eq!(pool.puts.len(), total as usize);
+    assert!(
+        pool.wait_calls <= 1,
+        "ready put completions must advance immediately without sleeping between rounds (wait_calls={})",
+        pool.wait_calls
+    );
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "pipelined shutdown drain with ready puts took unexpectedly long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn shutdown_drain_parks_in_wait_events_and_wakes_on_delayed_put() {
+    let mut rig = rig();
+    rig.ready(true);
+    let cv = Arc::new(Condvar::new());
+    let (put_tx, put_rx) = std::sync::mpsc::channel();
+    {
+        let mut pool = rig.pool.lock().unwrap();
+        pool.event_ready = Some(Arc::clone(&cv));
+        pool.put_tx = Some(put_tx);
+    }
+    let total = 6u64;
+    let retiring: Vec<_> = (1..=total)
+        .map(|n| {
+            let mut r = rig.retiring(n);
+            r.tier = Tier::Dram;
+            r
+        })
+        .collect();
+    {
+        let mut local = rig.local.0.lock().unwrap();
+        local.drain_records = Some(total as usize);
+        local.decrement_drain_on_retire = true;
+        local.retiring = retiring;
+    }
+    let pool_bg = Arc::clone(&rig.pool);
+    let cv_bg = Arc::clone(&cv);
+    let responder = std::thread::spawn(move || {
+        for _ in 0..total {
+            let id = put_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            pool_bg.lock().unwrap().events.push(PoolEvent::Put {
+                id,
+                outcome: stored(),
+            });
+            cv_bg.notify_all();
+        }
+    });
+    rig.store.drain_on_shutdown = Duration::from_secs(10);
+    let started = Instant::now();
+    rig.store.close().unwrap();
+    let elapsed = started.elapsed();
+    responder.join().unwrap();
+    let pool = rig.pool.lock().unwrap();
+    assert_eq!(pool.puts.len(), total as usize);
+    assert!(
+        pool.wait_calls >= 1 && pool.wait_calls <= total as usize + 2,
+        "delayed puts should block in wait_events without busy-spinning (wait_calls={})",
+        pool.wait_calls
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "delayed put wakeups should finish promptly (elapsed={elapsed:?})"
+    );
 }

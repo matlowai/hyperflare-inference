@@ -455,6 +455,7 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
             .unwrap_or("")
             .into(),
         parameters,
+        raw_parameters: None,
         declared_parameters: custom || declared.is_some(),
         strict,
         custom,
@@ -1097,6 +1098,106 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     })
 }
 
+pub(crate) fn attach_raw_strict_tool_parameters(
+    protocol: Protocol,
+    raw_bytes: &[u8],
+    tools: &mut [Tool],
+) -> Result<()> {
+    if !tools.iter().any(|t| t.strict && t.declared_parameters) {
+        return Ok(());
+    }
+    if !matches!(protocol, Protocol::Chat | Protocol::Responses) {
+        return Err(unsupported(
+            "strict tool schemas are supported only on Chat Completions and Responses function tools",
+        ));
+    }
+    let raw = std::str::from_utf8(raw_bytes)
+        .map_err(|_| "strict tool request body must be valid UTF-8")?;
+    let root = crate::grammar::strict::raw_json_object_fields(raw)
+        .ok_or("failed to scan strict tool request JSON object")?;
+    let raw_tools = root
+        .get("tools")
+        .and_then(|v| crate::grammar::strict::raw_json_array_elements(v))
+        .ok_or("failed to scan strict tool declarations from request JSON")?;
+    let mut index = 0usize;
+    for raw_entry in raw_tools {
+        let entry = crate::grammar::strict::raw_json_object_fields(raw_entry)
+            .ok_or("failed to scan strict tool entry JSON")?;
+        let is_namespace = protocol == Protocol::Responses
+            && entry
+                .get("type")
+                .and_then(|v| serde_json::from_str::<String>(v).ok())
+                .as_deref()
+                == Some("namespace");
+        if is_namespace {
+            let raw_namespace = entry
+                .get("name")
+                .and_then(|v| serde_json::from_str::<String>(v).ok())
+                .ok_or("missing strict tool namespace name in raw request JSON")?;
+            let nested_tools = entry
+                .get("tools")
+                .and_then(|v| crate::grammar::strict::raw_json_array_elements(v))
+                .ok_or("failed to scan namespaced strict tool entries")?;
+            for raw_nested in nested_tools {
+                let tool = tools
+                    .get_mut(index)
+                    .ok_or("strict tool count mismatch while scanning request JSON")?;
+                if tool.strict && tool.declared_parameters {
+                    if tool.namespace.as_deref() != Some(raw_namespace.as_str()) {
+                        return Err(
+                            "strict tool namespace mismatch while scanning request JSON".into()
+                        );
+                    }
+                    let nested = crate::grammar::strict::raw_json_object_fields(raw_nested)
+                        .ok_or("failed to scan namespaced strict tool object")?;
+                    let raw_name = nested
+                        .get("name")
+                        .and_then(|v| serde_json::from_str::<String>(v).ok())
+                        .ok_or("missing namespaced strict tool name in raw request JSON")?;
+                    if raw_name != tool.name {
+                        return Err("strict tool name mismatch while scanning request JSON".into());
+                    }
+                    let params = nested
+                        .get("parameters")
+                        .ok_or("missing strict tool parameters in raw request JSON")?;
+                    tool.raw_parameters = Some((*params).to_owned());
+                }
+                index += 1;
+            }
+        } else {
+            let tool = tools
+                .get_mut(index)
+                .ok_or("strict tool count mismatch while scanning request JSON")?;
+            if tool.strict && tool.declared_parameters {
+                let definition = match protocol {
+                    Protocol::Chat => entry
+                        .get("function")
+                        .and_then(|v| crate::grammar::strict::raw_json_object_fields(v))
+                        .ok_or("failed to scan strict chat tool function object")?,
+                    Protocol::Responses => entry,
+                    Protocol::Completions | Protocol::Messages => unreachable!(),
+                };
+                let raw_name = definition
+                    .get("name")
+                    .and_then(|v| serde_json::from_str::<String>(v).ok())
+                    .ok_or("missing strict tool name in raw request JSON")?;
+                if raw_name != tool.name {
+                    return Err("strict tool name mismatch while scanning request JSON".into());
+                }
+                let params = definition
+                    .get("parameters")
+                    .ok_or("missing strict tool parameters in raw request JSON")?;
+                tool.raw_parameters = Some((*params).to_owned());
+            }
+            index += 1;
+        }
+    }
+    if index != tools.len() {
+        return Err("strict tool count mismatch while scanning request JSON".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1106,7 +1207,7 @@ mod tests {
             json!({"messages":[{"role":"user","content":"x"}],"stop":value}),
             false,
         )?;
-        crate::server::stops::validate_strings(&decoded.request.options.stops, false, false)?;
+        crate::server::stops::validate_strings(&decoded.request.options.stops, false)?;
         Ok(decoded.request.options.stops)
     }
     fn normalize_tool_arguments(message: &mut Value) -> Result<()> {
@@ -2845,5 +2946,87 @@ mod native_prompt_tests {
         assert!(ds_max.contains("Reasoning Effort: 100"));
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "xhigh"}})), ds_max);
         assert_eq!(prepare_ds(json!({"reasoning": {"effort": "max"}})), ds_max);
+    }
+
+    #[test]
+    fn string_stops_are_allowed_with_grammars_while_token_stops_remain_rejected() {
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+        let prepare = |body: Value| {
+            let decoded = decode(Protocol::Chat, body, false)?;
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+        };
+        let schema = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "object", "properties": {"v": {"type": "string"}}, "required": ["v"]}
+            }
+        });
+        let prepared = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": schema,
+            "stop": ["}"]
+        }))
+        .unwrap();
+        assert!(prepared.prompt.grammar.is_some());
+        assert_eq!(prepared.prompt.stop_strings, vec!["}"]);
+
+        let strict_tool = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "required": ["q"],
+                        "additionalProperties": false
+                    }
+                }
+            }],
+            "stop": ["DONE"]
+        }))
+        .unwrap();
+        assert!(strict_tool.prompt.grammar.is_some());
+        assert_eq!(strict_tool.prompt.stop_strings, vec!["DONE"]);
+
+        let token_stop_err = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": schema,
+            "stop_token_ids": [1]
+        }))
+        .err()
+        .unwrap();
+        assert!(
+            token_stop_err
+                .to_string()
+                .contains("structured output cannot be combined with custom token stops"),
+            "{token_stop_err}"
+        );
+
+        let mixed_stop_err = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": schema,
+            "stop": ["}"],
+            "stop_token_ids": [1]
+        }))
+        .err()
+        .unwrap();
+        assert!(
+            mixed_stop_err
+                .to_string()
+                .contains("stop cannot be combined with stop_token_ids or stop_token_sequences"),
+            "{mixed_stop_err}"
+        );
     }
 }

@@ -239,11 +239,12 @@ pub(crate) mod tests {
         };
         let device_a = Device::open(regions_a.clone(), local_address).unwrap();
         let mut a = device_a.pair().unwrap();
-        // SAFETY: this private destination stays mapped until the pair and device are dropped.
+        // SAFETY: `regions_b` owns this private destination mapping until `device_b` drops.
         let device_b = unsafe {
-            flare_selene::pool::rdma::Device::open(
+            flare_selene::pool::rdma::Device::open_owned(
                 regions_b.mapping(Region::Staging).0,
                 BYTES,
+                regions_b.clone(),
                 local_address,
             )
         }

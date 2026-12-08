@@ -43,13 +43,23 @@ def resolve_model(configuration: Configuration, name: str | None, *, recipes=Non
 
 
 def resolve_parameters(model: ResolvedModel, args, configuration: Configuration | None = None, *,
-                       multi_host: bool = False) -> RecipeParameters:
+                       multi_host: bool = False, lcm_shards: int | None = None) -> RecipeParameters:
     """Resolve `model.recipe.parameters` from CLI arguments and static host configuration."""
+    from ignition.preparation.core_snapshot import current_lcm_shards
+
+    effective_lcm_shards = (
+        lcm_shards
+        if lcm_shards is not None
+        else getattr(args, "lcm_shards", None)
+    )
+    if effective_lcm_shards is None:
+        effective_lcm_shards = current_lcm_shards()
     context = ParameterContext(
         recipe=model.recipe,
         checkpoint=model.checkpoint,
         root=model.recipe.parameters,
         defaults=model.recipe.parameters,
+        lcm_shards=effective_lcm_shards,
         explicit_flags=explicit_flags_from_args(args),
         command=getattr(args, "command", None),
     )
@@ -65,7 +75,8 @@ def derive(configuration: Configuration, model: ResolvedModel, host: Host, *,
            parameters: RecipeParameters | None = None,
            tuning_gpus: str | None = None,
            cache_states: int | None = None,
-           explicit_flags: frozenset[str] = frozenset()) -> planning.Plan:
+           explicit_flags: frozenset[str] = frozenset(),
+           lcm_shards: int | None = None) -> planning.Plan:
     """Select GPUs and estimate memory for one checkpoint from configuration and resolved parameters."""
     params = model.recipe.parameters if parameters is None else parameters
     result = planning.plan(
@@ -77,6 +88,7 @@ def derive(configuration: Configuration, model: ResolvedModel, host: Host, *,
         reserve_bytes=configuration.reserve_bytes,
         cache_states=cache_states,
         explicit_flags=explicit_flags,
+        lcm_shards=lcm_shards,
     )
     result = replace(result, hub_cache=configuration.directory("hub_cache"))
     return tuning_devices(result, host, tuning_gpus)

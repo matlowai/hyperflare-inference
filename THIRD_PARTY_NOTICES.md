@@ -51,14 +51,17 @@ FlashInfer/b12x source. Its upstream Apache-2.0 license
 is retained in `helios/licenses/FlashInfer.txt` and included in binary archives.
 This native C source is distinct from the separately installed Python package.
 
-The vLLM-derived sampler and DeepSeek recipe assets belong to the source and
-preparation tools. Their existing notices and license texts remain in the source
-tree. They are not part of the native executable's dependency graph.
+The vLLM-derived sampler belongs to the source and preparation tools in this
+repository, while DeepSeek recipe assets live in
+[local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
+Their notices and license texts remain with their respective source trees and
+are not part of the native executable's dependency graph.
 
 ## Preparation and build dependencies
 
-`pyproject.toml` and `uv.lock` describe the separately installed preparation and
-test environment, including PyTorch, Transformers, FlashInfer/b12x, CUDA Python
+`pyproject.toml` (and `uv.lock` in `local-inference-lab/hyperflare-recipes` for
+official recipe exports) describes the separately installed preparation and test
+environment, including PyTorch, Transformers, FlashInfer/b12x, CUDA Python
 bindings, and NVIDIA CUDA wheels. Heliopause is a native extension used by that
 Python preparation environment, not a shipped runtime library. These packages
 are installed from their own distributions and retain their own license terms.
@@ -169,4 +172,4 @@ python packaging/archive.py `
   --output flare-windows-arm64.zip
 ```
 
-[Binary releases](docs/release.md) lists the archives a release publishes.
+[Binary releases](docs/packaging-and-release.md#binary-releases) lists the archives a release publishes.

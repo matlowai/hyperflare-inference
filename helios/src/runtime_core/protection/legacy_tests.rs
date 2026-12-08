@@ -477,6 +477,7 @@ fn verify_legacy_metadata_authenticates_without_opening_missing_companions() {
         file.write_all(&header).unwrap();
         file.write_all(&envelope).unwrap();
         file.write_all(&layout).unwrap();
+        drop(file);
 
         // Positive control: full open succeeds when the snapshot blob is present.
         write_companion(&blob_path, &fixture.payload);
@@ -524,6 +525,7 @@ fn verify_legacy_metadata_authenticates_without_opening_missing_companions() {
         file.write_all(&header).unwrap();
         file.write_all(&tampered).unwrap();
         file.write_all(&layout).unwrap();
+        drop(file);
 
         for path in [&fixture.path, &directory] {
             let err = verify_legacy_metadata(path, std::slice::from_ref(&fixture.publisher), None)

@@ -101,18 +101,21 @@ def validate_relative_path(value: object, label: str = "path") -> str:
 class CheckpointOverlay:
     """Declarative layout of a checkpoint packaged as an overlay on a carrier directory.
 
-    `manifest` names the JSON file at the checkpoint root whose `schema` field
-    identifies this overlay format. `assets_subdir` names the relative
-    subdirectory holding the carrier safetensors index and frontend assets, or
-    empty string when those files stay at the checkpoint root. `required_files`
-    lists relative paths, resolved from the checkpoint root, that must exist as
-    regular files for a snapshot to be complete.
+    `manifest` names the JSON file relative to the checkpoint root whose `schema` field
+    identifies this overlay format and whose nonempty `files` list names every
+    overlay sidecar file and its expected byte size (`{"path": ..., "bytes": ...}`).
+    `assets_subdir` names the relative subdirectory holding the carrier
+    safetensors index and frontend assets, or empty string when those files stay
+    at the checkpoint root. `required_files` lists additional relative paths,
+    resolved from the checkpoint root, that must exist for a snapshot to be
+    complete.
 
     Preparation receives the checkpoint root so recipes can load overlay sidecars
-    beside the carrier, and resolves carrier and frontend assets through
-    `ResolvedModel.assets(hub_cache)`, `checkpoint_assets_root(...)`, or
-    `prepare_frontend(..., overlay=...)`. Format-specific manifest validation
-    stays in the recipe.
+    beside the carrier. Callers probe unknown roots with
+    `read_overlay_manifest(...)` and resolve carrier and frontend assets for a
+    declared overlay fail-closed through `ResolvedModel.assets(hub_cache)`,
+    `checkpoint_assets_root(...)`, or `prepare_frontend(..., overlay=...)`.
+    Format-specific manifest validation stays in the recipe.
     """
 
     manifest: str
@@ -167,8 +170,8 @@ class Checkpoint:
     # `context`; None uses the recipe's `context`. Recipes may declare it statically or derive
     # it from checkpoint metadata in `Recipe.inspect_replacement`.
     context: int | None = None
-    # Overlay packaging specification when this checkpoint's root holds an overlay manifest
-    # and references carrier assets in a subdirectory.
+    # Overlay packaging specification when this checkpoint packages sidecar files under an
+    # overlay manifest beside carrier assets (at the checkpoint root or in `assets_subdir`).
     overlay: CheckpointOverlay | None = None
 
     def __post_init__(self):
@@ -262,6 +265,10 @@ class Recipe:
     unregistered checkpoint directory or Hugging Face repository so the recipe
     can inspect alternate weight container metadata and return an adjusted
     `Checkpoint` (or `None` to keep the default scaled estimate).
+    `metadata_dir` is the directory holding `config.json`: the checkpoint root
+    for plain checkpoints, `metadata/` for MXFP4-CSF containers, and
+    `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
+    for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
     """
 
     name: str

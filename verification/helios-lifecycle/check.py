@@ -15,11 +15,11 @@ import threading
 MODEL = Path(__file__).resolve().parent
 ROOT = MODEL.parent.parent
 PRINT_LOCK = threading.Lock()
-TEST = "scheduler::lifecycle_tests::scheduler_matches_lifecycle_model"
+TEST = "scheduler::lifecycle_tests::"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
-CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
+CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 16),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
           ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 18),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
@@ -33,7 +33,9 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 20)]
+           "ASYNC_TRANSFER_EDGE ", 20),
+          ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
+           "COPY_ENGINE_GATE_EDGE ", 7)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -182,7 +184,7 @@ def check_observations(output, directory, java, jar, module, prefix, width, *, j
 def run_observed_checks(test_bin, directory, java, jar, jobs):
     def run_rust(check):
         module, test, prefix, width = check
-        exact = ["--exact"] if test == TEST else []
+        exact = ["--exact"] if test == TEST and not test.endswith("::") else []
         output = run([str(test_bin), test] + exact + ["--nocapture"])
         return module, parse_observations(output, module, prefix, width)
 
@@ -252,7 +254,7 @@ def check_mutations(cargo, source, test, mutations):
                 raise RuntimeError(f"update the {name} mutation for {source}")
             source.write_text(original.replace(needle, replacement, 1))
             try:
-                run(cargo + [test, "--"] + (["--exact"] if test == TEST else []))
+                run(cargo + [test, "--"] + (["--exact"] if test == TEST and not test.endswith("::") else []))
             except subprocess.CalledProcessError as failure:
                 if expected not in failure.output:
                     raise RuntimeError(f"{name} failed for an unexpected reason") from failure
@@ -348,6 +350,32 @@ def main():
             model_mutations = [
                 ("Lifecycle", "!.phase[slot] = IF waiting THEN Retiring ELSE Free",
                  "!.phase[slot] = Free", "QueuedReferencesRetainOwnership"),
+                ("Lifecycle",
+                 "       /\\ (\\E s \\in selected : before.grammar[s] = 1) => barrier = 1\n",
+                 "", "GrammarRequiresFeedbackBarrier"),
+                ("Lifecycle",
+                 "ToggleGrammar(before, after, slot) ==\n"
+                 "    /\\ before.phase[slot] = Live\n"
+                 "    /\\ ~\\E i \\in 1..Len(before.queue) : slot \\in before.queue[i].members",
+                 "ToggleGrammar(before, after, slot) ==\n"
+                 "    /\\ before.phase[slot] = Live",
+                 "GrammarRequiresFeedbackBarrier"),
+                ("CopyEngineGate",
+                 "PeerNeedsWait(st) ==\n    \\/ st.offloadActive > 0",
+                 "PeerNeedsWait(st) ==\n    \\/ FALSE",
+                 "MutualExclusion"),
+                ("CopyEngineGate",
+                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
+                 "                    !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE OffloadTurn,\n"
+                 "                    !.offloadActive = @ + 1]",
+                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
+                 "                    !.offloadActive = @ + 1]",
+                 "OffloadWaveDrainable"),
+                ("CopyEngineGate",
+                 "    \\/ /\\ st.peerWaiting > 0\n"
+                 "       /\\ ~(st.turn = OffloadTurn /\\ st.waveRemaining > 0)",
+                 "    \\/ st.peerWaiting > 0",
+                 "ProgressAvailable"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
@@ -653,6 +681,21 @@ def main():
                  "        return Err(invalid(\"rank streams did not drain\"));",
                  "expected preserved drain error"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::checkpoints::tests::unconsumed_checkpoint_capture_refunds_reserved_copy_ns_on_complete",
+                [
+                    ("unconsumed checkpoint capture leaks copy_ns",
+                     "            let release = self.request_mut(lane.request).ok().and_then(|request| {\n"
+                     "                let capture = request.checkpoint_capture.take()?;\n"
+                     "                request.checkpoints.refund_copy(capture.copy_ns);\n"
+                     "                Some(capture)\n"
+                     "            });",
+                     "            let release = self.request_mut(lane.request).ok().and_then(|request| request.checkpoint_capture.take());",
+                     "dropping an unconsumed checkpoint_capture must refund its reserved copy_ns"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
@@ -874,6 +917,99 @@ def main():
                  "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
                  "hardware-signaled faulted D2H must not overwrite live/reused completion slot"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/model/packing.rs",
+                "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
+                [
+                    ("packed prefill image lane bypass",
+                     "                if live.image_slot.is_some() {\n"
+                     "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
+                     "                }",
+                     "packed prefill must reject image-conditioned lanes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
+                [
+                    ("packed prefill aggregate token cap bypass",
+                     "                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))\n"
+                     "                    .is_none_or(|sum| sum > self.packed_token_capacity)",
+                     "                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))\n"
+                     "                    .is_none()",
+                     "packed prefill must enforce aggregate packed token capacity"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::lifecycle_tests::packed_prefill_scheduler_matches_lifecycle_model",
+                [
+                    ("packed prefill non-terminal classification bypass",
+                     "        if batch <= 1 {\n"
+                     "            self.is_non_terminal_prefill(kind, capacity)\n"
+                     "        } else {\n"
+                     "            kind == GraphKind::Prefill\n"
+                     "                && self\n"
+                     "                    .packed_prefill_catalog\n"
+                     "                    .binary_search_by_key(\n"
+                     "                        &(GraphKind::TerminalPrefill as u8, batch, capacity, packed),\n"
+                     "                        |&(k, b, w, p)| (k as u8, b, w, p),\n"
+                     "                    )\n"
+                     "                    .is_ok()\n"
+                     "        }",
+                     "        if batch <= 1 {\n"
+                     "            self.is_non_terminal_prefill(kind, capacity)\n"
+                     "        } else {\n"
+                     "            false\n"
+                     "        }",
+                     "missing packed-prefill lifecycle coverage"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/checkpoints.rs",
+                "scheduler::policy_tests::packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting",
+                [
+                    ("packed prefill cumulative snapshot pool advance bypass",
+                     "                if let Some(committed) = committed_quote {\n"
+                     "                    pool.apply_quote(&committed);\n"
+                     "                }",
+                     "                let _ = committed_quote;",
+                     "packed prefill lanes must reserve disjoint snapshots without storage skips"),
+                    ("packed prefill anchor wait_snapshots bypass",
+                     "                    && self.pending_resources(self.decode_growth_pages(), plan.wait_snapshots)",
+                     "                    && self.pending_resources(self.decode_growth_pages(), 1)",
+                     "retiring only a KV page must not trigger anchor wait for a 2nd snapshot"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::policy_tests::packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting",
+                [
+                    ("snapshot quote pool eviction advance bypass",
+                     "        for &id in &quote.victims {\n"
+                     "            let _ = self.cache.evict_checkpoint(id);\n"
+                     "        }",
+                     "        let _ = &quote.victims;",
+                     "self.free_snapshots.remove(&id)"),
+                    ("snapshot quote pool alias backing accounting bypass",
+                     "                    if let Some(slot) = self.backing.get_mut(page as usize)\n"
+                     "                        && *slot\n"
+                     "                    {\n"
+                     "                        *slot = false;\n"
+                     "                        self.available_pages -= 1;\n"
+                     "                    }",
+                     "                    let _ = page;",
+                     "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 

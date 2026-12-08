@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+    inputs:
+      version:
+        description: Release version to stamp for dry-run builds (MAJOR.MINOR.PATCH)
+        type: string
+        default: '0.0.0'
 
 permissions:
   contents: read
@@ -14,6 +19,7 @@ env:
 jobs:
   version:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -25,25 +31,32 @@ jobs:
         run: git merge-base --is-ancestor "$GITHUB_SHA" "origin/${{ github.event.repository.default_branch }}"
       - name: Resolve the release version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             version=${GITHUB_REF_NAME#v}
           else
-            version=0.0.0
+            version=${INPUT_VERSION:-0.0.0}
+          fi
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::version must be a stable MAJOR.MINOR.PATCH version; got '$version'."
+            exit 1
           fi
           python3 scripts/set_release_version.py --check 0.0.0
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: version
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: linux-amd64-cpu32
             arch: amd64
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
+          - os: linux-arm64-cpu32
             arch: arm64
             target: aarch64-unknown-linux-gnu
             build-packages: libibverbs-dev
@@ -53,6 +66,21 @@ jobs:
       ARCHIVE: flare-linux-${{ matrix.arch }}.tgz
     steps:
       - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          if [ -x "$HOME/.cargo/bin/rustup" ]; then
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup default "$RUST_TOOLCHAIN"
+          fi
+          cargo --version
       - name: Set the release version
         run: python3 scripts/set_release_version.py "$VERSION"
       - name: Build and package the CLI in Ubuntu 22.04 (glibc 2.35)
@@ -66,7 +94,7 @@ jobs:
             --env HOST_GID="$(id -g)" \
             ubuntu:22.04 bash -euc '
               export DEBIAN_FRONTEND=noninteractive
-              apt-get update
+              apt-get -o Acquire::Languages=none update
               apt-get install -y --no-install-recommends \
                 build-essential ca-certificates cmake curl git nasm pkg-config \
                 protobuf-compiler python3 $BUILD_PACKAGES
@@ -80,6 +108,10 @@ jobs:
               chown "$HOST_UID:$HOST_GID" "$ARCHIVE"'
       - name: Verify ELF dependencies and check the archive in clean Ubuntu 22.04 and 24.04 containers
         run: |
+          if ! command -v readelf >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Languages=none update
+            sudo apt-get install -y --no-install-recommends binutils
+          fi
           mkdir check
           tar -xzf "$ARCHIVE" -C check
           for file in LICENSE NOTICE THIRD_PARTY_NOTICES.md licenses/FlashInfer.txt licenses/libibverbs.txt \
@@ -127,20 +159,25 @@ jobs:
 
   windows:
     needs: version
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-2025
+          - os: windows-amd64-cpu16
             arch: amd64
             platform: x64
             machine: AMD64
             target: x86_64-pc-windows-msvc
+            cargo-jobs: '16'
+            gui-session: false
           - os: windows-11-arm
             arch: arm64
             platform: ARM64
             machine: ARM64
             target: aarch64-pc-windows-msvc
+            cargo-jobs: ''
+            gui-session: true
     runs-on: ${{ matrix.os }}
     # The setup and build scripts choose the host architecture from the shell's
     # process environment. Windows PowerShell is native on both architectures.
@@ -150,11 +187,50 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
       ARCHIVE: flare-windows-${{ matrix.arch }}.zip
+      CARGO_BUILD_JOBS: ${{ matrix.cargo-jobs }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install Visual Studio Build Tools and NASM on self-hosted Windows
+        if: matrix.os == 'windows-amd64-cpu16'
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $required = @(
+              'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+              'Microsoft.VisualStudio.Component.VC.CMake.Project',
+              'Microsoft.VisualStudio.Component.Windows11SDK.26100',
+              'Microsoft.VisualStudio.Component.VC.Redist.14.Latest'
+          )
+          $existing = if (Test-Path -LiteralPath $vswhere) {
+              & $vswhere -latest -products '*' -requires $required -property installationPath
+          }
+          if (-not $existing) {
+              $vsInstaller = Join-Path $env:RUNNER_TEMP 'vs_buildtools.exe'
+              Invoke-WebRequest -UseBasicParsing -Uri 'https://aka.ms/vs/17/release/vs_buildtools.exe' -OutFile $vsInstaller
+              $proc = Start-Process -FilePath $vsInstaller -ArgumentList @(
+                  '--quiet', '--wait', '--norestart', '--nocache', '--includeRecommended',
+                  '--add', 'Microsoft.VisualStudio.Workload.VCTools',
+                  '--add', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+                  '--add', 'Microsoft.VisualStudio.Component.VC.CMake.Project',
+                  '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100',
+                  '--add', 'Microsoft.VisualStudio.Component.VC.Redist.14.Latest'
+              ) -Wait -PassThru
+              if ($proc.ExitCode -notin @(0, 3010)) {
+                  throw "vs_buildtools.exe failed with exit code $($proc.ExitCode)."
+              }
+          }
+          $nasmDir = Join-Path $env:ProgramFiles 'NASM'
+          if (-not (Test-Path -LiteralPath (Join-Path $nasmDir 'nasm.exe'))) {
+              $nasmZip = Join-Path $env:RUNNER_TEMP 'nasm.zip'
+              $nasmStage = Join-Path $env:RUNNER_TEMP 'nasm-stage'
+              Invoke-WebRequest -UseBasicParsing -Uri 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip' -OutFile $nasmZip
+              Expand-Archive -LiteralPath $nasmZip -DestinationPath $nasmStage -Force
+              New-Item -ItemType Directory -Force -Path $nasmDir | Out-Null
+              Copy-Item -Path (Join-Path $nasmStage 'nasm-2.16.03\*') -Destination $nasmDir -Recurse -Force
+          }
       - name: Install build tools
         run: |
           if ($env:PROCESSOR_ARCHITECTURE -ne '${{ matrix.machine }}') {
@@ -163,6 +239,7 @@ jobs:
           ./scripts/setup_windows.ps1 -RustToolchain $env:RUST_TOOLCHAIN -BuildToolsOnly
       - name: Set the release version
         run: |
+          . ./scripts/dev_windows.ps1
           python scripts/set_release_version.py "$env:VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'Release version update failed.' }
       - name: Build the desktop client
@@ -214,19 +291,68 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw 'flare.exe accepted unsupported multi-host serving.' }
           # Reset the native exit code so GitHub Actions' PowerShell step epilogue does not fail on the expected rejection.
           $global:LASTEXITCODE = 0
-          # Launch the desktop client from a directory that holds only flare-app.exe.
+          if ('${{ matrix.gui-session }}' -eq 'true') {
+              # Launch the desktop client from a directory that holds only flare-app.exe.
+              $launch = Join-Path $env:RUNNER_TEMP 'flare-launch'
+              New-Item -ItemType Directory -Path $launch | Out-Null
+              Copy-Item -LiteralPath (Join-Path $extract 'flare\flare-app.exe') -Destination $launch
+              $launcher = Start-Process -FilePath (Join-Path $launch 'flare-app.exe') -WorkingDirectory $launch -PassThru
+              # Windows PowerShell reports no exit code unless the handle is opened before the process exits.
+              $null = $launcher.Handle
+              if (-not $launcher.WaitForExit(120000)) {
+                  $launcher.Kill()
+                  throw 'The launcher did not exit within 120 seconds.'
+              }
+              if ($launcher.ExitCode -ne 0) { throw "The launcher exited with code $($launcher.ExitCode)." }
+              $runtime = Join-Path $env:LOCALAPPDATA 'Flare\Desktop\${{ matrix.platform }}'
+              $desktop = $null
+              $deadline = (Get-Date).AddSeconds(60)
+              while (-not $desktop -and (Get-Date) -lt $deadline) {
+                  Start-Sleep -Seconds 1
+                  $desktop = Get-Process -Name flare-winui -ErrorAction SilentlyContinue | Where-Object {
+                      $_.Path -and $_.Path.StartsWith($runtime, [StringComparison]::OrdinalIgnoreCase) -and $_.MainWindowHandle -ne 0
+                  } | Select-Object -First 1
+              }
+              if (-not $desktop) { throw "flare-winui.exe did not open a window from $runtime within 60 seconds." }
+              Start-Sleep -Seconds 15
+              if ($desktop.HasExited) { throw 'flare-winui.exe exited within 15 seconds of opening its window.' }
+              Stop-Process -Id $desktop.Id -Force
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flare-windows-${{ matrix.arch }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  # NVIDIA self-hosted Windows runners run without an interactive desktop session,
+  # so verify the packaged x64 desktop launch on a clean GitHub-hosted windows-2025 runner.
+  verify-windows-amd64-desktop:
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: flare-windows-amd64
+          path: archive
+      - name: Verify packaged desktop client launch
+        run: |
+          $extract = Join-Path $env:RUNNER_TEMP 'flare-archive'
+          Expand-Archive -LiteralPath 'archive\flare-windows-amd64.zip' -DestinationPath $extract
           $launch = Join-Path $env:RUNNER_TEMP 'flare-launch'
           New-Item -ItemType Directory -Path $launch | Out-Null
           Copy-Item -LiteralPath (Join-Path $extract 'flare\flare-app.exe') -Destination $launch
           $launcher = Start-Process -FilePath (Join-Path $launch 'flare-app.exe') -WorkingDirectory $launch -PassThru
-          # Windows PowerShell reports no exit code unless the handle is opened before the process exits.
           $null = $launcher.Handle
           if (-not $launcher.WaitForExit(120000)) {
               $launcher.Kill()
               throw 'The launcher did not exit within 120 seconds.'
           }
           if ($launcher.ExitCode -ne 0) { throw "The launcher exited with code $($launcher.ExitCode)." }
-          $runtime = Join-Path $env:LOCALAPPDATA 'Flare\Desktop\${{ matrix.platform }}'
+          $runtime = Join-Path $env:LOCALAPPDATA 'Flare\Desktop\x64'
           $desktop = $null
           $deadline = (Get-Date).AddSeconds(60)
           while (-not $desktop -and (Get-Date) -lt $deadline) {
@@ -239,16 +365,12 @@ jobs:
           Start-Sleep -Seconds 15
           if ($desktop.HasExited) { throw 'flare-winui.exe exited within 15 seconds of opening its window.' }
           Stop-Process -Id $desktop.Id -Force
-      - uses: actions/upload-artifact@v4
-        with:
-          name: flare-windows-${{ matrix.arch }}
-          path: ${{ env.ARCHIVE }}
-          if-no-files-found: error
 
   publish:
     if: github.event_name == 'push'
-    needs: [linux, windows]
+    needs: [linux, windows, verify-windows-amd64-desktop]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

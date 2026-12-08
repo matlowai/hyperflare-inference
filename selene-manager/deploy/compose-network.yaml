@@ -1,7 +1,7 @@
 # Use a system uid for the manager and local instances, or configure logind
 # RemoveIPC=no on the host so logout cannot delete their shared-memory regions.
 # A manager that also serves instances on other hosts over TLS.
-# See docs/network-operations.md for client address forms, trust and startup warnings.
+# See README.md#network-and-rdma for client address forms, trust, and startup warnings.
 #
 # TLS material, mounted read-only at /tls: server.pem and server-key.pem. Instances on this
 # host still connect through /run/selene; share it and /dev/shm/selene as in compose.yaml.

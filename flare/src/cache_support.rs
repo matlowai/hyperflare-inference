@@ -151,11 +151,13 @@ pub fn requested_tensor_parallel(requested: &[u32], gpu_count: usize) -> Result<
     Ok(sizes)
 }
 
-/// Authenticate and select signed deployments for the requested tensor-parallel sizes.
+/// Authenticate and select signed deployments for the requested tensor-parallel sizes
+/// and optional single rank.
 fn select_verified_deployments(
     metadata: &flare_helios::core::reader::Metadata,
     publishers: &[flare_helios::runtime_core::Publisher],
     sizes: &[u32],
+    rank: Option<u32>,
     bound_envelope: Option<[u8; 32]>,
 ) -> Result<
     (
@@ -166,6 +168,9 @@ fn select_verified_deployments(
 > {
     use flare_helios::core::protection;
 
+    if rank.is_some() && sizes.len() > 1 {
+        return Err("--rank requires a single --tensor-parallel size".into());
+    }
     let catalog = protection::verify_metadata(
         metadata,
         publishers,
@@ -179,23 +184,19 @@ fn select_verified_deployments(
     let count = catalog.deployment_count();
     let mut found: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let mut available = Vec::with_capacity(count);
+    let mut deployment_tp = Vec::with_capacity(count);
     for index in 0..count {
         let deployment = catalog.deployment_body(index)?;
-        available.push(deployment.tensor_parallel);
-        found
-            .entry(deployment.tensor_parallel)
-            .or_default()
-            .push(index);
+        let tp = flare_helios::core::schema::effective_tensor_parallel(&deployment)
+            .ok_or_else(|| Failure::from("deployment has no ranks or overflows u32"))?;
+        available.push(tp);
+        deployment_tp.push(tp);
+        found.entry(tp).or_default().push(index);
     }
-    let selected = if sizes.is_empty() {
+    let selected_indices: Vec<usize> = if sizes.is_empty() {
         match found.len() {
             0 => return Err("core holds no prepared deployment".into()),
-            1 => (0..count)
-                .map(|deployment| protection::Selection::Deployment {
-                    deployment,
-                    rank: None,
-                })
-                .collect(),
+            1 => (0..count).collect(),
             _ => {
                 available.sort_unstable();
                 available.dedup();
@@ -206,20 +207,28 @@ fn select_verified_deployments(
             }
         }
     } else {
-        let mut selected = Vec::with_capacity(sizes.len());
+        let mut indices = Vec::with_capacity(sizes.len());
         for size in sizes {
-            let indices = found.get(size).ok_or_else(|| {
+            let matching = found.get(size).ok_or_else(|| {
                 format!("core exports no deployment with tensor-parallel size {size}")
             })?;
-            for &index in indices {
-                selected.push(protection::Selection::Deployment {
-                    deployment: index,
-                    rank: None,
-                });
+            indices.extend_from_slice(matching);
+        }
+        indices
+    };
+    let mut selected = Vec::with_capacity(selected_indices.len());
+    for deployment in selected_indices {
+        if let Some(requested_rank) = rank {
+            let tp = deployment_tp[deployment];
+            if requested_rank >= tp {
+                return Err(format!(
+                    "rank {requested_rank} is outside tensor-parallel size {tp}"
+                )
+                .into());
             }
         }
-        selected
-    };
+        selected.push(protection::Selection::Deployment { deployment, rank });
+    }
     let verified = match selected.as_slice() {
         [protection::Selection::Deployment { deployment, rank }] => {
             let verified = match bound_envelope {
@@ -264,7 +273,17 @@ pub fn select_deployments(
     publishers: &[flare_helios::runtime_core::Publisher],
     sizes: &[u32],
 ) -> Result<Vec<flare_helios::core::protection::Selection>, Failure> {
-    Ok(select_verified_deployments(metadata, publishers, sizes, None)?.0)
+    select_deployments_with_rank(metadata, publishers, sizes, None)
+}
+
+/// Resolve signed deployments for the requested tensor-parallel sizes and optional rank.
+pub fn select_deployments_with_rank(
+    metadata: &flare_helios::core::reader::Metadata,
+    publishers: &[flare_helios::runtime_core::Publisher],
+    sizes: &[u32],
+    rank: Option<u32>,
+) -> Result<Vec<flare_helios::core::protection::Selection>, Failure> {
+    Ok(select_verified_deployments(metadata, publishers, sizes, rank, None)?.0)
 }
 
 /// Authenticate the requested deployments once and pair them with their opened primary.
@@ -273,7 +292,18 @@ pub fn select_core_source(
     publishers: &[flare_helios::runtime_core::Publisher],
     sizes: &[u32],
 ) -> Result<flare_helios::core::cache::CoreSource<'static>, Failure> {
-    let (_, verified) = select_verified_deployments(&metadata, publishers, sizes, None)?;
+    select_core_source_with_rank(metadata, publishers, sizes, None)
+}
+
+/// Authenticate the requested deployments (or one rank of a single deployment) once
+/// and pair them with their opened primary.
+pub fn select_core_source_with_rank(
+    metadata: flare_helios::core::reader::Metadata,
+    publishers: &[flare_helios::runtime_core::Publisher],
+    sizes: &[u32],
+    rank: Option<u32>,
+) -> Result<flare_helios::core::cache::CoreSource<'static>, Failure> {
+    let (_, verified) = select_verified_deployments(&metadata, publishers, sizes, rank, None)?;
     flare_helios::core::cache::CoreSource::from_verified(metadata, verified)
         .map_err(|error| error.to_string().into())
 }
@@ -286,8 +316,20 @@ pub fn select_bound_core_source(
     publishers: &[flare_helios::runtime_core::Publisher],
     sizes: &[u32],
 ) -> Result<flare_helios::core::cache::CoreSource<'static>, Failure> {
+    select_bound_core_source_with_rank(metadata, expected_envelope, publishers, sizes, None)
+}
+
+/// Authenticate an installed primary for the requested deployments (or one rank)
+/// whose exact root envelope hash matches `expected_envelope`.
+pub fn select_bound_core_source_with_rank(
+    metadata: flare_helios::core::reader::Metadata,
+    expected_envelope: [u8; 32],
+    publishers: &[flare_helios::runtime_core::Publisher],
+    sizes: &[u32],
+    rank: Option<u32>,
+) -> Result<flare_helios::core::cache::CoreSource<'static>, Failure> {
     let (_, verified) =
-        select_verified_deployments(&metadata, publishers, sizes, Some(expected_envelope))?;
+        select_verified_deployments(&metadata, publishers, sizes, rank, Some(expected_envelope))?;
     flare_helios::core::cache::CoreSource::from_verified(metadata, verified)
         .map_err(|error| error.to_string().into())
 }
@@ -348,6 +390,186 @@ mod tests {
         assert_eq!(
             hub_cache_default(Path::new("/home/test")),
             Path::new("/home/test").join(".cache/huggingface/hub")
+        );
+    }
+
+    #[test]
+    fn select_verified_deployments_resolves_zero_tensor_parallel_to_rank_count() {
+        use flare_helios::core::{
+            PayloadId,
+            container::{self, Source, Writer},
+            protection::{EnvelopeBuilder, compress, sha256},
+            reader,
+            schema::{self, wire},
+        };
+        use flare_helios::runtime_core::Publisher;
+        use prost::Message as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let temp = tempfile::tempdir().unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Zero TP Publisher".into(),
+            namespace: "local-development".into(),
+            public_key,
+            development: true,
+        };
+        let (graph_stored, graph_meta) = compress(b"graph-bytes").unwrap();
+        let graph_id = PayloadId::of(&graph_stored);
+        let graph_rel = "deployments/sm120-tp2/graphs.safetensors";
+        let graph_path = temp.path().join(graph_rel);
+        std::fs::create_dir_all(graph_path.parent().unwrap()).unwrap();
+        {
+            let mut out = std::fs::File::create(&graph_path).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(
+                    container::COMPANION_TENSOR,
+                    graph_stored.len() as u64,
+                    Source::Bytes(graph_stored.clone()),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let make_rank = |rank: u32| {
+            wire::RankBody {
+                rank,
+                deployment_id: "sm120-tp2".into(),
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: format!("device-{rank}"),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    ..Default::default()
+                }],
+                resources: vec![wire::ExecutableResource {
+                    resource_id: rank as u64 + 1,
+                    kind: wire::ExecutableKind::Graph as i32,
+                    stored: Some(wire::PayloadSlice {
+                        payload_id: graph_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: graph_stored.len() as u64,
+                    }),
+                    decoded_nbytes: 11,
+                    chunk_nbytes: schema::MAX_CHUNK as u32,
+                    chunk_sha256: graph_meta.chunk_sha256.clone(),
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                payloads: vec![wire::PayloadDescriptor {
+                    id: graph_id.as_bytes().to_vec(),
+                    nbytes: graph_stored.len() as u64,
+                }],
+                ..Default::default()
+            }
+            .encode_to_vec()
+        };
+        let r0 = make_rank(0);
+        let r1 = make_rank(1);
+        // Explicitly set tensor_parallel = 0 while declaring 2 ranks.
+        let dep = wire::DeploymentBody {
+            deployment_id: "sm120-tp2".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 0,
+            contract: Some(Default::default()),
+            ranks: vec![
+                wire::RankCommitment {
+                    rank: 0,
+                    body_digest: sha256(&r0).to_vec(),
+                },
+                wire::RankCommitment {
+                    rank: 1,
+                    body_digest: sha256(&r1).to_vec(),
+                },
+            ],
+            payloads: vec![wire::PayloadDescriptor {
+                id: graph_id.as_bytes().to_vec(),
+                nbytes: graph_stored.len() as u64,
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let core = wire::CoreBody {
+            format_version: schema::FORMAT_VERSION,
+            core_id: vec![0x66; 32],
+            model_identity: "owner/zero-tp".into(),
+            hardware_identity: "sm120".into(),
+            frontend: Some(Default::default()),
+            sampling_defaults: Some(Default::default()),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: "local-development".into(),
+                official_source: "local-development".into(),
+                development: true,
+                ..Default::default()
+            }),
+            deployments: vec![wire::DeploymentCommitment {
+                deployment_id: "sm120-tp2".into(),
+                body_digest: sha256(&dep).to_vec(),
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut builder = EnvelopeBuilder::new(core, public_key, [0x66; 32]).unwrap();
+        builder.deployment(0, dep).unwrap();
+        builder.rank(0, 0, r0).unwrap();
+        builder.rank(0, 1, r1).unwrap();
+        let envelope = builder.sign(&key).unwrap();
+        let locations = wire::LocationSet {
+            version: schema::FORMAT_VERSION,
+            locations: vec![wire::PayloadLocation {
+                payload_id: graph_id.as_bytes().to_vec(),
+                file: graph_rel.into(),
+                tensor: container::COMPANION_TENSOR.into(),
+                external_repository_id: 0,
+            }],
+            available_deployments: vec!["sm120-tp2".into()],
+            external_repositories: vec![],
+        }
+        .encode_to_vec();
+        let primary = temp.path().join("model.safetensors");
+        {
+            let mut out = std::fs::File::create(&primary).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                .unwrap();
+            writer
+                .add(reader::LOCATIONS, locations.len() as u64, Source::Bytes(locations))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let metadata = reader::Metadata::open(&primary).unwrap();
+        let (sel, verified) = select_verified_deployments(
+            &metadata,
+            std::slice::from_ref(&publisher),
+            &[2],
+            Some(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sel.len(), 1);
+        assert_eq!(verified[0].ranks().len(), 1);
+        assert_eq!(verified[0].ranks()[0].rank, 1);
+
+        // Out-of-range rank (2 >= resolved tp 2) must be rejected.
+        let err = select_verified_deployments(
+            &metadata,
+            std::slice::from_ref(&publisher),
+            &[2],
+            Some(2),
+            None,
+        )
+        .err()
+        .expect("rank >= resolved tp must be rejected");
+        assert!(
+            err.to_string().contains("rank 2 is outside tensor-parallel size 2"),
+            "{err}"
         );
     }
 }

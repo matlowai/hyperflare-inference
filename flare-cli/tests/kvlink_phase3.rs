@@ -3030,3 +3030,192 @@ fn p0_3_audit129_hygiene_patch_gdsf_stamp() {
         rec.gdsf_h
     );
 }
+
+#[test]
+fn v071_multichunk_kv_extract_with_terminal_prefill_and_pipelining_publishes_full_endpoint() {
+    // Verifies `kv/extract` with cached primer (`128` tok) + multi-chunk body (`> prefill_chunk = 256`,
+    // total endpoint `704`, prompt `705` with 1 sentinel) across BOTH:
+    // 1. Asymmetric `TerminalPrefill` catalog (`Prefill` `[64, 128, 256]`, `TerminalPrefill` `[256]`),
+    //    exercising `deferred_prefill = true` after non-terminal chunks -> `TerminalPrefill` flush.
+    // 2. Pipelined non-terminal chunks (`F1` `128..384` + `F2` `384..640` in flight together,
+    //    `pending == 2`) followed by terminal `F3` (`640..704`) capturing the `704` boundary.
+    for terminal_catalog in [&[256usize][..], &[64usize, 128, 256][..]] {
+        let mut scheduler = make_test_scheduler([77u8; 32], 256, 8);
+        let mut graphs = Vec::new();
+        for kind in [
+            GraphKind::Init,
+            GraphKind::Restore,
+            GraphKind::Snapshot,
+            GraphKind::Resume,
+            GraphKind::Decode,
+        ] {
+            graphs.push(GraphDescriptor {
+                name: format!("{kind:?}-1-1"),
+                kind,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: 1,
+                draft_tokens: 0,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 1000,
+                input_bindings: Vec::new(),
+                tuned_bindings: Vec::new(),
+                confidence_width: 0,
+            });
+        }
+        for &cap in &[64usize, 128, 256] {
+            graphs.push(GraphDescriptor {
+                name: format!("Prefill-1-{cap}"),
+                kind: GraphKind::Prefill,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: cap,
+                draft_tokens: 0,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 1000,
+                input_bindings: Vec::new(),
+                tuned_bindings: Vec::new(),
+                confidence_width: 0,
+            });
+        }
+        for &cap in terminal_catalog {
+            graphs.push(GraphDescriptor {
+                name: format!("TerminalPrefill-1-{cap}"),
+                kind: GraphKind::TerminalPrefill,
+                sampling_mode: SamplingMode::General,
+                handle: 1,
+                batch_capacity: 1,
+                token_capacity: cap,
+                draft_tokens: 0,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                estimated_duration_ns: 1000,
+                input_bindings: Vec::new(),
+                tuned_bindings: Vec::new(),
+                confidence_width: 0,
+            });
+        }
+        scheduler.terminal_prefill_graphs(terminal_catalog).unwrap();
+        scheduler.graph_durations(&graphs).unwrap();
+        scheduler
+            .configure_policy(PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut fence_seq = 1u64;
+        let complete_step =
+            |s: &mut RequestScheduler, step: &flare_helios::scheduler::ScheduledPlan, f: u64| {
+                let mut records = vec![CompletionRecord::default(); 8];
+                for (row, lane) in step.lanes.iter().enumerate() {
+                    let slot = lane.request.slot as usize;
+                    let live = s.request(lane.request).unwrap();
+                    let k = step.lane_kind(row);
+                    let consumed = if k.is_prefill() {
+                        lane.start_position + lane.tokens as u64
+                    } else {
+                        live.consumed_tokens
+                    };
+                    let generated = if matches!(k, GraphKind::Decode | GraphKind::Resume) {
+                        live.generated_tokens + 1
+                    } else {
+                        live.generated_tokens
+                    };
+                    records[slot] = CompletionRecord {
+                        generation: live.handle.generation as i64,
+                        submission_sequence: f as i64,
+                        consumed_tokens: consumed as i64,
+                        generated_tokens: generated as i64,
+                        token_id: if generated > live.generated_tokens {
+                            42
+                        } else {
+                            -1
+                        },
+                        status: if generated >= 1 { 2 } else { 1 },
+                        ..Default::default()
+                    };
+                }
+                let mut timing = ExecutionTiming::default();
+                timing.gpu_ns[0] = Some(1000);
+                s.complete(Fence(f), &records, timing).unwrap();
+            };
+
+        // 1. Seed a cached primer checkpoint at `128` tokens.
+        let primer_tokens: Vec<u32> = (1..=128).collect();
+        let mut seed_prompt = primer_tokens.clone();
+        seed_prompt.push(999);
+        let seed_h = scheduler
+            .admit(RequestSpec {
+                prompt: seed_prompt,
+                max_new_tokens: 1,
+                message_boundaries: vec![128],
+                force_boundary_snapshots: true,
+                ..Default::default()
+            })
+            .unwrap();
+        while scheduler.request(seed_h).unwrap().phase != RequestPhase::Finishing {
+            let step = scheduler.plan().unwrap();
+            let f = fence_seq;
+            fence_seq += 1;
+            scheduler.commit(&step, Fence(f)).unwrap();
+            complete_step(&mut scheduler, &step, f);
+        }
+        scheduler.finish(seed_h).unwrap();
+
+        // 2. Admit a multi-chunk `kv/extract` request: `128` cached primer + `576` new body
+        //    (`> 2 * 256` chunk) = endpoint `704`, prompt `705` (+1 sentinel).
+        let mut extract_tokens: Vec<u32> = primer_tokens;
+        extract_tokens.extend(1000..1576);
+        extract_tokens.push(3000);
+        let handle = scheduler
+            .admit(RequestSpec {
+                prompt: extract_tokens.clone(),
+                max_new_tokens: 1,
+                message_boundaries: vec![128, 704],
+                force_boundary_snapshots: true,
+                skip_host_prefix_offload: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut saw_restore = false;
+        let mut prefill_chunks = 0usize;
+        let mut saw_snapshot = false;
+        while scheduler.request(handle).unwrap().phase != RequestPhase::Finishing {
+            let step = scheduler.plan().unwrap();
+            if step.kind == GraphKind::Restore {
+                saw_restore = true;
+            } else if step.kind.is_prefill() {
+                prefill_chunks += 1;
+            } else if step.kind == GraphKind::Snapshot {
+                saw_snapshot = true;
+            }
+            let f = fence_seq;
+            fence_seq += 1;
+            scheduler.commit(&step, Fence(f)).unwrap();
+            complete_step(&mut scheduler, &step, f);
+        }
+        assert!(saw_restore, "primer 128 must restore from prefix cache");
+        assert!(
+            prefill_chunks >= 3,
+            "576 body tokens over 256-token chunks must take >=3 chunks (got {prefill_chunks})"
+        );
+        assert!(saw_snapshot, "endpoint 704 must emit a Snapshot step");
+
+        // Verify `704` terminal checkpoint was published in prefix cache (NOT stuck at `128`)!
+        let mut history = PrefixHistory::new([77u8; 32]);
+        history.append(&extract_tokens[..704], &[]).unwrap();
+        let lookup = scheduler.cache().lookup(&history).unwrap();
+        assert_eq!(
+            lookup.consumed_tokens, 704,
+            "multi-chunk kv/extract (terminal_catalog={terminal_catalog:?}) must publish 704-token checkpoint"
+        );
+        assert!(lookup.snapshot.is_some());
+        scheduler.finish(handle).unwrap();
+    }
+}

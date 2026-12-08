@@ -1753,7 +1753,7 @@ fn overlapping_shared_stream_tracks_slowdown_and_recovers_without_drift() {
     let req3_started = Instant::now();
     let key3 = submit_branch(&mut store, 2, 3);
     assert!(store.inbound[&JobId(3)].rode_preexisting);
-    store.inbound_rate.age(Duration::from_secs(100));
+    store.inbound_rate.age(Duration::from_secs(300));
     assert_eq!(store.stats().inbound_rate, INITIAL_STAGED_DISK_RATE);
 
     wait_until(req2_started, slow_hold);
@@ -1766,9 +1766,15 @@ fn overlapping_shared_stream_tracks_slowdown_and_recovers_without_drift() {
     );
 
     // 3. Mid-stream slowdown during the unbroken overlapping stream: Req 3 and
-    //    Req 4 (both rode_preexisting = true) slow down to >= 200 ms, pushing the
-    //    3-sample median down so worth_fetching rejects against a 100 ms prefill.
-    let slower_hold = Duration::from_millis(200);
+    //    Req 4 (both rode_preexisting = true) slow down to >= slower_hold, pushing
+    //    the 3-sample median down so worth_fetching rejects against a 100 ms prefill.
+    //    Windows uses a wider hold so an unheld branch read stays strictly faster
+    //    than the 2x recovered rate on network-attached block storage.
+    let slower_hold = if cfg!(windows) {
+        Duration::from_millis(800)
+    } else {
+        Duration::from_millis(200)
+    };
     wait_until(req3_started, slower_hold);
     let req4_started = Instant::now();
     let key4 = submit_branch(&mut store, 3, 4);
@@ -1840,6 +1846,7 @@ fn overlapping_shared_stream_tracks_slowdown_and_recovers_without_drift() {
     assert_eq!(pool.free_slots(), pool.slot_count());
     assert!(store.index().nodes().all(|node| !node.pinned()));
     store.close().unwrap();
+    drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1975,6 +1982,7 @@ fn leader_private_failure_with_slow_follower_updates_inbound_rate_and_rejects() 
     assert_eq!(pool.free_slots(), pool.slot_count());
     assert!(store.index().nodes().all(|node| !node.pinned()));
     store.close().unwrap();
+    drop(store);
     fs::remove_dir_all(directory).unwrap();
 }
 

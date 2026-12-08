@@ -1,0 +1,278 @@
+name: Rust CPU tests
+
+on:
+  push:
+    branches:
+      - main
+      - 'pull-request/[0-9]+'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: 1.94.1
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect Rust and serving changes
+        id: filter
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
+            git fetch --no-tags origin main
+            changed="$(git diff --name-only origin/main...HEAD)"
+          else
+            before="${{ github.event.before }}"
+            if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            changed="$(git diff --name-only "$before" "${{ github.sha }}")"
+          fi
+          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-cli|flare-winui|tests/frontend|packaging/debian/flare\.1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  native:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux-amd64-cpu16
+            target: x86_64-unknown-linux-gnu
+            helios_features: runtime-core,server
+          - os: linux-arm64-cpu16
+            target: aarch64-unknown-linux-gnu
+            helios_features: runtime-core,server,roce
+          - os: windows-amd64-cpu16
+            target: x86_64-pc-windows-msvc
+            helios_features: runtime-core,server
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up NVIDIA proxy cache
+        if: runner.os == 'Linux'
+        uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
+        continue-on-error: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Rust toolchain on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup default "$RUST_TOOLCHAIN"
+          fi
+          rustc -vV
+      - name: Install Rust toolchain on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+          if (Test-Path (Join-Path $cargoBin 'rustup.exe')) {
+            $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$cargoBin;$env:PATH"
+          }
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest -Uri https://win.rustup.rs/x86_64 -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
+            & "$env:RUNNER_TEMP\rustup-init.exe" -y --profile minimal --default-toolchain $env:RUST_TOOLCHAIN
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed" }
+            $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$cargoBin;$env:PATH"
+          } else {
+            rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+            if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed" }
+            rustup default $env:RUST_TOOLCHAIN
+            if ($LASTEXITCODE -ne 0) { throw "rustup default failed" }
+          }
+          rustc -vV
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Prepare external frontend test fixtures
+        run: |
+          python -m pip install huggingface-hub==1.33.0
+          python tests/frontend/prepare_templates.py --output "${{ runner.temp }}/flare-test-templates" --recipe gemma4 --recipe glm53 --recipe mimo_v2 --recipe minimax_m3 --recipe nemotron_h --recipe qwen38 --recipe step5
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Languages=none update
+          sudo apt-get install -y build-essential cmake ninja-build nasm pkg-config protobuf-compiler libssl-dev liburing-dev libibverbs-dev
+      - name: Install Windows build dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'tools'
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
+            $zip = Join-Path $tools 'protoc.zip'
+            Invoke-WebRequest -Uri 'https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-win64.zip' -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tools 'protoc') -Force
+            (Join-Path $tools 'protoc\bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            $zip = Join-Path $tools 'nasm.zip'
+            Invoke-WebRequest -Uri 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip' -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tools 'nasm') -Force
+            (Join-Path $tools 'nasm\nasm-2.16.03') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            $zip = Join-Path $tools 'cmake.zip'
+            Invoke-WebRequest -Uri 'https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-windows-x86_64.zip' -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tools 'cmake') -Force
+            (Join-Path $tools 'cmake\cmake-4.4.4-windows-x86_64\bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsInstall = if (Test-Path $vswhere) { & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath } else { $null }
+          if (-not $vsInstall) {
+            $installer = Join-Path $tools 'vs_buildtools.exe'
+            Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vs_buildtools.exe' -OutFile $installer
+            $proc = Start-Process -FilePath $installer -ArgumentList @(
+              '--quiet', '--wait', '--norestart', '--nocache',
+              '--add', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+              '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100'
+            ) -Wait -PassThru
+            if ($proc.ExitCode -notin @(0, 3010)) { throw "Visual Studio Build Tools install failed with exit code $($proc.ExitCode)" }
+            $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          }
+          if (-not $vsInstall) { throw 'Visual Studio C++ Build Tools installation not found' }
+          Write-Host "VS install: $vsInstall"
+      - name: Configure MSVC environment on Windows
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Check version synchronization
+        run: python scripts/set_release_version.py --check 0.0.0
+      - name: Build native serving
+        id: build
+        run: cargo build --locked --release --manifest-path flare-cli/Cargo.toml
+      - name: Test host OS helpers
+        run: cargo test --locked --release --manifest-path eos/Cargo.toml --target-dir flare-cli/target
+      - name: Test Selene and its manager on Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --release --manifest-path selene/Cargo.toml --features test-support --target-dir flare-cli/target
+          cargo test --locked --release --manifest-path selene-manager/Cargo.toml --features test-support --target-dir flare-cli/target
+      - name: Test host cache tiers on Windows
+        if: runner.os == 'Windows'
+        run: cargo test --locked --release --manifest-path selene/Cargo.toml --target-dir flare-cli/target -- --test-threads=1
+      - name: Test native runtime on Linux
+        if: runner.os == 'Linux'
+        env:
+          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
+        run: |
+          ulimit -l
+          sudo prlimit --pid $$ --memlock=67108864:67108864
+          cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features ${{ matrix.helios_features }}
+      - name: Test native runtime on Windows
+        if: runner.os == 'Windows'
+        env:
+          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
+        run: cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features ${{ matrix.helios_features }} -- --test-threads=4
+      - name: Test shared application workflows
+        env:
+          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
+        run: cargo test --locked --release --manifest-path flare/Cargo.toml --target-dir flare-cli/target
+      - name: Test Windows desktop bridge
+        env:
+          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
+        run: cargo test --locked --release --manifest-path flare-winui/bridge/Cargo.toml --target-dir flare-cli/target
+      - name: Test Windows desktop launcher
+        if: runner.os == 'Windows'
+        run: cargo test --locked --manifest-path flare-winui/launcher/Cargo.toml --lib --target-dir flare-cli/target
+      - name: Test native CLI
+        env:
+          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
+        run: cargo test --locked --release --manifest-path flare-cli/Cargo.toml
+      - name: Exercise native Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = '.\flare-cli\target\release\flare.exe'
+          & $exe --help
+          if ($LASTEXITCODE -ne 0) { throw "$exe --help failed" }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "$exe --version failed" }
+          & $exe agent
+          if ($LASTEXITCODE -eq 0) { throw "$exe accepted unsupported multi-host serving" }
+          & $exe run C:\nonexistent\model.safetensors --rank 0 --rendezvous 127.0.0.1:29630 --prestaged
+          if ($LASTEXITCODE -eq 0) { throw "$exe accepted unsupported --prestaged multi-host serving" }
+          $global:LASTEXITCODE = 0
+
+  rdma:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    timeout-minutes: 45
+    runs-on: linux-amd64-cpu16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up NVIDIA proxy cache
+        uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
+        continue-on-error: true
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+            rustup default "$RUST_TOOLCHAIN"
+          fi
+          rustc -vV
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Install RDMA build dependencies
+        run: |
+          sudo apt-get -o Acquire::Languages=none update
+          sudo apt-get install -y build-essential cmake ninja-build clang libclang-dev pkg-config protobuf-compiler libnl-3-dev libnl-route-3-dev libibverbs-dev librdmacm-dev liburing-dev
+      - name: Compile experimental RDMA
+        run: |
+          cargo check --locked --manifest-path selene/Cargo.toml --tests --features rdma
+          cargo check --locked --manifest-path selene-manager/Cargo.toml --tests --features rdma
+          cargo check --locked --manifest-path flare-cli/Cargo.toml --tests --features roce,rdma
+      - name: Test native RoCE transport
+        run: cargo test --locked --release --manifest-path helios/Cargo.toml --features roce --lib execution::roce

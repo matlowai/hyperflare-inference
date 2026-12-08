@@ -149,7 +149,8 @@ def _resolve_recipe(prepare, recipe_name):
     return module.RECIPE
 
 
-def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options, extra_source_roots):
+def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options, extra_source_roots,
+             initial_options=None):
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(gpu_uuids)
     from ignition import runtime_patches
 
@@ -159,20 +160,22 @@ def _replica(parent, prepare, recipe_name, snapshot, values, gpu_uuids, options,
     flare_heliopause.bind_parent_lifetime(parent)
     import torch
     from ignition.planning import Plan
+    from .core_snapshot import bind_export_options
     from .core_storage import CoreStorage
     from .source_identity import source_roots
 
     recipe = _resolve_recipe(prepare, recipe_name)
-    plan = Plan(recipe=recipe, **values)
-    torch.cuda.set_device(0)
-    with source_roots(extra_source_roots), CoreStorage(world=plan.world_size) as storage:
-        try:
-            prepare(snapshot, plan, compile_forwards=False, retain_graphs=False, progress=None,
-                    core_storage=storage, **options)
-        except TuningComplete:
-            torch.cuda.synchronize()
-        else:
-            raise RuntimeError("a tuning replica continued beyond kernel preparation")
+    with source_roots(extra_source_roots), bind_export_options(initial_options):
+        plan = Plan(recipe=recipe, **values)
+        torch.cuda.set_device(0)
+        with CoreStorage(world=plan.world_size) as storage:
+            try:
+                prepare(snapshot, plan, compile_forwards=False, retain_graphs=False, progress=None,
+                        core_storage=storage, **options)
+            except TuningComplete:
+                torch.cuda.synchronize()
+            else:
+                raise RuntimeError("a tuning replica continued beyond kernel preparation")
 
 
 def prepare_recipe(prepare, snapshot, plan, **options):
@@ -181,9 +184,11 @@ def prepare_recipe(prepare, snapshot, plan, **options):
         return prepare(snapshot, plan, **options)
     if options.get("ranks") is not None:
         raise ValueError("local tuning replicas cannot replace multi-host preparation")
+    from .core_snapshot import _OPTIONS
     from .source_identity import current_source_roots
 
     extra_source_roots = current_source_roots()
+    initial_options = _OPTIONS.get()
     replicas = len(plan.tuning_gpus) // plan.world_size
     processes = []
     context = multiprocessing.get_context("spawn")
@@ -201,7 +206,7 @@ def prepare_recipe(prepare, snapshot, plan, **options):
                     args=(os.getpid(), prepare, plan.recipe.name, snapshot, peer,
                           tuple(gpu.uuid for gpu in gpus),
                           {"kernel_cache": options.get("kernel_cache")},
-                          extra_source_roots), name=f"flare-tuning-{replica}")
+                          extra_source_roots, initial_options), name=f"flare-tuning-{replica}")
                 worker.start()
                 processes.append(worker)
             prepared = prepare(snapshot, root, **options)

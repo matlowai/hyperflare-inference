@@ -27,16 +27,28 @@ class Graph:
     prefill_capacity: int = 0
     decode_capacity: int = 0
     width: int = 1
+    prefill_batch_capacity: int = 1
+    packed_token_capacity: int = 0
 
     def __post_init__(self):
         if not self.name or not isfinite(self.duration_ms) or self.duration_ms <= 0:
             raise ValueError("graphs require a name and a positive finite duration")
-        if min(self.prefill_capacity, self.decode_capacity) < 0 or self.width < 1:
+        if (min(self.prefill_capacity, self.decode_capacity, self.packed_token_capacity) < 0
+                or self.width < 1 or self.prefill_batch_capacity < 1):
             raise ValueError("invalid graph capacities")
         if not self.prefill_capacity and not self.decode_capacity:
             raise ValueError("a graph must have a prefill or decode lane")
         if not self.decode_capacity and self.width != 1:
             raise ValueError("prefill-only graphs cannot have speculative lanes")
+        if self.prefill_batch_capacity >= 2:
+            if not self.prefill_capacity or self.decode_capacity or self.width != 1:
+                raise ValueError("packed prefill graphs must be prefill-only with width 1")
+            if not (max(self.prefill_batch_capacity, self.prefill_capacity)
+                    <= self.packed_token_capacity
+                    <= self.prefill_batch_capacity * self.prefill_capacity):
+                raise ValueError("invalid packed prefill token capacity")
+        elif self.packed_token_capacity != 0:
+            raise ValueError("packed_token_capacity requires prefill_batch_capacity >= 2")
 
 
 @dataclass(frozen=True)

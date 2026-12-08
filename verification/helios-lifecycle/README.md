@@ -1,25 +1,10 @@
 # Helios lifecycle verification
 
-The lifecycle check verifies that request slots and their private resources stay
-owned until their final submitted use completes or shutdown confirms a drain.
-Early reuse can corrupt another request's state.
-Rank-control checks cover readiness and completion predicates guarding
-tensor-parallel submission and queue removal.
-Additional checks cover native response admission and buffered events,
-prefix-checkpoint ownership, speculative scheduling arithmetic, snapshot backing
-aliases, multi-rank offload reply aggregation, and asynchronous extent-transfer
-scheduling and drain ownership.
+TLA+ models, Rust observed-edge conformance tests, Kani sequential proofs, and scoped `cargo-mutants` checks verify Helios ownership, rank coordination, cache retention, speculation accounting, offload/async transfers, and validator arithmetic without a GPU or model checkpoint.
 
 ## Run the check
 
-Install Java 11 or later and download the
-[TLA+ tools 1.7.4 jar](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4).
-The check uses Python 3, Cargo, `protoc`, and the build dependencies of Helios's
-`server` feature, including CMake and a C compiler for the bundled libjpeg-turbo.
-It requires no CUDA device or model checkpoint. The `Helios lifecycle` workflow
-in `.github/workflows/helios-lifecycle.yml` uses Java 21.
-
-From the repository root, run:
+Prerequisites: Java 11+ (CI in `.github/workflows/formal-verification.yml` uses Java 21), [TLA+ tools 1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4), Python 3, Cargo, `protoc`, CMake, and a C compiler (for Helios's `server` feature / `libjpeg-turbo`).
 
 ```sh
 python3 verification/helios-lifecycle/check.py --tlc-jar /path/to/tla2tools.jar
@@ -66,11 +51,15 @@ execution. Completion consumes the oldest submission.
 | `UnconfirmedDrain`, `ConfirmedDrain` | `RequestScheduler::release_after_shutdown` |
 
 The invariants require ordered completion, retained ownership and generation
-identity for every queued reference, retirement through the last-use fence, and
-exclusive feedback-dependent submissions. Submission and generation bounds stop
+identity for every queued reference, retirement through the last-use fence,
+exclusive feedback-dependent submissions, and feedback-barrier enforcement
+whenever a live grammar-constrained slot is queued (`GrammarRequiresFeedbackBarrier`).
+`ToggleGrammar` flips a live slot's grammar-constrained bit only while that slot
+has no queued submission, and `Commit` requires `barrier = 1` whenever any
+selected slot has `grammar[s] = 1`. Submission and generation bounds stop
 further allocation; identities never wrap. Failed drain is a permitted stutter.
-Confirmed drain clears ownership but does not prohibit later admission through
-the scheduler API.
+Confirmed drain clears ownership and grammar flags but does not prohibit later
+admission through the scheduler API.
 
 The Rust test `scheduler::lifecycle_tests::scheduler_matches_lifecycle_model`
 warms two real requests through initialization, prefill, and prompt snapshots.
@@ -87,9 +76,10 @@ TLC steps `state` across each observed `before` and `after` projection and check
 every edge with `AllowedEdge`, which checks exact projection round-trip,
 `ObservedSafe` (type and safety invariants) on both endpoints, and the same
 transition definitions as `Next` in the exhaustive model. Model and Rust state
-are connected through a 14-integer
+are connected through a 16-integer
 projection containing submitted/completed fences, slot phases, generations,
-last-use fences, queue fences, participant masks, and feedback barriers.
+last-use fences, queue fences, participant masks, feedback barriers, and
+per-slot grammar-constrained flags.
 Queued generations are checked directly against the real submission lanes in
 Rust; the projection reconstructs them from the retained slot generations.
 
@@ -291,27 +281,11 @@ in `helios/src/cache.rs`, replacing `retain_snapshot`'s atomic `immediate = true
 quote with an `immediate = false` eviction loop, or bypassing the `deferred_prefill`
 guard fails this suite.
 
-A 16-integer projection contains submitted/completed fences, the live-request
-mask, the deferred-prefill request mask, and each row's phase, request owner,
-retention fence, and observed GPU-use fence. TLC checks the observed edges with
-the same transition relations used by `Next`. Scheduler commit and completion are
-atomic compositions of reservation, arming, submission, publication, and reclamation
-actions. These traces cover selected cancellation and deferral boundaries, not
-exhaustive Rust-state exploration. Optional work arithmetic, victim ranking,
-physical CUDA aliases, and executor fence truth remain outside this model.
+In an idle worktree, add `--mutations` to verify deliberate model and Rust guard faults (retirement fencing, generation checks, unconfirmed drain, rank readiness/completion/commit ordering, `DispatchRing` `drain`-before-`decision`/`peer_exited`, protected-token budget & atomic `retain_snapshot` quote, `deferred_prefill` guard, seven packed-prefill guards covering image-lane rejection / aggregate token cap / non-terminal classification / sequential `SnapshotQuotePool` / cumulative `wait_snapshots` Anchor wait / simulated victim eviction / aliased backing pages, inherited cache fences, offload aggregation, speculative pending bounds, full-lane page reservation, and response producer/reader permit ownership). The runner mutates Rust source, requires behavioral failure, restores source, and reruns the clean conformance suite.
 
-## Speculative accounting
+## TLA+ models and Rust conformance
 
-`Speculation.tla` checks two lanes, seven drafts per lane, target width eight,
-physical packed capacity five, 64-token pages, and six submissions with at most
-two queued frames. Requests start at consumed position 58 with one output token
-and context extent 90. Completion explores every positive per-lane emitted-count
-pair fitting physical capacity. Invariants bound pending progress, output and
-context extents, and storage through each lane's full target ceiling.
-`Speculation16.cfg` additionally checks fifteen drafts, target width sixteen,
-packed capacity nine, and initial consumed position 54 under the same remaining
-bounds. Both configurations cross a page boundary with the full lane ceiling
-before pending advance crosses it.
+Each model is checked exhaustively by TLC under its `.cfg` bounds, and a Rust test drives the corresponding production entry points, emits integer state projections for observed edges, and checks every observed edge with TLC against the model's `AllowedEdge` relation and invariants (see `verification/helios-lifecycle/*.{tla,cfg}` and `check.py` for exact bounds and integer projection layouts):
 
 The Rust fixture drives `RequestScheduler::plan`, `commit`, and `complete` across
 one/two lanes, widths one through eight plus nine and sixteen, page sizes
@@ -349,6 +323,33 @@ aggregate count, error and bytes, followed by rank outstanding counts and active
 rank count. Duplicate in-flight submission and empty polling are checked too.
 CUDA copies, physical slab ownership, worker channel lifetimes, shutdown drain,
 and scheduler cancellation require their separate contracts and execution tests.
+
+## Copy Engine gate
+
+`CopyEngineGate.tla` checks `CopyEngineGate` (`helios/src/offload/copy_gate.rs`)
+with `MaxPeers = 2`, `MaxOffload = 3`, and `MaxStreak = 4`, matching the
+production 2-frame pipelining window and `MAX_PEER_STREAK_WHILE_OFFLOAD_WAITING = 4`.
+Actions model immediate peer-copy entry, peer waiting, peer wakeup, peer wait
+timeout, peer exit (including bounded offload-wave arming), immediate offload
+entry, offload waiting, offload wakeup, non-blocking `try_enter_offload_batch`
+rejection, and offload exit.
+
+Invariants enforce strict mutual exclusion between active peer-copy graphs and
+active offload Copy Engine batches (`MutualExclusion`), drainability of every
+armed offload fairness wave (`OffloadWaveDrainable`: `turn = OffloadTurn`
+implies `0 < waveRemaining <= offloadWaiting` and `peerActive = 0`, while
+`turn = PeerTurn` implies `waveRemaining = 0`), and deadlock freedom whenever
+either side is waiting (`ProgressAvailable`).
+
+`offload::copy_gate::tests::copy_engine_gate_matches_model` explores the
+bounded reachable state graph through the production `CopyEngineGate` transition
+helpers, `should_yield_to_offload()`, and `try_enter_offload_batch()`, emitting
+a 7-integer projection (`peerActive`, `peerWaiting`, `offloadActive`,
+`offloadWaiting`, saturated `peerStreak`, `turn`, `waveRemaining`) checked
+against `CopyEngineGate.AllowedEdge`. TLA+ mutations in `check.py --mutations`
+verify that removing mutual-exclusion checks, leaving `turn = OffloadTurn`
+after draining the wave, or starving armed offload waves behind waiting peers
+violates `MutualExclusion`, `OffloadWaveDrainable`, and `ProgressAvailable`.
 
 ## Asynchronous extent transfer scheduling
 
@@ -390,171 +391,42 @@ integration tests.
 
 ## Assumptions and limits
 
-Scheduler methods are atomic relative to other scheduler calls because one
-worker owns their mutable state. The executor must supply ordered aggregate
-completion fences and truthful drain confirmation. This check verifies how the
-scheduler consumes those signals; it does not verify their CUDA or rank-thread
-implementation.
-
-The rank-helper and `DispatchRing` checks cover the extracted bookkeeping
-predicates, lock-free atomic protocol, and host drain loop. They do not execute
-`poll_ranks`, `rank_loop`, poison handling, or `close` against CUDA, and do not
-establish all-rank hardware drain or collective progress. The socket coordinator
-in `execution/parallel.rs` shares `protocol.rs`, while its socket I/O and peer
-control loop remain outside these checks.
-
-The model permits any nonempty live cohort with a compatible feedback barrier.
-It does not prove scheduling-policy choices or fairness. It checks safety only;
-failed drain can retain resources indefinitely. The initial decode fixture and
-ordinary completion records do not cover speculative acceptance, kernel state
-updates, prefix-cache compaction, snapshot aliases, offload transfers, or GPU
-inactive-row writes. The separate CPU checks above cover host bookkeeping for
-speculation, cache compaction, aliases, and transfer aggregation. They do not
-establish kernel state updates, physical memory reuse, or inactive-row behavior.
-
-## Maintain correspondence
-
-Use [verification selection guidance](../../docs/verification.md) to decide
-whether a change needs an ordinary test, a Kani harness, a TLA+ model, or real
-GPU execution.
-
-When a covered method changes, review its state updates and rejection paths
-against the model operations and Rust projection. Change an operation only when
-the implementation contract changes. Replay a counterexample through the actual
-Rust methods before treating it as a runtime defect. Keep an implementation
-failure distinct from an inaccurate abstraction or unsupported tooling.
-
-Use pstack's `statechart` skill to interpret TLA+ results and
-`maintain-formal-verification-skill` when covered code changes without updating
-the checks. Neither skill is stored in this repository. A deliberate source mutation must fail the corresponding Rust test
-or observed-edge check before the verification is used to guard that property.
+- Scheduler methods are serialized by one worker; the executor must supply ordered aggregate completion fences and truthful drain confirmation. These checks verify how host bookkeeping consumes those signals, not CUDA stream/kernel ordering, inactive-row GPU writes, physical memory aliasing, or live multi-GPU collectives.
+- `RankProtocol` and `DispatchRing` verify extracted helpers, lock-free atomics, and host drain; `poll_ranks`, `rank_loop`, poison teardown, `close` against CUDA, and `execution/parallel.rs`'s socket loop require their own execution tests.
+- Bounded Rust trace conformance prunes equivalent projected states and checks finite depths; it checks safety only (failed drain may retain resources indefinitely) and is not an unbounded refinement proof.
+- When covered Rust changes, review transitions, projections, bounds, and rejection assertions against the model; replay counterexamples against actual Rust before treating a violation as a runtime bug versus a modeling error. See [docs/verification.md](../../docs/verification.md) for check selection.
 
 ## Sequential Rust proofs
 
-Install the pinned Kani release and its matching compiler:
+Install pinned Kani `0.68.0` (CBMC 6.11.0, `nightly-2026-08-21`):
 
 ```sh
 cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
 ```
 
-Run the sequential validator proofs from the repository root:
+Run all Kani proofs (matches `.github/workflows/formal-verification.yml`; `--features runtime-core` is required to include `core::schema::kani_proofs`) and the accompanying manifest-lookup diagnostic test:
 
 ```sh
 cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib
-```
-
-The harnesses call production functions in `async_transfer/ring.rs`,
-`execution/transport.rs`, `model.rs`, `model/contract.rs`, and
-`output/tagged.rs`. They compile only under `cfg(kani)`
-and do not select a serving path. Kani 0.68.0 uses CBMC 6.11.0 and
-nightly-2026-08-21. Automatic safety and unwinding checks remain enabled. The
-completion harnesses use unwind bound 20, the 65-token mask-boundary harness
-uses 66, the state-view harnesses use 16, the output-parser `partial_marker`
-harnesses use 8, and the output-parser EOS-decision and closer-selection
-harnesses use 4.
-
-The vector safety harness supplies arbitrary `i64` fields and token IDs in
-owned vectors of every length zero through sixteen, including inactive and
-absent-vector cases. It checks that successful active-vector validation implies
-the declared count, token, mask, and cursor bounds. An arbitrary in-range index
-checks both emitted tokens and unused suffix entries. The positive harness
-covers well-formed active vectors with length and width one through sixteen,
-every permitted copy mask, and the default draft cursor. It prevents an
-always-rejecting validator from satisfying the complete suite.
-
-A separate mask-boundary harness uses 65-token storage, 63 or 64 offered drafts,
-one arbitrary `u32` emitted token, and an arbitrary `i64` mask. It checks that
-acceptance is equivalent to a nonnegative mask, including the maximum signed
-mask at both draft counts. Other vector geometries above sixteen are outside
-these proofs.
-
-The completion-contract harnesses check `model::validate_completion` against
-independent token upper-bound and history-cursor requirements. They supply any
-positive `u32` vocabulary, any `u32` cursor lag, arbitrary `i64` completion status,
-token IDs and consumed position, vector lengths zero through sixteen, optional
-vectors/cursors, and speculative or decode operation kind. Cursor arithmetic
-uses an `i128` oracle. Separate soundness and completeness harnesses check
-acceptance and rejection against the same requirements. Unrelated metadata is
-fixed; core validation is outside these harnesses. Counts, token lower bounds,
-and status validity belong to the transport and scheduler validators. Cursor lags larger
-than `u32::MAX` are outside this proof's domain.
-
-The containment proof uses arbitrary target-width offsets, strides, and extents,
-and representative equal or unequal buffer names. It compares the real
-`StateView::contains` result with overflow-free `u128` arithmetic.
-
-The storage-fit proof calls production `StateView::fits_storage`, which
-`StateView::validate` uses after resolving its buffer. It supplies arbitrary
-target-width offsets, view extents, byte strides, buffer extents, row counts,
-and element strides, with every dtype and independent empty/nonempty shape and
-stride vectors. An independent dtype-size table and `u128` arithmetic specify
-both acceptance and rejection, including overflow and exact boundaries. Each
-vector allocates one element before selecting its empty/single-element length;
-allocation sites are independent of the geometry cases.
-
-Four harnesses in `async_transfer/kani_proofs.rs` verify `async_transfer/ring.rs`
-against independent `u128` arithmetic oracles over arbitrary inputs:
-`control_layout_matches_u128_oracle` (`validate_control_layout`),
-`extent_entry_matches_u128_oracle` (`validate_extent_entry`),
-`resolve_pool_bytes_is_aligned_and_bounded` (`resolve_pool_bytes`, including
-alignment maximality), and
-`validate_command_guarantees_bounds_and_alignment_for_all_inputs`
-(`validate_command` across all opcodes, priorities, completion slots, bounce
-sentinels, and two-entry extent slices).
-
-Three harnesses in `core/schema.rs` (`core::schema::kani_proofs`) verify
-checked sizing and strided-initializer arithmetic against independent `u128`
-oracles across all `u64` inputs: `align_up_product_matches_u128_oracle`
-(`align_up_product`), `strided_source_matches_u128_oracle`
-(`validate_strided_source`), and `strided_field_matches_u128_oracle`
-(`validate_strided_field`).
-
-Run the accompanying manifest-lookup and diagnostic test:
-
-```sh
 cargo test --locked --manifest-path helios/Cargo.toml --lib \
   model::contract::tests::state_view_validation_resolves_buffers_and_preserves_storage_errors -- --exact
 ```
 
-That test checks lookup before geometry validation, exact error classifications
-and messages, malformed geometry, and equality boundaries. The numerical Kani
-proof excludes manifest lookup and diagnostic construction. Shape and stride
-vectors represent empty and single-element inputs; the predicate reads only
-their lengths and first elements. Core validity, allocation failure,
-resource-owner destruction, GPU state, and rank interleavings require their
-separate checks.
+Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enumerate exact proof functions with `git grep '#\[kani::proof\]' helios/src/`):
 
-The output-parser proofs verify four sequential properties in
-`helios/src/output/tagged.rs`:
+- `helios/src/async_transfer/kani_proofs.rs` (6 harnesses): control layout, extent entries, `resolve_pool_bytes`, `validate_command`, and host-RAM-aware bounce-pool bounds (including the 16 GiB threshold) against `u128` oracles.
+- `helios/src/core/schema.rs` (`core::schema::kani_proofs`, 9 harnesses, requires `--features runtime-core`): `align_up_product`, `validate_strided_source`, `checked_strided_span`, 2D/3D `validate_strided_field`, and periodic cluster collapse (`collapse_periodic_cluster`) disjointness/containment/interleaving proofs against `u128` oracles.
+- `helios/src/execution/transport/kani_proofs.rs`: completion-vector safety and reachability (lengths 0–16) plus 65-token / 63–64-draft signed copy-mask boundary.
+- `helios/src/model/kani_proofs.rs`: `model::validate_completion` soundness and completeness (lengths 0–16, `u32` vocab/cursor lag) against an `i128` oracle.
+- `helios/src/model/contract/kani_proofs.rs`: `StateView::contains`, `StateView::fits_storage` (all dtypes, empty/nonempty geometry via `u128` oracle; excludes manifest lookup covered by the `cargo test` above), and `core_parameter` validation/canonicalization.
+- `helios/src/output/tagged/kani_proofs.rs`: `partial_marker` ASCII oracle and UTF-8 char boundaries, `TaggedTools::eos_decision` (uses `mem::forget` on empty `Arc` fixture to isolate the borrowed method), and `select_candidate` up to the 1 MiB parser bound.
 
-- `partial_marker_ascii_matches_oracle` checks `partial_marker` against an
-  independent longest-proper-prefix specification across all ASCII strings of
-  length zero through six and three markers, including UTF-8 char-boundary
-  preservation on `text.len() - hold`.
-- `partial_marker_utf8_preserves_char_boundaries` checks `partial_marker`
-  across representative 1-, 2-, and 3-byte UTF-8 sequences and multibyte
-  markers.
-- `tagged_tools_eos_decision_enforces_termination_and_confirmation` checks
-  `TaggedTools::eos_decision` across all five `Termination` causes, both
-  `confirmed` states, and both `in_json_string` states: non-EOS always omits,
-  unconfirmed or `in_json_string` at EOS always rejects, and only confirmed
-  non-JSON-string EOS parses. It keeps the empty `Arc<[serde_json::Value]>`
-  fixture alive via `mem::forget` so the proof isolates the borrowed decision
-  method rather than `serde_json::Value::drop`.
-- `select_candidate_picks_earliest_closer_and_tracks_outer_closed` checks
-  `select_candidate` over all buffer lengths through the 1 MiB parser bound,
-  marker lengths 1 through 64, and distinct non-prefix outer/inner match
-  positions for overflow safety, earliest-closer selection, `end <= consumed <= buf_len`,
-  and `outer_closed == (end < consumed)`.
-
-JSON argument parsing, schema-guided coercion, dialect-specific tag grammars,
-and full streaming state-machine transitions remain covered by ordinary Rust
-unit, protocol, logprob, and mutation tests.
+Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.
 
 ## Mutation coverage with cargo-mutants
 
-Install cargo-mutants 27.1.0, then run the scoped rank-helper selection:
+Install `cargo-mutants` `27.1.0`. Run from the repository root with `TMPDIR="$PWD"` so the copied crate sits beside `eos/`, `selene/`, and `selene-manager/` (preserving relative dev/target dependency paths that `cargo-mutants` does not rewrite):
 
 ```sh
 TMPDIR="$PWD" cargo mutants --manifest-path helios/Cargo.toml --no-config \
@@ -564,26 +436,7 @@ TMPDIR="$PWD" cargo mutants --manifest-path helios/Cargo.toml --no-config \
   --jobs 1 --jobserver-tasks 4 --build-timeout 300 --timeout 30 \
   --output /tmp/flare-protocol-mutants --cargo-arg=--lib \
   -- execution::threaded::protocol_tests::
-```
 
-Run from the repository root. cargo-mutants 27.1.0 rewrites normal dependency
-paths in its copied crate but leaves development and target dependency paths
-relative. `TMPDIR="$PWD"` places the temporary copied crate beside `selene/`,
-`selene-manager/`, and `eos/`, preserving those paths. The original source remains
-unchanged, and the tool removes its temporary build tree afterward.
-
-The selection is expected to leave no surviving mutation; inspect any survivor
-as the [verification guidance](../../docs/verification.md#use-mutation-testing-to-check-sensitivity)
-describes. A mutation that does not compile is unviable and does not count as
-caught: constructing `Some(Default::default())` is unviable because `Pending`
-has no `Default` implementation.
-The tool does not generate every targeted fault, including changing `.all` to
-`.any` or ignoring a failed commit send. The optional `--mutations` runner checks
-those explicit faults separately.
-
-For the storage-fit predicate and its manifest-boundary test, run:
-
-```sh
 TMPDIR="$PWD" cargo mutants --manifest-path helios/Cargo.toml --no-config \
   --file src/model/contract.rs --re 'StateView::fits_storage' \
   --test-tool cargo --test-workspace=false --gitignore=false --cap-lints=false \
@@ -592,7 +445,4 @@ TMPDIR="$PWD" cargo mutants --manifest-path helios/Cargo.toml --no-config \
   -- model::contract::tests::state_view_validation_resolves_buffers_and_preserves_storage_errors
 ```
 
-This selection mutates the predicate into unconditional acceptance and
-rejection, weakened conjunctions, omitted shape checks, and incorrect
-comparisons, and is expected to leave no surviving mutation. The storage-fit
-Kani equivalence assertion detects a strict-boundary fault (`<=` changed to `<`).
+Both selections expect zero surviving mutations (unviable mutations such as `Some(Default::default())` on `Pending` do not count as caught). Faults that `cargo-mutants` does not synthesize (such as `.all` -> `.any` or ignoring a failed commit send) are checked separately by `check.py --mutations`; strict-boundary `<` vs `<=` on `fits_storage` is also caught by Kani.

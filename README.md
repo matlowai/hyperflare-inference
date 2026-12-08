@@ -4,7 +4,7 @@
 
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
 
-Hyperflare is a local inference server for NVIDIA SM120/SM121 GPUs, built for
+Hyperflare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs, built for
 long conversations, coding agents, and repeated tool use. Its goal is to make
 the memory, bandwidth, and compute in workstations and compact systems such
 as DGX Spark go further, while keeping generation responsive.
@@ -51,7 +51,8 @@ For native Windows development and serving prebuilt model cores, follow
 [Windows serving](docs/windows.md#build-and-test-on-windows).
 See the [CLI guide](docs/cli-design.md) for configuration, the
 [core principles](docs/core-principles.md) for the architectural boundary, and
-the [core design](docs/core-design.md) for the full architectural reasoning.
+[runtime core design](docs/runtime-core-design.md) and
+[GPU prefix cache](docs/gpu-prefix-cache.md) for runtime architecture.
 
 ## Licensing and contributions
 

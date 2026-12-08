@@ -202,3 +202,197 @@ def test_payload_sign_uses_external_source_profile_namespace(native, tmp_path):
     verified = fixtures.read(native, core, namespace="production-target",
                              weights=True, profile=target_profile)
     assert verified.returncode == 0, verified.stdout + verified.stderr
+
+
+def test_payload_assemble_lcm_and_relocate_weights_cli_cpu(tmp_path):
+    """Exercise Python->Heliopause LCM assembly and keyless relocate-weights without GPUs."""
+    from types import SimpleNamespace
+    from safetensors import safe_open
+    from ignition.cli import publishing
+    from ignition.preparation.core_snapshot import payload_assemble_lcm, payload_form
+    from tests.preparation import payload_fixture as pf
+
+    signer = publisher()
+    src_a = pf.publish(tmp_path / "src-a", signer)
+    # Publish a second TP2 deployment sharing weight bytes with TP1.
+    src_b_r0 = pf.rank_source(tmp_path / "src-b" / "r0", data=b"weight-bytes")
+    src_b_r1 = pf.rank_source(tmp_path / "src-b" / "r1", data=b"weight-bytes")
+    src_b = tmp_path / "src-b" / "core"
+    from ignition.preparation.core_file import combine
+    combine(src_b, [src_b_r0, src_b_r1], [], publisher=signer)
+
+    assembled = tmp_path / "assembled"
+    report = payload_assemble_lcm(
+        [src_a, src_b],
+        assembled,
+        publisher=signer,
+        profiles=[profile()],
+        accepted=signer.namespace,
+        target_accepted=signer.namespace,
+        fail_on_divergence=True,
+    )
+    assert payload_form(assembled) == "directory"
+    assert report.deployments == 2
+    assert report.divergences == []
+    with safe_open(assembled / "model.safetensors", framework="numpy") as primary:
+        assert "flare.derivations" not in primary.keys()
+        manifest_before = primary.get_tensor("flare.manifest").tobytes()
+
+    # Keyless relocation via CLI handler must keep flare.manifest byte-for-byte identical
+    # and omit relocated companion files under the selected prefix.
+    relocated_dir = tmp_path / "relocated"
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    publishing.relocate_weights(
+        SimpleNamespace(
+            core=assembled,
+            weight_repo=f"example-org/example-weights@{commit}",
+            output=relocated_dir,
+            prefix="deployments/",
+        )
+    )
+    assert payload_form(relocated_dir) == "directory"
+    with safe_open(relocated_dir / "model.safetensors", framework="numpy") as primary:
+        assert primary.get_tensor("flare.manifest").tobytes() == manifest_before
+        loc_bytes = primary.get_tensor("flare.locations").tobytes()
+    locations = pf.schema()("LocationSet").FromString(loc_bytes)
+    assert len(locations.external_repositories) == 1
+    assert locations.external_repositories[0].repository == "example-org/example-weights"
+    assert locations.external_repositories[0].commit_sha == commit
+    relocated_files = [
+        loc.file for loc in locations.locations if loc.external_repository_id == 1
+    ]
+    assert relocated_files
+    for rel in relocated_files:
+        assert not (relocated_dir / rel).exists()
+
+
+def test_chained_relocate_weights_allocates_distinct_hint_ids_and_validates_prefix(tmp_path):
+    """Two-step relocate-weights preserves flare.manifest, assigns hint ids 1 and 2, and rejects invalid prefixes."""
+    from types import SimpleNamespace
+    from safetensors import safe_open
+    from ignition.cli import publishing
+    from ignition.errors import UsageError
+    from ignition.preparation.core_file import combine
+    from ignition.preparation.core_snapshot import payload_assemble_lcm, payload_form, payload_relocate
+    from tests.preparation import payload_fixture as pf
+
+    signer = publisher()
+    src_tp1 = pf.publish(tmp_path / "src-tp1", signer)
+    src_tp2_r0 = pf.rank_source(tmp_path / "src-tp2" / "r0", data=b"tp2-rank0-weights")
+    src_tp2_r1 = pf.rank_source(tmp_path / "src-tp2" / "r1", data=b"tp2-rank1-weights")
+    src_tp2 = tmp_path / "src-tp2" / "core"
+    combine(src_tp2, [src_tp2_r0, src_tp2_r1], [], publisher=signer)
+
+    assembled = tmp_path / "assembled"
+    payload_assemble_lcm(
+        [src_tp1, src_tp2],
+        assembled,
+        publisher=signer,
+        profiles=[profile()],
+        accepted=signer.namespace,
+        target_accepted=signer.namespace,
+        fail_on_divergence=True,
+    )
+    with safe_open(assembled / "model.safetensors", framework="numpy") as primary:
+        manifest_orig = primary.get_tensor("flare.manifest").tobytes()
+        loc_orig = pf.schema()("LocationSet").FromString(primary.get_tensor("flare.locations").tobytes())
+
+    companion_dirs = sorted({loc.file.split("/", 1)[0] + "/" for loc in loc_orig.locations if "/" in loc.file})
+    # Pick two distinct companion prefixes from the assembled core (e.g. distinct deployment subtrees).
+    deployment_prefixes = sorted({
+        "/".join(loc.file.split("/")[:2]) + "/"
+        for loc in loc_orig.locations
+        if loc.file.startswith("deployments/") and loc.file.count("/") >= 2
+    })
+    assert len(deployment_prefixes) >= 2, f"expected >=2 deployment prefixes, got {companion_dirs} / {deployment_prefixes}"
+    prefix_a, prefix_b = deployment_prefixes[0], deployment_prefixes[1]
+
+    commit_a = "1111111111111111111111111111111111111111"
+    commit_b = "2222222222222222222222222222222222222222"
+
+    step1 = tmp_path / "step1"
+    publishing.relocate_weights(
+        SimpleNamespace(
+            core=assembled,
+            weight_repo=f"example-org/weights-a@{commit_a}",
+            output=step1,
+            prefix=prefix_a,
+        )
+    )
+    assert payload_form(step1) == "directory"
+
+    step2 = tmp_path / "step2"
+    publishing.relocate_weights(
+        SimpleNamespace(
+            core=step1,
+            weight_repo=f"example-org/weights-b@{commit_b}",
+            output=step2,
+            prefix=prefix_b,
+        )
+    )
+    assert payload_form(step2) == "directory"
+
+    with safe_open(step2 / "model.safetensors", framework="numpy") as primary:
+        assert primary.get_tensor("flare.manifest").tobytes() == manifest_orig
+        loc_final = pf.schema()("LocationSet").FromString(primary.get_tensor("flare.locations").tobytes())
+
+    hints_by_id = {h.id: (h.repository, h.commit_sha) for h in loc_final.external_repositories}
+    assert hints_by_id == {
+        1: ("example-org/weights-a", commit_a),
+        2: ("example-org/weights-b", commit_b),
+    }
+    relocated_a = [loc.file for loc in loc_final.locations if loc.external_repository_id == 1]
+    relocated_b = [loc.file for loc in loc_final.locations if loc.external_repository_id == 2]
+    assert relocated_a and all(f.startswith(prefix_a) for f in relocated_a)
+    assert relocated_b and all(f.startswith(prefix_b) for f in relocated_b)
+    for rel in (*relocated_a, *relocated_b):
+        assert not (step2 / rel).exists()
+
+    # Re-relocating a remaining prefix to the same repository and commit reuses existing hint id 1.
+    remaining_local = [loc.file for loc in loc_final.locations if loc.file and loc.external_repository_id == 0]
+    if remaining_local:
+        step3 = tmp_path / "step3"
+        publishing.relocate_weights(
+            SimpleNamespace(
+                core=step2,
+                weight_repo=f"example-org/weights-a@{commit_a}",
+                output=step3,
+                prefix=remaining_local[0],
+            )
+        )
+        with safe_open(step3 / "model.safetensors", framework="numpy") as primary:
+            assert primary.get_tensor("flare.manifest").tobytes() == manifest_orig
+            loc_step3 = pf.schema()("LocationSet").FromString(primary.get_tensor("flare.locations").tobytes())
+        assert {h.id: (h.repository, h.commit_sha) for h in loc_step3.external_repositories} == hints_by_id
+
+    # Invalid prefixes and zero-matching prefixes must be rejected cleanly.
+    for bad_prefix in ("", "/weights/", "weights/../escape/", "weights\\bad"):
+        with pytest.raises(UsageError, match="--prefix"):
+            publishing.relocate_weights(
+                SimpleNamespace(
+                    core=assembled,
+                    weight_repo=f"example-org/weights-a@{commit_a}",
+                    output=tmp_path / f"bad-{abs(hash(bad_prefix))}",
+                    prefix=bad_prefix,
+                )
+            )
+
+    with pytest.raises(UsageError, match="no companion payloads match --prefix"):
+        publishing.relocate_weights(
+            SimpleNamespace(
+                core=assembled,
+                weight_repo=f"example-org/weights-a@{commit_a}",
+                output=tmp_path / "zero-match",
+                prefix="nonexistent-prefix/",
+            )
+        )
+
+    # Conflicting explicit relocated map + relocate_prefix is rejected.
+    with pytest.raises(ValueError, match="relocate_prefix"):
+        payload_relocate(
+            assembled,
+            tmp_path / "conflict",
+            external_repositories=[{"id": 1, "repository": "example-org/weights-a", "commit_sha": commit_a}],
+            relocated={"00" * 32: [1, "weights/a.safetensors"]},
+            relocate_prefix="weights/",
+        )

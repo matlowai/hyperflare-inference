@@ -10,6 +10,8 @@ pub struct HubOptions {
     pub token_file: Option<PathBuf>,
     pub offline: bool,
     pub tensor_parallel: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
     #[serde(alias = "model_cache", alias = "package_cache")]
     pub core_cache: Option<PathBuf>,
     #[serde(skip)]

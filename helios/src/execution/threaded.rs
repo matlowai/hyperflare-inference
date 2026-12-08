@@ -6,7 +6,15 @@
 
 //! Coordinated CUDA ranks sharing one process address space.
 
-use super::{ExecutionManifest, FrameCompletion, GraphExecutor, Upload};
+use super::{
+    ExecutionManifest, FrameCompletion, GraphExecutor, Upload,
+    watchdog::{
+        CacheAligned, RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard,
+        WatchdogState,
+    },
+};
+#[cfg(test)]
+use super::watchdog::WedgeReason;
 use crate::{Error, ExecutionError, Result, Shutdown, cache::Fence};
 use std::{
     cell::UnsafeCell,
@@ -21,8 +29,6 @@ use std::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(120);
-const WATCHDOG_GRACE: Duration = Duration::from_secs(30);
-const WATCHDOG_POLL: Duration = Duration::from_secs(1);
 const HANDOFF_POLL: Duration = Duration::from_micros(500);
 const STACK_UPLOAD_CAPACITY: usize = 64;
 const MAX_RANKS: usize = 16;
@@ -90,9 +96,6 @@ fn spin_wait_until<T>(timeout: Duration, mut poll: impl FnMut() -> Option<T>) ->
         }
     }
 }
-
-#[repr(align(64))]
-struct CacheAligned<T>(T);
 
 #[derive(Clone, Copy)]
 struct SlotUpload {
@@ -546,213 +549,6 @@ fn drain_outstanding_frames<S, T>(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WedgeReason {
-    /// A peer rank exited while the coordinator remained outside teardown past `peer_exit_grace`.
-    PeerExitedWithoutRecovery { elapsed: Duration },
-    /// Coordinator remained busy or held in-flight frames with no forward progress past `stall_timeout`.
-    CoordinatorStalled { elapsed: Duration },
-    /// Coordinator entered teardown (`close()`) and failed to return within `stall_timeout`.
-    CloseStalled { elapsed: Duration },
-}
-
-/// Lock-free heartbeat state observed by [`RankWedgeWatchdog`].
-struct WatchdogState {
-    activity: CacheAligned<AtomicU64>,
-    busy: CacheAligned<AtomicBool>,
-    closing: CacheAligned<AtomicBool>,
-    stopped: CacheAligned<AtomicBool>,
-    wake_lock: Mutex<()>,
-    wake: Condvar,
-}
-
-impl WatchdogState {
-    fn new() -> Self {
-        Self {
-            activity: CacheAligned(AtomicU64::new(0)),
-            busy: CacheAligned(AtomicBool::new(false)),
-            closing: CacheAligned(AtomicBool::new(false)),
-            stopped: CacheAligned(AtomicBool::new(false)),
-            wake_lock: Mutex::new(()),
-            wake: Condvar::new(),
-        }
-    }
-
-    fn wake(&self) {
-        let _guard = self.wake_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.wake.notify_all();
-    }
-
-    fn mark_busy(&self) {
-        if !self.busy.0.swap(true, Ordering::AcqRel) {
-            self.wake();
-        }
-    }
-
-    fn record_progress(&self) {
-        self.activity.0.fetch_add(1, Ordering::Release);
-    }
-
-    fn begin_close(&self) {
-        self.closing.0.store(true, Ordering::Release);
-        self.activity.0.fetch_add(1, Ordering::Release);
-        self.wake();
-    }
-
-    fn stop(&self) {
-        self.stopped.0.store(true, Ordering::Release);
-        self.wake();
-    }
-}
-
-struct WatchdogCallGuard {
-    state: Arc<WatchdogState>,
-    keep_busy: bool,
-}
-
-impl WatchdogCallGuard {
-    fn enter(state: &Arc<WatchdogState>, keep_busy: bool) -> Self {
-        state.mark_busy();
-        Self {
-            state: Arc::clone(state),
-            keep_busy,
-        }
-    }
-}
-
-impl Drop for WatchdogCallGuard {
-    fn drop(&mut self) {
-        if !self.keep_busy {
-            self.state.busy.0.store(false, Ordering::Release);
-        }
-    }
-}
-
-/// Background monitor that detects unrecoverable CUDA driver wedges on rank zero
-/// (when software deadlines in `poll_ranks` or `coordinate_step` cannot execute because
-/// the coordinator thread is blocked inside `libcuda.so`).
-struct RankWedgeWatchdog {
-    state: Arc<WatchdogState>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl RankWedgeWatchdog {
-    fn spawn(
-        ring: Arc<DispatchRing>,
-        state: Arc<WatchdogState>,
-        stall_timeout: Duration,
-        peer_exit_grace: Duration,
-        poll_interval: Duration,
-        on_wedge: impl FnOnce(WedgeReason) + Send + 'static,
-    ) -> Result<Self> {
-        let thread_state = state.clone();
-        let thread = thread::Builder::new()
-            .name("flare-watchdog".into())
-            .spawn(move || {
-                let mut last_activity = thread_state.activity.0.load(Ordering::Acquire);
-                let mut stall_since: Option<Instant> = None;
-                let mut peer_exit_since: Option<Instant> = None;
-                let mut close_since: Option<Instant> = None;
-                let mut on_wedge = Some(on_wedge);
-                loop {
-                    if thread_state.stopped.0.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let busy = thread_state.busy.0.load(Ordering::Acquire);
-                    let closing = thread_state.closing.0.load(Ordering::Acquire);
-                    let peer_exited = ring.peer_exited();
-                    if !busy && !closing && !peer_exited {
-                        stall_since = None;
-                        peer_exit_since = None;
-                        close_since = None;
-                        let guard = thread_state
-                            .wake_lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        drop(thread_state.wake.wait_while(guard, |_| {
-                            !thread_state.stopped.0.load(Ordering::Acquire)
-                                && !thread_state.busy.0.load(Ordering::Acquire)
-                                && !thread_state.closing.0.load(Ordering::Acquire)
-                                && !ring.peer_exited()
-                        }));
-                        continue;
-                    }
-                    let now = Instant::now();
-                    if closing {
-                        let current = thread_state.activity.0.load(Ordering::Acquire);
-                        if current != last_activity {
-                            last_activity = current;
-                            close_since = Some(now);
-                        } else {
-                            let since = *close_since.get_or_insert(now);
-                            let elapsed = now.saturating_duration_since(since);
-                            if elapsed >= stall_timeout {
-                                if let Some(fire) = on_wedge.take() {
-                                    fire(WedgeReason::CloseStalled { elapsed });
-                                }
-                                break;
-                            }
-                        }
-                    } else {
-                        close_since = None;
-                        if peer_exited {
-                            let since = *peer_exit_since.get_or_insert(now);
-                            let elapsed = now.saturating_duration_since(since);
-                            if elapsed >= peer_exit_grace {
-                                if let Some(fire) = on_wedge.take() {
-                                    fire(WedgeReason::PeerExitedWithoutRecovery { elapsed });
-                                }
-                                break;
-                            }
-                        } else {
-                            peer_exit_since = None;
-                        }
-                        if busy {
-                            let current = thread_state.activity.0.load(Ordering::Acquire);
-                            if current != last_activity {
-                                last_activity = current;
-                                stall_since = Some(now);
-                            } else {
-                                let since = *stall_since.get_or_insert(now);
-                                let elapsed = now.saturating_duration_since(since);
-                                if elapsed >= stall_timeout {
-                                    if let Some(fire) = on_wedge.take() {
-                                        fire(WedgeReason::CoordinatorStalled { elapsed });
-                                    }
-                                    break;
-                                }
-                            }
-                        } else {
-                            stall_since = None;
-                        }
-                    }
-                    let guard = thread_state
-                        .wake_lock
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if thread_state.stopped.0.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let _ = thread_state.wake.wait_timeout(guard, poll_interval);
-                }
-            })
-            .map_err(|e| invalid(format!("cannot start rank wedge watchdog: {e}")))?;
-        Ok(Self {
-            state,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for RankWedgeWatchdog {
-    fn drop(&mut self) {
-        self.state.stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 struct PeerExitGuard {
     ring: Arc<DispatchRing>,
     watchdog: Arc<WatchdogState>,
@@ -1074,9 +870,11 @@ impl ThreadedExecutor {
             return Err(error);
         }
         result.started = true;
+        let ring_for_watchdog = result.ring.clone();
         let ring_for_log = result.ring.clone();
         result.watchdog = Some(RankWedgeWatchdog::spawn(
-            result.ring.clone(),
+            "flare-watchdog",
+            move || ring_for_watchdog.peer_exited(),
             result.watchdog_state.clone(),
             TIMEOUT + WATCHDOG_GRACE,
             WATCHDOG_GRACE,
@@ -1924,18 +1722,8 @@ mod tests {
                         Index {
                             tables: vec![Table {
                                 planes: crate::engram::Planes::two(
-                                    Plane {
-                                        file: rank,
-                                        offset: rank as u64 * 4096,
-                                        nbytes: (100 + rank) * 256,
-                                        row_bytes: 256,
-                                    },
-                                    Plane {
-                                        file: rank,
-                                        offset: rank as u64 * 4096,
-                                        nbytes: (100 + rank) * 8,
-                                        row_bytes: 8,
-                                    },
+                                    Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
+                                    Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
                                 ),
                                 partition: partitioned.then_some(rank),
                                 heads: 24,
@@ -2066,18 +1854,8 @@ mod tests {
                             Index {
                                 tables: vec![Table {
                                     planes: crate::engram::Planes::two(
-                                        Plane {
-                                            file: rank,
-                                            offset: rank as u64 * 4096,
-                                            nbytes: (100 + rank) * 256,
-                                            row_bytes: 256,
-                                        },
-                                        Plane {
-                                            file: rank,
-                                            offset: rank as u64 * 4096,
-                                            nbytes: (100 + rank) * 8,
-                                            row_bytes: 8,
-                                        },
+                                        Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
+                                        Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
                                     ),
                                     partition: partitioned.then_some(rank),
                                     heads: 24,
@@ -4204,8 +3982,10 @@ mod tests {
         let ring = Arc::new(DispatchRing::new(16, 2));
         let state = Arc::new(WatchdogState::new());
         let (tx, rx) = mpsc::channel();
+        let ring_for_wd = ring.clone();
         let watchdog = RankWedgeWatchdog::spawn(
-            ring.clone(),
+            "flare-watchdog",
+            move || ring_for_wd.peer_exited(),
             state.clone(),
             Duration::from_secs(5),
             Duration::from_millis(25),
@@ -4240,7 +4020,8 @@ mod tests {
         let state = Arc::new(WatchdogState::new());
         let (tx, rx) = mpsc::channel();
         let watchdog = RankWedgeWatchdog::spawn(
-            ring,
+            "flare-watchdog",
+            move || ring.peer_exited(),
             state.clone(),
             Duration::from_millis(30),
             Duration::from_secs(5),
@@ -4269,7 +4050,8 @@ mod tests {
         let state = Arc::new(WatchdogState::new());
         let (tx, rx) = mpsc::channel();
         let watchdog = RankWedgeWatchdog::spawn(
-            ring,
+            "flare-watchdog",
+            move || ring.peer_exited(),
             state.clone(),
             Duration::from_millis(40),
             Duration::from_millis(20),

@@ -200,6 +200,7 @@ class Plan:
     tuning_gpus: tuple[Gpu, ...] = ()
     tuning_replica: TuningReplica | None = None
     benchmark_selection: BenchmarkSelection | None = None
+    lcm_shards: int | None = None
 
     def __post_init__(self):
         if not isinstance(self.parameters, RecipeParameters):
@@ -244,6 +245,8 @@ class Plan:
 
     @property
     def parameter_context(self) -> ParameterContext:
+        from ignition.preparation.core_snapshot import current_lcm_shards
+
         return ParameterContext(
             recipe=self.recipe,
             checkpoint=self.checkpoint,
@@ -251,6 +254,7 @@ class Plan:
             defaults=self.recipe.parameters,
             gpus=self.gpus,
             world_size=self.world_size,
+            lcm_shards=self.lcm_shards if self.lcm_shards is not None else current_lcm_shards(),
         )
 
     @property
@@ -472,15 +476,19 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         parameters: RecipeParameters | None = None,
         reserve_bytes: int | None = None,
         cache_states: int | None = None,
-        explicit_flags: frozenset[str] = frozenset()) -> Plan:
+        explicit_flags: frozenset[str] = frozenset(),
+        lcm_shards: int | None = None) -> Plan:
     """Size pages and the prefix cache to the supply; the result may not fit.
 
     Weights come from the checkpoint's stored tensors and graphs and scratch from
     the recipe's estimate, adjusted through `parameters` hooks.
     """
+    from ignition.preparation.core_snapshot import current_lcm_shards
+
     params = _normalize_parameters(recipe, parameters, reserve_bytes)
     _validate_checkpoint_context(recipe, checkpoint)
     params = replace(params, tensor_parallel=len(gpus))
+    effective_lcm_shards = current_lcm_shards() if lcm_shards is None else lcm_shards
     context = ParameterContext(
         recipe=recipe,
         checkpoint=checkpoint,
@@ -488,6 +496,7 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         defaults=recipe.parameters,
         gpus=gpus,
         world_size=len(gpus),
+        lcm_shards=effective_lcm_shards,
         explicit_flags=explicit_flags,
     )
     params.validate(context)
@@ -504,6 +513,7 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         pages=0,
         weights_bytes=weights,
         graph_bytes=costs.graph_bytes,
+        lcm_shards=effective_lcm_shards,
     )
     available = plan.supply_bytes - plan.fixed_bytes
     target = min(CACHE_STATES_PER_REQUEST * plan.concurrency, max(1, available // costs.state_row_bytes))
@@ -560,19 +570,24 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
          parameters: RecipeParameters | None = None,
          reserve_bytes: int | None = None,
          cache_states: int | None = None,
-         explicit_flags: frozenset[str] = frozenset()) -> Plan:
+         explicit_flags: frozenset[str] = frozenset(),
+         lcm_shards: int | None = None) -> Plan:
     """Select GPUs and size the plan, or raise a capacity error that lists working settings.
 
     Without `selected`, the plan uses the smallest supported tensor-parallel size
     for which enough GPUs fit, taking the first such GPUs in index order.
     """
+    from ignition.preparation.core_snapshot import current_lcm_shards
+
     params = _normalize_parameters(recipe, parameters, reserve_bytes)
     _validate_checkpoint_context(recipe, checkpoint)
+    effective_lcm_shards = current_lcm_shards() if lcm_shards is None else lcm_shards
     pre_context = ParameterContext(
         recipe=recipe,
         checkpoint=checkpoint,
         root=params,
         defaults=recipe.parameters,
+        lcm_shards=effective_lcm_shards,
         explicit_flags=explicit_flags,
     )
     params.validate(pre_context)
@@ -608,7 +623,8 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     def fitted(group: tuple[Gpu, ...], candidate_params: RecipeParameters = params, *,
                flags: frozenset[str] = explicit_flags) -> Plan:
         return fit(
-            recipe, checkpoint, group, parameters=candidate_params, cache_states=cache_states, explicit_flags=flags,
+            recipe, checkpoint, group, parameters=candidate_params, cache_states=cache_states,
+            explicit_flags=flags, lcm_shards=effective_lcm_shards,
         )
 
     def automatic(world_size: int, candidate_params: RecipeParameters = params, *,
@@ -653,6 +669,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         defaults=recipe.parameters,
         gpus=closest.gpus,
         world_size=closest.world_size,
+        lcm_shards=effective_lcm_shards,
         explicit_flags=explicit_flags,
     )
     options.extend(params.capacity_relief_options(attempt, relief_context))

@@ -7,6 +7,7 @@
 //! Fixed-capacity graph execution over two pinned transport frames.
 
 mod manifest;
+pub(crate) use manifest::valid_packed_prefill_geometry;
 mod parallel;
 mod rank_stream;
 mod ranks;
@@ -17,6 +18,7 @@ pub mod rendezvous;
 pub mod roce;
 pub mod roce_fabric;
 mod threaded;
+mod watchdog;
 pub use rank_stream::RankStream;
 pub use ranks::RankPeers;
 mod transport;

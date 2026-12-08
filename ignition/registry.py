@@ -167,9 +167,16 @@ class ResolvedModel:
 
     def assets(self, hub_cache: Path) -> Path:
         """Return the directory holding carrier safetensors and frontend assets."""
+        snapshot = self.snapshot(hub_cache)
+        overlay = self.checkpoint.overlay
+        if overlay is None:
+            return snapshot
         from ignition.preparation.checkpoint import checkpoint_assets_root
 
-        return checkpoint_assets_root(self.snapshot(hub_cache), self.checkpoint.overlay)
+        try:
+            return checkpoint_assets_root(snapshot, overlay)
+        except ValueError as error:
+            raise UsageError(f"{snapshot} has an invalid overlay release: {error}") from error
 
     def verify(self, hub_cache: Path, *, complete: bool | None = None) -> None:
         """Check checkpoint metadata; recipes validate tensor storage and geometry.
@@ -307,7 +314,13 @@ def _replacement(qualified: Checkpoint, repository: str, revision: str, stored_b
 
 def _resolve_replacement(recipe: Recipe, qualified: Checkpoint, metadata: Path, repository: str,
                          revision: str, stored_bytes: int, source: str) -> Checkpoint:
-    """Describe an unregistered checkpoint, letting the recipe inspect alternate weight containers."""
+    """Describe an unregistered checkpoint, letting the recipe inspect alternate weight containers.
+
+    `metadata` is the directory holding `config.json`: the checkpoint root for
+    plain checkpoints, `metadata/` for MXFP4-CSF containers, and
+    `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
+    for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
+    """
     replacement = _replacement(qualified, repository, revision, stored_bytes)
     if recipe.inspect_replacement is None:
         return replacement
@@ -329,18 +342,61 @@ def _resolve_replacement(recipe: Recipe, qualified: Checkpoint, metadata: Path, 
     return inspected
 
 
+def _is_commit_sha(revision: str | None) -> bool:
+    return (
+        isinstance(revision, str)
+        and len(revision) == 40
+        and all(ch in "0123456789abcdefABCDEF" for ch in revision)
+    )
+
+
+def _snapshot_commit(downloaded: Path, filename: str) -> str | None:
+    """Return the 40-hex Hub snapshot commit directory name from a downloaded path, or None."""
+    depth = len(PurePosixPath(filename).parts) - 1
+    if depth < 0 or depth >= len(downloaded.parents):
+        return None
+    candidate = downloaded.parents[depth].name
+    return candidate if _is_commit_sha(candidate) else None
+
+
+def _pin_hub_revision(revision: str | None, downloaded: Path, filename: str) -> str | None:
+    """Pin an unset or mutable Hub revision to the resolved 40-hex snapshot commit SHA."""
+    if _is_commit_sha(revision):
+        return revision
+    return _snapshot_commit(downloaded, filename) or revision
+
+
+def _overlays_for_manifests(
+    selected: Sequence[CheckpointOverlay],
+    all_overlays: tuple[CheckpointOverlay, ...],
+) -> tuple[CheckpointOverlay, ...]:
+    """Expand `selected` to every overlay in `all_overlays` sharing a manifest filename with it."""
+    manifests = {overlay.manifest for overlay in selected}
+    if not manifests:
+        return ()
+    return tuple(overlay for overlay in all_overlays if overlay.manifest in manifests)
+
+
 def _hub_metadata(repository: str, revision: str | None, hub_cache: Path | None,
                   recipes: Sequence[Recipe]) -> tuple[Path, Path]:
     """Fetch a repository's root config and safetensors index without its tensors."""
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
 
+    active_revision = revision
     try:
-        return tuple(Path(hf_hub_download(repository, name, revision=revision, cache_dir=hub_cache))
-                     for name in ("config.json", "model.safetensors.index.json"))
+        config_path = Path(hf_hub_download(repository, "config.json", revision=active_revision, cache_dir=hub_cache))
+        active_revision = _pin_hub_revision(active_revision, config_path, "config.json")
+        index_path = Path(
+            hf_hub_download(repository, "model.safetensors.index.json", revision=active_revision, cache_dir=hub_cache)
+        )
+        return config_path, index_path
     except (RepositoryNotFoundError, RevisionNotFoundError, EntryNotFoundError) as error:
-        raise _unsupported(f"{repository}{'@' + revision if revision else ''} is not a safetensors checkpoint"
-                           f" on Hugging Face: {type(error).__name__}", recipes) from error
+        raise _unsupported(
+            f"{repository}{'@' + active_revision if active_revision else ''} is not a safetensors checkpoint"
+            f" on Hugging Face: {type(error).__name__}",
+            recipes,
+        ) from error
     except Exception as error:  # noqa: BLE001 - Network and authorization failures share one exit code.
         raise FetchError(f"cannot read {repository} from Hugging Face: {error}") from error
 
@@ -350,29 +406,45 @@ def _hub_overlay_metadata(
     revision: str | None,
     hub_cache: Path | None,
     overlays: tuple[CheckpointOverlay, ...],
+    recipes: Sequence[Recipe],
+    *,
+    parsed_by_name: dict[str, dict | None] | None = None,
+    root_metadata: tuple[Path, Path] | None = None,
+    pinned_revision: list[str | None] | None = None,
 ) -> tuple[Path, Path, dict[CheckpointOverlay, int]] | None:
     """Fetch matching overlay manifests and their carrier config and safetensors index from Hugging Face."""
     if not overlays:
         return None
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
-    from ignition.preparation.checkpoint import _read_manifest_json, overlay_manifest_files
+    from ignition.preparation.checkpoint import _overlay_manifest_files, _read_manifest_json
 
-    parsed_by_name: dict[str, dict | None] = {}
+    if parsed_by_name is None:
+        parsed_by_name = {}
+    rev_box = [revision] if pinned_revision is None else pinned_revision
     matched: list[tuple[CheckpointOverlay, dict]] = []
     for overlay in overlays:
         if overlay.manifest not in parsed_by_name:
             try:
                 manifest_path = Path(
-                    hf_hub_download(repository, overlay.manifest, revision=revision, cache_dir=hub_cache)
+                    hf_hub_download(repository, overlay.manifest, revision=rev_box[0], cache_dir=hub_cache)
                 )
             except EntryNotFoundError:
                 parsed_by_name[overlay.manifest] = None
-            except (RepositoryNotFoundError, RevisionNotFoundError):
-                return None
+            except (RepositoryNotFoundError, RevisionNotFoundError) as error:
+                raise _unsupported(
+                    f"{repository}{'@' + rev_box[0] if rev_box[0] else ''} is not a safetensors"
+                    f" checkpoint on Hugging Face: {type(error).__name__}",
+                    recipes,
+                ) from error
             except Exception as error:  # noqa: BLE001 - Network and authorization failures share one exit code.
                 raise FetchError(f"cannot read {repository} from Hugging Face: {error}") from error
             else:
+                before = rev_box[0]
+                rev_box[0] = _pin_hub_revision(before, manifest_path, overlay.manifest)
+                if not _is_commit_sha(before) and _is_commit_sha(rev_box[0]):
+                    for key in [name for name, value in parsed_by_name.items() if value is None]:
+                        del parsed_by_name[key]
                 try:
                     parsed_by_name[overlay.manifest] = _read_manifest_json(manifest_path)
                 except ValueError as error:
@@ -390,19 +462,22 @@ def _hub_overlay_metadata(
     matched_bytes: dict[CheckpointOverlay, int] = {}
     for overlay, parsed in matched:
         try:
-            entries = overlay_manifest_files(parsed)
+            entries = _overlay_manifest_files(parsed)
         except ValueError as error:
             raise UsageError(f"{repository} has an invalid overlay manifest: {error}") from error
         matched_bytes[overlay] = sum(size for _, size in entries)
     assets_subdir = matched[0][0].assets_subdir
+    if not assets_subdir and root_metadata is not None:
+        return root_metadata[0], root_metadata[1], matched_bytes
     prefix = f"{assets_subdir}/" if assets_subdir else ""
+    config_file = f"{prefix}config.json"
+    index_file = f"{prefix}model.safetensors.index.json"
     try:
-        config_path = Path(hf_hub_download(repository, f"{prefix}config.json", revision=revision, cache_dir=hub_cache))
-        index_path = Path(
-            hf_hub_download(repository, f"{prefix}model.safetensors.index.json", revision=revision, cache_dir=hub_cache)
-        )
+        config_path = Path(hf_hub_download(repository, config_file, revision=rev_box[0], cache_dir=hub_cache))
+        rev_box[0] = _pin_hub_revision(rev_box[0], config_path, config_file)
+        index_path = Path(hf_hub_download(repository, index_file, revision=rev_box[0], cache_dir=hub_cache))
     except (RepositoryNotFoundError, RevisionNotFoundError, EntryNotFoundError) as error:
-        target = f"{repository}{'@' + revision if revision else ''}"
+        target = f"{repository}{'@' + rev_box[0] if rev_box[0] else ''}"
         schemas = ", ".join(dict.fromkeys(overlay.schema for overlay, _ in matched))
         location = f" under {assets_subdir!r}" if assets_subdir else ""
         raise UsageError(
@@ -458,14 +533,14 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
         # The directory's path identifies its measurements on this host.
         revision = hashlib.sha256(str(directory).encode()).hexdigest()[:40]
         if qualified.overlay is not None:
-            from ignition.preparation.checkpoint import overlay_stored_bytes
+            from ignition.preparation.checkpoint import check_overlay
 
             try:
-                stored = overlay_stored_bytes(
-                    directory, qualified.overlay, manifest=matched_overlays[qualified.overlay]
+                _, stored = check_overlay(
+                    directory, qualified.overlay, manifest=matched_overlays[qualified.overlay], complete=False
                 )
             except ValueError as error:
-                raise UsageError(f"{directory} has an invalid overlay manifest: {error}") from error
+                raise UsageError(f"{directory} has an invalid overlay release: {error}") from error
         else:
             index = directory / "model.safetensors.index.json"
             single = directory / "model.safetensors"
@@ -501,15 +576,34 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
         checkpoint.overlay for recipe in recipes for checkpoint in recipe.checkpoints
         if checkpoint.overlay is not None
     ))
-    hub_overlay = _hub_overlay_metadata(repository, revision or None, hub_cache, tuple(dict.fromkeys(repo_overlays)))
+    active_revision: list[str | None] = [revision or None]
+    manifest_cache: dict[str, dict | None] = {}
+    repo_probe = _overlays_for_manifests(repo_overlays, all_overlays)
+    hub_overlay = _hub_overlay_metadata(
+        repository, active_revision[0], hub_cache, repo_probe, recipes,
+        parsed_by_name=manifest_cache, pinned_revision=active_revision,
+    )
     if hub_overlay is None:
         try:
-            config_path, index_path = _hub_metadata(repository, revision or None, hub_cache, recipes)
-        except UsageError:
-            hub_overlay = _hub_overlay_metadata(repository, revision or None, hub_cache, all_overlays)
+            config_path, index_path = _hub_metadata(repository, active_revision[0], hub_cache, recipes)
+        except UsageError as error:
+            from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
+
+            if isinstance(error.__cause__, (RepositoryNotFoundError, RevisionNotFoundError)):
+                raise
+            remaining = tuple(o for o in all_overlays if o.manifest not in manifest_cache)
+            hub_overlay = _hub_overlay_metadata(
+                repository, active_revision[0], hub_cache, remaining, recipes,
+                parsed_by_name=manifest_cache, pinned_revision=active_revision,
+            )
             if hub_overlay is None:
                 raise
         else:
+            before = active_revision[0]
+            active_revision[0] = _pin_hub_revision(before, config_path, "config.json")
+            if not _is_commit_sha(before) and _is_commit_sha(active_revision[0]):
+                for key in [name for name, value in manifest_cache.items() if value is None]:
+                    del manifest_cache[key]
             try:
                 architectures = json.loads(config_path.read_text()).get("architectures")
             except (OSError, ValueError, TypeError, AttributeError):
@@ -519,13 +613,22 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
                 if checkpoint.overlay is not None
                 and isinstance(architectures, list) and checkpoint.architecture in architectures
             ))
-            hub_overlay = _hub_overlay_metadata(repository, revision or None, hub_cache, arch_overlays)
+            arch_probe = _overlays_for_manifests(arch_overlays, all_overlays)
+            hub_overlay = _hub_overlay_metadata(
+                repository, active_revision[0], hub_cache, arch_probe, recipes,
+                parsed_by_name=manifest_cache, root_metadata=(config_path, index_path),
+                pinned_revision=active_revision,
+            )
             if hub_overlay is None:
                 try:
                     recipe, qualified = _supporting(config_path, model, recipes)
                 except UsageError:
-                    remaining = tuple(o for o in all_overlays if o not in arch_overlays)
-                    hub_overlay = _hub_overlay_metadata(repository, revision or None, hub_cache, remaining)
+                    remaining = tuple(o for o in all_overlays if o.manifest not in manifest_cache)
+                    hub_overlay = _hub_overlay_metadata(
+                        repository, active_revision[0], hub_cache, remaining, recipes,
+                        parsed_by_name=manifest_cache, root_metadata=(config_path, index_path),
+                        pinned_revision=active_revision,
+                    )
                     if hub_overlay is None:
                         raise
                 else:

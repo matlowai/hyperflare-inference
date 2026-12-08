@@ -74,7 +74,7 @@ impl MemoryLimit {
         }
     }
 
-    pub(super) fn occupied_bytes(self, total: u64) -> Option<u64> {
+    pub fn occupied_bytes(self, total: u64) -> Option<u64> {
         match self {
             Self::Bytes(bytes) => Some(bytes),
             Self::Fraction(fraction) => Some((total as f64 * fraction).floor() as u64),

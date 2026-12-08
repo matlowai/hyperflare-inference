@@ -262,6 +262,11 @@ impl Cascade {
         self.pending.len() + self.moving.len()
     }
 
+    /// True when at least one put request is currently live on the pool wire.
+    pub(crate) fn has_active_puts(&self) -> bool {
+        !self.moving.is_empty()
+    }
+
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(now) = self.now {

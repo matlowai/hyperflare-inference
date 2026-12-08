@@ -277,7 +277,30 @@ impl LoadOptions {
                         && graph.prefill_capacity <= config["prefill_chunk_size"].as_u64().unwrap_or(0)
                         && graph.speculation_enabled.is_some()
                         && if speculative { (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity) } else { graph.token_capacity == 1 },
-                    GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                    GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                        let max_chunk = config["prefill_chunk_size"].as_u64().unwrap_or(0);
+                        if graph.batch_capacity == 1 {
+                            graph.token_capacity > 0 && graph.packed_token_capacity == 0
+                        } else {
+                            usize::try_from(graph.batch_capacity)
+                                .ok()
+                                .zip(usize::try_from(graph.token_capacity).ok())
+                                .zip(usize::try_from(graph.packed_token_capacity).ok())
+                                .zip(usize::try_from(max_chunk).ok())
+                                .is_some_and(|(((b, w), p), chunk)| {
+                                    crate::execution::valid_packed_prefill_geometry(
+                                        b,
+                                        w,
+                                        p,
+                                        REQUEST_LANES,
+                                        Some(chunk),
+                                    )
+                                })
+                        }
+                    }
+                    GraphKind::ScoredPrefill | GraphKind::Vision => {
+                        graph.batch_capacity == 1 && graph.token_capacity > 0
+                    }
                     GraphKind::Speculative => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && (1..=crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity) as u64).contains(&graph.token_capacity),
                     _ => (1..=REQUEST_LANES as u64).contains(&graph.batch_capacity) && graph.token_capacity == 1,
                 };
@@ -285,7 +308,8 @@ impl LoadOptions {
                     || (kind != GraphKind::Mixed && graph.prefill_capacity != 0)
                     || (kind == GraphKind::Speculative && (graph.packed_token_capacity < graph.batch_capacity
                         || graph.packed_token_capacity > graph.batch_capacity.saturating_mul(graph.token_capacity)))
-                    || (kind != GraphKind::Speculative && graph.packed_token_capacity != 0)
+                    || (!matches!(kind, GraphKind::Speculative | GraphKind::Prefill | GraphKind::TerminalPrefill)
+                        && graph.packed_token_capacity != 0)
                     || (graph.confidence_width > 0 && (kind != GraphKind::Speculative
                         || graph.draft_tokens != Some(graph.confidence_width)))
                     || (kind == GraphKind::Speculative && graph.speculation_enabled == Some(false))
@@ -340,7 +364,14 @@ impl LoadOptions {
                 .min()
                 .unwrap_or(active as u64);
             execution.graphs.retain(|graph| {
-                let limit = if graph.kind == "mixed" && active < 2 { 0 } else { max_batch };
+                let packed_prefill =
+                    matches!(graph.kind.as_str(), "prefill" | "terminal_prefill")
+                        && graph.batch_capacity >= 2;
+                let limit = if (graph.kind == "mixed" || packed_prefill) && active < 2 {
+                    0
+                } else {
+                    max_batch
+                };
                 graph.batch_capacity <= limit
                     && graph.speculation_enabled.is_none_or(|value| value == enabled)
                     && (graph.kind != "decode" || !enabled)
@@ -2080,6 +2111,155 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("no captured speculative width fits"), "{error}");
+    }
+
+    #[test]
+    fn packed_prefill_selection_validates_geometry_and_filters_by_max_concurrency() {
+        let make_core = |packed_graphs: &[(u64, u64, u64, &str)]| {
+            let mut core = host_wide_round_core();
+            core.execution.as_mut().unwrap().max_active = 8;
+            let graphs = &mut core.execution.as_mut().unwrap().graphs;
+            for batch in [4u64, 8] {
+                for kind in ["init", "restore", "snapshot", "resume", "decode"] {
+                    if graphs.iter().any(|g| g.kind == kind && g.batch_capacity == batch) {
+                        continue;
+                    }
+                    let mut g = graphs
+                        .iter()
+                        .find(|g| g.kind == kind && g.batch_capacity == 1)
+                        .unwrap()
+                        .clone();
+                    g.name = format!("{kind}-b{batch}");
+                    g.batch_capacity = batch;
+                    graphs.push(g);
+                }
+            }
+            let base_prefill = graphs
+                .iter()
+                .find(|g| g.kind == "prefill" && g.batch_capacity == 1)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let mut g = graphs
+                        .iter()
+                        .find(|g| g.kind == "decode" && g.batch_capacity == 1)
+                        .unwrap()
+                        .clone();
+                    g.name = "prefill-b1-w1024".into();
+                    g.kind = "prefill".into();
+                    g.batch_capacity = 1;
+                    g.token_capacity = 1024;
+                    g.packed_token_capacity = 0;
+                    g.speculation_enabled = None;
+                    g.draft_tokens = None;
+                    g.verify_tokens = None;
+                    g.draft_source = 0;
+                    graphs.push(g.clone());
+                    g
+                });
+            for &(batch, width, packed, kind) in packed_graphs {
+                let mut g = base_prefill.clone();
+                g.name = format!("{kind}-b{batch}-w{width}-p{packed}");
+                g.kind = kind.into();
+                g.batch_capacity = batch;
+                g.token_capacity = width;
+                g.packed_token_capacity = packed;
+                graphs.push(g);
+            }
+            refresh_graph_resources(&mut core);
+            core
+        };
+
+        let valid_specs = [
+            (4, 128, 512, "terminal_prefill"),
+            (8, 128, 1024, "terminal_prefill"),
+            (4, 128, 512, "prefill"),
+        ];
+
+        let make_cfg = || {
+            serde_json::json!({
+                "prefill_chunk_size": 1024,
+                "speculative_widths": [1, 8],
+                "speculative_token_capacity": 24
+            })
+        };
+
+        // max_concurrency=8 retains all packed prefill graphs.
+        let mut cores_c8 = [make_core(&valid_specs)];
+        let mut cfg = make_cfg();
+        LoadOptions {
+            max_concurrency: Some(8),
+            mtp_draft_tokens: Some(0),
+            ..Default::default()
+        }
+        .select(&mut cores_c8, &mut cfg)
+        .unwrap();
+
+        // max_concurrency=4 retains B=4 packed prefill and drops B=8.
+        let mut cores_c4 = [make_core(&valid_specs)];
+        let mut cfg_c4 = make_cfg();
+        LoadOptions {
+            max_concurrency: Some(4),
+            mtp_draft_tokens: Some(0),
+            ..Default::default()
+        }
+        .select(&mut cores_c4, &mut cfg_c4)
+        .unwrap();
+        let kept_c4: Vec<_> = cores_c4[0]
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .filter(|g| {
+                matches!(g.kind.as_str(), "prefill" | "terminal_prefill") && g.batch_capacity >= 2
+            })
+            .map(|g| (g.kind.as_str(), g.batch_capacity, g.packed_token_capacity))
+            .collect();
+        assert_eq!(
+            kept_c4,
+            vec![("terminal_prefill", 4, 512), ("prefill", 4, 512)]
+        );
+
+        // max_concurrency=1 drops all B >= 2 packed prefill graphs while keeping B == 1 prefill.
+        let mut cores_c1 = [make_core(&valid_specs)];
+        let mut cfg_c1 = make_cfg();
+        LoadOptions {
+            max_concurrency: Some(1),
+            mtp_draft_tokens: Some(0),
+            ..Default::default()
+        }
+        .select(&mut cores_c1, &mut cfg_c1)
+        .unwrap();
+        assert!(cores_c1[0].execution.as_ref().unwrap().graphs.iter().all(|g| {
+            !(matches!(g.kind.as_str(), "prefill" | "terminal_prefill") && g.batch_capacity >= 2)
+        }));
+        assert!(cores_c1[0]
+            .execution
+            .as_ref()
+            .unwrap()
+            .graphs
+            .iter()
+            .any(|g| g.kind == "prefill" && g.batch_capacity == 1));
+
+        // Malformed packed prefill geometry (unaligned P, P > prefill_chunk_size, W > P) fails.
+        for bad in [
+            (4, 128, 96, "terminal_prefill"),
+            (4, 512, 2048, "terminal_prefill"),
+            (4, 256, 128, "prefill"),
+        ] {
+            let bad_core = make_core(&[bad]);
+            let mut bad_cfg = make_cfg();
+            assert!(
+                LoadOptions {
+                    max_concurrency: Some(8),
+                    mtp_draft_tokens: Some(0),
+                    ..Default::default()
+                }
+                .select(&mut [bad_core], &mut bad_cfg)
+                .is_err(),
+                "expected malformed packed prefill {bad:?} to be rejected"
+            );
+        }
     }
 
 }

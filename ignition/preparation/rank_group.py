@@ -61,7 +61,7 @@ def _receive_embedding_tables(control, model, catalog, count):
 
 
 def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepare, exporting, recording,
-          extra_roots=()):
+          extra_roots=(), initial_options=None):
     import flare_heliopause
 
     flare_heliopause.bind_parent_lifetime(parent)
@@ -69,6 +69,7 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         from ignition import runtime_patches
+        from .core_snapshot import bind_export_options
         from .source_identity import source_roots as bind_source_roots
 
         runtime_patches.apply()
@@ -76,7 +77,7 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
         dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=len(config.devices),
                                 timeout=_PREPARATION_TIMEOUT)
         recorder = storage = None
-        with bind_source_roots(extra_roots):
+        with bind_source_roots(extra_roots), bind_export_options(initial_options):
             if exporting:
                 from .module_images import ModuleImages
                 from .core_storage import CoreStorage
@@ -108,14 +109,11 @@ def _peer(parent, snapshot, config, rank, rendezvous, connection, control, prepa
             if recorder is None:
                 raise RuntimeError("export requires module images recorded during preparation")
 
-            from contextlib import nullcontext
-            from .core_snapshot import export_options
             _, path, options, cache = command
             dist.barrier()
             storage.peer_storage.reset()
             dist.barrier()
-            with export_options(cache.cache, no_weights=cache.no_weights, reuse_weights=cache.reuse_weights,
-                                kernel_cache=cache.kernel_cache) if cache else nullcontext():
+            with bind_export_options(cache):
                 core = export_model(model, recorder, storage, path, options=options, sources=True)
             control.send({"peer_memory": list(storage.peer_storage.owned.items()),
                           "memory_inventory": core.memory_inventory})
@@ -296,10 +294,12 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
 
     if dist.is_initialized():
         raise RuntimeError("rank preparation requires exclusive ownership of the control group")
+    from .core_snapshot import _OPTIONS
     from .module_images import ModuleImages
     from .source_identity import current_source_roots
 
     extra_roots = current_source_roots()
+    initial_options = _OPTIONS.get()
     recording = core_storage is not None and ModuleImages.current() is not None
     rendezvous = TemporaryDirectory(prefix="flare-ranks-")
     address = Path(rendezvous.name, "gloo").as_uri()
@@ -312,7 +312,8 @@ def prepare_group(snapshot, config, prepare, *, progress=None, core_storage=None
             control, child_control = context.Pipe()
             controls.append(control)
             process = context.Process(target=_peer, args=(os.getpid(), snapshot, config, rank,
-                address, peer, child_control, prepare, core_storage is not None, recording, extra_roots),
+                address, peer, child_control, prepare, core_storage is not None, recording,
+                extra_roots, initial_options),
                 name=f"flare-rank-{rank}")
             try:
                 process.start()

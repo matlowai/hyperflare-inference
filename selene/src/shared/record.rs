@@ -354,18 +354,47 @@ impl Header {
         Ok(bytes)
     }
 
+    /// Return `Some(Ok(len))` for a v4 header with a valid directory length,
+    /// `Some(Err(()))` for a v4 header whose directory length is zero or
+    /// exceeds `packed::MAX_DIRECTORY`, and `None` for non-v4 headers.
+    fn v4_directory_len(header: &[u8]) -> Option<std::result::Result<usize, ()>> {
+        if header.len() >= 185
+            && header[..8] == MAGIC
+            && header[8..12] == packed::REVISION.to_le_bytes()
+        {
+            let size = u32::from_le_bytes(header[181..185].try_into().unwrap()) as usize;
+            if size == 0 || size > packed::MAX_DIRECTORY {
+                Some(Err(()))
+            } else {
+                Some(Ok(size))
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Extract the exact metadata prefix (`HEADER_BYTES` for v3, or
+    /// `HEADER_BYTES + dir_len` for v4) from an in-memory record buffer.
+    #[cfg(unix)]
+    pub(crate) fn metadata_slice(bytes: &[u8]) -> Option<&[u8]> {
+        if bytes.len() < HEADER_BYTES {
+            return None;
+        }
+        match Self::v4_directory_len(bytes) {
+            Some(Ok(size)) => bytes.get(..HEADER_BYTES.checked_add(size)?),
+            Some(Err(())) => None,
+            None => Some(&bytes[..HEADER_BYTES]),
+        }
+    }
+
     /// Read only metadata. A corrupt length never allocates more than the directory bound.
     pub fn read_metadata(mut file: impl io::Read) -> io::Result<Vec<u8>> {
         let mut bytes = vec![0; HEADER_BYTES];
         file.read_exact(&mut bytes)?;
-        if bytes[..8] == MAGIC && bytes[8..12] == packed::REVISION.to_le_bytes() {
-            let size = u32::from_le_bytes(bytes[181..185].try_into().unwrap()) as usize;
-            if size == 0 || size > packed::MAX_DIRECTORY {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid v4 directory length",
-                ));
-            }
+        if let Some(size) = Self::v4_directory_len(&bytes) {
+            let size = size.map_err(|()| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid v4 directory length")
+            })?;
             bytes.resize(HEADER_BYTES + size, 0);
             file.read_exact(&mut bytes[HEADER_BYTES..])?;
         }
@@ -965,18 +994,24 @@ pub fn hex(bytes: &[u8]) -> String {
     text
 }
 
-fn hex_digits(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2)
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn hex_bytes<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != N * 2 {
         return None;
     }
-    text.as_bytes()
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect()
+    let mut out = [0u8; N];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *slot = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(out)
 }
 
 /// `<identity prefix>-<fingerprint>`: 16 hexadecimal digits of the model
@@ -1011,8 +1046,8 @@ pub fn parse_file_name_with_suffix(name: &str, expected_suffix: &str) -> Option<
     if suffix != expected_suffix {
         return None;
     }
-    let consumed = u64::from_be_bytes(hex_digits(consumed)?.try_into().ok()?);
-    let digest: [u8; 16] = hex_digits(digest)?.try_into().ok()?;
+    let consumed = u64::from_be_bytes(hex_bytes::<8>(consumed)?);
+    let digest = hex_bytes::<16>(digest)?;
     Some(PrefixKey {
         consumed_tokens: consumed,
         digest,
@@ -1133,21 +1168,41 @@ pub(crate) fn par_map_with_progress<
     on_chunk_done: P,
     f: F,
 ) -> Vec<R> {
+    par_map_with_scratch(items, on_chunk_done, || (), |(), item| f(item))
+}
+
+/// Like [`par_map_with_progress`], initializing one reusable scratch state per
+/// worker thread via `init` so per-item work can reuse heap allocations.
+fn par_map_with_scratch<
+    T: Sync,
+    R: Send,
+    S,
+    P: Fn(usize) + Sync,
+    Init: Fn() -> S + Sync,
+    F: Fn(&mut S, &T) -> R + Sync,
+>(
+    items: &[T],
+    on_chunk_done: P,
+    init: Init,
+    f: F,
+) -> Vec<R> {
     let chunk_count = items.len().div_ceil(PARALLEL_SCAN_CHUNK);
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get())
         .min(MAX_SCAN_WORKERS)
         .min(chunk_count);
     if items.len() < PARALLEL_SCAN_THRESHOLD || workers <= 1 {
+        let mut scratch = init();
         let mut out = Vec::with_capacity(items.len());
         for chunk in items.chunks(PARALLEL_SCAN_CHUNK) {
-            out.extend(chunk.iter().map(&f));
+            out.extend(chunk.iter().map(|item| f(&mut scratch, item)));
             on_chunk_done(chunk.len());
         }
         return out;
     }
     let next = AtomicUsize::new(0);
     let worker = || {
+        let mut scratch = init();
         let mut chunks = Vec::new();
         loop {
             let start = next.fetch_add(PARALLEL_SCAN_CHUNK, Ordering::Relaxed);
@@ -1155,7 +1210,10 @@ pub(crate) fn par_map_with_progress<
                 break;
             }
             let end = (start + PARALLEL_SCAN_CHUNK).min(items.len());
-            let mapped = items[start..end].iter().map(&f).collect::<Vec<_>>();
+            let mapped = items[start..end]
+                .iter()
+                .map(|item| f(&mut scratch, item))
+                .collect::<Vec<_>>();
             on_chunk_done(end - start);
             chunks.push((start, mapped));
         }
@@ -1231,15 +1289,69 @@ pub fn scan_with_progress(
     ranks: &[RankSizes],
     observer: Option<&dyn ScanObserver>,
 ) -> Result<Vec<Scanned>> {
+    let (records, _) = scan_inner(
+        directory,
+        identity,
+        fingerprint,
+        page_tokens,
+        ranks,
+        observer,
+    )?;
+    Ok(records)
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScanCatalogStats {
+    pub(crate) hits: usize,
+    pub(crate) misses: usize,
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn scan_with_stats(
+    directory: &DirectoryLock,
+    identity: &[u8; 32],
+    fingerprint: &[u8; 16],
+    page_tokens: u64,
+    ranks: &[RankSizes],
+) -> Result<(Vec<Scanned>, ScanCatalogStats)> {
+    scan_inner(directory, identity, fingerprint, page_tokens, ranks, None)
+}
+
+#[cfg(not(all(test, unix)))]
+#[derive(Default)]
+struct ScanCatalogStats;
+
+fn scan_inner(
+    directory: &DirectoryLock,
+    identity: &[u8; 32],
+    fingerprint: &[u8; 16],
+    page_tokens: u64,
+    ranks: &[RankSizes],
+    observer: Option<&dyn ScanObserver>,
+) -> Result<(Vec<Scanned>, ScanCatalogStats)> {
     const LABEL: &str = "scanning disk records";
+    #[cfg(unix)]
+    use super::catalog::{self, Catalog, CompactMeta, CompactMetaRef, FileStamp};
+    #[cfg(unix)]
+    use std::collections::HashMap;
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicU64;
+
     let directory = directory.path();
+    #[cfg(unix)]
+    let catalog = Catalog::load(directory);
+    #[cfg(unix)]
+    let miss_meta_bytes = AtomicU64::new(0);
+    #[cfg(unix)]
+    let miss_meta_budget = (!catalog.is_capped()).then_some(&miss_meta_bytes);
     let entries = fs::read_dir(directory).map_err(|error| {
         io_failure(
             format!("list record directory {}", directory.display()),
             error,
         )
     })?;
-    let mut candidates = Vec::new();
+    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -1255,24 +1367,47 @@ pub fn scan_with_progress(
         let Some(name) = name.to_str() else {
             continue;
         };
+        #[cfg(unix)]
+        if name == catalog::CATALOG_TEMP_NAME {
+            continue;
+        }
         if !name.ends_with(SUFFIX) && !(name.starts_with('.') && name.ends_with(".tmp")) {
             continue;
         }
-        candidates.push(entry.path());
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::DirEntryExt;
+            entry.ino()
+        };
+        #[cfg(not(unix))]
+        let ino = 0u64;
+        candidates.push((ino, entry.path()));
     }
+    // Sweep entries in inode order so `symlink_metadata` reads dense inode
+    // tables sequentially on spinning platters and misses sweep monotonically.
+    #[cfg(unix)]
+    candidates.sort_unstable_by_key(|(ino, _)| *ino);
+
     if let Some(observer) = observer
         && !candidates.is_empty()
     {
         observer.start(LABEL, candidates.len());
     }
-    let outcomes = par_map_with_progress(
+    #[cfg(unix)]
+    let init_scratch = Vec::<u8>::new;
+    #[cfg(not(unix))]
+    let init_scratch = || ();
+    let outcomes = par_map_with_scratch(
         &candidates,
         |delta| {
             if let Some(observer) = observer {
                 observer.advance(LABEL, delta);
             }
         },
-        |path| {
+        init_scratch,
+        |scratch, (_, path)| {
+            #[cfg(not(unix))]
+            let _ = scratch;
             let metadata = match fs::symlink_metadata(path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1292,17 +1427,98 @@ pub fn scan_with_progress(
                 return Inspection::Absent;
             };
             if !name.ends_with(SUFFIX) {
-                return Inspection::Invalid;
+                return Inspection::TempFile;
             }
-            inspect(path, name, &metadata, identity, fingerprint, page_tokens, ranks)
+            #[cfg(unix)]
+            {
+                let file_stamp = FileStamp::from_metadata(&metadata);
+                if let Some(key) = parse_file_name(name)
+                    && let Some(meta) = catalog.lookup(key, file_stamp)
+                    && let Ok(header) = meta.decode_header_into(scratch)
+                    && let Some(scanned) = validate_decoded_header(
+                        path,
+                        name,
+                        &metadata,
+                        header,
+                        identity,
+                        fingerprint,
+                        page_tokens,
+                        ranks,
+                    )
+                {
+                    return Inspection::Hit(scanned);
+                }
+            }
+            inspect_with_meta(
+                path,
+                name,
+                #[cfg(not(unix))]
+                &metadata,
+                identity,
+                fingerprint,
+                page_tokens,
+                ranks,
+                #[cfg(unix)]
+                miss_meta_budget,
+            )
         },
     );
+
     let mut records = Vec::new();
     let mut removals = Vec::new();
-    for (path, outcome) in candidates.into_iter().zip(outcomes) {
+    #[cfg(unix)]
+    let mut miss_entries: HashMap<PrefixKey, Option<(FileStamp, CompactMeta)>> = HashMap::new();
+    #[cfg(unix)]
+    let mut hits = 0usize;
+    #[cfg(all(test, unix))]
+    let mut misses = 0usize;
+    #[cfg(unix)]
+    let mut changed_misses = 0usize;
+    for ((_, path), outcome) in candidates.into_iter().zip(outcomes) {
         match outcome {
-            Inspection::Record(scanned) => records.push(scanned),
-            Inspection::Invalid => removals.push(path),
+            #[cfg(unix)]
+            Inspection::Hit(scanned) => {
+                hits += 1;
+                records.push(scanned);
+            }
+            Inspection::Miss {
+                scanned,
+                #[cfg(unix)]
+                stamp,
+                #[cfg(unix)]
+                meta,
+            } => {
+                #[cfg(all(test, unix))]
+                {
+                    misses += 1;
+                }
+                #[cfg(unix)]
+                {
+                    // Only treat an authoritative open as unchanged when the
+                    // catalog entry matched `stamp` and fell through solely due
+                    // to the owner-only DAC check. Any readable entry that
+                    // missed (corrupt or mismatched cached metadata) must
+                    // trigger self-healing and never copy stale entries back if
+                    // its replacement metadata was dropped by the byte budget.
+                    if !catalog.is_dac_only_unchanged(scanned.header.key, stamp) {
+                        changed_misses += 1;
+                        miss_entries.insert(scanned.header.key, meta.map(|meta| (stamp, meta)));
+                    }
+                }
+                records.push(scanned);
+            }
+            Inspection::TempFile => removals.push(path),
+            Inspection::InvalidCkpt => {
+                #[cfg(all(test, unix))]
+                {
+                    misses += 1;
+                }
+                #[cfg(unix)]
+                {
+                    changed_misses += 1;
+                }
+                removals.push(path);
+            }
             Inspection::Unreadable(error) => return Err(error),
             Inspection::Absent => {}
         }
@@ -1310,7 +1526,32 @@ pub fn scan_with_progress(
     for path in removals {
         remove(&path)?;
     }
-    remove_orphans(records)
+    let records = remove_orphans(records)?;
+    #[cfg(unix)]
+    {
+        catalog::cleanup_temp(directory);
+        if catalog.needs_rewrite(records.len(), hits, changed_misses) {
+            let items: Vec<(FileStamp, &str, CompactMetaRef<'_>)> = records
+                .iter()
+                .filter_map(|record| {
+                    let name = record.path.file_name()?.to_str()?;
+                    match miss_entries.get(&record.header.key) {
+                        Some(Some((stamp, meta))) => Some((*stamp, name, meta.as_ref())),
+                        Some(None) => None,
+                        None => catalog
+                            .entry(record.header.key)
+                            .map(|(stamp, meta)| (stamp, name, meta)),
+                    }
+                })
+                .collect();
+            catalog::rewrite(directory, &items);
+        }
+    }
+    #[cfg(all(test, unix))]
+    let stats = ScanCatalogStats { hits, misses };
+    #[cfg(not(all(test, unix)))]
+    let stats = ScanCatalogStats;
+    Ok((records, stats))
 }
 
 pub(crate) fn remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> {
@@ -1339,53 +1580,38 @@ pub(crate) fn remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> 
 
 /// Outcome of inspecting a candidate directory entry (`.ckpt` or `.*.tmp`).
 enum Inspection {
-    Record(Scanned),
+    /// Satisfied from `.catalog` without opening the `.ckpt` file.
+    #[cfg(unix)]
+    Hit(Scanned),
+    /// Opened and verified directly from the `.ckpt` file on disk.
+    Miss {
+        scanned: Scanned,
+        #[cfg(unix)]
+        stamp: super::catalog::FileStamp,
+        #[cfg(unix)]
+        meta: Option<super::catalog::CompactMeta>,
+    },
     /// The entry vanished while the scan ran or is not a regular file.
     Absent,
-    /// A temporary `.*.tmp` file or a `.ckpt` whose name or contents fail a record check; the scan deletes it.
-    Invalid,
+    /// A temporary `.*.tmp` file; the scan deletes it.
+    TempFile,
+    /// A `.ckpt` whose name or contents fail a record check; the scan deletes it.
+    InvalidCkpt,
     /// Entry metadata or file contents could not be read; the scan fails and keeps it.
     Unreadable(Error),
 }
 
-fn inspect(
+#[allow(clippy::too_many_arguments)]
+fn validate_decoded_header(
     path: &Path,
     name: &str,
     metadata: &fs::Metadata,
+    header: Header,
     identity: &[u8; 32],
     fingerprint: &[u8; 16],
     page_tokens: u64,
     ranks: &[RankSizes],
-) -> Inspection {
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Inspection::Absent,
-        Err(error) => {
-            return Inspection::Unreadable(io_failure(
-                format!("open record file {}", path.display()),
-                error,
-            ));
-        }
-    };
-    let block = match Header::read_metadata(&mut file) {
-        Ok(b) => b,
-        Err(error) => {
-            return if matches!(
-                error.kind(),
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
-            ) {
-                Inspection::Invalid
-            } else {
-                Inspection::Unreadable(io_failure(
-                    format!("read record header of {}", path.display()),
-                    error,
-                ))
-            };
-        }
-    };
-    let Ok(header) = Header::decode(&block) else {
-        return Inspection::Invalid;
-    };
+) -> Option<Scanned> {
     let bytes = metadata.len();
     let belongs_here = header.identity == *identity
         && header.fingerprint == *fingerprint
@@ -1395,15 +1621,123 @@ fn inspect(
     let covers_pages = bytes >= header.row_segment
         && (header.packed.is_none() || bytes <= header.length_with_row());
     if !belongs_here || !named_by_key || !covers_pages {
-        return Inspection::Invalid;
+        return None;
     }
-    Inspection::Record(Scanned {
+    Some(Scanned {
         row: header.row_present(bytes),
         header,
         path: path.to_path_buf(),
         bytes,
         modified: metadata.modified().unwrap_or(UNIX_EPOCH),
     })
+}
+
+/// Open a regular file read-only without following symbolic links or blocking on FIFOs.
+pub fn open_read_nofollow_nonblock(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(path)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_with_meta(
+    path: &Path,
+    name: &str,
+    #[cfg(not(unix))] metadata: &fs::Metadata,
+    identity: &[u8; 32],
+    fingerprint: &[u8; 16],
+    page_tokens: u64,
+    ranks: &[RankSizes],
+    #[cfg(unix)] miss_meta_budget: Option<&std::sync::atomic::AtomicU64>,
+) -> Inspection {
+    let mut file = match open_read_nofollow_nonblock(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Inspection::Absent,
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Inspection::Absent,
+        Err(error) => {
+            return Inspection::Unreadable(io_failure(
+                format!("open record file {}", path.display()),
+                error,
+            ));
+        }
+    };
+    #[cfg(unix)]
+    let fd_meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error) => {
+            return Inspection::Unreadable(io_failure(
+                format!("inspect record file {}", path.display()),
+                error,
+            ));
+        }
+    };
+    #[cfg(unix)]
+    if !fd_meta.is_file() {
+        return Inspection::Absent;
+    }
+    #[cfg(unix)]
+    let metadata = &fd_meta;
+    let block = match Header::read_metadata(&mut file) {
+        Ok(b) => b,
+        Err(error) => {
+            return if matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+            ) {
+                Inspection::InvalidCkpt
+            } else {
+                Inspection::Unreadable(io_failure(
+                    format!("read record header of {}", path.display()),
+                    error,
+                ))
+            };
+        }
+    };
+    let Ok(header) = Header::decode(&block) else {
+        return Inspection::InvalidCkpt;
+    };
+    match validate_decoded_header(
+        path,
+        name,
+        metadata,
+        header,
+        identity,
+        fingerprint,
+        page_tokens,
+        ranks,
+    ) {
+        Some(scanned) => {
+            #[cfg(unix)]
+            let meta = miss_meta_budget.and_then(|used_bytes| {
+                super::catalog::CompactMeta::from_raw(&block).filter(|compact| {
+                    let frame_bytes = compact.encoded_frame_bytes(name.len());
+                    used_bytes
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                            let next = used.checked_add(frame_bytes)?;
+                            (next <= super::catalog::MAX_CATALOG_BYTES).then_some(next)
+                        })
+                        .is_ok()
+                })
+            });
+            Inspection::Miss {
+                scanned,
+                #[cfg(unix)]
+                stamp: super::catalog::FileStamp::from_metadata(metadata),
+                #[cfg(unix)]
+                meta,
+            }
+        }
+        None => Inspection::InvalidCkpt,
+    }
 }
 
 pub(crate) fn remove(path: &Path) -> Result<()> {

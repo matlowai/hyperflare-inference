@@ -11,7 +11,7 @@ def catalog_epilog(*, recipes=(), prog="ignition") -> str:
     if not catalog:
         return (
             "No model recipes are registered in this CLI.\n"
-            "Core publishing and rank-join commands (keygen, key-password, sign, edit, combine, convert, join)\n"
+            "Core publishing and rank-join commands (keygen, key-password, sign, edit, relocate-weights, convert, join)\n"
             "work without recipes. Build a recipe CLI with ignition.cli.main(recipes=...)."
         )
     model_width = max(len("MODEL"), *(len(checkpoint.alias) for _, checkpoint in catalog)) + 2

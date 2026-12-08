@@ -2,14 +2,14 @@
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
     defrag=madvise` on fragmented and unfragmented memory, plus live RDMA
     `ibv_reg_mr` registration and 16 KiB/64 KiB ARM64 Linux kernel validation
-    for `eos::map_host` (#616). Also audit `selene-manager/src/arena.rs` for
-    unconditional `MADV_HUGEPAGE` under synchronous THP defragmentation.
+    for `eos::map_host` (#616).
 
-[ ] Qualify a second distinct published CheckpointOverlay checkpoint and recipe
-    (in addition to brandonmusic/glm-5.3-flash-exl3-tr3-2.375bpw-flare, which is
-    qualified across its gb202 TP4 and gb202-tp2 TP2 package revisions) end to
-    end through resolution, export, and `flare run` serving; remove when two
-    distinct overlay checkpoints are qualified across recipes.
+[ ] Qualify a CheckpointOverlay checkpoint on a second model recipe beyond the
+    glm53 recipe in local-inference-lab/hyperflare-recipes (which declares
+    brandonmusic/glm-5.3-flash-tr3-fp8 and
+    brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC) end to end through
+    resolution, export, and `flare run` serving; remove when two distinct
+    recipes have qualified overlay checkpoints.
 
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
@@ -31,29 +31,9 @@
     runs pass and the notes in docs/api.md and docs/direct-execution.md are
     updated.
 
-[ ] Enforce exact decimal numeric range bounds (`minimum`, `maximum`,
-    `exclusiveMinimum`, `exclusiveMaximum`) in `strict: true` tool schemas
-    when binary64 conversion or integer adjustment rounds the bound (magnitude
-    at or above `2^53`, or fractional bounds beyond binary64 precision), or
-    reject unrepresentable bounds at admission instead of inheriting
-    llguidance's IEEE 754 binary64 rounding and compilation limits
-    (helios/src/grammar/strict.rs). Close when every admitted bound of either
-    sign is enforced at its exact decimal value, any other bound is rejected
-    with HTTP 400, and docs/api.md is updated.
-
 [ ] Make test_explicit_worker_budget_compiles_and_replays_a_catalog account for
     host memory admission. Its nine-worker assertion requires 296 GiB available
     under the 32 GiB worker allowance and 8 GiB headroom; smaller hosts admit fewer.
-
-[ ] Report rebuild_weights for payload cores in flare inspect --json.
-    Payload inspection reports the selected deployment's rebuild manifest but
-    leaves each rank's rebuild_weights unset, so the JSON reports null. Remove
-    when payload and logical-resource cores report the same per-rank counts
-    for one rebuild manifest.
-
-[ ] Prevent healthy TP forward compilation from exhausting the two-hour Gloo
-    timeout in ForwardCache._prepare_ranks when idle ranks gather outcomes.
-    Preserve compiler failure and dead-peer detection while waiting for work.
 
 [ ] Restore loading and serving for cores with separate proposal and verification
     graphs, whose operation identifiers 10, 11, and 13 are reserved in
@@ -65,12 +45,14 @@
     helios/src/execution/threaded.rs against real multi-GPU CUDA executors
     (beyond the bounded TLA+ models and CPU coordinator tests).
 
-[ ] Qualify actual threaded executor completion and shutdown on assigned CUDA
-    devices after peer validation failure, local backpressure cancel, failure
-    after local enqueue, cancellation, and poison. Verify completion/drain
-    signals cover every participating rank and protect graph/cache/input-frame
-    storage through its final use. Extend helios/src/execution/threaded/cuda_tests.rs;
-    see verification/helios-lifecycle/README.md#assumptions-and-limits.
+[ ] Qualify threaded executor multi-GPU collective, failure-after-local-enqueue,
+    and graph/cache/input-frame storage-lifetime protection on a real exported
+    TP core via FLARE_THREADED_TEST_CORE in
+    helios/src/execution/threaded/cuda_tests.rs (synthetic 4-GPU CUDA tests
+    now cover pipelining, barrier/window backpressure, coordinate_step
+    cancel, peer-validation failure, failure at local_submit after commit,
+    in-flight drain, poison, and repeated checked teardown). See
+    verification/helios-lifecycle/README.md#assumptions-and-limits.
 
 [ ] Check socket rank coordination in helios/src/execution/parallel.rs beyond its
     extracted protocol.rs bookkeeping helpers: cover the socket I/O and peer
@@ -80,12 +62,7 @@
 [ ] Qualify measured-work checkpoint selection and history-rewrite reuse through
     Qwen, GLM, DeepSeek, MiMo, Step, and Nemotron services with warm timing
     catalogs, host copy-out pressure, and tensor-parallel execution. See
-    core-design.md#exact-endpoint-capture and scheduling-runtime-design.md.
-
-[ ] Correct the 10-byte core payload fixtures in Orbit agent tests
-    running_groups_are_stopped_and_outlive_their_controller_session and
-    groups_run_together_on_disjoint_gpus_and_status_lists_them; their transfer
-    ranges and file-size assertions currently require 13 bytes.
+    gpu-prefix-cache.md#exact-endpoint-capture and scheduling-runtime-design.md.
 
 [ ] Validate multi-window image prefill, prefix skipping, and CPU record reuse
     through DeepSeek, MiMo, Kimi, and Nemotron services. Extend Step TP4 coverage
@@ -103,15 +80,7 @@
 
 [ ] Orbit: mDNS discovery of agents, the fabric check with a ring-order proposal,
     preparation through agents (PREPARE, `flare orbit prepare`), and
-    reconciliation (`flare orbit apply`). See orbit-proposals.md.
-
-[ ] Restore preparation/serving RoCE proxy parity once FlashInfer main includes
-    the sequence-limit guard and protocol verification additions. The pinned
-    FlashInfer proxy (flashinfer/experimental/b12x/comm/roce/_roce_proxy.c)
-    declares ABI 11; helios/native/roce_proxy.c implements ABI 10 and
-    helios/src/execution/roce.rs loads only cores recording ABI 9 or 10.
-    Confirm with a multi-host core prepared from the pin whether serving
-    rejects it. See roce-ring.md#protocol-model-and-runtime-checks.
+    reconciliation (`flare orbit apply`).
 
 [ ] Validate the unbuffered Windows core guard and parallel disk workers with
     complete DeepSeek Engram serving and with complete Qwen PLE serving;
@@ -145,7 +114,7 @@
     device-owned continuation positions and fenced cache reservations.
 
 [ ] Qualify prompt scoring on remaining recipes and cache lifecycles;
-    see docs/logprobs-design.md for TP4 costs and numerical limits.
+    see docs/logprobs-design.md#prompt-scoring for contract and numerical limits.
 
 [ ] Measure cross-host rank handoff polling and completion yielding: CPU time,
     request p99, and complete-round latency under active and idle workloads.
@@ -181,11 +150,11 @@
 [ ] Measure the serving cost of the 258-field completion_logprobs output and of
     width-masked mixed-graph merges on an exported core against a core whose
     last extent is 42. Close when the cost is measured and accepted or reduced.
-    See helios/manifest.md.
+    See docs/logprobs-design.md.
 
 [ ] Re-measure scored-prefill throughput for DeepSeek V4.1 Flash TP4 with
-    requests that do not set echo. The 0.50x (K=0) and 0.37x (K=20) ratios in
-    logprobs-design.md include Completions echo-array formatting.
+    requests that do not set echo. The measured 0.50x (K=0) and 0.37x (K=20)
+    ratios include Completions echo-array formatting.
 
 [ ] Decide whether default request parameters (thinking, reasoning effort,
     sampling, output limit) get a configuration mechanism beyond
@@ -204,16 +173,18 @@
     context when loaded, in the Helios memory plan, or establish that no
     prepared b12x kernel loads that path. See runtime-core-design.md.
 
-[ ] Publish Orbit rank files through the shared model cache in
-    helios/src/core/cache.rs. The agent stores them in its own range store,
-    flare-cli/src/core_cache.rs, so peer serving receivers do not read rank
-    data staged by flare orbit push. See core-format-design.md and orbit.md.
+[x] Deduplicate received CX7 peer rank companions into the shared model cache
+    blob store (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`).
+    Remaining Orbit pre-staging unification: allow peer serving receivers to
+    read rank data staged by `flare orbit push` through `helios/src/core/cache.rs`
+    instead of `flare-cli/src/core_cache.rs`. See core-format-design.md and orbit.md.
 
 [ ] Implement the recipe importer that validates a prepared-weight catalog and
     the core rebuild command designed in runtime-core-design.md.
 
 [ ] Run the host offload isolation measurements for the memory tier and the
-    composite store with qualify/host_cache_isolation.py. Every threshold in
+    composite store with qualify/host_cache_isolation.py in
+    local-inference-lab/hyperflare-recipes. Every threshold in
     prefix-cache-offload.md section 4 must hold before derived host-store
     defaults are implemented.
 
@@ -242,23 +213,16 @@
     name is bound into the stored scope with a recovery test, or the behavior
     is specified as intended.
 
-[ ] Cover shared-memory rank agents in the Selene manager restart hold. A rank
-    agent is not written to the holders file (selene-manager/src/pool/ranks.rs),
-    so a restarted manager does not hold reused regions for an agent that
-    outlives rank zero. See PROTOCOL.md section 8.6.
-
 [ ] Add a two-host data-channel procedure over TCP and TLS, with pass
-    conditions, to selene-manager/docs/qualification.md; the suites in
+    conditions, to selene-manager/README.md; the suites in
     selene-manager/tests/ use loopback only.
-    
-[ ] Confirm the O_DIRECT startup-exit cause in selene-manager/docs/operating.md;
-    Store::open in selene-manager/src/store.rs probes only io_uring.
 
-[ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 on four DGX Sparks:
+[ ] Qualify RoCE ring transport beyond GLM-5.3 Flash TP4 (CPU proxy) and
+    Qwen3.8-27B / DeepSeek-V4.1 TP4 (hardware hairpin) on four DGX Sparks:
     other recipes, TP2 and TP3, and --roce-chain on hosts cabled as a chain.
     Close each when preparation, export, native serving, signed-core
     verification, and coordinated shutdown complete on that configuration.
-    See roce-ring.md.
+    See multi-host.md#roce-ring-and-chain-transport.
 
 [ ] Verify ConnectX-7 peer reachability and measure throughput with MTU 1500
     and MTU 9000 on direct and switched DGX Spark fabrics before preferring
@@ -277,7 +241,7 @@
 [ ] Decide whether the container runs under a UID absent from its user
     database. Flare exits when the home directory cannot be resolved
     (home_directory in flare/src/environment.rs), and the image defines only
-    UID 10001. See container.md.
+    UID 10001. See packaging-and-release.md#serving-container.
 
 [ ] Qualify the remaining Windows serving configurations on RTX Spark N1X:
     concurrent generation, where Qwen3.8 27B requests can emit EOS early and
@@ -286,13 +250,15 @@
     address collision; and format-4 and format-6 container loading. See
     windows.md#serve-a-prepared-core.
 
-[ ] Qualify the selene test suite on Windows (cargo test --locked --release
-    --manifest-path selene/Cargo.toml) and investigate the cache read-ahead
-    test stalls on ARM64. See windows.md.
+[ ] Qualify the selene test suite on Windows ARM64 (cargo test --locked
+    --release --manifest-path selene/Cargo.toml) and investigate the cache
+    read-ahead test stalls on ARM64; Windows x86_64 selene passes in
+    .github/workflows/rust-cpu.yml under --test-threads=1. See windows.md.
 
-[ ] Run the Helios release tests on Windows (cargo test --locked --release
-    --manifest-path helios/Cargo.toml --features runtime-core,server) to
-    qualify the full test suite on a Windows host.
+[ ] Run the Helios release tests on Windows ARM64 (cargo test --locked
+    --release --manifest-path helios/Cargo.toml --features runtime-core,server)
+    to qualify the full test suite on an ARM64 Windows host; Windows x86_64
+    Helios passes in .github/workflows/rust-cpu.yml.
 
 [ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
     inference, flare-app.exe on a machine without the development environment,
@@ -305,14 +271,11 @@
     Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
     to check device numbering, download selection, and compatibility filtering.
 
-[ ] Run .github/workflows/release.yml on GitHub-hosted runners through
-    workflow_dispatch; it has never run there. The run must establish that
-    ubuntu-24.04-arm provides Docker for the clean-container check, that both
-    Windows images provide the Visual Studio components, Windows SDK
-    10.0.26100.0, Clang, and winget that scripts/setup_windows.ps1 and
-    flare-winui/build.ps1 expect, that the x64 desktop links, and that a hosted
-    Windows session can open the desktop window. Close when one dispatched run
-    passes on all four runners. See release.md.
+[ ] Update the hardcoded 31-element dense_gemm parameter-size list in
+    helios/tests/runtime_core_fixture.py so it matches the parameter sizes
+    emitted by b12x kernels, and re-enable
+    tests/preparation/test_core_snapshot.py and
+    tests/preparation/test_runtime_core.py in .github/workflows/gpu-tests.yml.
 
 [ ] Review THIRD_PARTY_NOTICES.md's statement of the terms under which the
     Windows desktop archive redistributes the Windows App SDK and Visual C++
@@ -320,13 +283,7 @@
 
 [ ] Publish Debian packages with releases and update the APT repository from
     them. release.yml builds no .deb, and no tracked tool builds or signs an
-    APT index. See debian.md and release.md.
-
-[ ] Decide whether an XTML typed argument value that is not valid JSON is
-    retained as a string, as tagged and DeepSeek string="false" values are.
-    helios/src/output/xtml.rs fails the call with "invalid XTML JSON argument".
-    Close when XTML retains the text with tests, or docs/api.md states that the
-    difference is intended.
+    APT index. See packaging-and-release.md#debian-package.
 
 [ ] Add a parser-start test in helios/tests/parser_start.rs for Muse Spark,
     whose Jinja prompt skips a marker spelled by request text, with the gated

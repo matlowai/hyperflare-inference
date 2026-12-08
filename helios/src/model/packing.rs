@@ -111,15 +111,19 @@ impl Inputs {
                             }
                             LiveRows | PrefillRow => binding.indexing == Scalar,
                             ImageFeatureSlot => binding.indexing == Scalar && elements == 1
-                                && matches!(graph.kind, GraphKind::Vision | GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Mixed),
+                                && (matches!(graph.kind, GraphKind::Vision | GraphKind::Mixed)
+                                    || (graph.kind.is_prefill() && graph.batch_capacity == 1)),
                             PageTable | LiveStateRows => binding.indexing == RequestRow,
                             PromptToken | PromptTargetToken
                             | PromptLookaheadToken
                             | PromptAndPendingToken
-                            | PromptPosition
-                            | ImageFeatureIndex
+                            | PromptPosition => binding.indexing == PackedToken,
+                            ImageFeatureIndex
                             | ImageLeftContext
-                            | ImageRightContext => binding.indexing == PackedToken,
+                            | ImageRightContext => {
+                                binding.indexing == PackedToken
+                                    && !(graph.kind.is_prefill() && graph.batch_capacity >= 2)
+                            }
                             PendingToken => matches!(binding.indexing, SubmissionRow | PackedToken),
                             Constant => binding.indexing != PackedToken,
                             RequestSlot | RequestGeneration if graph.kind == GraphKind::Vision => {
@@ -166,6 +170,8 @@ impl Inputs {
                             let rows = if graph.kind == GraphKind::Mixed {
                                 graph.prefill_capacity
                                     + (graph.batch_capacity - 1) * graph.token_capacity
+                            } else if graph.packed_token_capacity != 0 {
+                                graph.packed_token_capacity
                             } else if graph.kind.is_prefill() {
                                 graph.token_capacity
                             } else {
@@ -413,6 +419,24 @@ impl Inputs {
                     && g.prefill == frame.step.prefill_capacity()
             })
             .ok_or("submission has no resolved packing plan")?;
+        if graph.kind.is_prefill() && graph.batch >= 2 {
+            let mut total_tokens = 0usize;
+            for lane in &frame.step.lanes {
+                if lane.tokens > graph.tokens {
+                    return Err("packed prefill lane exceeds per-request token capacity".into());
+                }
+                let live = frame.scheduler.request(lane.request)?;
+                if live.image_slot.is_some() {
+                    return Err("packed prefill graph does not support image-conditioned lanes".into());
+                }
+                total_tokens = total_tokens
+                    .checked_add(lane.tokens)
+                    .ok_or("packed prefill token sum overflow")?;
+            }
+            if total_tokens > graph.packed_tokens {
+                return Err("packed prefill lanes exceed packed token capacity".into());
+            }
+        }
         self.staging.clear();
         // Only retain cached bytes while this graph treats the same registered
         // buffer as a read-only mask input. Other bindings, graph state writes,

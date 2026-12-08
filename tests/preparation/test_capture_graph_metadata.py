@@ -650,3 +650,76 @@ def test_capture_forwards_records_min_compute_sms_and_emits_only_when_nonzero(mo
     graphs["plain"]._flare_min_compute_sms = True
     with pytest.raises(ValueError, match="min_compute_sms must be a nonnegative integer"):
         _graphs({"plain": graphs["plain"]})
+
+
+def test_capture_forwards_records_cooperative_grid_policies_and_validates(monkeypatch, recorder):
+    from ignition.runtime_patches.static_triton import record_cooperative_grid_policy
+
+    stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
+    storage = SimpleNamespace(
+        pool=SimpleNamespace(id=(0, 1)),
+        graph_pool=SimpleNamespace(id=(0, 2)),
+        transient=nullcontext,
+        retain_transient_backing=nullcontext,
+    )
+    _patch_export_capture(monkeypatch, stream)
+
+    def mixed_forward():
+        record_cooperative_grid_policy(0x2000, "fixed")
+        record_cooperative_grid_policy(0x1000, "clamp_largest_axis")
+
+    graphs, _ = capture.capture_forwards(
+        {"plain": lambda: None, "mixed": mixed_forward},
+        {"plain": SimpleNamespace(kind="decode"), "mixed": SimpleNamespace(kind="decode")},
+        session=SimpleNamespace(capture=nullcontext),
+        device="cpu",
+        stream=stream,
+        pool=(0, 2),
+        compile_decoder=False,
+        retain_graphs=True,
+        warmup_storage=storage,
+    )
+    assert not hasattr(graphs["plain"], "_flare_cooperative_grid_policies")
+    assert graphs["mixed"]._flare_cooperative_grid_policies == {
+        0x1000: "clamp_largest_axis",
+        0x2000: "fixed",
+    }
+    expected_flags = (
+        CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH
+        | CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY
+    )
+    assert _graphs(graphs) == [
+        dict(name="plain", graph=11, instantiate_flags=expected_flags),
+        dict(
+            name="mixed",
+            graph=11,
+            instantiate_flags=expected_flags,
+            cooperative_grid_policies=[
+                {"function": 0x1000, "policy": "clamp_largest_axis"},
+                {"function": 0x2000, "policy": "fixed"},
+            ],
+        ),
+    ]
+
+    recorded = RecordedExportGraph(recorder, 7, 100, ())
+    recorded._flare_cooperative_grid_policies = {0x3000: "fixed"}
+    assert _graphs({"rec": recorded}, recorder=recorder) == [
+        dict(
+            name="rec",
+            recorded=7,
+            cooperative_grid_policies=[{"function": 0x3000, "policy": "fixed"}],
+        )
+    ]
+
+    graphs["plain"]._flare_cooperative_grid_policies = {0: "fixed"}
+    with pytest.raises(ValueError, match="function handle must be a positive integer"):
+        _graphs({"plain": graphs["plain"]})
+    graphs["plain"]._flare_cooperative_grid_policies = {0x1000: "fixed", "bad": "fixed"}
+    with pytest.raises(ValueError, match="function handle must be a positive integer"):
+        _graphs({"plain": graphs["plain"]})
+    graphs["plain"]._flare_cooperative_grid_policies = {123: "unknown"}
+    with pytest.raises(ValueError, match="unsupported cooperative_grid_policy"):
+        _graphs({"plain": graphs["plain"]})
+    graphs["plain"]._flare_cooperative_grid_policies = {123: ["fixed"]}
+    with pytest.raises(ValueError, match="unsupported cooperative_grid_policy"):
+        _graphs({"plain": graphs["plain"]})

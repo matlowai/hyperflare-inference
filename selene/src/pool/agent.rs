@@ -266,6 +266,8 @@ struct Win {
     slot: Option<u32>,
     /// The persisted checksums of a host window's slices, once its read is in.
     persisted: Option<Checksums>,
+    /// Copier wait tracker scoped to this window's inbound jobs.
+    copier_wait: crate::copier::CopierWaitTracker,
 }
 
 struct Xfer {
@@ -291,6 +293,7 @@ struct Xfer {
     cancelled: bool,
     page_bytes: u64,
     row_bytes: u64,
+    copier_wait: crate::copier::CopierWaitTracker,
 }
 
 impl Xfer {
@@ -318,6 +321,7 @@ impl Xfer {
                 spec: spec.clone(),
                 slot,
                 persisted: None,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
             },
         );
         jobs
@@ -877,6 +881,7 @@ impl Agent {
             ok: false,
             error: why.into(),
             quarantined: false,
+            excluded_wait: Duration::ZERO,
         });
     }
 
@@ -977,6 +982,7 @@ impl Agent {
             cancelled: false,
             page_bytes: open.page_bytes,
             row_bytes: open.row_bytes,
+            copier_wait: crate::copier::CopierWaitTracker::default(),
         };
         if let Some(reference) = &open.channel {
             let id = if out {
@@ -1077,6 +1083,7 @@ impl Agent {
                 spec: spec.clone(),
                 slot: None,
                 persisted: None,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
             },
         );
         let jobs = jobs_of(
@@ -1158,6 +1165,7 @@ impl Agent {
                 spec: spec.clone(),
                 slot,
                 persisted: None,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
             },
         );
         let sent = self
@@ -1206,6 +1214,14 @@ impl Agent {
             run.jobs_outstanding += jobs.len() as u32;
             if let Some(win) = run.windows.get_mut(&window) {
                 win.jobs_left = jobs.len() as u32;
+            }
+            if !run.out {
+                for _ in 0..jobs.len() {
+                    run.copier_wait.on_submit();
+                    if let Some(win) = run.windows.get_mut(&window) {
+                        win.copier_wait.on_submit();
+                    }
+                }
             }
         }
         for job in jobs {
@@ -1344,6 +1360,7 @@ impl Agent {
                 spec: spec.clone(),
                 slot: Some(slot),
                 persisted: None,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
             },
         );
         let jobs = jobs_of(
@@ -1408,6 +1425,7 @@ impl Agent {
                 spec: spec.clone(),
                 slot: Some(slot),
                 persisted: None,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
             },
         );
         let jobs = jobs_of(
@@ -1429,12 +1447,28 @@ impl Agent {
         for (owner, result) in
             engine::submit_pending(&self.copier, &mut self.pending, &mut self.jobs)
         {
+            if let Some(run) = self.xfers.get_mut(&owner.0)
+                && !run.out
+            {
+                run.copier_wait.on_reply(false, None);
+                if let Some(win) = run.windows.get_mut(&owner.1) {
+                    win.copier_wait.on_reply(false, None);
+                }
+            }
             self.job_done(owner, result.map_err(|e| e.to_string()));
         }
     }
 
     fn poll_copier(&mut self) {
-        for (owner, result, _) in engine::poll_jobs(&self.copier, &mut self.jobs) {
+        for (owner, result, active_elapsed) in engine::poll_jobs(&self.copier, &mut self.jobs) {
+            if let Some(run) = self.xfers.get_mut(&owner.0)
+                && !run.out
+            {
+                run.copier_wait.on_reply(result.is_ok(), active_elapsed);
+                if let Some(win) = run.windows.get_mut(&owner.1) {
+                    win.copier_wait.on_reply(result.is_ok(), active_elapsed);
+                }
+            }
             self.job_done(owner, result.map_err(|e| e.to_string()));
         }
     }
@@ -1469,6 +1503,7 @@ impl Agent {
         };
         let (spec, slot) = (win.spec.clone(), win.slot);
         let persisted = win.persisted.clone();
+        let win_excluded_wait = win.copier_wait.excluded_wait();
         let (count, row) = (spec.page_count as usize, spec.row);
         let over = run.failed.is_some() || run.cancelled;
         let (shared, out) = (run.shared, run.out);
@@ -1491,6 +1526,7 @@ impl Agent {
                     ok: true,
                     error: String::new(),
                     sums: None,
+                    excluded_wait: win_excluded_wait,
                 });
                 self.forget_window(xfer, index);
             }
@@ -1523,6 +1559,7 @@ impl Agent {
                         pages: sums.pages,
                         row: sums.row,
                     }),
+                    excluded_wait: Duration::ZERO,
                 });
                 self.forget_window(xfer, index);
             }
@@ -1648,11 +1685,17 @@ impl Agent {
             (None, false) if !ok => "the transfer did not cover its records".into(),
             _ => String::new(),
         };
+        let excluded_wait = if ok && !run.out {
+            run.copier_wait.excluded_wait()
+        } else {
+            Duration::ZERO
+        };
         self.end.send_rank(Msg::Done {
             xfer,
             ok,
             error,
             quarantined: false,
+            excluded_wait,
         });
         self.attest(run.kind, run.fence_id, true);
     }
@@ -1723,6 +1766,7 @@ impl Agent {
                     ok: false,
                     error: "the agent could not drain".into(),
                     quarantined: true,
+                    excluded_wait: Duration::ZERO,
                 });
                 self.owed.push((run.kind, run.fence_id, false));
                 std::mem::forget(run);
@@ -1957,6 +2001,7 @@ mod tests {
                 },
                 slot: Some(taken),
                 persisted: None,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
             },
         );
         agent.xfers.insert(
@@ -1981,6 +2026,7 @@ mod tests {
                 cancelled: false,
                 page_bytes: 4096,
                 row_bytes: 4096,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
             },
         );
 
@@ -2001,6 +2047,359 @@ mod tests {
             staging.free_slots(),
             2,
             "drive() must not double-release a slot already released on failed send"
+        );
+    }
+
+    #[test]
+    fn outbound_cancelled_and_failed_transfers_report_zero_excluded_wait() {
+        let g = geometry(64, &[("kv", 4096)], 4096);
+        let slice_layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    };
+                    2
+                ],
+                page_record_bytes: 8192,
+                row_record_bytes: 8192,
+            })
+            .unwrap(),
+        );
+        let (mut peer_end, end) = memory_links();
+        let (copier, _gpu) = SimulatedGpu::shared(&[g]).unwrap();
+        let registrar: Arc<dyn HostRegistrar + Send + Sync> = Arc::new(NoopRegistrar);
+        let wake = Arc::new(Notify::new());
+        let mut agent = Agent {
+            page_tokens: 16,
+            address: PoolAddress::Unix(PathBuf::from("/tmp/unused.sock")),
+            ca: None,
+            roots: net::Roots::System,
+            fingerprint: [0; 16],
+            layout: slice_layout,
+            rank: 1,
+            world: 2,
+            gpu_uuid: [0; 16],
+            context: 0,
+            copier,
+            registrar,
+            startup: Arc::new(Startup::new()),
+            approve: None,
+            shared: None,
+            wake: wake.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(PoolStatus::Connecting)),
+            end,
+            agent_nonce: [1; 16],
+            bound: None,
+            att: None,
+            staging: None,
+            net_events: net::Events::new(wake),
+            dial: None,
+            xfers: HashMap::new(),
+            high: 0,
+            jobs: HashMap::new(),
+            pending: VecDeque::new(),
+            next_job: 0,
+            owed: Vec::new(),
+            quarantined: false,
+            closing: false,
+            records: None,
+            worker: None,
+        };
+
+        let make_wait = || {
+            let mut tracker = crate::copier::CopierWaitTracker::default();
+            tracker.on_submit();
+            std::thread::sleep(Duration::from_millis(15));
+            tracker.on_reply(true, Some(Duration::from_millis(1)));
+            assert!(tracker.excluded_wait() >= Duration::from_millis(5));
+            tracker
+        };
+        for (xfer, out, failed, cancelled) in [
+            (1, true, None, false),
+            (2, false, Some("copy failed".to_string()), false),
+            (3, false, None, true),
+        ] {
+            agent.xfers.insert(
+                xfer,
+                Xfer {
+                    host: false,
+                    records: Vec::new(),
+                    chain_first: 0,
+                    out,
+                    kind: wire::rank_fence::Kind::Claim as i32,
+                    fence_id: xfer,
+                    coverage: Coverage::new(Vec::new()),
+                    pages: Vec::new(),
+                    slot: None,
+                    shared: true,
+                    channel: None,
+                    channel_open: false,
+                    ended: true,
+                    windows: BTreeMap::new(),
+                    jobs_outstanding: 0,
+                    failed,
+                    cancelled,
+                    page_bytes: 4096,
+                    row_bytes: 4096,
+                    copier_wait: make_wait(),
+                },
+            );
+            agent.drive(xfer);
+        }
+
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            peer_end.poll_rank(&mut got);
+            if got.len() >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got.len(), 3);
+        for item in got {
+            match item {
+                Incoming::Message(Msg::Done { excluded_wait, .. }) => {
+                    assert_eq!(excluded_wait, Duration::ZERO);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn pending_queue_backpressure_counts_as_excluded_wait_on_agent() {
+        struct BackpressuredCopier {
+            layout: crate::Layout,
+            reject: bool,
+            in_flight: Vec<Job>,
+            active_elapsed: Duration,
+        }
+        impl crate::copier::PageCopier for BackpressuredCopier {
+            fn layout(&self) -> &crate::Layout {
+                &self.layout
+            }
+            fn submit(&mut self, job: Job) -> crate::Result<()> {
+                if self.reject {
+                    return Err("copier queue full".into());
+                }
+                self.in_flight.push(job);
+                Ok(())
+            }
+            fn poll(&mut self, out: &mut Vec<crate::copier::Reply>) {
+                if self.reject {
+                    return;
+                }
+                for job in self.in_flight.drain(..) {
+                    out.push(crate::copier::Reply {
+                        id: job.id,
+                        window: job.window,
+                        direction: job.direction,
+                        result: Ok(()),
+                        bytes: 4096,
+                        elapsed: self.active_elapsed,
+                        active_elapsed: Some(self.active_elapsed),
+                    });
+                }
+            }
+            fn in_flight(&self) -> usize {
+                self.in_flight.len()
+            }
+            fn close(&mut self) -> crate::Result<()> {
+                Ok(())
+            }
+        }
+
+        let g = geometry(64, &[("kv", 4096)], 4096);
+        let layout = crate::Layout::new(&[g]).unwrap();
+        let slice_layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    };
+                    2
+                ],
+                page_record_bytes: 8192,
+                row_record_bytes: 8192,
+            })
+            .unwrap(),
+        );
+        let raw_copier = Arc::new(Mutex::new(BackpressuredCopier {
+            layout,
+            reject: false,
+            in_flight: Vec::new(),
+            active_elapsed: Duration::from_millis(1),
+        }));
+        let copier: crate::SharedCopier = raw_copier.clone();
+        let (mut peer_end, end) = memory_links();
+        let wake = Arc::new(Notify::new());
+        let mut agent = Agent {
+            page_tokens: 64,
+            address: PoolAddress::Unix(PathBuf::from("/dev/null")),
+            ca: None,
+            roots: net::Roots::System,
+            fingerprint: [0; 16],
+            layout: slice_layout,
+            rank: 1,
+            world: 2,
+            gpu_uuid: [0; 16],
+            context: 0,
+            copier,
+            registrar: Arc::new(NoopRegistrar),
+            startup: Arc::new(Startup::new()),
+            approve: None,
+            shared: None,
+            wake: wake.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            status: Arc::new(Mutex::new(PoolStatus::Connecting)),
+            end,
+            agent_nonce: [1; 16],
+            bound: None,
+            att: None,
+            staging: None,
+            net_events: net::Events::new(wake),
+            dial: None,
+            xfers: HashMap::new(),
+            high: 0,
+            jobs: HashMap::new(),
+            pending: VecDeque::new(),
+            next_job: 0,
+            owed: Vec::new(),
+            quarantined: false,
+            closing: false,
+            records: None,
+            worker: None,
+        };
+
+        let mut coverage = Coverage::new(vec![crate::pool::engine::requester::ExpectedRecord {
+            key: crate::PrefixKey {
+                consumed_tokens: 128,
+                digest: [1; 16],
+            },
+            first_page: 0,
+            pages: 2,
+            row: false,
+        }]);
+        let mut windows = BTreeMap::new();
+        for idx in 0..2u32 {
+            let spec = wire::WindowSpec {
+                index: idx,
+                region: 0,
+                record: 0,
+                first_page: idx,
+                page_count: 1,
+                row: false,
+                offset: idx as u64 * 4096,
+                length: 4096,
+                packed: None,
+            };
+            coverage.accept(&spec, 4096, 4096).unwrap();
+            windows.insert(
+                idx,
+                Win {
+                    jobs_left: 0,
+                    spec,
+                    slot: None,
+                    persisted: None,
+                    copier_wait: crate::copier::CopierWaitTracker::default(),
+                },
+            );
+        }
+        agent.xfers.insert(
+            1,
+            Xfer {
+                host: false,
+                records: Vec::new(),
+                chain_first: 0,
+                out: false,
+                kind: wire::rank_fence::Kind::Claim as i32,
+                fence_id: 1,
+                coverage,
+                pages: vec![PageId(0), PageId(1)],
+                slot: None,
+                shared: true,
+                channel: None,
+                channel_open: false,
+                ended: true,
+                windows,
+                jobs_outstanding: 0,
+                failed: None,
+                cancelled: false,
+                page_bytes: 4096,
+                row_bytes: 4096,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
+            },
+        );
+        let mk_job = |window: u32, page: u32| Job {
+            id: JobId(0),
+            window,
+            codec: None,
+            direction: Direction::In,
+            replication: crate::record::Replication::default(),
+            pages: vec![(PageId(page), 0x1000)],
+            row: None,
+        };
+        // Window 0 enters the copier; then the copier saturates so window 1 waits in
+        // `agent.pending`.
+        agent.queue(1, 0, vec![mk_job(0, 0)]);
+        agent.submit_pending();
+        raw_copier.lock().unwrap().reject = true;
+        agent.queue(1, 1, vec![mk_job(1, 1)]);
+        agent.submit_pending();
+        assert_eq!(
+            agent.pending.len(),
+            1,
+            "window 1 must wait in agent.pending"
+        );
+
+        // Hold backpressure for 50 ms, then release and drain both windows.
+        std::thread::sleep(Duration::from_millis(50));
+        raw_copier.lock().unwrap().reject = false;
+        agent.poll_copier();
+        agent.submit_pending();
+        agent.poll_copier();
+        agent.drive(1);
+
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            peer_end.poll_rank(&mut got);
+            if got.len() >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got.len(), 3);
+        let mut win1_wait = None;
+        let mut done_wait = None;
+        for item in got {
+            match item {
+                Incoming::Message(Msg::WindowDone {
+                    index: 1,
+                    ok: true,
+                    excluded_wait,
+                    ..
+                }) => win1_wait = Some(excluded_wait),
+                Incoming::Message(Msg::Done {
+                    ok: true,
+                    excluded_wait,
+                    ..
+                }) => done_wait = Some(excluded_wait),
+                _ => {}
+            }
+        }
+        assert!(
+            win1_wait.is_some_and(|w| w >= Duration::from_millis(30)),
+            "window 1 queued in agent.pending must report backpressure wait, got {win1_wait:?}"
+        );
+        assert!(
+            done_wait.is_some_and(|w| w >= Duration::from_millis(30)),
+            "claim Done must include backpressure wait, got {done_wait:?}"
         );
     }
 }

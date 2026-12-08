@@ -22,6 +22,7 @@ use crate::{
 pub use crate::slab::rank_part;
 
 /// Poll a store until the requested completion arrives.
+#[track_caller]
 pub fn poll_until(
     store: &mut dyn crate::HostStore,
     deadline: Instant,

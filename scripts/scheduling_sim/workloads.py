@@ -6,9 +6,16 @@
 from .model import Graph, Request
 
 
-def catalog(*, mixed: bool = False) -> tuple[Graph, ...]:
+def catalog(*, mixed: bool = False, packed_prefill: bool = False) -> tuple[Graph, ...]:
     graphs = [Graph(f"prefill-{p}", 2 + p / 64, prefill_capacity=p)
               for p in (64, 128, 256, 512, 1024, 2048, 4096)]
+    if packed_prefill:
+        for batch, width, packed in ((2, 512, 1024), (2, 1024, 2048), (4, 512, 2048), (4, 1024, 4096)):
+            graphs.append(Graph(f"packed-prefill-b{batch}-w{width}-p{packed}",
+                                2 + packed / 64,
+                                prefill_capacity=width,
+                                prefill_batch_capacity=batch,
+                                packed_token_capacity=packed))
     for batch in (1, 2, 4, 8, 16):
         for width, singleton_ms in ((1, 15.0), (3, 17.3), (8, 30.0)):
             decode_ms = singleton_ms + 2 * (batch - 1)

@@ -266,3 +266,78 @@ def test_clean_source_loses_cooperative_attributes_and_cannot_find_truncated_fil
         with pytest.raises(heuristics.CannotStaticallyLaunchKernel, match='Cubin path not found'):
             heuristics.StaticTritonCompileResult.can_statically_launch(
                 kernel, {}, {'device_type': 'cuda', 'device': 0}, heuristics.HeuristicType.POINTWISE)
+
+
+def test_cooperative_run_records_occupancy_min_compute_sms_and_fixed_policy(patched, monkeypatch):
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+
+    result = launcher.StaticallyLaunchedCudaKernel(_kernel(constants={2: 16, 3: 1.0}))
+    result.__dict__['_cooperative_launcher'] = (lambda *args: None, None, None)
+    result.function = 444
+    queries = []
+
+    def fake_occupancy(function, block_threads, shared_bytes):
+        queries.append((function, block_threads, shared_bytes))
+        return 2
+
+    monkeypatch.setattr(static_triton, '_query_cooperative_blocks_per_sm', fake_occupancy)
+    with track_capture_min_compute_sms() as sm_tracker, static_triton.track_capture_cooperative_policies() as policies:
+        # 64 * 3 * 1 = 192 CTAs / 2 blocks per SM = 96 SMs.
+        result.run(64, 3, 1, 777, object(), 19)
+        # 35 * 1 * 1 = 35 CTAs / 2 blocks per SM = ceil(17.5) = 18 SMs (does not lower max 96).
+        result.run(35, 1, 1, 777, object(), 19)
+    assert queries == [(444, 128, 256), (444, 128, 256)]
+    assert sm_tracker['min_compute_sms'] == 96
+    assert policies == {444: 'fixed'}
+
+    # Non-multiple CTA count rounds up with ceiling division.
+    with track_capture_min_compute_sms() as sm_tracker:
+        result.run(35, 1, 1, 777, object(), 19)
+    assert sm_tracker['min_compute_sms'] == 18
+
+
+def test_cooperative_run_fails_closed_on_occupancy_query_failure_during_capture(patched, monkeypatch):
+    from b12x._lib.utils.device import track_capture_min_compute_sms
+
+    result = launcher.StaticallyLaunchedCudaKernel(_kernel(constants={2: 16, 3: 1.0}))
+    result.__dict__['_cooperative_launcher'] = (lambda *args: None, None, None)
+    result.function = 555
+
+    def failing_occupancy(function, block_threads, shared_bytes):
+        raise RuntimeError('cuOccupancyMaxActiveBlocksPerMultiprocessor failed')
+
+    monkeypatch.setattr(static_triton, '_query_cooperative_blocks_per_sm', failing_occupancy)
+    with (
+        track_capture_min_compute_sms() as sm_tracker,
+        static_triton.track_capture_cooperative_policies() as policies,
+    ):
+        with pytest.raises(RuntimeError, match='cuOccupancyMaxActiveBlocksPerMultiprocessor failed'):
+            result.run(64, 2, 1, 777, object(), 19)
+        assert policies == {}
+        assert sm_tracker['min_compute_sms'] == 0
+
+    # Conflicting policy declarations fail closed without mutating trackers.
+    with static_triton.track_capture_cooperative_policies() as policies:
+        static_triton.record_cooperative_grid_policy(555, 'fixed')
+        with pytest.raises(ValueError, match='conflicting cooperative_grid_policy'):
+            static_triton.record_cooperative_grid_policy(555, 'clamp_largest_axis')
+        assert policies == {555: 'fixed'}
+
+    # Failed nested capture does not merge into parent or mask the original exception.
+    with static_triton.track_capture_cooperative_policies() as outer:
+        static_triton.record_cooperative_grid_policy(555, 'fixed')
+        with pytest.raises(RuntimeError, match='inner failure'):
+            with static_triton.track_capture_cooperative_policies():
+                static_triton.record_cooperative_grid_policy(555, 'clamp_largest_axis')
+                static_triton.record_cooperative_grid_policy(666, 'fixed')
+                raise RuntimeError('inner failure')
+        assert outer == {555: 'fixed'}
+
+    # Normal exit with a conflict on a later key does not partially mutate the outer tracker.
+    with static_triton.track_capture_cooperative_policies() as outer:
+        static_triton.record_cooperative_grid_policy(555, 'fixed')
+        with pytest.raises(ValueError, match='conflicting cooperative_grid_policy'):
+            with static_triton.track_capture_cooperative_policies():
+                static_triton.record_cooperative_grid_policy(666, 'fixed')
+                static_triton.record_cooperative_grid_policy(555, 'clamp_largest_axis')
+        assert outer == {555: 'fixed'}

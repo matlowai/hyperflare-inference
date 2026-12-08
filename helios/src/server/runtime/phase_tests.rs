@@ -12449,3 +12449,131 @@ fn fresh_and_deferred_collision_with_progress_processes_once_and_credits_retry_s
         1
     );
 }
+
+#[test]
+fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
+    let fixture = Fixture::new();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    let drive = |worker: &mut Worker<'_>, tokens: &[u32]| {
+        let mut seq = 0u64;
+        let mut emitted = 0usize;
+        while let Some(step) = worker.plan().unwrap().0 {
+            seq += 1;
+            let token = match step.kind {
+                GraphKind::Prefill | GraphKind::Decode => {
+                    let next = tokens[emitted];
+                    emitted += 1;
+                    Some(next)
+                }
+                _ => None,
+            };
+            let step = planned(worker, step.kind, seq);
+            let mut frame = completion(worker, &step, seq, token);
+            if token == Some(5) {
+                frame.records[step.lanes[0].request.slot as usize].status = 2;
+            }
+            worker.complete(step.kind, frame).unwrap();
+        }
+        assert_eq!(emitted, tokens.len());
+    };
+
+    // Case 1: Grammar allows "abcd" (tokens 0, 1, 2, 3) with string stop "bc".
+    // Prefill emits 0 ("a"), decode emits 1 ("b", buffered prefix), decode emits 2 ("c") -> stops with "bc".
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0], 8);
+    incoming.prompt.grammar = Some(compiler.compile_lark("start: \"abcd\"").unwrap());
+    incoming.prompt.stop_strings = vec!["bc".to_owned()];
+    sender.send(vec![incoming]).unwrap();
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    drive(&mut worker, &[0, 1, 2]);
+    assert!(worker.active.iter().all(Option::is_none));
+
+    let mut pieces = Vec::new();
+    let mut finished = None;
+    while let Ok(event) = generation.events.try_recv() {
+        match event {
+            GenerationEvent::Protocol(chunk) => pieces.extend(chunk),
+            GenerationEvent::Finished {
+                generated_tokens,
+                reason,
+                termination,
+                stop_sequence,
+                ..
+            } => {
+                finished = Some((generated_tokens, reason, termination, stop_sequence));
+            }
+            GenerationEvent::ObservedToken { .. } => {}
+            other => panic!("unexpected generation event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        pieces,
+        vec![
+            crate::output::Piece::Token(0),
+            crate::output::Piece::Text("a".to_owned()),
+        ]
+    );
+    assert_eq!(
+        finished,
+        Some((
+            3,
+            "stop",
+            crate::output::Termination::UserStop,
+            Some("bc".to_owned()),
+        ))
+    );
+
+    // Case 2: Grammar allows "ab" (tokens 0, 1) with string stop "bc".
+    // Prefill emits 0 ("a"), decode emits 1 ("b", held as prefix of "bc"), decode emits 5 (<eos>) -> flushes "b".
+    let (sender2, receiver2) = mpsc::channel();
+    let (mut incoming2, mut generation2) = fixture.incoming(vec![0], 8);
+    incoming2.prompt.grammar = Some(compiler.compile_lark("start: \"ab\"").unwrap());
+    incoming2.prompt.stop_strings = vec!["bc".to_owned()];
+    sender2.send(vec![incoming2]).unwrap();
+    let mut worker2 = fixture.worker(receiver2);
+    assert_eq!(worker2.admit().unwrap(), ControlFlow::Continue(true));
+    drive(&mut worker2, &[0, 1, 5]);
+    worker2.publish().unwrap();
+    assert!(worker2.active.iter().all(Option::is_none));
+
+    let mut pieces2 = Vec::new();
+    let mut finished2 = None;
+    while let Ok(event) = generation2.events.try_recv() {
+        match event {
+            GenerationEvent::Protocol(chunk) => pieces2.extend(chunk),
+            GenerationEvent::Finished {
+                generated_tokens,
+                reason,
+                termination,
+                stop_sequence,
+                ..
+            } => {
+                finished2 = Some((generated_tokens, reason, termination, stop_sequence));
+            }
+            GenerationEvent::ObservedToken { .. } => {}
+            other => panic!("unexpected generation event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        pieces2,
+        vec![
+            crate::output::Piece::Token(0),
+            crate::output::Piece::Text("a".to_owned()),
+            crate::output::Piece::Token(1),
+            crate::output::Piece::Text("b".to_owned()),
+            crate::output::Piece::Token(5),
+        ]
+    );
+    assert_eq!(
+        finished2,
+        Some((3, "stop", crate::output::Termination::Eos, None))
+    );
+}

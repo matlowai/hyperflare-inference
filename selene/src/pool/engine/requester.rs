@@ -88,24 +88,27 @@ impl State {
         self.restores.is_empty() && self.claims.is_empty() && self.waiting.is_empty()
     }
 
-    pub(crate) fn note_claim_job_submitted(&mut self, claim_id: u64) {
-        if let Some(restore_id) = self.claims.get(&claim_id).map(|c| c.restore)
-            && let Some(restore) = self.restores.get_mut(&restore_id)
-        {
-            restore.copier_wait.on_submit();
+    pub(crate) fn note_claim_job_submitted(&mut self, claim_id: u64, window: u32) {
+        if let Some(claim) = self.claims.get_mut(&claim_id) {
+            claim.copier_wait.on_submit();
+            if let Some(w) = claim.windows.get_mut(&window) {
+                w.local_copier_wait.on_submit();
+            }
         }
     }
 
     pub(crate) fn note_claim_job_replied(
         &mut self,
         claim_id: u64,
+        window: u32,
         ok: bool,
         active_elapsed: Option<Duration>,
     ) {
-        if let Some(restore_id) = self.claims.get(&claim_id).map(|c| c.restore)
-            && let Some(restore) = self.restores.get_mut(&restore_id)
-        {
-            restore.copier_wait.on_reply(ok, active_elapsed);
+        if let Some(claim) = self.claims.get_mut(&claim_id) {
+            claim.copier_wait.on_reply(ok, active_elapsed);
+            if let Some(w) = claim.windows.get_mut(&window) {
+                w.local_copier_wait.on_reply(ok, active_elapsed);
+            }
         }
     }
 }
@@ -123,7 +126,52 @@ struct Restore {
     /// A claim refused for temporary capacity, and when to retry (set
     /// by the next tick, which knows the time).
     retry: Option<Option<Instant>>,
-    copier_wait: crate::copier::CopierWaitTracker,
+}
+
+/// O(1) non-overlapping busy-wall union for shared-memory windows in flight on any shared rank.
+///
+/// Mirrors `CopierWaitTracker` across lockstep shared-memory ranks: each contiguous busy
+/// episode while at least one shared window is in flight saturates
+/// `episode_wall.saturating_sub(episode_active)` independently (where `episode_active` sums
+/// each released window's bottleneck active duration
+/// `max_r((rank_done_at - dispatched_at) - rank_window_excluded_wait)`), so excess active time
+/// from one overlapping slow episode cannot erase a later disjoint gate wait. Capping the sum
+/// by reported copier waits yields a copier-busy-time wait estimate that prevents slow decode
+/// or unattributed copier delay on any shared rank (including alternating slow ranks across
+/// windows) from being masked. As with single-process `CopierWaitTracker`, copier wait that
+/// overlaps independent upstream source/network readiness across pipelined windows cannot be
+/// separated on the requester side.
+#[derive(Default)]
+struct WallUnion {
+    in_flight: usize,
+    busy_since: Option<Instant>,
+    episode_active: Duration,
+    excluded_budget: Duration,
+}
+
+impl WallUnion {
+    fn on_start(&mut self, now: Instant) {
+        if self.in_flight == 0 {
+            self.busy_since = Some(now);
+            self.episode_active = Duration::ZERO;
+        }
+        self.in_flight += 1;
+    }
+
+    fn on_end(&mut self, max_rank_active: Duration, now: Instant) {
+        debug_assert!(self.in_flight > 0, "unbalanced WallUnion::on_end");
+        self.episode_active = self.episode_active.saturating_add(max_rank_active);
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.in_flight == 0
+            && let Some(since) = self.busy_since.take()
+        {
+            let episode_wall = now.saturating_duration_since(since);
+            self.excluded_budget = self
+                .excluded_budget
+                .saturating_add(episode_wall.saturating_sub(self.episode_active));
+            self.episode_active = Duration::ZERO;
+        }
+    }
 }
 
 struct Window {
@@ -131,8 +179,25 @@ struct Window {
     /// Shared-memory peer ranks that have not yet drained their copy of this window.
     peers_left: BTreeSet<usize>,
     released: bool,
+    /// When this window was dispatched to rank 0 and shared peers; `None` if never dispatched,
+    /// not tracked for shared-peer aggregation, or already released.
+    dispatched_at: Option<Instant>,
+    /// Rank 0's copier wait tracker scoped to this window's jobs.
+    local_copier_wait: crate::copier::CopierWaitTracker,
+    /// Bottleneck active duration across all ranks that completed this window:
+    /// `max_r((rank_done_at - dispatched_at) - rank_window_excluded_wait)`.
+    max_rank_active: Duration,
     /// The staging slot holding the window, when it came over the data channel.
     slot: Option<u32>,
+}
+
+impl Window {
+    fn note_rank_done(&mut self, now: Instant, wait: Duration) {
+        if let Some(start) = self.dispatched_at {
+            let elapsed = now.saturating_duration_since(start);
+            self.max_rank_active = self.max_rank_active.max(elapsed.saturating_sub(wait));
+        }
+    }
 }
 
 struct Claim {
@@ -158,6 +223,87 @@ struct Claim {
     channel_open: bool,
     /// The manager said the transfer is complete.
     ended: bool,
+    /// Rank 0's copier wait tracker scoped to this claim (reset across claim retries).
+    copier_wait: crate::copier::CopierWaitTracker,
+    /// Instant the claim was granted and transfers began across rank 0 and peer ranks.
+    started: Option<Instant>,
+    /// Instant rank 0 completed `coverage.complete()`, drained local copies, and (for channel
+    /// claims) observed `ended` and channel close.
+    local_done_at: Option<Instant>,
+    /// Non-overlapping busy wall union and summed bottleneck active time for shared windows.
+    collective_window_wall: WallUnion,
+}
+
+impl Claim {
+    fn note_window_dispatched(&mut self, index: u32, now: Instant) {
+        if self.via_channel || !self.peers.iter().any(|p| p.shared) {
+            return;
+        }
+        let Some(window) = self.windows.get_mut(&index) else {
+            return;
+        };
+        if window.dispatched_at.is_some() || (window.jobs_left == 0 && window.peers_left.is_empty())
+        {
+            return;
+        }
+        self.collective_window_wall.on_start(now);
+        window.dispatched_at = Some(now);
+    }
+
+    fn collective_excluded_wait(&self) -> Duration {
+        self.collective_excluded_wait_with(self.copier_wait.excluded_wait())
+    }
+
+    fn collective_excluded_wait_with(&self, local_excluded_wait: Duration) -> Duration {
+        if self.peers.is_empty() {
+            return local_excluded_wait;
+        }
+        let any_excluded = !local_excluded_wait.is_zero()
+            || self.peers.iter().any(|peer| !peer.excluded_wait.is_zero());
+        if !any_excluded {
+            return Duration::ZERO;
+        }
+        let use_shared_wall = !self.via_channel && self.peers.iter().any(|p| p.shared);
+        let shared_excluded = if use_shared_wall {
+            let budget = self.collective_window_wall.excluded_budget;
+            let mut wait_cap = local_excluded_wait.min(budget);
+            for peer in self.peers.iter().filter(|p| p.shared) {
+                wait_cap = wait_cap.saturating_add(peer.excluded_wait.min(budget));
+            }
+            budget.min(wait_cap)
+        } else {
+            local_excluded_wait
+        };
+
+        if use_shared_wall && self.peers.iter().all(|p| p.shared) {
+            return shared_excluded;
+        }
+
+        let Some(started) = self.started else {
+            return Duration::ZERO;
+        };
+        let now = Instant::now();
+        let mut shared_done_at = self.local_done_at.unwrap_or(now);
+        if use_shared_wall {
+            for peer in self.peers.iter().filter(|p| p.shared) {
+                if let Some(at) = peer.done_at {
+                    shared_done_at = shared_done_at.max(at);
+                }
+            }
+        }
+        let shared_elapsed = shared_done_at.saturating_duration_since(started);
+        let shared_wait = shared_excluded.min(shared_elapsed);
+        let mut max_elapsed = shared_elapsed;
+        let mut max_active = shared_elapsed.saturating_sub(shared_wait);
+        for peer in self.peers.iter().filter(|p| !use_shared_wall || !p.shared) {
+            let peer_done = peer.done_at.unwrap_or(now);
+            let peer_elapsed = peer_done.saturating_duration_since(started);
+            let clamped_wait = peer.excluded_wait.min(peer_elapsed);
+            max_elapsed = max_elapsed.max(peer_elapsed);
+            max_active = max_active.max(peer_elapsed.saturating_sub(clamped_wait));
+        }
+        max_elapsed.saturating_sub(max_active)
+    }
 }
 
 impl Engine {
@@ -272,7 +418,6 @@ impl Engine {
             failure: None,
             bytes,
             retry: None,
-            copier_wait: crate::copier::CopierWaitTracker::default(),
         })
     }
 
@@ -326,6 +471,10 @@ impl Engine {
                 channel: None,
                 channel_open: false,
                 ended: false,
+                copier_wait: crate::copier::CopierWaitTracker::default(),
+                started: None,
+                local_done_at: None,
+                collective_window_wall: WallUnion::default(),
             },
         );
         self.emit(Out::Claim(claim));
@@ -386,6 +535,7 @@ impl Engine {
             }
             Ok(()) => {
                 claim.granted = true;
+                claim.started = Some(Instant::now());
                 let restore = claim.restore;
                 if let Some(reference) = &granted.channel {
                     match self.open_channel(Id::Claim(id), reference) {
@@ -525,6 +675,9 @@ impl Engine {
                 jobs_left: 0,
                 peers_left: BTreeSet::new(),
                 released: false,
+                dispatched_at: None,
+                local_copier_wait: crate::copier::CopierWaitTracker::default(),
+                max_rank_active: Duration::ZERO,
                 slot,
             },
         );
@@ -568,6 +721,7 @@ impl Engine {
             window.jobs_left = jobs.len() as u32;
             window.peers_left = forward.iter().map(|p| p.0).collect();
             claim.jobs_outstanding += jobs.len() as u32;
+            claim.note_window_dispatched(spec.index, Instant::now());
             for job in jobs {
                 self.queue_job(
                     job,
@@ -615,7 +769,7 @@ impl Engine {
         });
         if mismatch {
             // Nothing was copied, so the window is free to go back at once.
-            self.release_window(id, spec.index);
+            self.release_window(id, spec.index, Instant::now());
             self.fail_restore(
                 restore,
                 Some(id),
@@ -652,6 +806,7 @@ impl Engine {
         window.jobs_left = jobs.len() as u32;
         window.peers_left = forward.iter().map(|(rank, _, _)| *rank).collect();
         claim.jobs_outstanding += jobs.len() as u32;
+        claim.note_window_dispatched(spec.index, Instant::now());
         for job in jobs {
             self.queue_job(
                 job,
@@ -740,13 +895,22 @@ impl Engine {
         rank: usize,
         index: u32,
         result: std::result::Result<(), String>,
+        excluded_wait: Duration,
     ) {
+        let now = Instant::now();
         let Some(claim) = self.requester.claims.get_mut(&claim_id) else {
             return;
         };
         let restore = claim.restore;
-        if let Some(window) = claim.windows.get_mut(&index) {
-            window.peers_left.remove(&rank);
+        if let Some(window) = claim.windows.get_mut(&index)
+            && window.peers_left.remove(&rank)
+        {
+            let wait = if result.is_ok() {
+                excluded_wait
+            } else {
+                Duration::ZERO
+            };
+            window.note_rank_done(now, wait);
         }
         if let Err(error) = result {
             self.fail_restore(
@@ -763,7 +927,7 @@ impl Engine {
             .and_then(|c| c.windows.get(&index))
             .is_some_and(|w| w.jobs_left == 0 && w.peers_left.is_empty() && !w.released);
         if done {
-            self.release_window(claim_id, index);
+            self.release_window(claim_id, index, now);
         }
         self.drive_claim(claim_id);
     }
@@ -775,7 +939,9 @@ impl Engine {
         rank: usize,
         result: std::result::Result<(), String>,
         quarantined: bool,
+        excluded_wait: Duration,
     ) {
+        let now = Instant::now();
         let Some(claim) = self.requester.claims.get_mut(&claim_id) else {
             return;
         };
@@ -788,6 +954,12 @@ impl Engine {
             return;
         };
         peer.done = Some(result.clone());
+        peer.done_at = Some(now);
+        peer.excluded_wait = if result.is_ok() {
+            excluded_wait
+        } else {
+            Duration::ZERO
+        };
         peer.quarantined = quarantined;
         if quarantined {
             // The rank cannot show its copies stopped: nothing it may write is released.
@@ -795,7 +967,9 @@ impl Engine {
         }
         // A shared peer that is done owes no window any more.
         for window in claim.windows.values_mut() {
-            window.peers_left.remove(&rank);
+            if window.peers_left.remove(&rank) {
+                window.note_rank_done(now, Duration::ZERO);
+            }
         }
         if let Err(error) = result {
             self.fail_restore(
@@ -818,7 +992,7 @@ impl Engine {
             })
             .unwrap_or_default();
         for index in ready {
-            self.release_window(claim_id, index);
+            self.release_window(claim_id, index, now);
         }
         self.drive_claim(claim_id);
     }
@@ -898,12 +1072,22 @@ impl Engine {
     }
 
     pub(crate) fn on_claim_job(&mut self, id: u64, window: u32, result: crate::Result<()>) {
+        let now = Instant::now();
         let Some(claim) = self.requester.claims.get_mut(&id) else {
             return;
         };
         claim.jobs_outstanding = claim.jobs_outstanding.saturating_sub(1);
         if let Some(w) = claim.windows.get_mut(&window) {
+            let had_jobs = w.jobs_left > 0;
             w.jobs_left = w.jobs_left.saturating_sub(1);
+            if had_jobs && w.jobs_left == 0 {
+                let wait = if result.is_ok() {
+                    w.local_copier_wait.excluded_wait()
+                } else {
+                    Duration::ZERO
+                };
+                w.note_rank_done(now, wait);
+            }
         }
         let restore = claim.restore;
         if let Err(error) = result {
@@ -925,24 +1109,25 @@ impl Engine {
             .and_then(|c| c.windows.get(&window))
             .is_some_and(|w| w.jobs_left == 0 && w.peers_left.is_empty() && !w.released);
         if done {
-            self.release_window(id, window);
+            self.release_window(id, window, now);
         }
         self.drive_claim(id);
     }
 
-    fn release_window(&mut self, claim: u64, window: u32) {
-        let Some(w) = self
-            .requester
-            .claims
-            .get_mut(&claim)
-            .and_then(|c| c.windows.get_mut(&window))
-        else {
+    fn release_window(&mut self, claim: u64, window: u32, now: Instant) {
+        let Some(c) = self.requester.claims.get_mut(&claim) else {
+            return;
+        };
+        let Some(w) = c.windows.get_mut(&window) else {
             return;
         };
         if w.released {
             return;
         }
         w.released = true;
+        if w.dispatched_at.take().is_some() {
+            c.collective_window_wall.on_end(w.max_rank_active, now);
+        }
         match w.slot.take() {
             // A window that came over the data channel is released by freeing its slot.
             Some(slot) => self.free_slot(slot),
@@ -1008,6 +1193,13 @@ impl Engine {
         if claim.jobs_outstanding > 0 || claim.channel_open {
             return;
         }
+        if claim.local_done_at.is_none()
+            && claim.bad.is_none()
+            && claim.coverage.complete()
+            && (claim.ended || !claim.via_channel)
+        {
+            claim.local_done_at = Some(Instant::now());
+        }
         let mut send = Vec::new();
         let restore = claim.restore;
         if let Some(terminal) = &claim.terminal {
@@ -1072,16 +1264,19 @@ impl Engine {
                     || c.channel_open
                     || c.peers.iter().any(|p| p.done.is_none()))
         });
-        let result = if restore.failure.is_some() {
+        let (result, excluded_wait) = if restore.failure.is_some() {
             if !drained {
                 return;
             }
-            Err(restore.failure.clone().expect("checked"))
+            (
+                Err(restore.failure.clone().expect("checked")),
+                Duration::ZERO,
+            )
         } else if drained
-            && restore
+            && let Some(claim) = restore
                 .claim
-                .and_then(|id| self.requester.claims.get(&id))
-                .is_some_and(|claim| {
+                .and_then(|claim_id| self.requester.claims.get(&claim_id))
+                .filter(|claim| {
                     claim.verdict_sent
                         && claim.bad.is_none()
                         && claim
@@ -1090,14 +1285,9 @@ impl Engine {
                             .is_some_and(|t| t.state == wire::ClaimState::Copied as i32)
                 })
         {
-            Ok(restore.bytes)
+            (Ok(restore.bytes), claim.collective_excluded_wait())
         } else {
             return;
-        };
-        let excluded_wait = if result.is_ok() {
-            restore.copier_wait.excluded_wait()
-        } else {
-            Duration::ZERO
         };
         self.requester.restores.remove(&id);
         self.event(PoolEvent::Fetched {
@@ -1195,22 +1385,60 @@ impl Engine {
             shared: true,
             cancelled: false,
             done: None,
+            done_at: None,
+            excluded_wait: Duration::ZERO,
             quarantined: false,
         });
-        claim.windows.get_mut(&window).unwrap().peers_left.insert(rank);
+        self.attach_shared_peer_window_for_test(claim_id, window, rank);
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_shared_peer_window_for_test(
+        &mut self,
+        claim_id: u64,
+        window: u32,
+        rank: usize,
+    ) {
+        let claim = self.requester.claims.get_mut(&claim_id).unwrap();
+        claim
+            .windows
+            .get_mut(&window)
+            .unwrap()
+            .peers_left
+            .insert(rank);
+        claim.note_window_dispatched(window, Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(super) fn claim_collective_in_flight_for_test(&self, claim_id: u64) -> usize {
+        self.requester.claims[&claim_id]
+            .collective_window_wall
+            .in_flight
+    }
+
+    #[cfg(test)]
+    pub(super) fn claim_collective_excluded_for_test(&self, claim_id: u64) -> Duration {
+        self.requester.claims[&claim_id].collective_excluded_wait()
     }
 
     /// Withdraw the claim's copies that were queued but never submitted.
     fn withdraw_queued(&mut self, claim_id: u64) {
+        let now = Instant::now();
         let mut kept = std::collections::VecDeque::new();
         let mut released = Vec::new();
         for (job, owner) in std::mem::take(&mut self.pending) {
             match owner {
                 Owner::Claim { claim, window } if claim == claim_id => {
                     if let Some(c) = self.requester.claims.get_mut(&claim) {
+                        c.copier_wait.on_reply(false, None);
                         c.jobs_outstanding = c.jobs_outstanding.saturating_sub(1);
                         if let Some(w) = c.windows.get_mut(&window) {
+                            w.local_copier_wait.on_reply(false, None);
+                            let had_jobs = w.jobs_left > 0;
                             w.jobs_left = w.jobs_left.saturating_sub(1);
+                            if had_jobs && w.jobs_left == 0 {
+                                w.note_rank_done(now, Duration::ZERO);
+                            }
                             if w.jobs_left == 0 && w.peers_left.is_empty() && !w.released {
                                 released.push(window);
                             }
@@ -1222,7 +1450,7 @@ impl Engine {
         }
         self.pending = kept;
         for window in released {
-            self.release_window(claim_id, window);
+            self.release_window(claim_id, window, now);
         }
     }
 
@@ -1382,6 +1610,8 @@ mod tests {
                         xfer: 1,
                         shared,
                         done: None,
+                        done_at: None,
+                        excluded_wait: Duration::ZERO,
                         quarantined: false,
                         cancelled: false,
                     });
@@ -1396,8 +1626,13 @@ mod tests {
                         .any(|message| matches!(message.m, Some(Out::FenceAck(_))))
                 );
                 assert!(fetched(&rig.events()).is_empty());
-                rig.engine
-                    .on_peer_done(claim, 1, Err("the rank stopped".into()), quarantined);
+                rig.engine.on_peer_done(
+                    claim,
+                    1,
+                    Err("the rank stopped".into()),
+                    quarantined,
+                    Duration::ZERO,
+                );
                 let out = rig.engine.take_out();
                 let fences: Vec<_> = out
                     .iter()
@@ -1422,5 +1657,345 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Drive real `WallUnion` start/end transitions for `(start, end, max_rank_active)`.
+    fn shared_wall_from_windows(windows: &[(Instant, Instant, Duration)]) -> WallUnion {
+        let mut events: Vec<(Instant, bool, usize, Duration)> = Vec::new();
+        for (idx, &(start, end, active)) in windows.iter().enumerate() {
+            events.push((start, false, idx, active));
+            events.push((end, true, idx, active));
+        }
+        events.sort_by_key(|&(t, is_end, idx, _)| (t, is_end, idx));
+        let mut wall = WallUnion::default();
+        for (t, is_end, _, active) in events {
+            if is_end {
+                wall.on_end(active, t);
+            } else {
+                wall.on_start(t);
+            }
+        }
+        assert_eq!(wall.in_flight, 0);
+        wall
+    }
+
+    fn synthetic_claim(
+        started: Instant,
+        local_done_at: Instant,
+        shared_windows: &[(Instant, Instant, Duration)],
+        peers: &[(usize, bool, Duration, Instant)],
+    ) -> Claim {
+        let mut peer_parts = Vec::new();
+        for &(rank, shared, excluded_wait, done_at) in peers {
+            peer_parts.push(PeerPart {
+                rank,
+                xfer: rank as u64,
+                shared,
+                done: Some(Ok(())),
+                done_at: Some(done_at),
+                excluded_wait,
+                quarantined: false,
+                cancelled: false,
+            });
+        }
+        Claim {
+            restore: 1,
+            peers: peer_parts,
+            total_pages: 1,
+            wants_row: false,
+            pages: Vec::new(),
+            slot: None,
+            granted: true,
+            released: false,
+            terminal: None,
+            coverage: Coverage::new(Vec::new()),
+            windows: BTreeMap::new(),
+            jobs_outstanding: 0,
+            bad: None,
+            verdict_sent: true,
+            fence_sent: false,
+            via_channel: peers.iter().all(|p| !p.1),
+            channel: None,
+            channel_open: false,
+            ended: true,
+            copier_wait: crate::copier::CopierWaitTracker::default(),
+            started: Some(started),
+            local_done_at: Some(local_done_at),
+            collective_window_wall: shared_wall_from_windows(shared_windows),
+        }
+    }
+
+    #[test]
+    fn wall_union_merges_overlapping_streaming_and_disjoint_windows() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+
+        // Overlapping windows [0, 60] and [25, 60] merge to 60 ms wall - 4 ms active = 56 ms.
+        let w = shared_wall_from_windows(&[
+            (t0, t0 + ms(60), ms(2)),
+            (t0 + ms(25), t0 + ms(60), ms(2)),
+        ]);
+        assert_eq!(w.excluded_budget, ms(56));
+
+        // 2-credit streaming pipeline: W0 [0, 102], W1 [0, 104], W2 [103, 106] (2 ms active each).
+        let w = shared_wall_from_windows(&[
+            (t0, t0 + ms(102), ms(2)),
+            (t0, t0 + ms(104), ms(2)),
+            (t0 + ms(103), t0 + ms(106), ms(2)),
+        ]);
+        assert_eq!(w.excluded_budget, ms(100));
+
+        // Disjoint windows [0, 102] (2 ms active) and [110, 112] (2 ms active) -> 100 ms.
+        let w = shared_wall_from_windows(&[
+            (t0, t0 + ms(102), ms(2)),
+            (t0 + ms(110), t0 + ms(112), ms(2)),
+        ]);
+        assert_eq!(w.excluded_budget, ms(100));
+
+        // Overlapping slow episode [0, 100] (100 ms active x 2) must not erase a later disjoint
+        // gate-waited episode [110, 211] (1 ms active, 100 ms wait).
+        let w = shared_wall_from_windows(&[
+            (t0, t0 + ms(100), ms(100)),
+            (t0, t0 + ms(100), ms(100)),
+            (t0 + ms(110), t0 + ms(211), ms(1)),
+        ]);
+        assert_eq!(w.excluded_budget, ms(100));
+    }
+
+    #[test]
+    fn collective_excluded_wait_shared_memory_scenarios() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+
+        // 1. Rank 0 fast (2 ms + 2 ms), peer 1 gate-waited 100 ms on W0 and fast on W1.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(111),
+            &[
+                (t0, t0 + ms(102), ms(2)),
+                (t0 + ms(109), t0 + ms(111), ms(2)),
+            ],
+            &[(1, true, ms(100), t0 + ms(112))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+
+        // 2. Rank 0 gate-waited 100 ms on W0, peer 1 fast on W0 and W1.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(111),
+            &[
+                (t0, t0 + ms(102), ms(2)),
+                (t0 + ms(109), t0 + ms(111), ms(2)),
+            ],
+            &[(1, true, Duration::ZERO, t0 + ms(112))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(ms(100)), ms(100));
+
+        // 3. Single window: rank 0 gate-waited 100 ms, peer 1 genuinely slow decode (105 ms).
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(110),
+            &[(t0, t0 + ms(105), ms(105))],
+            &[(1, true, Duration::ZERO, t0 + ms(110))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(ms(100)), Duration::ZERO);
+
+        // 4. Both ranks hit CopyEngineGate concurrently for 100 ms on one window.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(110),
+            &[(t0, t0 + ms(105), ms(5))],
+            &[(1, true, ms(100), t0 + ms(110))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(ms(100)), ms(100));
+
+        // 5. Alternating bottleneck: W0 peer 1 slow decode (105 ms); W1 rank 0 gate-waited (100 ms).
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(215),
+            &[
+                (t0, t0 + ms(105), ms(105)),
+                (t0 + ms(106), t0 + ms(211), ms(5)),
+            ],
+            &[(1, true, Duration::ZERO, t0 + ms(215))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(ms(100)), ms(100));
+
+        // 6. Alternating hidden waits (symmetric counterexample):
+        //    W0: rank 0 slow decode (100 ms), peer 1 gate-waited (100 ms) -> max_active = 100 ms.
+        //    W1: rank 0 gate-waited (100 ms), peer 1 slow decode (100 ms) -> max_active = 100 ms.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(200),
+            &[
+                (t0, t0 + ms(100), ms(100)),
+                (t0 + ms(100), t0 + ms(200), ms(100)),
+            ],
+            &[(1, true, ms(100), t0 + ms(200))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(ms(100)), Duration::ZERO);
+
+        // 7. Alternating hidden wait (asymmetric counterexample):
+        //    W0: rank 0 1 ms active + 99 ms wait, peer 1 100 ms slow decode.
+        //    W1: rank 0 100 ms slow decode, peer 1 1 ms active.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(200),
+            &[
+                (t0, t0 + ms(100), ms(100)),
+                (t0 + ms(100), t0 + ms(200), ms(100)),
+            ],
+            &[(1, true, Duration::ZERO, t0 + ms(200))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(ms(99)), Duration::ZERO);
+
+        // 7b. Overlapping slow episode [0, 100] x 2 does not erase disjoint gate wait [110, 211].
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(211),
+            &[
+                (t0, t0 + ms(100), ms(100)),
+                (t0, t0 + ms(100), ms(100)),
+                (t0 + ms(110), t0 + ms(211), ms(1)),
+            ],
+            &[(1, true, ms(100), t0 + ms(211))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+
+        // 8. 2-credit streaming pipeline: W0 [0, 102], W1 [0, 104], W2 [103, 106] (2 ms active).
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(106),
+            &[
+                (t0, t0 + ms(102), ms(2)),
+                (t0, t0 + ms(104), ms(2)),
+                (t0 + ms(103), t0 + ms(106), ms(2)),
+            ],
+            &[(1, true, ms(100), t0 + ms(106))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+
+        // 9. Oversized peer wait saturates cleanly and never exceeds shared window budget.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(110),
+            &[(t0, t0 + ms(105), ms(5))],
+            &[(1, true, Duration::MAX, t0 + ms(110))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+
+        // 10. No rank reported copier wait -> zero excluded wait.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(110),
+            &[(t0, t0 + ms(105), ms(5))],
+            &[(1, true, Duration::ZERO, t0 + ms(110))],
+        );
+        assert_eq!(
+            claim.collective_excluded_wait_with(Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn collective_excluded_wait_channel_and_mixed_scenarios() {
+        let ms = Duration::from_millis;
+        let t0 = Instant::now();
+
+        // 1. All-channel: rank 0 fast, peer 1 gate-waited 100 ms.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(10),
+            &[(t0, t0 + ms(5), ms(5))],
+            &[(1, false, ms(100), t0 + ms(110))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+
+        // 2. All-channel: rank 0 gate-waited 100 ms, peer 1 fast.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(110),
+            &[(t0, t0 + ms(105), ms(5))],
+            &[(1, false, Duration::ZERO, t0 + ms(10))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(ms(100)), ms(100));
+
+        // 3. All-channel: rank 0 gate-waited 100 ms, peer 1 genuinely slow network (0 wait).
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(110),
+            &[(t0, t0 + ms(105), ms(5))],
+            &[(1, false, Duration::ZERO, t0 + ms(110))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(ms(100)), Duration::ZERO);
+
+        // 4. All-channel: peer 1 has 100 ms slow network plus 10 ms gate wait.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(10),
+            &[(t0, t0 + ms(5), ms(5))],
+            &[(1, false, ms(10), t0 + ms(110))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(10));
+
+        // 5. All-channel: oversized peer wait saturates cleanly to elapsed minus fastest active.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(10),
+            &[(t0, t0 + ms(5), ms(5))],
+            &[(1, false, Duration::MAX, t0 + ms(110))],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
+
+        // 6. Mixed (shared peer 1 + channel peer 2): shared group gate-waited 100 ms,
+        //    channel peer 2 fast (15 ms).
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(110),
+            &[(t0, t0 + ms(105), ms(5))],
+            &[
+                (1, true, ms(100), t0 + ms(110)),
+                (2, false, Duration::ZERO, t0 + ms(15)),
+            ],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(95));
+
+        // 7. Mixed: shared group gate-waited 100 ms, channel peer 2 genuinely slow (110 ms).
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(110),
+            &[(t0, t0 + ms(105), ms(5))],
+            &[
+                (1, true, ms(100), t0 + ms(110)),
+                (2, false, Duration::ZERO, t0 + ms(110)),
+            ],
+        );
+        assert_eq!(
+            claim.collective_excluded_wait_with(Duration::ZERO),
+            Duration::ZERO
+        );
+
+        // 7b. Channel claim (`via_channel = true`) with a peer marked shared still preserves
+        //     rank 0's wait via the channel path instead of reading an empty shared WallUnion.
+        let mut claim = synthetic_claim(
+            t0,
+            t0 + ms(110),
+            &[],
+            &[(1, true, Duration::ZERO, t0 + ms(10))],
+        );
+        claim.via_channel = true;
+        assert_eq!(claim.collective_excluded_wait_with(ms(100)), ms(100));
+
+        // 8. Mixed: shared group fast (10 ms), channel peer 2 gate-waited 100 ms.
+        let claim = synthetic_claim(
+            t0,
+            t0 + ms(10),
+            &[(t0, t0 + ms(5), ms(5))],
+            &[
+                (1, true, Duration::ZERO, t0 + ms(10)),
+                (2, false, ms(100), t0 + ms(115)),
+            ],
+        );
+        assert_eq!(claim.collective_excluded_wait_with(Duration::ZERO), ms(100));
     }
 }

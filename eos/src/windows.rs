@@ -185,6 +185,19 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
     Ok(ptr as usize)
 }
 
+/// Reports whether Linux transparent huge page faults are non-blocking; always `false` on Windows.
+pub fn thp_prefault_is_nonblocking() -> bool {
+    false
+}
+
+/// Advise Linux `MADV_HUGEPAGE` when THP policy is non-blocking; no-op on Windows.
+///
+/// # Safety
+///
+/// When `address != 0` and `bytes > 0`, `[address, address + bytes)` must be a
+/// page-aligned mapping accessible to the calling process.
+pub unsafe fn advise_hugepage_if_nonblocking(_address: usize, _bytes: usize, _shared: bool) {}
+
 /// # Safety
 ///
 /// `address` and `bytes` must describe a mapping made by `map_host` that nothing else
@@ -215,6 +228,22 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
 /// Windows handle tables grow dynamically without a Unix `RLIMIT_NOFILE` soft cap.
 pub fn raise_open_file_limit(_desired: u64) -> Option<u64> {
     None
+}
+
+/// Clamp host `(available, total)` memory bytes; Windows has no Linux cgroup hierarchy.
+pub fn clamp_cgroup_memory(available: u64, total: u64) -> (u64, u64) {
+    (available.min(total), total)
+}
+
+/// Total physical host memory in bytes, when reportable by the operating system.
+pub fn total_host_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPhys == 0 {
+        return None;
+    }
+    Some(status.ullTotalPhys)
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ pub(crate) mod conversion;
 pub(crate) mod cubin;
 pub(crate) mod io;
 pub(crate) mod core;
+pub(crate) mod lcm_atoms;
 pub(crate) mod protection;
 pub(crate) mod reachability;
 pub(crate) mod recorder;
@@ -103,6 +104,19 @@ pub(crate) struct Kernel {
     pub arguments: Vec<Argument>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CooperativeGridPolicyInput {
+    ClampLargestAxis,
+    Fixed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct CooperativeGridPolicyBinding {
+    pub function: usize,
+    pub policy: CooperativeGridPolicyInput,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct GraphHandle {
     pub name: String,
@@ -116,6 +130,8 @@ pub(crate) struct GraphHandle {
     pub recorded: usize,
     #[serde(default)]
     pub min_compute_sms: u32,
+    #[serde(default)]
+    pub cooperative_grid_policies: Vec<CooperativeGridPolicyBinding>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -143,6 +159,12 @@ pub(crate) struct ExportOptions {
     pub remote_cache: bool,
     #[serde(default)]
     pub reuse_weights: Option<weight_reuse::Source>,
+    /// Shared directory holding content-addressed LCM atom companions across deployments.
+    #[serde(default)]
+    pub lcm_atom_dir: Option<PathBuf>,
+    /// Global LCM shard count across deployments prepared for unified assembly.
+    #[serde(default)]
+    pub lcm_shards: Option<u32>,
 }
 
 /// Whether a capture export records the device's platform identity.
@@ -163,6 +185,9 @@ pub(crate) struct ExternalExtentInput {
     pub channel: String,
     pub directory: PathBuf,
     pub segments: Vec<PathBuf>,
+    /// Optional relative stems under `weights/` for each segment companion.
+    #[serde(default)]
+    pub segment_names: Vec<String>,
 }
 
 /// One destination tensor slice scattered from each fixed-stride record of a shared slab payload.
@@ -172,6 +197,12 @@ pub(crate) struct StridedFieldInput {
     pub destination_stride: u64,
     pub source_offset: u64,
     pub nbytes: u64,
+    #[serde(default)]
+    pub inner_count: u64,
+    #[serde(default)]
+    pub inner_source_stride: u64,
+    #[serde(default)]
+    pub inner_destination_stride: u64,
 }
 
 /// Request-side declaration for one `RankBody.strided_initializers` entry, referencing a shared
@@ -196,6 +227,12 @@ pub(crate) struct ResolvedStridedField {
     pub destination_stride: u64,
     pub source_offset: u64,
     pub nbytes: u64,
+    #[serde(default)]
+    pub inner_count: u64,
+    #[serde(default)]
+    pub inner_source_stride: u64,
+    #[serde(default)]
+    pub inner_destination_stride: u64,
 }
 
 /// Capture-resolved strided initializer carried on [`RankOutput`] through transfer and publication.
@@ -403,6 +440,12 @@ pub(crate) struct WeightPayloadSources {
     /// File-backed embedding table metadata rebound to this preparation's buffers.
     #[serde(default)]
     pub engram: Option<helios_core::core::schema::wire::Engram>,
+    /// Shared directory holding content-addressed LCM atom companions extracted during capture.
+    #[serde(default)]
+    pub lcm_atom_dir: Option<PathBuf>,
+    /// Content-addressed LCM atom records extracted from declared weight views.
+    #[serde(default)]
+    pub lcm_atoms: Vec<lcm_atoms::LcmAtomRecord>,
 }
 
 /// Leases for captured cache objects, held from capture through publication and
@@ -536,6 +579,7 @@ impl RankOutput {
                 channel,
                 directory,
                 segments,
+                segment_names: _,
             } = ext;
             visit(RankSourcePath::ExternalExtentDirectory {
                 channel,
@@ -600,6 +644,7 @@ impl RankOutput {
                 channel: _,
                 directory,
                 segments,
+                segment_names: _,
             } = ext;
             visit(directory);
             for path in segments {

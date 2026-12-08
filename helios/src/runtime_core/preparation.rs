@@ -308,7 +308,7 @@ fn scope_slice(
         .collect()
 }
 
-/// Compare two resolved preparation manifests for `ignition combine`.
+/// Compare two resolved preparation manifests for multi-deployment combination.
 ///
 /// Provenance (`recipe`, checkpoint repository/revision, and local-checkpoint flag)
 /// and all non-deployment-scoped parameters (`combine`, `target_weight`, and

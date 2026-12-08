@@ -86,6 +86,18 @@ use std::net::TcpListener;
         let mut reader = Reader(&payload);
         assert_eq!((tag, reader.u64().unwrap()), (UNLINK, 1));
         assert_eq!(reader.text().unwrap(), name(&first).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pending = Vec::new();
+        while first.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "rank zero never unlinked {}",
+                first.display()
+            );
+            transport.poll(&mut pending).unwrap();
+            assert!(pending.is_empty(), "{pending:?}");
+            std::thread::sleep(IDLE);
+        }
         quiet(&mut transport);
         assert!(!first.exists());
         peer.send(&encode_event(Kind::Unlinked, JobId(1), &Ok(0)))

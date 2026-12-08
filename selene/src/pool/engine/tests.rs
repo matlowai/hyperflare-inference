@@ -2241,7 +2241,7 @@ fn withdraw_queued_waits_for_peer_dma_before_releasing_window() {
     );
 
     // Once peer rank 1 finishes draining, window 1 is released.
-    rig.engine.on_peer_done(1, 1, Ok(()), false);
+    rig.engine.on_peer_done(1, 1, Ok(()), false, Duration::ZERO);
     let out = rig.engine.take_out();
     let released = pick!(out, WindowReleased);
     assert_eq!(released.len(), 1);
@@ -2296,5 +2296,146 @@ fn pool_restore_reports_excluded_copier_wait_across_claim_windows() {
     assert!(
         excluded >= Duration::from_millis(45),
         "expected excluded_wait to capture copier wait (~60 ms wall - 4 ms active), got {excluded:?}"
+    );
+}
+
+#[test]
+fn engine_shared_peer_window_lifecycle_and_terminal_delay_do_not_inflate_wait() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.copier.lock().unwrap().active_elapsed = Some(Duration::from_millis(1));
+    let fetch = single_part();
+    let _ = rig.command(Command::Fetch(fetch.clone()));
+    let _ = rig.send(granted(1, &fetch));
+
+    // Deliver both windows first, then attach shared peer rank 1 before rank 0 drains.
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(0, 0, 0, 2, false, 0),
+        1,
+    )));
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(1, 1, 0, 1, true, 2 * PAGE),
+        2,
+    )));
+    rig.engine.attach_shared_peer_for_test(1, 0, 1);
+    rig.engine.attach_shared_peer_window_for_test(1, 1, 1);
+
+    // Rank 0 finishes fast; peer 1 waits ~50 ms and reports a wait large enough that the
+    // shared window wall (not `wait_cap`) bounds the exclusion.
+    let start = Instant::now();
+    let _ = rig.drain_copies();
+    std::thread::sleep(Duration::from_millis(50));
+    let big_wait = Duration::from_millis(500);
+    rig.engine.on_peer_window_done(1, 1, 0, Ok(()), big_wait);
+    rig.engine.on_peer_window_done(1, 1, 1, Ok(()), big_wait);
+    rig.engine.on_peer_done(1, 1, Ok(()), false, big_wait);
+    let drain_wall = start.elapsed();
+    assert_eq!(rig.engine.claim_collective_in_flight_for_test(1), 0);
+    let pre_terminal = rig.engine.claim_collective_excluded_for_test(1);
+    assert!(
+        pre_terminal >= Duration::from_millis(30)
+            && pre_terminal <= drain_wall + Duration::from_millis(5),
+        "expected wall-bounded exclusion (~50 ms, drain_wall={drain_wall:?}), got {pre_terminal:?}"
+    );
+
+    // Delay ClaimTerminal by 60 ms after all ranks finished: because the shared window episode
+    // already closed, the final Fetched event must match `pre_terminal` identically.
+    std::thread::sleep(Duration::from_millis(60));
+    let _ = rig.send(terminal(
+        1,
+        wire::ClaimState::Copied,
+        wire::ClaimReason::Unspecified,
+        false,
+    ));
+    let excluded = rig
+        .events()
+        .iter()
+        .find_map(|event| match event {
+            PoolEvent::Fetched {
+                id: 1,
+                result: Ok(_),
+                excluded_wait,
+            } => Some(*excluded_wait),
+            _ => None,
+        })
+        .expect("expected PoolEvent::Fetched");
+    assert_eq!(
+        excluded, pre_terminal,
+        "post-drain ClaimTerminal delay must not change excluded_wait"
+    );
+}
+
+#[test]
+fn backpressured_pending_window_preserves_collective_excluded_wait() {
+    let mut rig = Rig::new();
+    rig.open();
+    rig.copier.lock().unwrap().active_elapsed = Some(Duration::from_millis(1));
+    let fetch = single_part();
+    let _ = rig.command(Command::Fetch(fetch.clone()));
+    let _ = rig.send(granted(1, &fetch));
+
+    // Window 0 enters the copier; then saturate the copier queue so window 1 waits in
+    // `rig.engine.pending` behind window 0.
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(0, 0, 0, 2, false, 0),
+        1,
+    )));
+    rig.copier.lock().unwrap().reject = true;
+    let _ = rig.send(In::WindowReady(ready(
+        &rig,
+        1,
+        window(1, 1, 0, 1, true, 2 * PAGE),
+        2,
+    )));
+    rig.engine.attach_shared_peer_for_test(1, 0, 1);
+    rig.engine.attach_shared_peer_window_for_test(1, 1, 1);
+    assert!(
+        !rig.engine.pending.is_empty(),
+        "window 1 must be queued in self.pending under copier backpressure"
+    );
+
+    // Peer rank 1 finishes both windows immediately with zero wait while rank 0 is
+    // backpressured in `self.pending`.
+    rig.engine
+        .on_peer_window_done(1, 1, 0, Ok(()), Duration::ZERO);
+    rig.engine
+        .on_peer_window_done(1, 1, 1, Ok(()), Duration::ZERO);
+    rig.engine.on_peer_done(1, 1, Ok(()), false, Duration::ZERO);
+
+    // Hold the copier gate for 60 ms while window 1 sits in `self.pending`.
+    std::thread::sleep(Duration::from_millis(60));
+    rig.copier.lock().unwrap().reject = false;
+    // First drain completes window 0 and submits window 1 from `self.pending`;
+    // second drain completes window 1.
+    let _ = rig.drain_copies();
+    let _ = rig.drain_copies();
+    let _ = rig.send(terminal(
+        1,
+        wire::ClaimState::Copied,
+        wire::ClaimReason::Unspecified,
+        false,
+    ));
+
+    let excluded = rig
+        .events()
+        .iter()
+        .find_map(|event| match event {
+            PoolEvent::Fetched {
+                id: 1,
+                result: Ok(_),
+                excluded_wait,
+            } => Some(*excluded_wait),
+            _ => None,
+        })
+        .expect("expected PoolEvent::Fetched");
+    assert!(
+        excluded >= Duration::from_millis(35),
+        "backpressured pending window must preserve copier gate wait rather than collapsing to zero, got {excluded:?}"
     );
 }

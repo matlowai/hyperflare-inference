@@ -248,6 +248,10 @@ pub struct GroupSpec {
     /// loads as not a chain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub roce_chain: bool,
+    /// Use NIC hardware hairpinning for `roce_ring` or `roce_chain` instead of host CPU proxy
+    /// relaying. A record without the field preserves legacy CPU-proxy relaying.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub roce_hairpin: bool,
     /// Controller-local executable override; absent sends the controller's running binary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executable: Option<PathBuf>,
@@ -462,6 +466,7 @@ mod tests {
             roce_ring: true,
             transfer_streams: Some(8),
             roce_chain: false,
+            roce_hairpin: true,
             executable: Some("/bin/flare-pinned".into()),
             publisher_keys: vec!["/keys/publisher.json".into()],
             trust_store: Some("/keys/trust.toml".into()),
@@ -483,5 +488,9 @@ mod tests {
         let manual: GroupSpec =
             toml::from_str("name = 'manual'\ncore = '/model.safetensors'").unwrap();
         assert!(manual.executable.is_none());
+        let legacy_ring: GroupSpec =
+            toml::from_str("name = 'legacy'\ncore = '/model.safetensors'\nroce_ring = true")
+                .unwrap();
+        assert!(legacy_ring.roce_ring && !legacy_ring.roce_hairpin);
     }
 }

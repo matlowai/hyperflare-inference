@@ -65,6 +65,9 @@ def scenarios():
                   *(_decode(f"decode-{index}", acceptance=acceptance)
                     for index, acceptance in enumerate((0., .3, .8, 1.)))),
                  catalog(mixed=True), {"cv": .2}))
+    packed_graphs = catalog(packed_prefill=True)
+    packed_burst = tuple(Request(f"prompt-{index}", 1024, 128) for index in range(4))
+    add(Scenario("packed-4-prefills-cv0.2", "core", packed_burst, packed_graphs, {"cv": .2}))
     for count in (2, 16):
         add(Scenario(f"{count}-prefills", "core",
                      tuple(Request(f"prompt-{index}", 8192, 128) for index in range(count)), graphs))
@@ -94,6 +97,9 @@ def scenarios():
     add(Scenario("mature-1000", "calibration", full, graphs, initial_observations=1000))
     add(Scenario("poisoned-first-10x", "stress", full, graphs,
                  {"poison_first": True, "poison_graphs": ("prefill-4096", "decode-b1-w8")}))
+    add(Scenario("poisoned-first-10x-packed-prefill", "stress", packed_burst, packed_graphs,
+                 {"poison_first": True,
+                  "poison_graphs": ("packed-prefill-b4-w1024-p4096", "packed-prefill-b2-w1024-p2048")}))
     competing = families["prefill-4-decoders"]
     for rho in (.8, .95):
         add(Scenario(f"correlated-rho{rho:g}", "stress", competing, graphs, {"cv": .2, "rho": rho}))
@@ -152,5 +158,6 @@ def selected_scenarios(selection="all"):
 
 SMOKE_SCENARIOS = "prefill-8192-cv0,idle-31s,recovery-2-slow-fast"
 SCREEN_SCENARIOS = ("prefill-8192-cv0,prefill-4-decoders-cv0.2,tail-64-cv0.2,"
+                    "packed-4-prefills-cv0.2,"
                     "catalog-prefill-efficiency-knee,recovery-2-slow-fast,poisoned-first-10x,"
                     "mature-1000-recovery-2-slow-fast")

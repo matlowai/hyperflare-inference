@@ -208,7 +208,8 @@ fn publish_configured(
                         0,
                         rank_weights.len() as u64,
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                     id,
                     tensor: None,
                 }],
@@ -281,7 +282,8 @@ fn publish_configured(
                 0,
                 tokenizer.len() as u64,
             )
-            .unwrap(),
+            .unwrap()
+            .into(),
             id: asset_id,
             tensor: Some("tokenizer".into()),
         }],
@@ -891,5 +893,294 @@ fn unverified_payload_rank_selection_rejects_unknown_and_ambiguous_ranks() {
     assert!(
         error.contains("ambiguous") || error.contains("deployment"),
         "{error}"
+    );
+}
+
+#[test]
+fn flare_inspect_json_reports_payload_rebuild_weights() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().join("core");
+    fs::create_dir_all(&directory).unwrap();
+
+    let key = Ed25519KeyPair::from_seed_unchecked(&[42u8; 32]).unwrap();
+    let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+    let core_id = [42u8; 32];
+
+    let graph_path = temp.path().join("graph.bin");
+    fs::write(&graph_path, b"graph-bytes").unwrap();
+    let weights_bytes = vec![0x33u8; 4096];
+    let weights_id = PayloadId::of(&weights_bytes);
+    let weights_path = temp.path().join("weights.bin");
+    fs::write(&weights_path, &weights_bytes).unwrap();
+
+    let make_view = |index: usize, offset: u64| wire::PreparedWeightView {
+        name: format!("model.layers.{index}.proj.weight.repeated_for_zstd"),
+        group: "proj.shared".into(),
+        dtype: "float32".into(),
+        element_bytes: 4,
+        shape: vec![4],
+        stride: vec![1],
+        layout_type: "torch.Tensor".into(),
+        allocation: 0,
+        offset,
+        nbytes: 16,
+        packing: None,
+        sources: vec![],
+        padding: vec![],
+        statistics_domain: String::new(),
+    };
+    let make_rank = |rank: u32, prepared: Option<wire::PreparedWeightCatalog>, compact_it: bool| {
+        let mut body = wire::RankBody {
+            rank,
+            deployment_id: "sm120-tp2".into(),
+            context: Some(Default::default()),
+            allocations: vec![wire::Allocation {
+                name: "weights".into(),
+                nbytes: weights_bytes.len() as u64,
+                alignment: 4096,
+                address: Some(0x1000),
+                ..Default::default()
+            }],
+            initializers: vec![wire::Initializer {
+                allocation: "weights".into(),
+                destination_offset: 0,
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: weights_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: weights_bytes.len() as u64,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+            }],
+            graphs: vec![wire::Graph {
+                name: "decode".into(),
+                resource: 0,
+                node_count: 1,
+                edge_count: 0,
+                ..Default::default()
+            }],
+            prepared_weights: prepared,
+            ..Default::default()
+        };
+        if compact_it {
+            flare_helios::core::prepared_weights::compact(&mut body).unwrap();
+            assert!(body.prepared_weights.is_none());
+            assert!(body.compressed_prepared_weights.is_some());
+        }
+        export::PublishRank {
+            body,
+            payloads: vec![export::PublishPayload {
+                role: wire::PayloadRole::Weights,
+                relative: format!("weights/rank{rank}.safetensors"),
+                source: container::Slice::new(
+                    Arc::new(fs::File::open(&weights_path).unwrap()),
+                    0,
+                    weights_bytes.len() as u64,
+                )
+                .unwrap()
+                .into(),
+                id: weights_id,
+                tensor: None,
+            }],
+            resources: vec![export::PublishResource {
+                kind: wire::ExecutableKind::Graph,
+                path: graph_path.clone(),
+                nbytes: 11,
+            }],
+        }
+    };
+
+    let request = export::PublishRequest {
+        core: wire::CoreBody {
+            format_version: 1,
+            core_id: core_id.to_vec(),
+            model_identity: "cli-rebuild-test/model".into(),
+            hardware_identity: "sm120".into(),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: "cli-test".into(),
+                official_source: "https://huggingface.co/cli-test/model".into(),
+                development: false,
+                ..Default::default()
+            }),
+            frontend: Some(Default::default()),
+            sampling_defaults: Some(Default::default()),
+            ..Default::default()
+        },
+        payloads: vec![],
+        deployments: vec![export::PublishDeployment {
+            body: wire::DeploymentBody {
+                deployment_id: "sm120-tp2".into(),
+                architecture: vec![12, 0],
+                tensor_parallel: 2,
+                contract: Some(runtime_wire::ServingContract {
+                    model_id: "cli-rebuild-test/model".into(),
+                    model_contract: Some(runtime_wire::ModelContract::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            ranks: vec![
+                make_rank(
+                    0,
+                    Some(wire::PreparedWeightCatalog {
+                        version: 1,
+                        views: vec![make_view(0, 0), make_view(1, 16)],
+                        unavailable: vec!["scratch.0".into()],
+                    }),
+                    false,
+                ),
+                make_rank(
+                    1,
+                    Some(wire::PreparedWeightCatalog {
+                        version: 1,
+                        views: (0..12).map(|i| make_view(i, (i as u64) * 16)).collect(),
+                        unavailable: vec!["scratch.1".into(), "scratch.2".into()],
+                    }),
+                    true,
+                ),
+            ],
+        }],
+        core_id,
+        public_key,
+        accepted: "cli-test".into(),
+        no_weights: false,
+    };
+    export::publish(&request, &key, export::Destination::Directory(&directory)).unwrap();
+
+    // Unverified CLI inspect --json and --json --all
+    let unv_out = flare(&[
+        "inspect",
+        directory.to_str().unwrap(),
+        "--unverified",
+        "--json",
+    ]);
+    assert!(
+        unv_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unv_out.stderr)
+    );
+    let unv_json: serde_json::Value = serde_json::from_slice(&unv_out.stdout).unwrap();
+    assert_eq!(
+        unv_json["ranks"][0]["rebuild_weights"],
+        serde_json::json!({"version": 1, "tensors": 2, "unavailable": 1})
+    );
+    assert_eq!(
+        unv_json["ranks"][1]["rebuild_weights"],
+        serde_json::json!({"version": 1, "tensors": 12, "unavailable": 2})
+    );
+
+    let unv_all_out = flare(&[
+        "inspect",
+        directory.to_str().unwrap(),
+        "--unverified",
+        "--json",
+        "--all",
+    ]);
+    assert!(
+        unv_all_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unv_all_out.stderr)
+    );
+    let unv_all_json: serde_json::Value = serde_json::from_slice(&unv_all_out.stdout).unwrap();
+    assert_eq!(
+        unv_all_json["ranks"][0]["rebuild_weights"]["views"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        unv_all_json["ranks"][0]["rebuild_weights"]["unavailable"],
+        serde_json::json!(["scratch.0"])
+    );
+    assert_eq!(
+        unv_all_json["ranks"][1]["rebuild_weights"]["views"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+    assert_eq!(
+        unv_all_json["ranks"][1]["rebuild_weights"]["unavailable"],
+        serde_json::json!(["scratch.1", "scratch.2"])
+    );
+
+    // Verified CLI inspect --json and --json --all using --publisher-keys
+    let profile = temp.path().join("publisher.json");
+    let publisher = Publisher {
+        name: "CLI Test".into(),
+        namespace: "cli-test".into(),
+        public_key,
+        development: false,
+    };
+    fs::write(&profile, serde_json::to_vec(&[publisher]).unwrap()).unwrap();
+    let ver_out = flare(&[
+        "inspect",
+        directory.to_str().unwrap(),
+        "--publisher-keys",
+        profile.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        ver_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ver_out.stderr)
+    );
+    let ver_json: serde_json::Value = serde_json::from_slice(&ver_out.stdout).unwrap();
+    assert_eq!(ver_json["core"]["signatures_verified"], true);
+    assert_eq!(
+        ver_json["ranks"][0]["rebuild_weights"],
+        serde_json::json!({"version": 1, "tensors": 2, "unavailable": 1})
+    );
+    assert_eq!(
+        ver_json["ranks"][1]["rebuild_weights"],
+        serde_json::json!({"version": 1, "tensors": 12, "unavailable": 2})
+    );
+
+    let ver_all_out = flare(&[
+        "inspect",
+        directory.to_str().unwrap(),
+        "--publisher-keys",
+        profile.to_str().unwrap(),
+        "--json",
+        "--all",
+    ]);
+    assert!(
+        ver_all_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ver_all_out.stderr)
+    );
+    let ver_all_json: serde_json::Value = serde_json::from_slice(&ver_all_out.stdout).unwrap();
+    assert_eq!(
+        ver_all_json["ranks"][0]["rebuild_weights"]["views"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        ver_all_json["ranks"][0]["rebuild_weights"]["views"][0]["name"],
+        "model.layers.0.proj.weight.repeated_for_zstd"
+    );
+    assert_eq!(
+        ver_all_json["ranks"][0]["rebuild_weights"]["unavailable"],
+        serde_json::json!(["scratch.0"])
+    );
+    assert_eq!(
+        ver_all_json["ranks"][1]["rebuild_weights"]["views"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+    assert_eq!(
+        ver_all_json["ranks"][1]["rebuild_weights"]["views"][1]["offset"],
+        16
+    );
+    assert_eq!(
+        ver_all_json["ranks"][1]["rebuild_weights"]["unavailable"],
+        serde_json::json!(["scratch.1", "scratch.2"])
     );
 }

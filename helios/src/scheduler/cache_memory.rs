@@ -11,17 +11,388 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static STORAGE_SIMULATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SNAPSHOT_POOL_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reusable scratch buffers for read-only backing and snapshot-fit projections.
+/// Buffers grow on demand to pool capacity and stay resident across calls to avoid
+/// per-call heap churn.
+#[derive(Default)]
+pub(super) struct ProjectionScratch {
+    available: Vec<bool>,
+    retiring_diff: Vec<i32>,
+    retiring_snapshots: Vec<SnapshotId>,
+    free_prefix: Vec<u32>,
+    blocked_prefix: Vec<u32>,
+}
+
+// Counts snapshots == 1 prefix-sum fallbacks; read only by projection tests.
+#[cfg(test)]
+thread_local! {
+    static PROJECTION_PREFIX_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn fill_projection_prefixes(
+    available: &[bool],
+    page_snapshot_refs: &[u32],
+    free_prefix: &mut Vec<u32>,
+    blocked_prefix: &mut Vec<u32>,
+) {
+    debug_assert_eq!(
+        available.len(),
+        page_snapshot_refs.len(),
+        "projection available and page_snapshot_refs lengths must match"
+    );
+    let num_pages = available.len();
+    free_prefix.clear();
+    free_prefix.reserve_exact(num_pages + 1);
+    blocked_prefix.clear();
+    blocked_prefix.reserve_exact(num_pages + 1);
+    free_prefix.push(0);
+    blocked_prefix.push(0);
+    let mut free_acc = 0u32;
+    let mut blocked_acc = 0u32;
+    for (&is_free, &total_refs) in available.iter().zip(page_snapshot_refs) {
+        free_acc += u32::from(is_free);
+        blocked_acc += u32::from(!is_free && total_refs == 0);
+        free_prefix.push(free_acc);
+        blocked_prefix.push(blocked_acc);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SnapshotQuote {
     pub(super) snapshots: Vec<SnapshotId>,
-    victims: Vec<CheckpointId>,
+    pub(super) victims: Vec<CheckpointId>,
     planned_rows: usize,
     witness: Vec<SnapshotId>,
     keep_pages: usize,
     rank: crate::cache::RetentionRank,
     protected_token_budget: Option<u64>,
+}
+
+/// Read-only snapshot-pool simulation that advances across lanes of one step so
+/// multi-lane prefill plans quote disjoint snapshots and account for cumulative
+/// evictions and aliased backing pages without mutating scheduler state.
+#[derive(Clone)]
+pub(super) struct SnapshotQuotePool<'a> {
+    scheduler: &'a RequestScheduler,
+    cache: PrefixCheckpointCache,
+    backing: Vec<bool>,
+    available_pages: usize,
+    free_snapshots: BTreeSet<SnapshotId>,
+    refs: Vec<u32>,
+}
+
+impl<'a> SnapshotQuotePool<'a> {
+    pub(super) fn free_snapshot_count(&self) -> usize {
+        self.free_snapshots.len()
+    }
+
+    pub(super) fn quote_snapshots(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+    ) -> Option<SnapshotQuote> {
+        self.quote_snapshots_preserving_with_budget(rows, rows, keep_pages, rank, None)
+    }
+
+    pub(super) fn quote_snapshots_preserving_with_budget(
+        &self,
+        rows: usize,
+        planned_rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+    ) -> Option<SnapshotQuote> {
+        if rows > planned_rows {
+            return None;
+        }
+        if rows == planned_rows {
+            return self.quote_or_simulate(rows, keep_pages, rank, protected_token_budget, None);
+        }
+        let future = self.quote_or_simulate(
+            planned_rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            None,
+        )?;
+        let candidates = future.snapshots.iter().copied().collect();
+        let mut current = self.quote_or_simulate(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            Some(&candidates),
+        )?;
+        current.planned_rows = planned_rows;
+        current.witness = future.snapshots;
+        Some(current)
+    }
+
+    /// Read-only zero-eviction fast path: select snapshots directly from the current pool
+    /// state without cloning the pool when enough free snapshots and backing pages exist.
+    fn try_select_immediate(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        let keep_pages = keep_pages.max(self.scheduler.decode_growth_pages());
+        let candidates =
+            allowed.map(|allowed| self.free_snapshots.intersection(allowed).copied().collect());
+        let active_candidates = candidates.as_ref().unwrap_or(&self.free_snapshots);
+        if self.available_pages < keep_pages || active_candidates.len() < rows {
+            return None;
+        }
+        let snapshots = select_snapshots(
+            &self.backing,
+            &self.refs,
+            &self.scheduler.snapshot_pages,
+            active_candidates,
+            keep_pages,
+            rows,
+        )?;
+        Some(SnapshotQuote {
+            witness: snapshots.clone(),
+            snapshots,
+            victims: Vec::new(),
+            planned_rows: rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+        })
+    }
+
+    fn quote_or_simulate(
+        &self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        if let Some(quote) =
+            self.try_select_immediate(rows, keep_pages, rank, protected_token_budget, allowed)
+        {
+            return Some(quote);
+        }
+        if self
+            .cache
+            .evictable_snapshots(Some(rank), true, protected_token_budget)
+            .next()
+            .is_none()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        SNAPSHOT_POOL_CLONES.set(SNAPSHOT_POOL_CLONES.get() + 1);
+        self.clone().simulate_quote_after_check(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            allowed,
+            true,
+        )
+    }
+
+    pub(super) fn apply_quote(&mut self, quote: &SnapshotQuote) {
+        for &id in &quote.victims {
+            let _ = self.cache.evict_checkpoint(id);
+        }
+        if let Ok(update) = self.cache.advance_completed(self.scheduler.completed) {
+            self.release_reusable(update.reusable);
+        }
+        for &id in &quote.snapshots {
+            assert!(self.free_snapshots.remove(&id));
+            if let Some(range) = self.scheduler.snapshot_pages.get(id.0 as usize) {
+                for page in range.clone() {
+                    if let Some(slot) = self.backing.get_mut(page as usize)
+                        && *slot
+                    {
+                        *slot = false;
+                        self.available_pages -= 1;
+                    }
+                    self.refs[page as usize] += 1;
+                }
+            }
+        }
+    }
+
+    fn release_reusable(&mut self, reusable: crate::cache::ReclaimedResources) {
+        // Eviction only ever returns pages, so the array and free count stay exact
+        // and no per-round rescan of `backing` is needed.
+        for page in reusable.pages {
+            if let Some(slot) = self.backing.get_mut(page.0 as usize)
+                && !*slot
+            {
+                *slot = true;
+                self.available_pages += 1;
+            }
+        }
+        for snapshot in reusable.snapshots {
+            self.free_snapshots.insert(snapshot);
+            if let Some(range) = self.scheduler.snapshot_pages.get(snapshot.0 as usize) {
+                for page in range.clone() {
+                    self.refs[page as usize] -= 1;
+                    if self.refs[page as usize] == 0
+                        && let Some(slot) = self.backing.get_mut(page as usize)
+                        && !*slot
+                    {
+                        *slot = true;
+                        self.available_pages += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn simulate_quote(
+        self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+    ) -> Option<SnapshotQuote> {
+        self.simulate_quote_after_check(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            allowed,
+            false,
+        )
+    }
+
+    fn simulate_quote_after_check(
+        mut self,
+        rows: usize,
+        keep_pages: usize,
+        rank: crate::cache::RetentionRank,
+        protected_token_budget: Option<u64>,
+        allowed: Option<&BTreeSet<SnapshotId>>,
+        already_checked_immediate: bool,
+    ) -> Option<SnapshotQuote> {
+        #[cfg(test)]
+        STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
+        let scheduler = self.scheduler;
+        let keep_pages = keep_pages.max(scheduler.decode_growth_pages());
+        let mut victims = Vec::new();
+        let mut remaining_budget = protected_token_budget;
+        let mut scratch = scheduler.freeable_prefix_scratch.borrow_mut();
+        let mut prefix_state: Option<bool> = None;
+        let mut check_now = !already_checked_immediate;
+        loop {
+            if check_now
+                && let Some(mut quote) = self.try_select_immediate(
+                    rows,
+                    keep_pages,
+                    rank,
+                    protected_token_budget,
+                    allowed,
+                )
+            {
+                quote.victims = victims;
+                return Some(quote);
+            }
+            check_now = true;
+            let page_pressure =
+                !scheduler.snapshot_pages.is_empty() && self.available_pages < keep_pages;
+            let (id, spent) = if page_pressure {
+                let has_prefix = match prefix_state {
+                    Some(has_prefix) => has_prefix,
+                    None => {
+                        let evictable_count = self
+                            .cache
+                            .evictable_snapshots(Some(rank), true, remaining_budget)
+                            .count();
+                        if evictable_count == 0 {
+                            return None;
+                        }
+                        let total_owned = (scheduler.limits.snapshots as usize)
+                            .saturating_sub(self.free_snapshots.len());
+                        let built = fill_freeable_page_prefix(
+                            &mut scratch,
+                            &scheduler.snapshot_pages,
+                            &self.refs,
+                            total_owned,
+                            evictable_count,
+                            self.cache
+                                .evictable_snapshots(Some(rank), true, remaining_budget),
+                            0,
+                            std::iter::empty(),
+                        );
+                        prefix_state = Some(built);
+                        built
+                    }
+                };
+                let freeable_prefix = has_prefix.then_some(scratch.as_slice());
+                self.cache.eviction_candidate_with_priority(
+                    Some(rank),
+                    true,
+                    remaining_budget,
+                    |node, role_preserving| {
+                        page_pressure_victim_priority(
+                            &scheduler.snapshot_pages,
+                            freeable_prefix,
+                            node,
+                            role_preserving,
+                        )
+                    },
+                )?
+            } else {
+                self.cache
+                    .eviction_candidate_within_budget(Some(rank), true, remaining_budget)?
+            };
+            let (evicted_snapshot, invalidates_prefix) = {
+                let node = self.cache.checkpoint(id).ok()?;
+                let parent_count = node
+                    .parent()
+                    .and_then(|parent| self.cache.checkpoint(parent).ok())
+                    .map_or(0, |parent| parent.child_count());
+                let child_evictable = node
+                    .only_child()
+                    .and_then(|child| self.cache.checkpoint(child).ok())
+                    .is_some_and(|child| child.pin_count() == 0 && child.ready());
+                // Retiring an already-evictable victim never changes blocked snapshot refs
+                // unless another checkpoint enters or leaves the evictable set:
+                // - Leaf retirement lowering a parent's child_count from 2 -> 1 can make
+                //   the parent newly evictable.
+                // - Under a protected-token budget, spending budget, turning a 1-child
+                //   parent into a leaf, or compacting into an already-evictable child
+                //   can alter other checkpoints' budget eligibility (compacting above a
+                //   pinned/unready child leaves that child non-evictable).
+                let invalidates = (node.child_count() == 0 && parent_count == 2)
+                    || (remaining_budget.is_some()
+                        && (spent > 0
+                            || (node.child_count() != 0 && child_evictable)
+                            || (node.child_count() == 0 && parent_count == 1)));
+                (node.snapshot(), invalidates)
+            };
+            if invalidates_prefix {
+                prefix_state = None;
+            }
+            if let Some(budget) = remaining_budget.as_mut() {
+                *budget = budget.saturating_sub(spent);
+            }
+            self.cache.evict_checkpoint(id).ok()?;
+            victims.push(id);
+            let update = self.cache.advance_completed(scheduler.completed).ok()?;
+            if !update.published.is_empty()
+                || update.reusable.snapshots.len() != 1
+                || update.reusable.snapshots[0] != evicted_snapshot
+            {
+                prefix_state = None;
+            }
+            self.release_reusable(update.reusable);
+        }
+    }
 }
 
 // Counts pages visited by select_snapshots; read only by the work-bound test.
@@ -334,7 +705,7 @@ impl RequestScheduler {
         .and_then(|ids| ids.first().copied())
     }
 
-    fn reserve_snapshot_id(&mut self, id: SnapshotId) {
+    pub(super) fn reserve_snapshot_id(&mut self, id: SnapshotId) {
         assert!(self.free_snapshots.remove(&id));
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
@@ -430,6 +801,17 @@ impl RequestScheduler {
         self.quote_snapshots_preserving_with_budget(rows, planned_rows, keep_pages, rank, None)
     }
 
+    pub(super) fn snapshot_quote_pool(&self) -> SnapshotQuotePool<'_> {
+        SnapshotQuotePool {
+            scheduler: self,
+            cache: self.cache.clone(),
+            backing: self.free_backing(),
+            available_pages: self.free_pages.len(),
+            free_snapshots: self.free_snapshots.clone(),
+            refs: self.page_snapshot_refs.clone(),
+        }
+    }
+
     pub(super) fn quote_snapshots_preserving_with_budget(
         &self,
         rows: usize,
@@ -478,154 +860,13 @@ impl RequestScheduler {
         protected_token_budget: Option<u64>,
         allowed: Option<&BTreeSet<SnapshotId>>,
     ) -> Option<SnapshotQuote> {
-        #[cfg(test)]
-        STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
-        let keep_pages = keep_pages.max(self.decode_growth_pages());
-        let mut cache = self.cache.clone();
-        let mut backing = self.free_backing();
-        let mut available_pages = self.free_pages.len();
-        let mut free_snapshots = self.free_snapshots.clone();
-        let mut refs = self.page_snapshot_refs.clone();
-        let mut victims = Vec::new();
-        let mut remaining_budget = protected_token_budget;
-        let mut scratch = self.freeable_prefix_scratch.borrow_mut();
-        let mut prefix_state: Option<bool> = None;
-        loop {
-            let candidates =
-                allowed.map(|allowed| free_snapshots.intersection(allowed).copied().collect());
-            let active_candidates = candidates.as_ref().unwrap_or(&free_snapshots);
-            if available_pages >= keep_pages
-                && active_candidates.len() >= rows
-                && let Some(snapshots) = select_snapshots(
-                    &backing,
-                    &refs,
-                    &self.snapshot_pages,
-                    active_candidates,
-                    keep_pages,
-                    rows,
-                )
-            {
-                return Some(SnapshotQuote {
-                    witness: snapshots.clone(),
-                    snapshots,
-                    victims,
-                    planned_rows: rows,
-                    keep_pages,
-                    rank,
-                    protected_token_budget,
-                });
-            }
-            let page_pressure = !self.snapshot_pages.is_empty() && available_pages < keep_pages;
-            let (id, spent) = if page_pressure {
-                let has_prefix = match prefix_state {
-                    Some(has_prefix) => has_prefix,
-                    None => {
-                        let evictable_count = cache
-                            .evictable_snapshots(Some(rank), true, remaining_budget)
-                            .count();
-                        if evictable_count == 0 {
-                            return None;
-                        }
-                        let total_owned =
-                            (self.limits.snapshots as usize).saturating_sub(free_snapshots.len());
-                        let built = fill_freeable_page_prefix(
-                            &mut scratch,
-                            &self.snapshot_pages,
-                            &refs,
-                            total_owned,
-                            evictable_count,
-                            cache.evictable_snapshots(Some(rank), true, remaining_budget),
-                            0,
-                            std::iter::empty(),
-                        );
-                        prefix_state = Some(built);
-                        built
-                    }
-                };
-                let freeable_prefix = has_prefix.then_some(scratch.as_slice());
-                cache.eviction_candidate_with_priority(
-                    Some(rank),
-                    true,
-                    remaining_budget,
-                    |node, role_preserving| {
-                        page_pressure_victim_priority(
-                            &self.snapshot_pages,
-                            freeable_prefix,
-                            node,
-                            role_preserving,
-                        )
-                    },
-                )?
-            } else {
-                cache.eviction_candidate_within_budget(Some(rank), true, remaining_budget)?
-            };
-            let (evicted_snapshot, invalidates_prefix) = {
-                let node = cache.checkpoint(id).ok()?;
-                let parent_count = node
-                    .parent()
-                    .and_then(|parent| cache.checkpoint(parent).ok())
-                    .map_or(0, |parent| parent.child_count());
-                let child_evictable = node
-                    .only_child()
-                    .and_then(|child| cache.checkpoint(child).ok())
-                    .is_some_and(|child| child.pin_count() == 0 && child.ready());
-                // Retiring an already-evictable victim never changes blocked snapshot refs
-                // unless another checkpoint enters or leaves the evictable set:
-                // - Leaf retirement lowering a parent's child_count from 2 -> 1 can make
-                //   the parent newly evictable.
-                // - Under a protected-token budget, spending budget, turning a 1-child
-                //   parent into a leaf, or compacting into an already-evictable child
-                //   can alter other checkpoints' budget eligibility (compacting above a
-                //   pinned/unready child leaves that child non-evictable).
-                let invalidates = (node.child_count() == 0 && parent_count == 2)
-                    || (remaining_budget.is_some()
-                        && (spent > 0
-                            || (node.child_count() != 0 && child_evictable)
-                            || (node.child_count() == 0 && parent_count == 1)));
-                (node.snapshot(), invalidates)
-            };
-            if invalidates_prefix {
-                prefix_state = None;
-            }
-            if let Some(budget) = remaining_budget.as_mut() {
-                *budget = budget.saturating_sub(spent);
-            }
-            cache.evict_checkpoint(id).ok()?;
-            victims.push(id);
-            let update = cache.advance_completed(self.completed).ok()?;
-            if !update.published.is_empty()
-                || update.reusable.snapshots.len() != 1
-                || update.reusable.snapshots[0] != evicted_snapshot
-            {
-                prefix_state = None;
-            }
-            let reusable = update.reusable;
-            // Eviction only ever returns pages, so the array and free count stay exact
-            // and no per-round rescan of `backing` is needed.
-            for page in reusable.pages {
-                if let Some(slot) = backing.get_mut(page.0 as usize)
-                    && !*slot
-                {
-                    *slot = true;
-                    available_pages += 1;
-                }
-            }
-            for snapshot in reusable.snapshots {
-                free_snapshots.insert(snapshot);
-                if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
-                    for page in range.clone() {
-                        refs[page as usize] -= 1;
-                        if refs[page as usize] == 0
-                            && let Some(slot) = backing.get_mut(page as usize)
-                            && !*slot
-                        {
-                            *slot = true;
-                            available_pages += 1;
-                        }
-                    }
-                }
-            }
-        }
+        self.snapshot_quote_pool().simulate_quote(
+            rows,
+            keep_pages,
+            rank,
+            protected_token_budget,
+            allowed,
+        )
     }
 
     /// `backing[page]` is true exactly where the free set holds that id. Filling from the
@@ -698,40 +939,100 @@ impl RequestScheduler {
             .and_then(|rows| rows.first().copied()))
     }
 
-    /// Backing that is free or becomes free once every retired owner and `extra` reaches
-    /// its fence, with the snapshots those owners release.
-    pub(super) fn pending_backing(&self, extra: &Reclaimable) -> (Vec<bool>, Vec<SnapshotId>) {
-        let mut available = vec![false; self.limits.pages as usize];
-        let mut retiring_refs = vec![0; available.len()];
-        let mut snapshots = extra.snapshots.clone();
-        for page in self.free_pages.iter().chain(&extra.pages) {
-            available[page.0 as usize] = true;
+    /// Populate `scratch` with pages free now or once every retired owner and `extra`
+    /// reaches its fence, together with the snapshots those owners release. Returns the
+    /// exact count of `true` entries in `scratch.available`.
+    fn fill_pending_backing(&self, extra: &Reclaimable, scratch: &mut ProjectionScratch) -> usize {
+        let num_pages = self.limits.pages as usize;
+        scratch.available.clear();
+        scratch.available.reserve_exact(num_pages);
+        scratch.available.resize(num_pages, false);
+        scratch.retiring_snapshots.clear();
+        scratch
+            .retiring_snapshots
+            .extend_from_slice(&extra.snapshots);
+
+        for &page in &self.free_pages {
+            scratch.available[page.0 as usize] = true;
+        }
+        let mut available_pages = self.free_pages.len();
+        for &page in &extra.pages {
+            let slot = &mut scratch.available[page.0 as usize];
+            if !*slot {
+                *slot = true;
+                available_pages += 1;
+            }
         }
         for retirement in self.cache.pending_retirement() {
-            for page in &retirement.pages {
-                available[page.0 as usize] = true;
+            for &page in &retirement.pages {
+                let slot = &mut scratch.available[page.0 as usize];
+                if !*slot {
+                    *slot = true;
+                    available_pages += 1;
+                }
             }
-            snapshots.push(retirement.snapshot);
+            scratch.retiring_snapshots.push(retirement.snapshot);
         }
         for retirement in &self.retired {
-            for page in &retirement.pages {
-                available[page.0 as usize] = true;
+            for &page in &retirement.pages {
+                let slot = &mut scratch.available[page.0 as usize];
+                if !*slot {
+                    *slot = true;
+                    available_pages += 1;
+                }
             }
-            snapshots.extend(retirement.snapshots.iter().flatten().copied());
+            scratch
+                .retiring_snapshots
+                .extend(retirement.snapshots.iter().flatten().copied());
         }
-        for snapshot in &snapshots {
-            if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
-                for page in range.clone() {
-                    retiring_refs[page as usize] += 1;
+
+        // Deduplicate retiring snapshots so duplicate ids in caller-supplied Reclaimable
+        // inputs can never double-count retiring_refs or inflate candidate counts.
+        // Precondition: every retiring snapshot id is currently reserved (disjoint from
+        // self.free_snapshots and counted once in self.page_snapshot_refs).
+        if scratch.retiring_snapshots.len() > 1 {
+            scratch.retiring_snapshots.sort_unstable();
+            scratch.retiring_snapshots.dedup();
+        }
+        debug_assert!(
+            scratch
+                .retiring_snapshots
+                .iter()
+                .all(|id| !self.free_snapshots.contains(id)),
+            "retiring snapshot id must not also be in free_snapshots"
+        );
+
+        if !self.snapshot_pages.is_empty() && !scratch.retiring_snapshots.is_empty() {
+            scratch.retiring_diff.clear();
+            scratch.retiring_diff.reserve_exact(num_pages + 1);
+            scratch.retiring_diff.resize(num_pages + 1, 0);
+            for &snapshot in &scratch.retiring_snapshots {
+                if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize)
+                    && !range.is_empty()
+                {
+                    scratch.retiring_diff[range.start as usize] += 1;
+                    scratch.retiring_diff[range.end as usize] -= 1;
+                }
+            }
+            let mut retiring_refs = 0i32;
+            for ((&diff, &total_refs), slot) in scratch.retiring_diff[..num_pages]
+                .iter()
+                .zip(&self.page_snapshot_refs)
+                .zip(&mut scratch.available)
+            {
+                retiring_refs += diff;
+                debug_assert!(
+                    retiring_refs >= 0 && retiring_refs as u32 <= total_refs,
+                    "retiring_refs ({retiring_refs}) must stay within page_snapshot_refs ({total_refs})"
+                );
+                if retiring_refs > 0 && retiring_refs as u32 == total_refs && !*slot {
+                    *slot = true;
+                    available_pages += 1;
                 }
             }
         }
-        for (page, refs) in retiring_refs.into_iter().enumerate() {
-            if refs > 0 && refs == self.page_snapshot_refs[page] {
-                available[page] = true;
-            }
-        }
-        (available, snapshots)
+
+        available_pages
     }
 
     /// Project free backing after every already-retired owner reaches its fence.
@@ -739,41 +1040,157 @@ impl RequestScheduler {
         if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
             return self.free_pages.len();
         }
-        let (available, _) = self.pending_backing(&Reclaimable::default());
-        available.into_iter().filter(|free| *free).count()
+        let mut scratch = self.projection_scratch.borrow_mut();
+        self.fill_pending_backing(&Reclaimable::default(), &mut scratch)
     }
 
     pub(super) fn pending_resources(&self, pages: usize, snapshots: usize) -> bool {
         if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
             return false;
         }
-        let (backing, retiring) = self.pending_backing(&Reclaimable::default());
-        self.projected_fits(&backing, &retiring, pages, snapshots)
+        self.projected_fits_after(&Reclaimable::default(), pages, snapshots)
     }
 
-    /// Whether `pages` pages and `snapshots` snapshot ids are obtainable once `backing` is
-    /// free and the `retiring` snapshots are released, honouring snapshot aliases.
-    pub(super) fn projected_fits(
+    /// Whether `pages` pages and `snapshots` snapshot ids are obtainable once every
+    /// retired owner and `extra` reaches its fence, honouring snapshot aliases without
+    /// cloning `page_snapshot_refs` or `free_snapshots` on the common paths.
+    pub(super) fn projected_fits_after(
         &self,
-        backing: &[bool],
-        retiring: &[SnapshotId],
+        extra: &Reclaimable,
         pages: usize,
         snapshots: usize,
     ) -> bool {
-        let mut candidates = self.free_snapshots.clone();
-        let mut refs = self.page_snapshot_refs.clone();
-        let retiring: BTreeSet<_> = retiring.iter().copied().collect();
-        for snapshot in retiring {
-            candidates.insert(snapshot);
-            if let Some(range) = self.snapshot_pages.get(snapshot.0 as usize) {
-                for page in range.clone() {
-                    refs[page as usize] -= 1;
-                }
+        if snapshots == 0 && self.free_pages.len() >= pages {
+            return true;
+        }
+        if extra.pages.is_empty()
+            && extra.snapshots.is_empty()
+            && self.cache.pending_retirement().is_empty()
+            && self.retired.is_empty()
+        {
+            if self.free_pages.len() < pages {
+                return false;
+            }
+            if self.snapshot_pages.is_empty() {
+                return self.free_snapshots.len() >= snapshots;
             }
         }
+        let mut scratch = self.projection_scratch.borrow_mut();
+        let available_pages = self.fill_pending_backing(extra, &mut scratch);
+        self.projected_fits_from_scratch(&mut scratch, available_pages, pages, snapshots)
+    }
+
+    fn projected_fits_from_scratch(
+        &self,
+        scratch: &mut ProjectionScratch,
+        available_pages: usize,
+        pages: usize,
+        snapshots: usize,
+    ) -> bool {
+        if available_pages < pages {
+            return false;
+        }
+        if snapshots == 0 {
+            return true;
+        }
+        if self.free_snapshots.len() + scratch.retiring_snapshots.len() < snapshots {
+            return false;
+        }
+        if self.snapshot_pages.is_empty() {
+            // retiring_snapshots is deduplicated and disjoint from free_snapshots, so
+            // free_snapshots.len() + retiring_snapshots.len() >= snapshots is exact.
+            return true;
+        }
+
+        // Because retiring_snapshots is deduplicated and every retiring id is currently
+        // reserved (0 <= retiring_refs[p] <= page_snapshot_refs[p]), fill_pending_backing
+        // already marks scratch.available[p] = true whenever
+        // retiring_refs[p] == page_snapshot_refs[p] > 0. For every remaining page where
+        // !scratch.available[p], (page_snapshot_refs[p] - retiring_refs[p] == 0) is
+        // identical to (page_snapshot_refs[p] == 0), so blocked-page tests can read
+        // self.page_snapshot_refs directly without cloning or decrementing retiring ranges.
+        if snapshots == 1 {
+            let budget = available_pages - pages;
+            let mut candidates = self
+                .free_snapshots
+                .iter()
+                .copied()
+                .chain(scratch.retiring_snapshots.iter().copied());
+            let mut direct_budget = scratch.available.len();
+            let mut deferred: Option<SnapshotId> = None;
+            for id in candidates.by_ref() {
+                let range = self
+                    .snapshot_pages
+                    .get(id.0 as usize)
+                    .cloned()
+                    .unwrap_or(0..0);
+                if range.is_empty() {
+                    return true;
+                }
+                let start = range.start as usize;
+                let end = range.end as usize;
+                let len = end - start;
+                if len > direct_budget {
+                    deferred = Some(id);
+                    break;
+                }
+                let mut free_in_range = 0usize;
+                let mut rejected = false;
+                for page in start..end {
+                    direct_budget -= 1;
+                    if scratch.available[page] {
+                        free_in_range += 1;
+                        if free_in_range > budget {
+                            rejected = true;
+                            break;
+                        }
+                    } else if self.page_snapshot_refs[page] == 0 {
+                        rejected = true;
+                        break;
+                    }
+                }
+                if !rejected {
+                    return true;
+                }
+            }
+            let Some(first_deferred) = deferred else {
+                return false;
+            };
+            #[cfg(test)]
+            PROJECTION_PREFIX_FALLBACKS.set(PROJECTION_PREFIX_FALLBACKS.get() + 1);
+            fill_projection_prefixes(
+                &scratch.available,
+                &self.page_snapshot_refs,
+                &mut scratch.free_prefix,
+                &mut scratch.blocked_prefix,
+            );
+            for id in std::iter::once(first_deferred).chain(candidates) {
+                let range = self
+                    .snapshot_pages
+                    .get(id.0 as usize)
+                    .cloned()
+                    .unwrap_or(0..0);
+                if range.is_empty() {
+                    return true;
+                }
+                let start = range.start as usize;
+                let end = range.end as usize;
+                let blocked = scratch.blocked_prefix[end] - scratch.blocked_prefix[start];
+                let cost = (scratch.free_prefix[end] - scratch.free_prefix[start]) as usize;
+                if blocked == 0 && cost <= budget {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // select_snapshots reads protected_refs only in `!backing[p] && protected_refs[p] == 0`,
+        // so the same blocked-page equivalence holds for snapshots >= 2 as well.
+        let mut candidates = self.free_snapshots.clone();
+        candidates.extend(scratch.retiring_snapshots.iter().copied());
         select_snapshots(
-            backing,
-            &refs,
+            &scratch.available,
+            &self.page_snapshot_refs,
             &self.snapshot_pages,
             &candidates,
             pages,
@@ -929,9 +1346,8 @@ mod tests {
     fn joint_snapshot_quote_checks_union_cost_without_evicting_impossible_pairs() {
         let mut s = super::super::tests::scheduler(1, 4, 2);
         s.share_snapshot_pages(&[0..3, 1..4]).unwrap();
-        let (backing, retiring) = s.pending_backing(&Reclaimable::default());
-        assert!(s.projected_fits(&backing, &retiring, 1, 1));
-        assert!(!s.projected_fits(&backing, &retiring, 1, 2));
+        assert!(s.projected_fits_after(&Reclaimable::default(), 1, 1));
+        assert!(!s.projected_fits_after(&Reclaimable::default(), 1, 2));
         assert!(s.quote_snapshots(2, 1, capture_rank()).is_none());
         assert_eq!(s.free_page_count(), 4);
         assert_eq!(s.free_snapshot_count(), 2);
@@ -3019,5 +3435,807 @@ mod tests {
             compute_unaliased_page_ranges(12, &[0..6, 6..12]),
             Vec::<std::ops::Range<u32>>::new()
         );
+    }
+
+    fn reference_pending_backing(
+        s: &RequestScheduler,
+        extra: &Reclaimable,
+    ) -> (Vec<bool>, Vec<SnapshotId>) {
+        let mut available = vec![false; s.limits.pages as usize];
+        let mut retiring_refs = vec![0u32; available.len()];
+        let mut snapshots = extra.snapshots.clone();
+        for page in s.free_pages.iter().chain(&extra.pages) {
+            available[page.0 as usize] = true;
+        }
+        for retirement in s.cache.pending_retirement() {
+            for page in &retirement.pages {
+                available[page.0 as usize] = true;
+            }
+            snapshots.push(retirement.snapshot);
+        }
+        for retirement in &s.retired {
+            for page in &retirement.pages {
+                available[page.0 as usize] = true;
+            }
+            snapshots.extend(retirement.snapshots.iter().flatten().copied());
+        }
+        for snapshot in &snapshots {
+            if let Some(range) = s.snapshot_pages.get(snapshot.0 as usize) {
+                for page in range.clone() {
+                    retiring_refs[page as usize] += 1;
+                }
+            }
+        }
+        for (page, refs) in retiring_refs.into_iter().enumerate() {
+            if refs > 0 && refs == s.page_snapshot_refs[page] {
+                available[page] = true;
+            }
+        }
+        (available, snapshots)
+    }
+
+    fn reference_projected_fits(
+        s: &RequestScheduler,
+        backing: &[bool],
+        retiring: &[SnapshotId],
+        pages: usize,
+        snapshots: usize,
+    ) -> bool {
+        let mut candidates = s.free_snapshots.clone();
+        let mut refs = s.page_snapshot_refs.clone();
+        let retiring: BTreeSet<_> = retiring.iter().copied().collect();
+        for snapshot in retiring {
+            candidates.insert(snapshot);
+            if let Some(range) = s.snapshot_pages.get(snapshot.0 as usize) {
+                for page in range.clone() {
+                    refs[page as usize] -= 1;
+                }
+            }
+        }
+        select_snapshots(
+            backing,
+            &refs,
+            &s.snapshot_pages,
+            &candidates,
+            pages,
+            snapshots,
+        )
+        .is_some()
+    }
+
+    /// Production-equivalent single-snapshot check for the previous cloning path without
+    /// the test-only `SNAPSHOT_PAGE_VISITS` thread-local increment inside `select_snapshots`,
+    /// so release microbenchmark comparisons are free of test-instrumentation bias.
+    fn reference_projected_fits_uninstrumented(
+        s: &RequestScheduler,
+        backing: &[bool],
+        retiring: &[SnapshotId],
+        pages: usize,
+        snapshots: usize,
+    ) -> bool {
+        let mut candidates = s.free_snapshots.clone();
+        let mut refs = s.page_snapshot_refs.clone();
+        let retiring: BTreeSet<_> = retiring.iter().copied().collect();
+        for snapshot in retiring {
+            candidates.insert(snapshot);
+            if let Some(range) = s.snapshot_pages.get(snapshot.0 as usize) {
+                for page in range.clone() {
+                    refs[page as usize] -= 1;
+                }
+            }
+        }
+        let available = backing.iter().filter(|free| **free).count();
+        if available < pages {
+            return false;
+        }
+        if snapshots == 0 {
+            return true;
+        }
+        if candidates.len() < snapshots {
+            return false;
+        }
+        debug_assert_eq!(snapshots, 1);
+        let budget = available - pages;
+        let mut free = vec![0u32; backing.len() + 1];
+        let mut blocked = vec![0u32; backing.len() + 1];
+        for page in 0..backing.len() {
+            free[page + 1] = free[page] + u32::from(backing[page]);
+            blocked[page + 1] = blocked[page] + u32::from(!backing[page] && refs[page] == 0);
+        }
+        let span = |sum: &[u32], r: &std::ops::Range<u32>| {
+            (sum[r.end as usize] - sum[r.start as usize]) as usize
+        };
+        let eligible: Vec<(SnapshotId, std::ops::Range<u32>, usize)> = candidates
+            .iter()
+            .filter_map(|&id| {
+                let range = s.snapshot_pages.get(id.0 as usize).cloned().unwrap_or(0..0);
+                (span(&blocked, &range) == 0).then(|| {
+                    let cost = span(&free, &range);
+                    (id, range, cost)
+                })
+            })
+            .collect();
+        eligible.iter().any(|&(_, _, cost)| cost <= budget)
+    }
+
+    #[test]
+    fn projected_fits_after_matches_reference_across_alias_and_retirement_states() {
+        let rng = &mut 0x7030_cace_0001_5eed_u64;
+        let mut compared = 0usize;
+        let mut fit_true = 0usize;
+        let mut fit_false = 0usize;
+        let mut multi_true = 0usize;
+        let mut multi_false = 0usize;
+        let mut empty_alias_cases = 0usize;
+        let mut empty_alias_multi_dedup = 0usize;
+        let mut retirement_cases = 0usize;
+        let mut non_empty_extra_snapshots = 0usize;
+        let mut non_empty_extra_pages = 0usize;
+        let mut no_retirement_alias_fallthrough = 0usize;
+        let mut zero_len_alias_cases = 0usize;
+        PROJECTION_PREFIX_FALLBACKS.set(0);
+
+        for case in 0..96usize {
+            let num_pages = 8 + (lcg(rng) % 40) as u32;
+            let num_snapshots = 2 + (lcg(rng) % 10) as u32;
+            let mut s = super::super::tests::scheduler(2, num_pages, num_snapshots);
+            let with_aliases = !case.is_multiple_of(4);
+            let mut has_zero_len_alias = false;
+            if with_aliases {
+                let long_overlap = case % 6 == 1;
+                let aliases: Vec<_> = (0..num_snapshots)
+                    .map(|idx| {
+                        if idx % 5 == 4 && case.is_multiple_of(2) {
+                            has_zero_len_alias = true;
+                            0..0
+                        } else if long_overlap {
+                            let start = (lcg(rng) % 3) as u32;
+                            start..num_pages
+                        } else {
+                            let start = (lcg(rng) % (num_pages as u64 + 1)) as u32;
+                            let span = (lcg(rng) % 14) as u32;
+                            start..(start + span).min(num_pages)
+                        }
+                    })
+                    .collect();
+                s.share_snapshot_pages(&aliases).unwrap();
+            } else {
+                empty_alias_cases += 1;
+            }
+            if has_zero_len_alias {
+                zero_len_alias_cases += 1;
+            }
+
+            // Reserve a subset of snapshots as live cache entries, pending cache
+            // retirements, and retired requests, leaving some snapshots free and
+            // some pages occupied by live KV (not backed by any snapshot).
+            let page_tokens = s.capabilities.page_tokens;
+            let mut live_checkpoints = Vec::new();
+            let mut retired_checkpoints = Vec::new();
+            let mut held_kv_pages = Vec::new();
+            let mut history_seed = 1u32;
+            let skip_retirements = case % 12 == 5;
+            let reserve_count = if skip_retirements {
+                0
+            } else {
+                1 + (lcg(rng) % num_snapshots as u64) as usize
+            };
+            let mut parent: Option<CheckpointId> = None;
+            let mut consumed = 0usize;
+            for step in 0..reserve_count {
+                let Some(snap) = s.available_snapshot(0) else {
+                    break;
+                };
+                s.reserve_snapshot_id(snap);
+                let want_pages = ((lcg(rng) % 3) as usize).min(s.free_pages.len());
+                match step % 4 {
+                    0 | 1 => {
+                        let start_new_branch = parent.is_none()
+                            || lcg(rng).is_multiple_of(3)
+                            || (want_pages == 0 && (consumed % page_tokens) + 1 >= page_tokens);
+                        if start_new_branch {
+                            parent = None;
+                            consumed = 0;
+                            history_seed = history_seed.wrapping_add(1);
+                        }
+                        let tail: Vec<PageId> = (0..want_pages)
+                            .filter_map(|_| s.free_pages.pop_first())
+                            .collect();
+                        consumed += if want_pages == 0 {
+                            1
+                        } else {
+                            want_pages * page_tokens
+                        };
+                        let history = history_fill(history_seed, consumed);
+                        let id = publish_at(
+                            &mut s,
+                            &history,
+                            parent,
+                            consumed as u64,
+                            tail,
+                            snap,
+                            crate::cache::RetentionRole::Endpoint,
+                            (step as u64) + 1,
+                        );
+                        if lcg(rng).is_multiple_of(4) {
+                            s.cache.pin(id).unwrap();
+                        }
+                        if lcg(rng).is_multiple_of(3) {
+                            s.cache.mark_used(id, Fence(2)).unwrap();
+                        }
+                        parent = Some(id);
+                        live_checkpoints.push(id);
+                    }
+                    2 => {
+                        // Publish and immediately retire behind a future fence so
+                        // cache.pending_retirement() is populated.
+                        let retired_seed = 10_000u32 + (case as u32) * 32 + (step as u32);
+                        let tail: Vec<PageId> = (0..want_pages)
+                            .filter_map(|_| s.free_pages.pop_first())
+                            .collect();
+                        let tokens = if want_pages == 0 {
+                            1
+                        } else {
+                            want_pages * page_tokens
+                        };
+                        let history = history_fill(retired_seed, tokens);
+                        let id = publish_at(
+                            &mut s,
+                            &history,
+                            None,
+                            tokens as u64,
+                            tail,
+                            snap,
+                            crate::cache::RetentionRole::Endpoint,
+                            1,
+                        );
+                        s.cache.mark_used(id, Fence(3)).unwrap();
+                        s.cache.evict_checkpoint(id).unwrap();
+                        retired_checkpoints.push(id);
+                    }
+                    _ => {
+                        // Populate self.retired with both snapshot and tail pages.
+                        let tail: Vec<PageId> = (0..want_pages)
+                            .filter_map(|_| s.free_pages.pop_first())
+                            .collect();
+                        s.retired.push(RetiredRequest {
+                            image_slot: None,
+                            pages: tail,
+                            snapshots: [Some(snap), None, None, None, None],
+                            slot: 0,
+                            through: Fence(4),
+                        });
+                    }
+                }
+            }
+            // Hold a few pages as live non-snapshot KV pages so blocked pages occur.
+            for _ in 0..(lcg(rng) % 5) {
+                if let Some(page) = s.free_pages.pop_first() {
+                    held_kv_pages.push(page);
+                }
+            }
+            if !s.cache.pending_retirement().is_empty() || !s.retired.is_empty() {
+                retirement_cases += 1;
+            }
+
+            // Compare pending_page_count against reference_pending_backing.
+            let (ref_backing, ref_retiring) =
+                reference_pending_backing(&s, &Reclaimable::default());
+            let ref_pending_pages = ref_backing.iter().filter(|&&free| free).count();
+            assert_eq!(s.pending_page_count(), ref_pending_pages, "case {case}");
+
+            // Verify checkpoint(id).is_ok() == reclaimable_if_pinned(id).is_ok() across
+            // live (pinned/unpinned/mark_used), evicted-pending-retirement, and unknown ids.
+            for &id in live_checkpoints
+                .iter()
+                .chain(&retired_checkpoints)
+                .chain(std::iter::once(&CheckpointId::new(999_999)))
+            {
+                assert_eq!(
+                    s.cache.checkpoint(id).is_ok(),
+                    s.cache.reclaimable_if_pinned(id).is_ok(),
+                    "case {case} checkpoint vs reclaimable_if_pinned mismatch for {id:?}"
+                );
+            }
+
+            // Build candidate Reclaimable inputs: empty + one per live checkpoint.
+            let mut extras = vec![Reclaimable::default()];
+            for &id in &live_checkpoints {
+                let reclaimable = s.cache.reclaimable_if_pinned(id).unwrap();
+                if !reclaimable.snapshots.is_empty() {
+                    non_empty_extra_snapshots += 1;
+                }
+                if !reclaimable.pages.is_empty() {
+                    non_empty_extra_pages += 1;
+                }
+                extras.push(reclaimable);
+            }
+
+            for (extra_idx, extra) in extras.iter().enumerate() {
+                let (backing, retiring) = reference_pending_backing(&s, extra);
+                let avail = backing.iter().filter(|&&free| free).count();
+                let mut page_budgets = vec![
+                    0usize,
+                    1,
+                    avail.saturating_sub(2),
+                    avail.saturating_sub(1),
+                    avail,
+                    avail + 1,
+                ];
+                page_budgets.sort_unstable();
+                page_budgets.dedup();
+                for &pages in &page_budgets {
+                    for snapshots in 0..=4usize {
+                        if !with_aliases
+                            && snapshots >= 2
+                            && s.free_snapshots.len() < snapshots
+                            && s.free_snapshots.len() + retiring.len() >= snapshots
+                            && avail >= pages
+                        {
+                            empty_alias_multi_dedup += 1;
+                        }
+                        if with_aliases
+                            && extra.pages.is_empty()
+                            && extra.snapshots.is_empty()
+                            && s.cache.pending_retirement().is_empty()
+                            && s.retired.is_empty()
+                            && snapshots >= 1
+                            && s.free_pages.len() >= pages
+                        {
+                            no_retirement_alias_fallthrough += 1;
+                        }
+                        let actual = s.projected_fits_after(extra, pages, snapshots);
+                        let expected =
+                            reference_projected_fits(&s, &backing, &retiring, pages, snapshots);
+                        assert_eq!(
+                            actual, expected,
+                            "case {case} extra {extra_idx} pages {pages} snapshots {snapshots} with_aliases {with_aliases}"
+                        );
+                        compared += 1;
+                        if actual {
+                            fit_true += 1;
+                            if snapshots >= 2 {
+                                multi_true += 1;
+                            }
+                        } else {
+                            fit_false += 1;
+                            if snapshots >= 2 {
+                                multi_false += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Also verify pending_resources matches reference for default Reclaimable.
+            let has_pending = !s.cache.pending_retirement().is_empty() || !s.retired.is_empty();
+            for pages in [0usize, 1, ref_pending_pages, ref_pending_pages + 1] {
+                for snapshots in 0..=3usize {
+                    let expected = has_pending
+                        && reference_projected_fits(
+                            &s,
+                            &ref_backing,
+                            &ref_retiring,
+                            pages,
+                            snapshots,
+                        );
+                    assert_eq!(
+                        s.pending_resources(pages, snapshots),
+                        expected,
+                        "pending_resources case {case} pages {pages} snapshots {snapshots}"
+                    );
+                }
+            }
+
+            // Restore held pages before dropping the fixture.
+            s.free_pages.extend(held_kv_pages);
+        }
+
+        assert!(compared > 2_000, "too few comparisons: {compared}");
+        assert!(fit_true > 200 && fit_false > 200);
+        assert!(multi_true > 50 && multi_false > 50);
+        assert!(empty_alias_cases >= 10);
+        assert!(empty_alias_multi_dedup > 0);
+        assert!(retirement_cases >= 40);
+        assert!(non_empty_extra_snapshots > 0);
+        assert!(non_empty_extra_pages > 0);
+        assert!(no_retirement_alias_fallthrough > 0);
+        assert!(zero_len_alias_cases > 0);
+        assert!(PROJECTION_PREFIX_FALLBACKS.get() > 0);
+    }
+
+    #[test]
+    fn projected_fits_after_and_export_fits_short_circuit_when_zero_snapshots_already_fit() {
+        let mut s = super::super::tests::scheduler(1, 8, 3);
+        s.share_snapshot_pages(&[0..4, 4..6, 6..8]).unwrap();
+        let snap0 = SnapshotId(0);
+        let snap1 = SnapshotId(1);
+        s.reserve_snapshot_id(snap0);
+        s.reserve_snapshot_id(snap1);
+        let history0 = history_fill(11, 8);
+        let cp = publish_at(
+            &mut s,
+            &history0,
+            None,
+            8,
+            Vec::new(),
+            snap0,
+            crate::cache::RetentionRole::Endpoint,
+            1,
+        );
+        // Publish a second checkpoint and evict it behind a future fence so it sits
+        // in cache.pending_retirement().
+        let history1 = history_fill(12, 8);
+        let retired_cp = publish_at(
+            &mut s,
+            &history1,
+            None,
+            8,
+            Vec::new(),
+            snap1,
+            crate::cache::RetentionRole::Endpoint,
+            1,
+        );
+        s.cache.mark_used(retired_cp, Fence(5)).unwrap();
+        s.cache.evict_checkpoint(retired_cp).unwrap();
+        assert!(!s.cache.pending_retirement().is_empty());
+
+        let non_empty_extra = Reclaimable {
+            pages: Vec::new(),
+            snapshots: vec![snap0],
+        };
+
+        // Even with non-empty extra snapshots and pending retirements, (pages = 0,
+        // snapshots = 0) and any snapshots == 0 query satisfied by current free_pages (2)
+        // return true without allocating or populating ProjectionScratch.
+        super::sharing::EXPORT_FITS_FAST_PATH_HITS.set(0);
+        assert!(s.projected_fits_after(&non_empty_extra, 0, 0));
+        assert!(s.projected_fits_after(&non_empty_extra, 2, 0));
+        assert!(s.export_fits(cp, None));
+        assert!(!s.export_fits(retired_cp, None));
+        assert!(!s.export_fits(CheckpointId::new(999), None));
+        assert_eq!(
+            super::sharing::EXPORT_FITS_FAST_PATH_HITS.get(),
+            3,
+            "export_fits(..., None) must take the O(1) fast path for live, pending-retirement, and unknown ids"
+        );
+        {
+            let sc = s.projection_scratch.borrow();
+            assert_eq!(sc.available.capacity(), 0);
+            assert_eq!(sc.retiring_diff.capacity(), 0);
+            assert_eq!(sc.retiring_snapshots.capacity(), 0);
+            assert_eq!(sc.free_prefix.capacity(), 0);
+            assert_eq!(sc.blocked_prefix.capacity(), 0);
+        }
+
+        // Asking for more pages than currently free (3 > 2) enters fill_pending_backing
+        // and succeeds once snap0 (0..4) and pending-retirement snap1 (4..6) are projected free.
+        assert!(s.projected_fits_after(&non_empty_extra, 8, 0));
+        assert!(!s.projected_fits_after(&non_empty_extra, 9, 0));
+        assert!(s.projection_scratch.borrow().available.capacity() >= 8);
+    }
+
+    #[test]
+    fn projected_fits_after_deduplicates_retiring_snapshots_and_overlapping_extra_pages() {
+        // Two overlapping aliases over page 0..2: snapshot 0 covers 0..2, snapshot 1
+        // covers 0..2. Reserve both so page_snapshot_refs[0..2] == 2.
+        let mut s = super::super::tests::scheduler(1, 4, 2);
+        s.share_snapshot_pages(&[0..2, 0..2]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.reserve_snapshot_id(SnapshotId(1));
+
+        // If snapshot 0 is mistakenly listed twice in extra.snapshots while snapshot 1
+        // stays live, deduplication must count snapshot 0 once (retiring_refs == 1 < 2),
+        // keeping pages 0..2 protected rather than falsely marking them free, and must
+        // not double-count snapshot 0 toward snapshots == 2.
+        let dup_one_owner = Reclaimable {
+            pages: vec![PageId(2), PageId(2)], // overlaps free_pages
+            snapshots: vec![SnapshotId(0), SnapshotId(0)],
+        };
+        let unique_one_owner = Reclaimable {
+            pages: Vec::new(),
+            snapshots: vec![SnapshotId(0)],
+        };
+        for pages in 0..=4 {
+            for snapshots in 0..=2 {
+                assert_eq!(
+                    s.projected_fits_after(&dup_one_owner, pages, snapshots),
+                    s.projected_fits_after(&unique_one_owner, pages, snapshots),
+                    "dup vs unique mismatch pages={pages} snapshots={snapshots}"
+                );
+            }
+        }
+        assert!(s.projected_fits_after(&dup_one_owner, 2, 0));
+        assert!(!s.projected_fits_after(&dup_one_owner, 3, 0));
+        assert!(!s.projected_fits_after(&dup_one_owner, 0, 2));
+
+        // Single-owner duplicate case: release snapshot 1 so page_snapshot_refs[0..2] == 1,
+        // then list snapshot 0 twice. Deduplication marks 0..2 available (retiring_refs == 1)
+        // identically to listing snapshot 0 once (all 4 pages become available).
+        s.release_snapshot(SnapshotId(1));
+        assert!(s.projected_fits_after(&dup_one_owner, 4, 0));
+        assert!(!s.projected_fits_after(&dup_one_owner, 5, 0));
+        for pages in 0..=4 {
+            for snapshots in 0..=2 {
+                assert_eq!(
+                    s.projected_fits_after(&dup_one_owner, pages, snapshots),
+                    s.projected_fits_after(&unique_one_owner, pages, snapshots),
+                    "single-owner dup mismatch pages={pages} snapshots={snapshots}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn projected_fits_after_prefix_fallback_and_scratch_reuse() {
+        // 64 pages, 12 snapshots with long overlapping ranges so direct_budget (64)
+        // is exhausted before reaching later candidates, forcing the prefix-sum
+        // fallback path for snapshots == 1.
+        let mut s = super::super::tests::scheduler(1, 64, 12);
+        let mut aliases: Vec<std::ops::Range<u32>> = (0..10).map(|_| 0..64).collect();
+        // Candidate 10 avoids page 63; candidate 11 covers only 0..4.
+        aliases.push(0..63);
+        aliases.push(0..4);
+        s.share_snapshot_pages(&aliases).unwrap();
+
+        // Reserve snapshot 11 into a pending-retirement cache checkpoint, and hold
+        // page 63 as a live non-snapshot KV page. Because candidates 0..10 are free
+        // (not reserved), page_snapshot_refs[63] == 0, so page 63 is blocked
+        // (!available[63] && page_snapshot_refs[63] == 0).
+        // - At keep == 0 (budget 63), candidate 0 scans pages 0..63 (63 free pages <= 63)
+        //   and hits blocked page 63 on iteration 64, exhausting direct_budget (0 left)
+        //   so candidates 1..=11 run via the prefix fallback where blocked_prefix rejects
+        //   candidates 1..=9 on blocked > 0 and candidate 10 (0..63) fits.
+        // - At keep == 59 (budget 4), candidate 0 stops at its 5th free page (leaving
+        //   direct_budget == 59 < 64), deferring candidates 1..11 to the prefix fallback
+        //   where candidate 11 (0..4, retiring) fits and candidates 1..10 are rejected.
+        let snap11 = SnapshotId(11);
+        s.reserve_snapshot_id(snap11);
+        let history = history_fill(7, 8);
+        let cp = publish_at(
+            &mut s,
+            &history,
+            None,
+            8,
+            Vec::new(),
+            snap11,
+            crate::cache::RetentionRole::Endpoint,
+            1,
+        );
+        s.cache.mark_used(cp, Fence(5)).unwrap();
+        s.cache.evict_checkpoint(cp).unwrap();
+        assert!(s.free_pages.remove(&PageId(63)));
+        assert_eq!(s.page_snapshot_refs[63], 0);
+
+        PROJECTION_PREFIX_FALLBACKS.set(0);
+        let (ref_backing, ref_retiring) = reference_pending_backing(&s, &Reclaimable::default());
+        for keep in [0usize, 58, 59, 60, 63, 64] {
+            let actual = s.projected_fits_after(&Reclaimable::default(), keep, 1);
+            let expected = reference_projected_fits(&s, &ref_backing, &ref_retiring, keep, 1);
+            assert_eq!(actual, expected, "keep={keep}");
+        }
+        assert!(s.projected_fits_after(&Reclaimable::default(), 0, 1));
+        assert!(s.projected_fits_after(&Reclaimable::default(), 59, 1));
+        assert!(!s.projected_fits_after(&Reclaimable::default(), 60, 1));
+        assert!(
+            PROJECTION_PREFIX_FALLBACKS.get() >= 3,
+            "prefix fallback must execute across both blocked-page and budget-exhaustion cases"
+        );
+        // Confirm blocked_prefix actually recorded page 63 as blocked (not all zero).
+        {
+            let sc = s.projection_scratch.borrow();
+            assert_eq!(sc.blocked_prefix[63], 0);
+            assert_eq!(sc.blocked_prefix[64], 1);
+        }
+
+        // Record pointers and capacities of all five scratch buffers after priming.
+        let snapshot_ptrs = |s: &RequestScheduler| {
+            let sc = s.projection_scratch.borrow();
+            (
+                (sc.available.as_ptr(), sc.available.capacity()),
+                (sc.retiring_diff.as_ptr(), sc.retiring_diff.capacity()),
+                (
+                    sc.retiring_snapshots.as_ptr(),
+                    sc.retiring_snapshots.capacity(),
+                ),
+                (sc.free_prefix.as_ptr(), sc.free_prefix.capacity()),
+                (sc.blocked_prefix.as_ptr(), sc.blocked_prefix.capacity()),
+            )
+        };
+        let initial = snapshot_ptrs(&s);
+        assert!(initial.0.1 >= 64);
+        assert!(initial.1.1 >= 65);
+        assert!(initial.2.1 >= 1);
+        assert!(initial.3.1 >= 65);
+        assert!(initial.4.1 >= 65);
+
+        // Repeated calls across snapshots 0, 1 (feasible & infeasible), 2, and
+        // pending_page_count must reuse every buffer in place without reallocation.
+        for _ in 0..8 {
+            assert!(s.projected_fits_after(&Reclaimable::default(), 63, 0));
+            assert!(s.projected_fits_after(&Reclaimable::default(), 0, 1));
+            assert!(s.projected_fits_after(&Reclaimable::default(), 59, 1));
+            assert!(!s.projected_fits_after(&Reclaimable::default(), 60, 1));
+            assert!(s.projected_fits_after(&Reclaimable::default(), 0, 2));
+            assert_eq!(s.pending_page_count(), 63);
+        }
+        assert_eq!(
+            snapshot_ptrs(&s),
+            initial,
+            "projection scratch buffers must be reused in place without heap reallocation"
+        );
+        s.free_pages.insert(PageId(63));
+    }
+
+    /// Measure projected_fits_after vs the previous cloning implementation (without
+    /// test-only TLS visit counters) at the issue #703 pool geometry (154,510 KV pages,
+    /// 1,871 snapshots, 1,779 reserved snapshot ids with 1,778 in a synthetic Reclaimable,
+    /// 92 free snapshots, 7 free pages).
+    /// Run explicitly in release mode with output enabled:
+    /// `cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- --ignored --nocapture projected_fits_cost_at_production_geometry`
+    #[test]
+    #[ignore = "measures cost; run explicitly in release"]
+    fn projected_fits_cost_at_production_geometry() {
+        const PAGES: u32 = 154_510;
+        const SNAPSHOTS: u32 = 1_871;
+        const RESERVED: u32 = 1_779;
+
+        let mut s = super::super::tests::scheduler(1, PAGES, SNAPSHOTS);
+        let stride = PAGES / SNAPSHOTS;
+        let aliases: Vec<_> = (0..SNAPSHOTS)
+            .map(|row| {
+                let start = row * stride;
+                start..(start + stride + 32).min(PAGES)
+            })
+            .collect();
+        s.share_snapshot_pages(&aliases).unwrap();
+
+        let mut reclaimable = Reclaimable::default();
+        for row in 0..RESERVED {
+            let id = SnapshotId(row);
+            s.reserve_snapshot_id(id);
+            if row > 0 {
+                reclaimable.snapshots.push(id);
+            }
+        }
+        // Leave 7 free pages matching the #703 snapshot while keeping 92 free snapshots.
+        let mut held = Vec::new();
+        while s.free_pages.len() > 7 {
+            held.push(s.free_pages.pop_last().unwrap());
+        }
+        assert_eq!(s.free_snapshots.len(), (SNAPSHOTS - RESERVED) as usize);
+
+        // Verify parity across both instrumented and uninstrumented reference functions.
+        let (ref_backing, ref_retiring) = reference_pending_backing(&s, &reclaimable);
+        let avail = ref_backing.iter().filter(|&&free| free).count();
+        let feasible_keep = avail - 1024;
+        let infeasible_keep = avail - 8;
+        for (keep, snaps, want) in [
+            (feasible_keep, 0, true),
+            (feasible_keep, 1, true),
+            (infeasible_keep, 1, false),
+        ] {
+            assert_eq!(s.projected_fits_after(&reclaimable, keep, snaps), want);
+            assert_eq!(
+                reference_projected_fits(&s, &ref_backing, &ref_retiring, keep, snaps),
+                want
+            );
+            assert_eq!(
+                reference_projected_fits_uninstrumented(
+                    &s,
+                    &ref_backing,
+                    &ref_retiring,
+                    keep,
+                    snaps,
+                ),
+                want
+            );
+        }
+
+        // Warm up both old and new paths before timing so neither pays one-time setup.
+        for _ in 0..3 {
+            let (b, r) = reference_pending_backing(&s, &reclaimable);
+            assert!(reference_projected_fits_uninstrumented(
+                &s,
+                &b,
+                &r,
+                feasible_keep,
+                1
+            ));
+            assert!(s.projected_fits_after(&reclaimable, feasible_keep, 1));
+        }
+
+        let rounds = 15usize;
+        let median_us = |mut samples: Vec<std::time::Duration>| {
+            samples.sort_unstable();
+            samples[samples.len() / 2].as_secs_f64() * 1e6
+        };
+
+        let mut old_s0 = Vec::with_capacity(rounds);
+        let mut new_s0 = Vec::with_capacity(rounds);
+        let mut old_s1_fit = Vec::with_capacity(rounds);
+        let mut new_s1_fit = Vec::with_capacity(rounds);
+        let mut old_s1_no = Vec::with_capacity(rounds);
+        let mut new_s1_no = Vec::with_capacity(rounds);
+
+        // Alternate old/new execution order each round to avoid cache-warming order bias.
+        for round in 0..rounds {
+            if round.is_multiple_of(2) {
+                let t = std::time::Instant::now();
+                let (b, r) = reference_pending_backing(&s, &reclaimable);
+                assert!(reference_projected_fits_uninstrumented(&s, &b, &r, feasible_keep, 0));
+                old_s0.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                assert!(s.projected_fits_after(&reclaimable, feasible_keep, 0));
+                new_s0.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                let (b, r) = reference_pending_backing(&s, &reclaimable);
+                assert!(reference_projected_fits_uninstrumented(&s, &b, &r, feasible_keep, 1));
+                old_s1_fit.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                assert!(s.projected_fits_after(&reclaimable, feasible_keep, 1));
+                new_s1_fit.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                let (b, r) = reference_pending_backing(&s, &reclaimable);
+                assert!(!reference_projected_fits_uninstrumented(&s, &b, &r, infeasible_keep, 1));
+                old_s1_no.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                assert!(!s.projected_fits_after(&reclaimable, infeasible_keep, 1));
+                new_s1_no.push(t.elapsed());
+            } else {
+                let t = std::time::Instant::now();
+                assert!(s.projected_fits_after(&reclaimable, feasible_keep, 0));
+                new_s0.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                let (b, r) = reference_pending_backing(&s, &reclaimable);
+                assert!(reference_projected_fits_uninstrumented(&s, &b, &r, feasible_keep, 0));
+                old_s0.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                assert!(s.projected_fits_after(&reclaimable, feasible_keep, 1));
+                new_s1_fit.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                let (b, r) = reference_pending_backing(&s, &reclaimable);
+                assert!(reference_projected_fits_uninstrumented(&s, &b, &r, feasible_keep, 1));
+                old_s1_fit.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                assert!(!s.projected_fits_after(&reclaimable, infeasible_keep, 1));
+                new_s1_no.push(t.elapsed());
+
+                let t = std::time::Instant::now();
+                let (b, r) = reference_pending_backing(&s, &reclaimable);
+                assert!(!reference_projected_fits_uninstrumented(&s, &b, &r, infeasible_keep, 1));
+                old_s1_no.push(t.elapsed());
+            }
+        }
+
+        let (o0, n0) = (median_us(old_s0), median_us(new_s0));
+        let (of, nf) = (median_us(old_s1_fit), median_us(new_s1_fit));
+        let (on, nn) = (median_us(old_s1_no), median_us(new_s1_no));
+        println!(
+            "PROJECTED_FITS_COST pages={PAGES} snapshots={SNAPSHOTS} reserved={RESERVED} free_snapshots={} avail={avail}
+             snapshots=0          before {:8.1} us  after {:8.1} us  speedup {:5.2}x
+             snapshots=1 fit      before {:8.1} us  after {:8.1} us  speedup {:5.2}x
+             snapshots=1 no-fit   before {:8.1} us  after {:8.1} us  speedup {:5.2}x",
+            s.free_snapshots.len(),
+            o0,
+            n0,
+            o0 / n0,
+            of,
+            nf,
+            of / nf,
+            on,
+            nn,
+            on / nn,
+        );
+        s.free_pages.extend(held);
     }
 }

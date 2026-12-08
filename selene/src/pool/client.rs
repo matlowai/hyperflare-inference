@@ -283,6 +283,11 @@ impl PoolClient {
         Ok(())
     }
 
+    /// Block up to `timeout` until a pool event is queued or quarantine fires.
+    pub(crate) fn wait_events(&self, timeout: std::time::Duration) -> bool {
+        self.shared.wait_events(timeout)
+    }
+
     /// The worker pinned the checkpoint for `export`.
     pub fn export_pinned(&mut self, export: ExportId, chain: ExportChain) {
         self.shared

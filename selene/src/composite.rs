@@ -17,7 +17,7 @@
 use crate::store::TierStore;
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -2694,14 +2694,30 @@ impl HostStore for CompositeStore {
         self.disk.preserve_committed = true;
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         let mut events = Vec::new();
-        while Instant::now() < deadline {
+        loop {
             let stats = self.stats();
             if stats.outbound_in_flight == 0 && stats.inbound_in_flight == 0 {
                 break;
             }
             let _ = self.poll(&mut events);
             events.clear();
-            std::thread::sleep(Duration::from_millis(1));
+            let stats = self.stats();
+            if stats.outbound_in_flight == 0 && stats.inbound_in_flight == 0 {
+                break;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let mem = self.memory.stats();
+            let waited = mem.outbound_in_flight == 0
+                && mem.inbound_in_flight == 0
+                && !self.jobs.is_empty()
+                && self
+                    .disk
+                    .wait_disk_reply(remaining.min(crate::store::DRAIN_WAIT_CAP));
+            if !waited {
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
         }
         let disk = self.disk.close();
         let memory = self.memory.close();
@@ -2728,7 +2744,7 @@ impl crate::store::TierStore for CompositeStore {
             return;
         }
         let started = Instant::now();
-        let mut remaining: std::collections::HashSet<_> = self.outbound.keys().copied().collect();
+        let mut remaining: HashSet<_> = self.outbound.keys().copied().collect();
         let records = remaining.len();
         let layout = self.disk.layout();
         let pages: usize = self.outbound.values().map(|o| o.tail_pages).sum();
@@ -2738,25 +2754,69 @@ impl crate::store::TierStore for CompositeStore {
         let before = self.stats;
         let (mut skipped, mut failed) = (0, 0);
         let mut events = Vec::new();
+        let mut mru: BinaryHeap<(Option<u64>, PrefixKey)> = BinaryHeap::with_capacity(records);
+        let mut unparked: Vec<PrefixKey> = Vec::new();
+        for &key in &remaining {
+            if self.parked.contains_key(&key) {
+                mru.push((self.memory.index().node(&key).map(|n| n.accessed()), key));
+            } else {
+                unparked.push(key);
+            }
+        }
+        let mut next_progress = started + crate::store::DRAIN_PROGRESS_INTERVAL;
         while started.elapsed() < timeout {
             if self.poll(&mut events).is_err() {
                 failed += remaining.len();
                 break;
             }
             events.clear();
+            let now = Instant::now();
+            if now >= next_progress {
+                let drained = self.stats.stored - before.stored;
+                eprintln!(
+                    "prefix cache shutdown drain: progress drained={drained}/{records} skipped_for_space={skipped} failed={failed} elapsed={:?}",
+                    now.saturating_duration_since(started),
+                );
+                next_progress = now + crate::store::DRAIN_PROGRESS_INTERVAL;
+            }
             if self.stats().outbound_in_flight != 0 {
-                std::thread::sleep(Duration::from_millis(1));
+                let Some(wait) = timeout.checked_sub(started.elapsed()) else {
+                    break;
+                };
+                let waited = self.memory.stats().outbound_in_flight == 0
+                    && !self.jobs.is_empty()
+                    && self
+                        .disk
+                        .wait_disk_reply(wait.min(crate::store::DRAIN_WAIT_CAP));
+                if !waited {
+                    std::thread::sleep(wait.min(Duration::from_millis(1)));
+                }
                 continue;
             }
-            let Some(mut key) = remaining
-                .iter()
-                .filter(|k| self.parked.contains_key(k))
-                .max_by_key(|k| self.memory.index().node(k).map(|n| n.accessed()))
-                .copied()
-            else {
+            if !unparked.is_empty() {
+                unparked.retain(|key| {
+                    if !remaining.contains(key) {
+                        return false;
+                    }
+                    if self.parked.contains_key(key) {
+                        mru.push((self.memory.index().node(key).map(|n| n.accessed()), *key));
+                        return false;
+                    }
+                    true
+                });
+            }
+            let Some((accessed, candidate)) = (loop {
+                let Some((accessed, candidate)) = mru.pop() else {
+                    break None;
+                };
+                if remaining.contains(&candidate) && self.parked.contains_key(&candidate) {
+                    break Some((accessed, candidate));
+                }
+            }) else {
                 break;
             };
             // Persist the dependencies of the newest endpoint first.
+            let mut key = candidate;
             let index = self.disk.index();
             while let Some(parent) = index
                 .node(&key)
@@ -2764,6 +2824,9 @@ impl crate::store::TierStore for CompositeStore {
                 .filter(|p| remaining.contains(p) && self.parked.contains_key(p))
             {
                 key = parent;
+            }
+            if key != candidate {
+                mru.push((accessed, candidate));
             }
             if started.elapsed() >= timeout {
                 break;
@@ -2774,6 +2837,8 @@ impl crate::store::TierStore for CompositeStore {
                 if self.spill(key).is_none() {
                     remaining.remove(&key);
                     skipped += 1;
+                } else if key == candidate {
+                    mru.push((accessed, candidate));
                 }
                 continue;
             }
@@ -5972,6 +6037,170 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_drain_persists_many_records_without_polling_stalls() {
+        let Some(directory) = test_directory("composite", "shutdown-many") else {
+            return;
+        };
+        let count: u32 = 64;
+        let mut store = composite(&directory, 1280, 16, 1 << 30);
+        let mut ids = Ids::new();
+        let mut keys = Vec::with_capacity(count as usize);
+        for salt in 1..=count {
+            let root = parked_root(&mut store, &mut ids, salt, 640);
+            keys.push(root.key);
+        }
+        // Windows FlushFileBuffers on network-attached block storage takes ~100 ms per file.
+        let (budget, limit) = if cfg!(windows) {
+            (Duration::from_secs(30), Duration::from_secs(20))
+        } else {
+            (Duration::from_secs(10), Duration::from_secs(5))
+        };
+        store.drain_on_shutdown = budget;
+        let started = Instant::now();
+        store.drain_on_shutdown();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < limit,
+            "event-driven 64-record shutdown drain took unexpectedly long: {elapsed:?}"
+        );
+        assert!(store.outbound.is_empty());
+        assert!(store.parked.is_empty());
+        for key in &keys {
+            assert!(store.disk.index().contains(key));
+        }
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_prioritizes_mru_endpoint_chain_under_tight_budget() {
+        let Some(directory) = test_directory("composite", "shutdown-mru-chain") else {
+            return;
+        };
+        let (gate, ready, release) = crate::disk::IoGate::new();
+        let mut store = composite_with_faults(
+            &directory,
+            128,
+            16,
+            1 << 30,
+            crate::disk::Faults {
+                io_gate: Some(gate.clone()),
+                ..Default::default()
+            },
+        );
+        let mut ids = Ids::new();
+        // Two independent chains: chain 1 (older) and chain 2 (touched last -> MRU).
+        let (root1, child1) = parked_pair(&mut store, &mut ids, 1);
+        let (root2, child2) = parked_pair(&mut store, &mut ids, 2);
+        let older_solo = parked_root(&mut store, &mut ids, 3, 640);
+        // Make chain 2 child the MRU endpoint while root2 itself is older than older_solo.
+        store.reused(child2.key);
+        // Deterministically gate the first two spills (root2 then child2):
+        // release root2 immediately so child2 starts within budget, then hold child2
+        // past the drain budget so no older chain starts, and let close() finish child2.
+        let budget = if cfg!(windows) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(60)
+        };
+        let driver = std::thread::spawn(move || {
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            gate.arm();
+            release.send(()).unwrap();
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(budget + Duration::from_millis(40));
+            release.send(()).unwrap();
+        });
+        store.drain_on_shutdown = budget;
+        store.drain_on_shutdown();
+        store.close().unwrap();
+        driver.join().unwrap();
+        drop(store);
+        let reopened = composite(&directory, 128, 16, 1 << 30);
+        assert!(
+            reopened.disk.index().contains(&root2.key)
+                && reopened.disk.index().contains(&child2.key),
+            "MRU endpoint ancestor chain must persist first"
+        );
+        assert!(
+            !reopened.disk.index().contains(&child1.key)
+                && !reopened.disk.index().contains(&root1.key)
+                && !reopened.disk.index().contains(&older_solo.key),
+            "older chains must not preempt the MRU chain or overrun budget"
+        );
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn shutdown_drain_drains_record_that_parks_mid_drain() {
+        let Some(directory) = test_directory("composite", "shutdown-mid-park") else {
+            return;
+        };
+        let geometry = geometry();
+        let layout = Layout::new(&geometry).unwrap();
+        let minimum = crate::offload::intake_slots(&layout, 1);
+        let pool = SlabPool::new(
+            PAGE_RECORD,
+            64 + 16 * layout.row_slots() + minimum,
+            minimum,
+        )
+        .unwrap();
+        let shared_pool = pool.clone();
+        let (mem_copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let memory = MemoryStore::new_flat(IDENTITY, pool, mem_copier).unwrap();
+        let directory_lock = crate::testing::directory_lock(&directory).unwrap();
+        let scanned = record::scan(
+            &directory_lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            geometry[0].page_tokens,
+            &record::rank_sizes(&geometry),
+        )
+        .unwrap();
+        let disk_transfers = StoppedCopier::shared(&geometry).unwrap();
+        let disk = DiskStore::new(
+            directory_lock,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry,
+            scanned,
+            Box::new(Staged::new(
+                Some(shared_pool),
+                disk_transfers,
+                DiskThread::start("shutdown-mid-park").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+        let mut ids = Ids::new();
+        let full = history(640);
+        let root = checkpoint(
+            &mut ids,
+            &full,
+            640,
+            None,
+            pages(0..10),
+            10,
+            StateSlotId(1),
+        );
+        // Submit into memory copy-out without polling yet: key is in `outbound`, not `parked`.
+        assert_eq!(store.store(&root).unwrap(), StoreOutcome::Queued);
+        assert!(store.outbound.contains_key(&root.key));
+        assert!(!store.parked.contains_key(&root.key));
+        store.drain_on_shutdown = Duration::from_secs(10);
+        store.drain_on_shutdown();
+        assert!(store.outbound.is_empty());
+        assert!(store.parked.is_empty());
+        assert!(store.disk.index().contains(&root.key));
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn shutdown_drain_write_failure_does_not_fail_close() {
         let Some(directory) = test_directory("composite", "shutdown-failure") else {
             return;
@@ -6070,6 +6299,7 @@ mod tests {
         store.close().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_write_is_tried_once_more_and_then_the_record_is_dropped() {
         let Some(directory) = test_directory("composite", "pooled-failed-write") else {
@@ -6281,6 +6511,7 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_parent_that_cannot_be_written_takes_its_parked_children_with_it() {
         let Some(directory) = test_directory("composite", "ancestor-fails") else {
@@ -10308,7 +10539,16 @@ mod tests {
             over_pages,
             StateSlotId(4),
         );
-        cp3.prefill_saved_ns = 100_000_000;
+        // Choose a prefill saving that wall-clock contended inbound_rate still rejects
+        // while allowing uncontended active_inbound_rate on slower direct-I/O volumes.
+        cp3.prefill_saved_ns = 500_000_000;
+        let cp3_raw_bytes = over_pages as u64 * PAGE_RECORD + ROW_RECORD;
+        let cp3_wall_estimate = cp3_raw_bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
+        assert!(
+            !crate::worth_restore(cp3_wall_estimate, 0.500),
+            "cp3 must remain unprofitable under contended wall-clock inbound_rate: estimated={cp3_wall_estimate}s (inbound_rate={})",
+            store.disk.stats().inbound_rate
+        );
         assert!(
             !store.memory.fits(store.disk.layout().record_slots(over_pages, true)),
             "cp3 must exceed DRAM slab capacity to exercise the oversize disk bypass path"

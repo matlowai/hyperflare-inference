@@ -94,8 +94,15 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
         let (first_row, rows, world) = if layout.shards.is_empty() {
             (0, layout.rows, 1)
         } else {
-            let shard = &layout.shards[table_rank];
-            (shard.first_row, shard.rows, layout.shards.len())
+            let rank_shards: Vec<_> = layout
+                .shards
+                .iter()
+                .filter(|shard| shard.rank as usize == table_rank)
+                .collect();
+            let first_row = rank_shards[0].first_row;
+            let rows: u64 = rank_shards.iter().map(|shard| shard.rows).sum();
+            let world = layout.shards.last().unwrap().rank as usize + 1;
+            (first_row, rows, world)
         };
         let tables = super::engram::decode(
             catalog,
@@ -126,7 +133,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             .collect::<crate::Result<Vec<_>>>()
             .unwrap();
         if fail_read {
-            let file = tables.tables[0].planes.weights.file;
+            let file = tables.tables[0].planes.weights.segments[0].file;
             std::fs::copy(&weight_source, &failed_source).unwrap();
             // Corrupt the private copy; snapshot payloads themselves remain read-only.
             #[cfg(unix)]

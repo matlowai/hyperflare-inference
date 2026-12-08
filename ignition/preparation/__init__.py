@@ -4,28 +4,12 @@
 
 """CPU-only checkpoint validation before b12x weight preparation."""
 
-from .checkpoint import (
-    CheckpointError,
-    IndexedCheckpoint,
-    ShardMetadata,
-    TensorMetadata,
-    check_overlay,
-    checkpoint_assets_root,
-    inspect_indexed_checkpoint,
-    overlay_manifest_files,
-    overlay_stored_bytes,
-    read_overlay_manifest,
-)
+from .checkpoint import CheckpointError, IndexedCheckpoint, ShardMetadata, TensorMetadata, inspect_indexed_checkpoint
 
 __all__ = [
     "CheckpointError",
     "IndexedCheckpoint",
     "ShardMetadata",
     "TensorMetadata",
-    "check_overlay",
-    "checkpoint_assets_root",
     "inspect_indexed_checkpoint",
-    "overlay_manifest_files",
-    "overlay_stored_bytes",
-    "read_overlay_manifest",
 ]

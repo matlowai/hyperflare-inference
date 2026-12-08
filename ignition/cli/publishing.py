@@ -165,31 +165,158 @@ def _publisher(args, configuration):
     return Publisher.load(key, namespace, source)
 
 
-def combine(args):
-    import json
-    from google.protobuf.message import DecodeError
-    from ignition import development
-    from ignition.cli.config import Configuration
-    from ignition.preparation.core_snapshot import payload_combine, payload_form
+def _parse_weight_repo(spec: str) -> tuple[str, str]:
+    """Parse `[ORG/NAME]@<40-hex-commit>` into `(repository, commit_sha)`."""
+    import re
+    if '@' not in spec:
+        raise UsageError('--weight-repo must be [ORG/NAME]@COMMIT with a 40-character lowercase hex commit SHA')
+    repository, commit = spec.rsplit('@', 1)
+    if not re.fullmatch(r'[0-9a-f]{40}', commit):
+        raise UsageError('--weight-repo commit SHA must be 40 lowercase hex characters')
+    if repository:
+        if '/' not in repository:
+            raise UsageError('--weight-repo repository must be empty or a portable ORG/NAME identifier')
+        validate_repository(repository)
+    return repository, commit
 
-    configuration = Configuration.load(args.config)
+
+def _validate_relocate_prefix(prefix: str) -> str:
+    """Require a nonempty portable relative companion path prefix without a leading slash."""
+    if not isinstance(prefix, str) or not prefix:
+        raise UsageError('--prefix must be a nonempty relative companion path prefix')
+    if prefix.startswith('/'):
+        raise UsageError('--prefix must be a relative companion path prefix without a leading /')
+    if '\\' in prefix or '..' in prefix.split('/'):
+        raise UsageError('--prefix must be a portable relative companion path prefix')
+    return prefix
+
+
+def _read_varint(data: bytes, offset: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    length = len(data)
+    while offset < length:
+        byte = data[offset]
+        offset += 1
+        result |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return result, offset
+        shift += 7
+        if shift >= 70:
+            raise ValueError('malformed protobuf varint in flare.locations')
+    raise ValueError('truncated protobuf varint in flare.locations')
+
+
+def _iter_proto_fields(data: bytes):
+    offset = 0
+    length = len(data)
+    while offset < length:
+        tag, offset = _read_varint(data, offset)
+        field_number = tag >> 3
+        wire_type = tag & 0x07
+        if field_number == 0:
+            raise ValueError('invalid protobuf field number 0 in flare.locations')
+        if wire_type == 0:
+            value, offset = _read_varint(data, offset)
+        elif wire_type == 1:
+            if offset + 8 > length:
+                raise ValueError('truncated 64-bit protobuf field in flare.locations')
+            value = data[offset:offset + 8]
+            offset += 8
+        elif wire_type == 2:
+            size, offset = _read_varint(data, offset)
+            end = offset + size
+            if end > length:
+                raise ValueError('truncated length-delimited protobuf field in flare.locations')
+            value = data[offset:end]
+            offset = end
+        elif wire_type == 5:
+            if offset + 4 > length:
+                raise ValueError('truncated 32-bit protobuf field in flare.locations')
+            value = data[offset:offset + 4]
+            offset += 4
+        else:
+            raise ValueError(f'unsupported protobuf wire type {wire_type} in flare.locations')
+        yield field_number, wire_type, value
+
+
+def _read_locations_summary(core_path) -> tuple[list[tuple[int, str, str]], list[str]]:
+    """Read existing external repository hints and companion file paths from `flare.locations`."""
+    from pathlib import Path
+    from safetensors import safe_open
+
+    path = Path(core_path)
+    primary = path / 'model.safetensors' if path.is_dir() else path
+    with safe_open(primary, framework='numpy') as container:
+        raw = container.get_tensor('flare.locations').tobytes()
+
+    existing_hints: list[tuple[int, str, str]] = []
+    location_files: list[str] = []
+    for field_number, wire_type, value in _iter_proto_fields(raw):
+        if field_number == 2 and wire_type == 2:
+            file_path = ''
+            for sub_field, sub_wire, sub_value in _iter_proto_fields(value):
+                if sub_field == 2 and sub_wire == 2:
+                    file_path = sub_value.decode('utf-8')
+            location_files.append(file_path)
+        elif field_number == 4 and wire_type == 2:
+            hint_id = 0
+            repo = ''
+            commit_sha = ''
+            for sub_field, sub_wire, sub_value in _iter_proto_fields(value):
+                if sub_field == 1 and sub_wire == 0:
+                    hint_id = sub_value
+                elif sub_field == 2 and sub_wire == 2:
+                    repo = sub_value.decode('utf-8')
+                elif sub_field == 3 and sub_wire == 2:
+                    commit_sha = sub_value.decode('utf-8')
+            existing_hints.append((hint_id, repo, commit_sha))
+    return existing_hints, location_files
+
+
+def _select_external_hint_id(
+    existing_hints: list[tuple[int, str, str]],
+    repository: str,
+    commit: str,
+) -> int:
+    """Reuse an identical existing hint id or allocate the next unused positive uint32 id."""
+    for existing_id, existing_repo, existing_commit in existing_hints:
+        if existing_id > 0 and existing_repo == repository and existing_commit == commit:
+            return existing_id
+    next_id = max((existing_id for existing_id, _, _ in existing_hints), default=0) + 1
+    if next_id > 0xFFFFFFFF:
+        raise ValueError('external repository hint id space exhausted')
+    return next_id
+
+
+def relocate_weights(args):
+    from google.protobuf.message import DecodeError
+    from ignition.preparation.core_snapshot import payload_form, payload_relocate
+
     try:
-        for source in args.sources:
-            if payload_form(source) == 'legacy':
-                raise UsageError('combine accepts payload-format cores only; re-export legacy models first')
-        values = configuration.values.get('publishing', {})
-        has_production = any(
-            getattr(args, field, None) or values.get(field)
-            for field in ('signing_key', 'namespace', 'official_source')
+        prefix = _validate_relocate_prefix(args.prefix)
+        repository, commit = _parse_weight_repo(args.weight_repo)
+        if args.output.exists():
+            raise FileExistsError(args.output)
+        kind = payload_form(args.core)
+        if kind != 'directory':
+            raise UsageError('relocate-weights supports directory payload cores only')
+        existing_hints, location_files = _read_locations_summary(args.core)
+        if not any(path and path.startswith(prefix) for path in location_files):
+            raise UsageError(f'no companion payloads match --prefix {prefix!r}')
+        hint_id = _select_external_hint_id(existing_hints, repository, commit)
+        hints = [{'id': hint_id, 'repository': repository, 'commit_sha': commit}]
+        result = payload_relocate(
+            args.core,
+            args.output,
+            external_repositories=hints,
+            relocate_prefix=prefix,
         )
-        publisher = _publisher(args, configuration) if has_production else development.publisher(configuration)
-        profiles = _public_profiles(args, configuration)
-        result = payload_combine(args.sources, args.output, publisher=publisher, profiles=profiles,
-                                 accepted=publisher.namespace, target_accepted=publisher.namespace)
     except (ValueError, OSError, KeyError, TypeError, DecodeError) as error:
         raise UsageError(str(error)) from error
-    print(f'Combined core: {args.output}')
-    print(f'Deployments: {getattr(result, "payloads", 0)} payloads; form: {result.form}')
+    target_label = f'{repository}@{commit}' if repository else f'@{commit}'
+    print(f'Relocated core: {args.output}')
+    print(f'Relocated payloads: {getattr(result, "relocated", 0)} -> {target_label}')
 
 
 def sign(args):

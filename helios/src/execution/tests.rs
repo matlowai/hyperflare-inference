@@ -1468,3 +1468,42 @@ fn persistent_worker_manifest_validation_enforces_handles_alignment_and_cardinal
         );
     }
 }
+
+#[test]
+fn packed_prefill_manifest_validation_enforces_geometry_and_excludes_scored_prefill() {
+    for kind in [GraphKind::Prefill, GraphKind::TerminalPrefill] {
+        for (batch, width, packed) in [(2, 128, 128), (4, 128, 512), (4, 256, 512)] {
+            let mut value = manifest();
+            value.graphs[0].kind = kind;
+            value.graphs[0].batch_capacity = batch;
+            value.graphs[0].token_capacity = width;
+            value.graphs[0].packed_token_capacity = packed;
+            value.graphs[0].draft_tokens = 0;
+            value.validate().unwrap();
+            assert_eq!(value.graphs[0].packed_tokens(), packed);
+        }
+    }
+    let bad_cases = [
+        (GraphKind::Prefill, 1, 128, 128, 0),         // B == 1 forbids nonzero packed_token_capacity
+        (GraphKind::TerminalPrefill, 1, 128, 128, 0), // B == 1 forbids nonzero packed_token_capacity
+        (GraphKind::Prefill, 4, 128, 0, 0),           // B >= 2 requires explicit P
+        (GraphKind::Prefill, 4, 128, 96, 0),          // P must be 64-aligned
+        (GraphKind::Prefill, 4, 128, 32, 0),          // P < 64
+        (GraphKind::Prefill, 4, 256, 128, 0),         // W > P
+        (GraphKind::Prefill, 4, 64, 320, 0),          // P > B * W
+        (GraphKind::Prefill, 4, 128, 512, 1),         // draft_tokens must be 0
+        (GraphKind::ScoredPrefill, 4, 128, 512, 0),   // ScoredPrefill stays B == 1
+    ];
+    for (kind, batch, width, packed, drafts) in bad_cases {
+        let mut value = manifest();
+        value.graphs[0].kind = kind;
+        value.graphs[0].batch_capacity = batch;
+        value.graphs[0].token_capacity = width;
+        value.graphs[0].packed_token_capacity = packed;
+        value.graphs[0].draft_tokens = drafts;
+        assert!(
+            value.validate().is_err(),
+            "expected invalid packed prefill ({kind:?}, B={batch}, W={width}, P={packed}, D={drafts}) to fail"
+        );
+    }
+}

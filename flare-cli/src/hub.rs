@@ -88,7 +88,9 @@ pub fn download(
             acquire()?
         }
     };
-    flare_helios::core::cache::Root::open(cache)?.publish_entry(&entry)?;
+    if resolved.rank.is_none() {
+        flare_helios::core::cache::Root::open(cache)?.publish_entry(&entry)?;
+    }
     Ok(entry)
 }
 

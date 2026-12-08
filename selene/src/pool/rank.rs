@@ -4,12 +4,15 @@
  */
 
 //! Rank protocol messages carried by the shared shard link.
+use std::time::Duration;
+
+use prost::Message;
+
 pub use crate::shard::Link as RankLink;
 use crate::{
     Error, Result,
     shard::{Link, Writer},
 };
-use prost::Message;
 
 use super::wire;
 use crate::{shard::Reader, shared::SliceSums};
@@ -79,12 +82,14 @@ pub(crate) enum Msg {
         ok: bool,
         error: String,
         sums: Option<SliceSums>,
+        excluded_wait: Duration,
     },
     Done {
         xfer: u64,
         ok: bool,
         error: String,
         quarantined: bool,
+        excluded_wait: Duration,
     },
     Disabled {
         reason: String,
@@ -191,17 +196,26 @@ fn encode(message: Msg) -> Vec<u8> {
             ok,
             error,
             sums,
+            excluded_wait,
         } => {
+            let excluded_wait_nanos = u64::try_from(excluded_wait.as_nanos()).unwrap_or(u64::MAX);
             w.u64(xfer).u32(index).u8(ok as u8).text(&error);
             write_sums(&mut w, sums);
+            w.u64(excluded_wait_nanos);
         }
         Msg::Done {
             xfer,
             ok,
             error,
             quarantined,
+            excluded_wait,
         } => {
-            w.u64(xfer).u8(ok as u8).text(&error).u8(quarantined as u8);
+            let excluded_wait_nanos = u64::try_from(excluded_wait.as_nanos()).unwrap_or(u64::MAX);
+            w.u64(xfer)
+                .u8(ok as u8)
+                .text(&error)
+                .u8(quarantined as u8)
+                .u64(excluded_wait_nanos);
         }
     }
     w.finish()
@@ -310,12 +324,14 @@ fn decode(tag: u8, bytes: &[u8]) -> Result<Msg> {
             ok: r.boolean()?,
             error: r.text()?.into(),
             sums: read_sums(&mut r)?,
+            excluded_wait: Duration::from_nanos(r.u64()?),
         },
         22 => Msg::Done {
             xfer: r.u64()?,
             ok: r.boolean()?,
             error: r.text()?.into(),
             quarantined: r.boolean()?,
+            excluded_wait: Duration::from_nanos(r.u64()?),
         },
         23 => Msg::Disabled {
             reason: r.text()?.into(),
@@ -368,7 +384,6 @@ pub fn memory_links() -> (Link, Link) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn wait(end: &mut Link, want: usize) -> Vec<Incoming> {
         let mut got = Vec::new();
@@ -472,6 +487,7 @@ mod tests {
                 ok: true,
                 error: String::new(),
                 sums: Some(sums),
+                excluded_wait: Duration::from_millis(19),
             },
             Msg::WindowDone {
                 xfer: 30,
@@ -482,12 +498,21 @@ mod tests {
                     pages: vec![32],
                     row: None,
                 }),
+                excluded_wait: Duration::ZERO,
             },
             Msg::Done {
                 xfer: 33,
                 ok: false,
                 error: "undrained".into(),
                 quarantined: true,
+                excluded_wait: Duration::ZERO,
+            },
+            Msg::Done {
+                xfer: 35,
+                ok: true,
+                error: String::new(),
+                quarantined: false,
+                excluded_wait: Duration::from_millis(42),
             },
             Msg::Disabled {
                 reason: "disabled".into(),
@@ -515,6 +540,7 @@ mod tests {
             ok: false,
             error: String::new(),
             sums: None,
+            excluded_wait: Duration::ZERO,
         });
         bad[5 + 8 + 4] = 2;
         assert!(decode(bad[0], &bad[5..]).is_err());
@@ -549,6 +575,42 @@ mod tests {
         assert!(matches!(wait(&mut b, 1).as_slice(), [Incoming::Closed(_)]));
         assert!(b.failed());
         assert!(!b.send_rank(Msg::Close));
+    }
+
+    #[test]
+    fn done_and_window_done_saturate_duration_max_on_wire() {
+        for message in [
+            Msg::Done {
+                xfer: 1,
+                ok: true,
+                error: String::new(),
+                quarantined: false,
+                excluded_wait: Duration::MAX,
+            },
+            Msg::WindowDone {
+                xfer: 2,
+                index: 3,
+                ok: true,
+                error: String::new(),
+                sums: None,
+                excluded_wait: Duration::MAX,
+            },
+        ] {
+            let frame = encode(message);
+            let payload = &frame[5..];
+            // Stripping the 8-byte excluded_wait trailer or adding 1 trailing byte must fail.
+            assert!(decode(frame[0], &payload[..payload.len() - 8]).is_err());
+            let mut extra = payload.to_vec();
+            extra.push(0);
+            assert!(decode(frame[0], &extra).is_err());
+            let decoded = decode(frame[0], payload).unwrap();
+            match decoded {
+                Msg::Done { excluded_wait, .. } | Msg::WindowDone { excluded_wait, .. } => {
+                    assert_eq!(excluded_wait, Duration::from_nanos(u64::MAX));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]

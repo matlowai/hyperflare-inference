@@ -9,6 +9,8 @@
 /// Detail on an INVALID refusal when a page-only put cannot link to a held ancestor.
 pub const PUT_UNLINKED: &str = "page-only put has no held ancestor it can link to";
 
+#[cfg(unix)]
+pub(crate) mod catalog;
 #[cfg(feature = "codec")]
 pub mod codec;
 #[cfg(feature = "codec")]

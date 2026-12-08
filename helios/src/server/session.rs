@@ -23,7 +23,7 @@ pub struct LoadedSession {
 }
 
 impl LoadedSession {
-    pub fn new(owner: NativeModel, config: serde_json::Value) -> Result<Self> {
+    pub fn new(mut owner: NativeModel, config: serde_json::Value) -> Result<Self> {
         if owner.cluster().is_some() {
             return Err("an owned local session requires every model rank in this process".into());
         }
@@ -31,7 +31,9 @@ impl LoadedSession {
         let manifest = manifests.next().ok_or("loaded core has no rank")?;
         let remaining: Vec<_> = manifests.collect();
         let peers = (!remaining.is_empty()).then_some(RankPeers::Threads(remaining));
-        let mut bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
+        let preloaded = owner.take_preloaded_frontend();
+        let mut bootstrap =
+            Bootstrap::load_with_preloaded(&config.to_string(), &manifest, preloaded)?;
         bootstrap.server.log_to_stderr = false;
         Ok(Self {
             manifest,

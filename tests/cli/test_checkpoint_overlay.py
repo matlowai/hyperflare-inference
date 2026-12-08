@@ -31,10 +31,9 @@ from ignition.errors import UsageError
 from ignition.preparation import checkpoint as checkpoint_mod
 from ignition.preparation.checkpoint import (
     CheckpointError,
+    _overlay_manifest_files,
     check_overlay,
     checkpoint_assets_root,
-    overlay_manifest_files,
-    overlay_stored_bytes,
     read_overlay_manifest,
 )
 from ignition.preparation.checkpoint_source import relative_name
@@ -200,6 +199,13 @@ def test_checkpoint_overlay_is_declarative_and_picklable():
 
 
 def test_overlay_assets_root_and_check_overlay(tmp_path):
+    import ignition.preparation as prep_pkg
+
+    # Package root keeps its minimal export surface; overlay helpers live in ignition.preparation.checkpoint.
+    assert "overlay_stored_bytes" not in prep_pkg.__all__
+    assert "overlay_manifest_files" not in prep_pkg.__all__
+    assert not hasattr(checkpoint_mod, "overlay_stored_bytes")
+
     root, carrier_bytes, sidecar_bytes = _build_overlay_dir(tmp_path / "release")
     assert checkpoint_assets_root(root, SAMPLE_OVERLAY) == root / "carrier"
     assert checkpoint_assets_root(root, None) == root
@@ -208,18 +214,38 @@ def test_overlay_assets_root_and_check_overlay(tmp_path):
     single_root, single_carrier, single_sidecars = _build_overlay_dir(
         tmp_path / "single-release", single_file_carrier=True
     )
+    assert checkpoint_assets_root(single_root, SAMPLE_OVERLAY) == single_root / "carrier"
     assert check_overlay(single_root, SAMPLE_OVERLAY) == (single_root / "carrier", single_carrier + single_sidecars)
 
+    # Speculative probe returns None on missing or mismatched schema; strict checkpoint_assets_root fails closed.
     plain = tmp_path / "plain"
     plain.mkdir()
-    assert checkpoint_assets_root(plain, SAMPLE_OVERLAY) == plain
     assert read_overlay_manifest(plain, SAMPLE_OVERLAY) is None
+    with pytest.raises(CheckpointError, match="missing overlay manifest"):
+        checkpoint_assets_root(plain, SAMPLE_OVERLAY)
 
     other = tmp_path / "other-schema"
     other.mkdir()
     (other / SAMPLE_OVERLAY.manifest).write_text(json.dumps({"schema": "other.overlay.v1"}))
-    assert checkpoint_assets_root(other, SAMPLE_OVERLAY) == other
     assert read_overlay_manifest(other, SAMPLE_OVERLAY) is None
+    with pytest.raises(CheckpointError, match="does not declare schema"):
+        checkpoint_assets_root(other, SAMPLE_OVERLAY)
+
+    # Strict failure also applies to root-carrier overlays (assets_subdir="").
+    root_overlay = CheckpointOverlay(manifest="root-overlay.json", schema="example.root.v1", assets_subdir="")
+    with pytest.raises(CheckpointError, match="missing overlay manifest"):
+        checkpoint_assets_root(plain, root_overlay)
+    (other / root_overlay.manifest).write_text(json.dumps({"schema": root_overlay.schema}))
+    with pytest.raises(CheckpointError, match="lacks safetensors assets"):
+        checkpoint_assets_root(other, root_overlay)
+
+    # Invalid argument types raise TypeError.
+    with pytest.raises(TypeError, match="CheckpointOverlay"):
+        read_overlay_manifest(root, "not-an-overlay")
+    with pytest.raises(TypeError, match="CheckpointOverlay"):
+        checkpoint_assets_root(root, "not-an-overlay")
+    with pytest.raises(TypeError, match="mapping"):
+        checkpoint_assets_root(root, SAMPLE_OVERLAY, manifest=["bad"])
 
     no_carrier = tmp_path / "no-carrier-index"
     no_carrier.mkdir()
@@ -358,17 +384,19 @@ def test_overlay_and_plain_cached_verify_agree_on_damage_truncation_and_shard_pa
     assert _snapshot_cached(corrupt, SAMPLE_OVERLAY) is False
 
     # Missing required file, missing/short sidecar, missing/zero-byte carrier shard, escaping shard path,
-    # non-safetensors shard, and unhashable weight_map value all cause cached() == False and verify() to fail.
-    for damage in (
-        "missing-required",
-        "missing-sidecar",
-        "short-sidecar",
-        "missing-carrier-shard",
-        "truncated-carrier-shard",
-        "escaping-carrier-shard",
-        "non-safetensors-shard",
-        "unhashable-weight-map-value",
-    ):
+    # non-safetensors shard, and unhashable weight_map value all cause cached() == False and verify() to fail
+    # with diagnostic file names.
+    expected_patterns = {
+        "missing-required": r"meta/transform\.json",
+        "missing-sidecar": r"parts/part-1\.bin",
+        "short-sidecar": r"parts/part-1\.bin.*expected 6 bytes, got 5",
+        "missing-carrier-shard": r"shard-00001\.safetensors",
+        "truncated-carrier-shard": r"shard-00001\.safetensors",
+        "escaping-carrier-shard": r"\.\./escape\.safetensors",
+        "non-safetensors-shard": r"weights\.bin",
+        "unhashable-weight-map-value": r"invalid carrier shard path",
+    }
+    for damage, pattern in expected_patterns.items():
         root, _, _ = _build_overlay_dir(tmp_path / damage)
         model = resolve(str(root), recipes=(recipe,))
         if damage == "missing-required":
@@ -397,8 +425,15 @@ def test_overlay_and_plain_cached_verify_agree_on_damage_truncation_and_shard_pa
                 "weight_map": {"weight": ["shard-00001.safetensors"]},
             }))
         assert model.cached(tmp_path) is False
-        with pytest.raises(UsageError):
+        with pytest.raises(UsageError, match=pattern):
             model.verify(tmp_path)
+
+    # Combined missing and size-mismatched sidecars report both lists in check_overlay.
+    both_bad, _, _ = _build_overlay_dir(tmp_path / "both-missing-and-short")
+    (both_bad / "parts" / "part-0.bin").unlink()
+    (both_bad / "parts" / "part-1.bin").write_bytes(b"x")
+    with pytest.raises(CheckpointError, match=r"missing: parts/part-0\.bin; size mismatch: parts/part-1\.bin"):
+        check_overlay(both_bad, SAMPLE_OVERLAY)
 
     # Escaping shard path on a plain indexed checkpoint is also rejected by _snapshot_cached.
     plain_escape = tmp_path / "plain-escape"
@@ -409,7 +444,9 @@ def test_overlay_and_plain_cached_verify_agree_on_damage_truncation_and_shard_pa
     }))
     assert _snapshot_cached(plain_escape) is False
 
-    # Generic manifest file-list checks reject empty lists, duplicates, respelled/escaping paths, and non-positive bytes.
+    # Generic manifest file-list checks reject absent/empty lists, duplicates, respelled/escaping paths, and non-positive bytes.
+    with pytest.raises(CheckpointError, match="nonempty list"):
+        _overlay_manifest_files({"schema": SAMPLE_OVERLAY.schema})
     for bad_files in (
         [],
         [{"path": "parts/part-0.bin", "bytes": 4}, {"path": "parts/part-0.bin", "bytes": 4}],
@@ -419,7 +456,7 @@ def test_overlay_and_plain_cached_verify_agree_on_damage_truncation_and_shard_pa
         [{"path": "parts/part-0.bin", "bytes": True}],
     ):
         with pytest.raises(CheckpointError):
-            overlay_manifest_files({"schema": SAMPLE_OVERLAY.schema, "files": bad_files})
+            _overlay_manifest_files({"schema": SAMPLE_OVERLAY.schema, "files": bad_files})
 
     # Pre-download remote verify allows an empty/interrupted snapshot directory, while complete=True rejects it;
     # a wrong manifest schema is rejected in both modes.
@@ -501,7 +538,10 @@ def test_hub_overlay_resolution_metadata_only_verify_root_carrier_and_multi_matc
     # Case 3: Matching overlay manifest whose carrier metadata is missing must raise UsageError, never fall back.
     snap_broken = hub_cache / "models--other--Broken-Overlay" / "snapshots" / commit
     snap_broken.mkdir(parents=True)
-    (snap_broken / SAMPLE_OVERLAY.manifest).write_text(json.dumps({"schema": SAMPLE_OVERLAY.schema}))
+    (snap_broken / SAMPLE_OVERLAY.manifest).write_text(json.dumps({
+        "schema": SAMPLE_OVERLAY.schema,
+        "files": [{"path": "parts/part-0.bin", "bytes": 4}],
+    }))
     (snap_broken / "config.json").write_text(json.dumps({"architectures": ["SynthModelForCausalLM"]}))
     (snap_broken / "model.safetensors.index.json").write_text(json.dumps({
         "metadata": {"total_size": 999},
@@ -611,27 +651,457 @@ def test_hub_overlay_resolution_metadata_only_verify_root_carrier_and_multi_matc
     assert second_model.checkpoint.stored_bytes == second_carrier + second_sidecars
 
 
-def test_overlay_helpers_support_manifest_without_files_key(tmp_path):
+def test_overlay_requires_manifest_files_inventory_across_local_and_hub(tmp_path, monkeypatch):
+    import huggingface_hub
+    from huggingface_hub.errors import EntryNotFoundError
+
     minimal = CheckpointOverlay(
         manifest="overlay.json",
         schema="example.minimal.v1",
-        assets_subdir="carrier",
-        required_files=("meta/info.json",),
+        assets_subdir="",
+        required_files=(),
     )
-    root = tmp_path / "minimal"
-    carrier = root / "carrier"
-    carrier.mkdir(parents=True)
-    payload_bytes = _write_safetensors(carrier / "weights.safetensors", b"\x03" * 32)
-    (carrier / "model.safetensors.index.json").write_text(json.dumps({
+    recipe = _sample_recipe(overlay=minimal, name="minimal_overlay")
+    root = tmp_path / "missing-files-key"
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps({"architectures": ["SynthModelForCausalLM"]}))
+    payload_bytes = _write_safetensors(root / "weights.safetensors", b"\x03" * 32)
+    (root / "model.safetensors.index.json").write_text(json.dumps({
         "metadata": {"total_size": payload_bytes},
         "weight_map": {"weight": "weights.safetensors"},
     }))
-    (root / "meta").mkdir()
-    (root / "meta" / "info.json").write_text("{}")
     (root / "overlay.json").write_text(json.dumps({"schema": minimal.schema}))
 
-    assert overlay_stored_bytes(root, minimal) == payload_bytes
-    assert check_overlay(root, minimal) == (carrier, payload_bytes)
+    with pytest.raises(CheckpointError, match="nonempty list"):
+        check_overlay(root, minimal, complete=True)
+    with pytest.raises(CheckpointError, match="nonempty list"):
+        check_overlay(root, minimal, complete=False)
+    assert _snapshot_cached(root, minimal) is False
+    with pytest.raises(UsageError, match="nonempty list"):
+        resolve(str(root), recipes=(recipe,))
+
+    hub_cache = tmp_path / "hub"
+    by_alias = resolve("minimal_overlay-overlay", hub_cache, recipes=(recipe,))
+    snap = by_alias.snapshot(hub_cache)
+    snap.parent.mkdir(parents=True)
+    snap.symlink_to(root)
+    assert by_alias.cached(hub_cache) is False
+    with pytest.raises(UsageError, match="nonempty list"):
+        by_alias.verify(hub_cache, complete=True)
+    with pytest.raises(UsageError, match="nonempty list"):
+        by_alias.verify(hub_cache, complete=False)
+
+    # Hub resolution also rejects manifests omitting 'files'.
+    commit = "1234567890abcdef1234567890abcdef12345678"
+    hub_snap = hub_cache / "models--other--NoFiles" / "snapshots" / commit
+    hub_snap.parent.mkdir(parents=True, exist_ok=True)
+    hub_snap.symlink_to(root)
+
+    def fake_download(repo_id, filename, *, revision=None, cache_dir=None):
+        target = hub_snap / filename
+        if not target.is_file():
+            raise EntryNotFoundError(f"missing {filename}")
+        return str(target)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    with pytest.raises(UsageError, match="nonempty list"):
+        resolve(f"other/NoFiles@{commit}", hub_cache, recipes=(recipe,))
+
+    # Adding a valid 'files' list makes root-carrier overlay validation enforce sidecar presence and sizes.
+    (root / "sidecar.bin").write_bytes(b"12345678")
+    (root / "overlay.json").write_text(json.dumps({
+        "schema": minimal.schema,
+        "files": [{"path": "sidecar.bin", "bytes": 8}],
+    }))
+    resolved = resolve(str(root), recipes=(recipe,))
+    assert resolved.checkpoint.stored_bytes == payload_bytes + 8
+    assert resolved.cached(hub_cache) is True
+    resolved.verify(hub_cache, complete=True)
+    (root / "sidecar.bin").write_bytes(b"123")
+    assert resolved.cached(hub_cache) is False
+    with pytest.raises(UsageError, match=r"sidecar\.bin.*expected 8 bytes, got 3"):
+        resolved.verify(hub_cache, complete=True)
+
+
+def test_fail_closed_overlay_assets_publisher_and_prepare_frontend(tmp_path):
+    recipe = _sample_recipe()
+    card = "---\nlicense: apache-2.0\n---\n# Synthetic Carrier\n"
+    root_card = "---\nlicense: mit\n---\n# Wrong Root License\n"
+    config = Configuration(tmp_path / "cfg" / "config.toml", {}, False)
+    args = SimpleNamespace(official_source=None)
+    hub_cache = tmp_path / "hub"
+
+    # Deleting overlay.manifest or changing its schema must fail closed in assets(), _publisher(), and prepare_frontend()
+    # even when root README.md, config.json, and tokenizer_config.json are present.
+    for mutation, pattern in (
+        ("delete-manifest", "missing overlay manifest"),
+        ("wrong-schema", "does not declare schema"),
+    ):
+        release, _, _ = _build_overlay_dir(
+            tmp_path / mutation,
+            carrier_readme=card,
+            root_config={"architectures": ["SynthModelForCausalLM"]},
+        )
+        (release / "README.md").write_text(root_card)
+        (release / "tokenizer_config.json").write_text(json.dumps({"bos_token": "<root>", "eos_token": "</root>"}))
+        model = resolve(str(release), recipes=(recipe,))
+        if mutation == "delete-manifest":
+            (release / SAMPLE_OVERLAY.manifest).unlink()
+        else:
+            (release / SAMPLE_OVERLAY.manifest).write_text(json.dumps({"schema": "other.overlay.v9"}))
+        with pytest.raises(UsageError, match=pattern):
+            model.assets(hub_cache)
+        with pytest.raises(UsageError, match=pattern):
+            _publisher(config, args, model, hub_cache)
+        with pytest.raises(CheckpointError, match=pattern):
+            prepare_frontend(release, eos_token_ids=[2], overlay=SAMPLE_OVERLAY)
+
+    # prepare_frontend rejects non-CheckpointOverlay values with TypeError.
+    valid, _, _ = _build_overlay_dir(tmp_path / "frontend-type-check")
+    with pytest.raises(TypeError, match="CheckpointOverlay"):
+        prepare_frontend(valid, eos_token_ids=[2], overlay="not-an-overlay")
+
+
+def test_declared_repo_non_pinned_revision_matches_all_overlays_sharing_manifest(tmp_path, monkeypatch):
+    import huggingface_hub
+    from huggingface_hub.errors import EntryNotFoundError
+
+    hub_cache = tmp_path / "hub"
+    rev2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    overlay_a = CheckpointOverlay(
+        manifest="shared-manifest.json",
+        schema="example.shared.v1",
+        assets_subdir="carrier",
+        required_files=("meta/a.json",),
+    )
+    overlay_b = CheckpointOverlay(
+        manifest="shared-manifest.json",
+        schema="example.shared.v1",
+        assets_subdir="carrier",
+        required_files=("meta/b.json",),
+    )
+    overlay_v2 = CheckpointOverlay(
+        manifest="shared-manifest.json",
+        schema="example.shared.v2",
+        assets_subdir="carrier",
+        required_files=("meta/v2.json",),
+    )
+    overlay_conflict = CheckpointOverlay(
+        manifest="shared-manifest.json",
+        schema="example.shared.v1",
+        assets_subdir="other_carrier",
+    )
+    overlay_distinct = CheckpointOverlay(
+        manifest="second-manifest.json",
+        schema="example.distinct.v1",
+        assets_subdir="carrier",
+    )
+
+    recipe_a = _sample_recipe(overlay=overlay_a, architecture="ArchA", name="shared_a")
+    recipe_b = _sample_recipe(overlay=overlay_b, architecture="ArchB", name="shared_b")
+    recipe_v2 = _sample_recipe(overlay=overlay_v2, architecture="ArchV2", name="shared_v2")
+    recipe_conflict = _sample_recipe(overlay=overlay_conflict, architecture="ArchB", name="shared_conflict")
+    recipe_distinct = _sample_recipe(overlay=overlay_distinct, architecture="ArchD", name="distinct_d")
+    declared_repo = recipe_a.checkpoints[1].repository
+
+    snap_b = hub_cache / "models--example--shared-b" / "snapshots" / rev2
+    _, b_carrier, b_sidecars = _build_overlay_dir(snap_b, overlay=overlay_b, architecture="ArchB", write_payloads=False)
+
+    snap_v2 = hub_cache / "models--example--shared-v2" / "snapshots" / rev2
+    _, v2_carrier, v2_sidecars = _build_overlay_dir(
+        snap_v2, overlay=overlay_v2, architecture="ArchV2", write_payloads=False
+    )
+
+    snap_plain = hub_cache / "models--example--shared-plain" / "snapshots" / rev2
+    snap_plain.mkdir(parents=True)
+    (snap_plain / "config.json").write_text(json.dumps({"architectures": ["ArchA"]}))
+    (snap_plain / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 768},
+        "weight_map": {"weight": "shard.safetensors"},
+    }))
+
+    snap_distinct = hub_cache / "models--example--shared-distinct" / "snapshots" / rev2
+    _, d_carrier, d_sidecars = _build_overlay_dir(
+        snap_distinct, overlay=overlay_distinct, architecture="ArchD", write_payloads=False
+    )
+
+    active_snap = {"dir": snap_b}
+    calls: list[tuple[str, str, str | None]] = []
+
+    def fake_download(repo_id, filename, *, revision=None, cache_dir=None):
+        calls.append((repo_id, filename, revision))
+        target = active_snap["dir"] / filename
+        if not target.is_file():
+            raise EntryNotFoundError(f"missing {filename}")
+        return str(target)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+
+    # 1. Same manifest + same schema, Recipe B architecture: resolves Recipe B in 3 calls (no extra probes).
+    calls.clear()
+    resolved_b = resolve(f"{declared_repo}@{rev2}", hub_cache, recipes=(recipe_a, recipe_b))
+    assert resolved_b.recipe is recipe_b
+    assert resolved_b.checkpoint.overlay is overlay_b
+    assert resolved_b.checkpoint.stored_bytes == b_carrier + b_sidecars
+    assert [name for _, name, _ in calls] == [
+        "shared-manifest.json",
+        "carrier/config.json",
+        "carrier/model.safetensors.index.json",
+    ]
+
+    # 2. Same manifest + different schema (v2): resolves Recipe V2 directly on the single manifest fetch.
+    active_snap["dir"] = snap_v2
+    calls.clear()
+    resolved_v2 = resolve(f"{declared_repo}@{rev2}", hub_cache, recipes=(recipe_a, recipe_v2))
+    assert resolved_v2.recipe is recipe_v2
+    assert resolved_v2.checkpoint.overlay is overlay_v2
+    assert resolved_v2.checkpoint.stored_bytes == v2_carrier + v2_sidecars
+    assert [name for _, name, _ in calls] == [
+        "shared-manifest.json",
+        "carrier/config.json",
+        "carrier/model.safetensors.index.json",
+    ]
+
+    # 3. Same manifest + conflicting assets_subdir in another recipe raises UsageError before carrier fetch.
+    active_snap["dir"] = snap_b
+    calls.clear()
+    with pytest.raises(UsageError, match="conflicting assets_subdir"):
+        resolve(f"{declared_repo}@{rev2}", hub_cache, recipes=(recipe_a, recipe_conflict))
+    assert [name for _, name, _ in calls] == ["shared-manifest.json"]
+
+    # 4. REV2 without overlay manifest resolves plain without re-probing shared-manifest.json.
+    active_snap["dir"] = snap_plain
+    calls.clear()
+    resolved_plain = resolve(f"{declared_repo}@{rev2}", hub_cache, recipes=(recipe_a, recipe_b))
+    assert resolved_plain.recipe is recipe_a
+    assert resolved_plain.checkpoint.overlay is None
+    assert resolved_plain.checkpoint.stored_bytes == 768
+    assert [name for _, name, _ in calls] == [
+        "shared-manifest.json",
+        "config.json",
+        "model.safetensors.index.json",
+    ]
+
+    # 5. REV2 with another recipe's distinct manifest filename falls back cleanly without re-probing shared-manifest.json.
+    active_snap["dir"] = snap_distinct
+    calls.clear()
+    resolved_distinct = resolve(f"{declared_repo}@{rev2}", hub_cache, recipes=(recipe_a, recipe_distinct))
+    assert resolved_distinct.recipe is recipe_distinct
+    assert resolved_distinct.checkpoint.overlay is overlay_distinct
+    assert resolved_distinct.checkpoint.stored_bytes == d_carrier + d_sidecars
+    assert calls.count((declared_repo, "shared-manifest.json", rev2)) == 1
+
+
+def test_hub_overlay_pins_mutable_revision_and_fails_fast_on_missing_repo_or_revision(tmp_path, monkeypatch):
+    import huggingface_hub
+    from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
+
+    hub_cache = tmp_path / "hub"
+    commit1 = "1111111111111111111111111111111111111111"
+    commit2 = "2222222222222222222222222222222222222222"
+
+    nested_overlay = CheckpointOverlay(
+        manifest="meta/overlay-manifest.json",
+        schema="example.nested.v1",
+        assets_subdir="carrier",
+    )
+    root_overlay = CheckpointOverlay(
+        manifest="root-overlay.json",
+        schema="example.root-pin.v1",
+        assets_subdir="",
+    )
+    recipe_nested = _sample_recipe(overlay=nested_overlay, name="nested_pin")
+    recipe_root = _sample_recipe(overlay=root_overlay, name="root_pin")
+
+    snap1 = hub_cache / "models--other--Advancing" / "snapshots" / commit1
+    (snap1 / "meta").mkdir(parents=True)
+    _, c1_carrier, c1_sidecars = _build_overlay_dir(
+        snap1, overlay=nested_overlay, sidecars=(("parts/p0.bin", b"1234"),), write_payloads=False
+    )
+    snap2 = hub_cache / "models--other--Advancing" / "snapshots" / commit2
+    snap2.mkdir(parents=True)
+    (snap2 / "carrier").mkdir()
+    (snap2 / "carrier" / "config.json").write_text(json.dumps({"architectures": ["WrongArch"]}))
+    (snap2 / "carrier" / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 999999},
+        "weight_map": {"weight": "shard.safetensors"},
+    }))
+
+    snap_root1 = hub_cache / "models--other--AdvancingRoot" / "snapshots" / commit1
+    _, r1_carrier, r1_sidecars = _build_overlay_dir(
+        snap_root1, overlay=root_overlay, sidecars=(("parts/r0.bin", b"123456"),), write_payloads=False
+    )
+    snap_root2 = hub_cache / "models--other--AdvancingRoot" / "snapshots" / commit2
+    snap_root2.mkdir(parents=True)
+    (snap_root2 / "config.json").write_text(json.dumps({"architectures": ["SynthModelForCausalLM"]}))
+    (snap_root2 / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 888888},
+        "weight_map": {"weight": "shard.safetensors"},
+    }))
+
+    # Mutable revision advances from commit1 to commit2 immediately after the first download succeeds.
+    state = {"branch_head": commit1, "calls": []}
+
+    def advancing_download(repo_id, filename, *, revision=None, cache_dir=None):
+        state["calls"].append((repo_id, filename, revision))
+        chosen = revision if revision in (commit1, commit2) else state["branch_head"]
+        if repo_id == "other/Advancing":
+            base = snap1 if chosen == commit1 else snap2
+        else:
+            base = snap_root1 if chosen == commit1 else snap_root2
+        target = base / filename
+        if not target.is_file():
+            raise EntryNotFoundError(f"missing {filename}")
+        if revision not in (commit1, commit2):
+            state["branch_head"] = commit2
+        return str(target)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", advancing_download)
+
+    # Unpinned (None) and mutable (@main) nested-manifest overlay both pin carrier fetches to commit1.
+    for target_spec in ("other/Advancing", "other/Advancing@main"):
+        state["branch_head"] = commit1
+        state["calls"].clear()
+        model = resolve(target_spec, hub_cache, recipes=(recipe_nested,))
+        assert model.checkpoint.revision == commit1
+        assert model.checkpoint.stored_bytes == c1_carrier + c1_sidecars
+        carrier_revisions = [rev for _, fname, rev in state["calls"] if fname.startswith("carrier/")]
+        assert carrier_revisions == [commit1, commit1]
+
+    # Unpinned root-carrier overlay pins index and overlay manifest to commit1 after config.json resolves.
+    state["branch_head"] = commit1
+    state["calls"].clear()
+    root_model = resolve("other/AdvancingRoot", hub_cache, recipes=(recipe_root,))
+    assert root_model.checkpoint.revision == commit1
+    assert root_model.checkpoint.stored_bytes == r1_carrier + r1_sidecars
+    assert state["calls"] == [
+        ("other/AdvancingRoot", "config.json", None),
+        ("other/AdvancingRoot", "model.safetensors.index.json", commit1),
+        ("other/AdvancingRoot", "root-overlay.json", commit1),
+    ]
+
+    # Case A: Declared overlay repo at mutable @main whose first probe downloads a non-matching
+    # manifest at commit1 keeps subsequent root metadata fetches pinned to commit1.
+    declared_root_repo = recipe_root.checkpoints[1].repository
+    snap_decl1 = hub_cache / "models--declared--CaseA" / "snapshots" / commit1
+    snap_decl1.mkdir(parents=True)
+    (snap_decl1 / "root-overlay.json").write_text(json.dumps({"schema": "unrelated.draft.v0"}))
+    (snap_decl1 / "config.json").write_text(json.dumps({"architectures": ["SynthModelForCausalLM"]}))
+    (snap_decl1 / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 333},
+        "weight_map": {"weight": "shard.safetensors"},
+    }))
+    snap_decl2 = hub_cache / "models--declared--CaseA" / "snapshots" / commit2
+    _, d2_carrier, d2_sidecars = _build_overlay_dir(
+        snap_decl2, overlay=root_overlay, sidecars=(("parts/d2.bin", b"12345678"),), write_payloads=False
+    )
+
+    state["branch_head"] = commit1
+    state["calls"].clear()
+
+    def case_a_download(repo_id, filename, *, revision=None, cache_dir=None):
+        state["calls"].append((repo_id, filename, revision))
+        chosen = revision if revision in (commit1, commit2) else state["branch_head"]
+        base = snap_decl1 if chosen == commit1 else snap_decl2
+        target = base / filename
+        if not target.is_file():
+            raise EntryNotFoundError(f"missing {filename}")
+        if revision not in (commit1, commit2):
+            state["branch_head"] = commit2
+        return str(target)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", case_a_download)
+    resolved_a = resolve(f"{declared_root_repo}@main", hub_cache, recipes=(recipe_root,))
+    assert resolved_a.checkpoint.revision == commit1
+    assert resolved_a.checkpoint.overlay is None
+    assert resolved_a.checkpoint.stored_bytes == 333
+    assert state["calls"] == [
+        (declared_root_repo, "root-overlay.json", "main"),
+        (declared_root_repo, "config.json", commit1),
+        (declared_root_repo, "model.safetensors.index.json", commit1),
+    ]
+
+    # Case B: Declared overlay repo at mutable @main where initial repo_probe gets EntryNotFoundError
+    # at commit1, then @main advances to commit2 (which adds the overlay manifest) before config.json
+    # downloads: pre-pin negative cache entries are cleared once commit2 is pinned so commit2 resolves
+    # atomically as an overlay.
+    snap_b1 = hub_cache / "models--declared--CaseB" / "snapshots" / commit1
+    snap_b1.mkdir(parents=True)
+    state["branch_head"] = commit1
+    state["calls"].clear()
+
+    def case_b_download(repo_id, filename, *, revision=None, cache_dir=None):
+        state["calls"].append((repo_id, filename, revision))
+        chosen = revision if revision in (commit1, commit2) else state["branch_head"]
+        base = snap_b1 if chosen == commit1 else snap_decl2
+        target = base / filename
+        if not target.is_file():
+            if revision not in (commit1, commit2):
+                state["branch_head"] = commit2
+            raise EntryNotFoundError(f"missing {filename}")
+        return str(target)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", case_b_download)
+    resolved_b = resolve(f"{declared_root_repo}@main", hub_cache, recipes=(recipe_root,))
+    assert resolved_b.checkpoint.revision == commit2
+    assert resolved_b.checkpoint.overlay is root_overlay
+    assert resolved_b.checkpoint.stored_bytes == d2_carrier + d2_sidecars
+    assert state["calls"] == [
+        (declared_root_repo, "root-overlay.json", "main"),
+        (declared_root_repo, "config.json", "main"),
+        (declared_root_repo, "model.safetensors.index.json", commit2),
+        (declared_root_repo, "root-overlay.json", commit2),
+    ]
+
+    # Missing repo or missing revision fails fast in exactly 1 Hub request (no redundant probes).
+    fake_response = SimpleNamespace(status_code=404, headers={}, request=None)
+    for exc_cls, repo_spec in (
+        (RevisionNotFoundError, f"{recipe_nested.checkpoints[1].repository}@nonexistent-ref"),
+        (RepositoryNotFoundError, "other/DoesNotExist"),
+        (RevisionNotFoundError, "other/Undeclared@nonexistent-ref"),
+    ):
+        probe_calls = []
+
+        def failing_download(repo_id, filename, *, revision=None, cache_dir=None, exc=exc_cls):
+            probe_calls.append((repo_id, filename, revision))
+            raise exc(f"{repo_id}@{revision}", response=fake_response)
+
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", failing_download)
+        with pytest.raises(UsageError, match=exc_cls.__name__):
+            resolve(repo_spec, hub_cache, recipes=(recipe_nested, recipe_root))
+        assert len(probe_calls) == 1
+
+
+def test_overlay_inspect_replacement_receives_assets_subdir_on_local_and_hub(tmp_path, monkeypatch):
+    import huggingface_hub
+    from huggingface_hub.errors import EntryNotFoundError
+
+    seen_dirs: list[Path] = []
+
+    def inspect_fn(metadata_dir: Path, replacement: Checkpoint) -> Checkpoint | None:
+        seen_dirs.append(metadata_dir)
+        return None
+
+    recipe = replace(_sample_recipe(), inspect_replacement=inspect_fn)
+    release, _, _ = _build_overlay_dir(tmp_path / "inspect-local")
+    resolve(str(release), recipes=(recipe,))
+    assert seen_dirs == [release.resolve() / "carrier"]
+
+    seen_dirs.clear()
+    hub_cache = tmp_path / "hub"
+    commit = "abcdef0123456789abcdef0123456789abcdef01"
+    snap = hub_cache / "models--other--Inspect-Overlay" / "snapshots" / commit
+    _build_overlay_dir(snap, write_payloads=False)
+
+    def fake_download(repo_id, filename, *, revision=None, cache_dir=None):
+        target = snap / filename
+        if not target.is_file():
+            raise EntryNotFoundError(f"missing {filename}")
+        return str(target)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    resolve(f"other/Inspect-Overlay@{commit}", hub_cache, recipes=(recipe,))
+    assert seen_dirs == [snap / "carrier"]
 
 
 def test_publisher_reads_model_license_through_overlay_assets_root(tmp_path):

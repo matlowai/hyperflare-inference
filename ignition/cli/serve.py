@@ -13,7 +13,7 @@ from dataclasses import replace
 
 from ignition import planning
 from ignition.errors import CapacityError, FlareError, PreparationError, UsageError
-from ignition.parameters import explicit_flags_from_args
+from ignition.parameters import OptionArity, explicit_flags_from_args
 
 from . import environment
 from .config import Configuration
@@ -107,13 +107,12 @@ def _publisher(configuration, args, model=None, hub_cache=None):
     from ignition.preparation.model_card import model_license
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
     try:
-        root = model.snapshot(hub_cache).expanduser()
         assets = model.assets(hub_cache)
         try:
             metadata = inspect_indexed_checkpoint(assets).metadata_path
         except FileNotFoundError:
             metadata = assets
-        subpath = "" if assets == root else model.checkpoint.overlay.assets_subdir
+        subpath = "" if model.checkpoint.overlay is None else model.checkpoint.overlay.assets_subdir
         license = model_license(metadata,
                                 None if model.directory is not None else model.checkpoint.repository,
                                 model.checkpoint.revision,
@@ -202,6 +201,60 @@ def _run_unified_child(cmd: list[str], *, label: str) -> None:
         raise PreparationError(f"{label} deployment export failed with exit code {proc.returncode}")
 
 
+def _parse_tp_sizes(raw: str | None) -> tuple[int, ...]:
+    """Parse `--tp N[,N...]` into sorted unique positive tensor-parallel sizes."""
+    if raw is None:
+        return ()
+    tokens = [part.strip() for part in str(raw).split(",")]
+    if not tokens or any(not tok for tok in tokens):
+        raise UsageError("--tp requires comma-separated positive integers, e.g. --tp 1,2,4")
+    sizes: list[int] = []
+    seen: set[int] = set()
+    for tok in tokens:
+        try:
+            value = int(tok)
+        except ValueError as error:
+            raise UsageError(f"invalid --tp entry {tok!r}; expected a positive integer") from error
+        if value <= 0:
+            raise UsageError(f"--tp values must be positive integers; got {value}")
+        if value in seen:
+            raise UsageError(f"duplicate tensor-parallel size {value} in --tp")
+        seen.add(value)
+        sizes.append(value)
+    return tuple(sorted(sizes))
+
+
+def _format_binary_bytes(nbytes: int) -> str:
+    if nbytes >= (1 << 30):
+        return f"{nbytes / (1 << 30):.2f} GiB"
+    if nbytes >= (1 << 20):
+        return f"{nbytes / (1 << 20):.2f} MiB"
+    if nbytes >= (1 << 10):
+        return f"{nbytes / (1 << 10):.1f} KiB"
+    return f"{nbytes} B"
+
+
+def _normalize_plan_entries(specs):
+    from ignition.parameters import UnifiedExportPlanEntry
+
+    normalized = []
+    for item in specs:
+        if isinstance(item, UnifiedExportPlanEntry):
+            normalized.append(item)
+        else:
+            label, child_params, strip_flags, extra_args = item
+            normalized.append(
+                UnifiedExportPlanEntry(
+                    label=label,
+                    parameters=child_params,
+                    strip_flags=tuple(strip_flags),
+                    extra_args=tuple(extra_args),
+                    optional_on_capacity_error=False,
+                )
+            )
+    return tuple(normalized)
+
+
 def _export_unified(
     args,
     configuration: Configuration,
@@ -212,21 +265,25 @@ def _export_unified(
     repository: str | None,
     parameters=None,
     context=None,
+    tp_sizes: tuple[int, ...] = (),
     runner=_run_unified_child,
 ) -> int:
+    import math
     import shutil
     import tempfile
     from pathlib import Path
     from ignition import development
-    from ignition.preparation.core_snapshot import payload_combine, payload_convert_cache
+    from ignition.parameters import UnifiedExportPlanEntry
+    from ignition.preparation.core_snapshot import payload_assemble_lcm, payload_convert_cache
     from ignition.progress import StartupProgress, phase
     from .publishing import _public_profiles
 
     if args.ranks > 1:
         raise UsageError(
-            "unified multi-deployment export is supported on single-host exports; "
-            "for multi-host cores, export each deployment and run ignition combine"
+            "unified multi-deployment export is supported on single-host exports"
         )
+    if getattr(args, "no_weights", False):
+        raise UsageError("--no-weights cannot accompany unified multi-deployment export")
     if getattr(args, "reuse_weights", False):
         raise UsageError("--reuse-weights cannot accompany unified multi-deployment export")
 
@@ -234,32 +291,110 @@ def _export_unified(
     hub_cache = configuration.directory("hub_cache")
     host = Host.discover()
     explicit = explicit_flags_from_args(args)
-    # Validate every child deployment's GPU memory plan up front before running any preparation.
-    with phase(progress, "Plan unified deployments") as stage:
-        labels = []
-        plans = {}
-        for label, child_params, _strip, _extra in plan_specs:
-            try:
-                plans[label] = derive(
-                    configuration, model, host, gpus=args.gpus, parameters=child_params,
-                    tuning_gpus=args.tuning_gpus, explicit_flags=explicit,
+    multi_tp = len(tp_sizes) > 1
+    tp_lcm_shards = math.lcm(*tp_sizes) if tp_sizes else None
+    child_lcm_shards = math.lcm(*tp_sizes) if tp_sizes else 1
+
+    if tp_sizes:
+        max_tp = max(tp_sizes)
+        if args.gpus:
+            gpu_pool = planning.parse_gpus(args.gpus)
+            if len(gpu_pool) < max_tp:
+                raise UsageError(
+                    f"--gpus {args.gpus!r} provides {len(gpu_pool)} GPU(s), fewer than max --tp {max_tp}"
                 )
-            except CapacityError as error:
-                if label == "resident":
-                    raise CapacityError(
-                        f"{error}\nUnified export requires GPUs large enough for the resident deployment; "
-                        "add GPUs or pass --enable-offload --offload-only for an offload-only core."
-                    ) from error
-                raise
-            labels.append(label)
-        stage.update(" + ".join(labels))
+        else:
+            if len(host.gpus) < max_tp:
+                raise CapacityError(
+                    f"host has {len(host.gpus)} visible GPU(s), fewer than max --tp {max_tp}"
+                )
+            gpu_pool = tuple(range(max_tp))
+    else:
+        gpu_pool = ()
+
+    def _entries_for_tp(tp: int | None, staging_dir: Path | None):
+        if parameters is not None and context is not None:
+            tp_ctx = replace(
+                context,
+                world_size=tp if tp is not None else context.world_size,
+                lcm_shards=tp_lcm_shards,
+            )
+            entries = parameters.unified_export_entries(
+                tp_ctx,
+                kernel_cache=configuration.directory("kernel_cache"),
+                staging_dir=staging_dir,
+            )
+            if entries is not None:
+                return entries
+        if tp is None and plan_specs is not None:
+            return _normalize_plan_entries(plan_specs)
+        assert tp is not None
+        return (
+            UnifiedExportPlanEntry(
+                label=f"tp{tp}",
+                parameters=parameters,
+                strip_flags=(),
+                extra_args=(),
+                optional_on_capacity_error=False,
+            ),
+        )
+
+    # Validate every surviving child deployment's GPU memory plan up front before running preparation.
+    planned_jobs: list[tuple[str, int | None, str | None, UnifiedExportPlanEntry]] = []
+    skipped_messages: list[str] = []
+    with phase(progress, "Plan unified deployments") as stage:
+        iter_tps: tuple[int | None, ...] = tp_sizes if tp_sizes else (None,)
+        for tp in iter_tps:
+            tp_gpus_arg = ",".join(str(g) for g in gpu_pool[:tp]) if tp is not None else args.gpus
+            entries = _entries_for_tp(tp, None)
+            if not entries:
+                raise UsageError(
+                    f"no export variants declared for tensor-parallel size {tp}"
+                    if tp is not None
+                    else "no export variants declared for unified export"
+                )
+            surviving = 0
+            last_error: FlareError | None = None
+            for entry in entries:
+                job_label = f"tp{tp}-{entry.label}" if (multi_tp and not entry.label.startswith(f"tp{tp}")) else entry.label
+                try:
+                    derive(
+                        configuration,
+                        model,
+                        host,
+                        gpus=tp_gpus_arg,
+                        parameters=entry.parameters,
+                        tuning_gpus=None if multi_tp else args.tuning_gpus,
+                        explicit_flags=explicit,
+                        lcm_shards=child_lcm_shards,
+                    )
+                except (CapacityError, UsageError) as error:
+                    if entry.optional_on_capacity_error:
+                        skipped_messages.append(f"Skipping {job_label}: {error}")
+                        last_error = error
+                        continue
+                    raise
+                planned_jobs.append((job_label, tp, tp_gpus_arg, entry))
+                surviving += 1
+            if surviving == 0:
+                if last_error is not None:
+                    raise last_error
+                raise UsageError(
+                    f"no export variants survived planning for tensor-parallel size {tp}"
+                    if tp is not None
+                    else "no export variants survived planning for unified export"
+                )
+        stage.update(" + ".join(job[0] for job in planned_jobs))
+
+    for message in skipped_messages:
+        print(message, file=sys.stderr)
 
     if not model.cached(hub_cache):
         if model.directory is not None:
             raise UsageError(f"{model.directory} lacks tensor files named by its safetensors index")
         with phase(progress, "Download checkpoint"):
             fetch(model, hub_cache, progress_bars=False)
-            model.verify(hub_cache)
+            model.verify(hub_cache, complete=True)
 
     publisher = _publisher(configuration, args, model, hub_cache)
     if publisher.development:
@@ -270,48 +405,73 @@ def _export_unified(
     raw_argv = getattr(args, "_raw_argv", None)
     if not raw_argv:
         raise UsageError("unified export requires CLI argv tokens")
-    arities = getattr(args, "_option_arities", {})
+    arities = dict(getattr(args, "_option_arities", {}))
+    arities.setdefault("--tp", OptionArity(1, 1))
+    arities.setdefault("--fail-on-divergence", OptionArity(0, 0))
+    arities.setdefault("--gpus", OptionArity(1, 1))
+    arities.setdefault("--tuning-gpus", OptionArity(1, 1))
+    arities.setdefault("--_lcm-shards", OptionArity(1, 1))
+    arities.setdefault("--_lcm-atom-dir", OptionArity(1, 1))
 
     work_dir = Path(tempfile.mkdtemp(prefix=".unified-export-", dir=staging_parent))
     try:
-        run_specs = (
-            parameters.unified_export_plan(
-                context,
-                kernel_cache=configuration.directory("kernel_cache"),
-                staging_dir=work_dir / "shared",
-            )
-            if parameters is not None and context is not None
-            else None
-        ) or plan_specs
+        atom_dir = work_dir / "atoms"
+        atom_dir.mkdir(parents=True, exist_ok=True)
+        # Re-resolve recipe variant specs with the actual shared staging directory.
+        entries_by_tp: dict[int | None, dict[str, UnifiedExportPlanEntry]] = {}
+        for tp in (tp_sizes if tp_sizes else (None,)):
+            entries_by_tp[tp] = {
+                entry.label: entry for entry in _entries_for_tp(tp, work_dir / "shared")
+            }
         child_dirs: list[Path] = []
-        for idx, (label, _child_params, strip_flags, extra_args) in enumerate(run_specs):
-            child_dir = work_dir / f"{idx:02d}-{label}"
+        for idx, (job_label, tp, tp_gpus_arg, planned_entry) in enumerate(planned_jobs):
+            live_entry = entries_by_tp.get(tp, {}).get(planned_entry.label, planned_entry)
+            strip_flags = set(live_entry.strip_flags) | {
+                "--tp",
+                "--fail-on-divergence",
+                "--_lcm-shards",
+                "--_lcm-atom-dir",
+            }
+            extra_args = list(live_entry.extra_args)
+            if tp is not None and tp_gpus_arg is not None:
+                strip_flags.add("--gpus")
+                if multi_tp:
+                    strip_flags.add("--tuning-gpus")
+                extra_args.extend(["--gpus", tp_gpus_arg])
+            extra_args.extend(["--_lcm-shards", str(child_lcm_shards), "--_lcm-atom-dir", str(atom_dir)])
+            child_dir = work_dir / f"{idx:02d}-{job_label}"
             child_argv = _rewrite_export_argv(
                 raw_argv,
                 arities=arities,
-                strip_flags=strip_flags,
-                extra_args=extra_args,
+                strip_flags=tuple(sorted(strip_flags)),
+                extra_args=tuple(extra_args),
                 destination=child_dir,
             )
             cmd = _child_command(child_argv)
-            with phase(progress, f"Export {label} deployment", live=False) as stage:
-                runner(cmd, label=label)
-                stage.update(label)
+            with phase(progress, f"Export {job_label} deployment", live=False) as stage:
+                runner(cmd, label=job_label)
+                stage.update(job_label)
             child_dirs.append(child_dir)
 
         combined_dir = work_dir / "combined"
         profiles = _public_profiles(args, configuration)
-        with phase(progress, "Combine unified deployments", live=False) as stage:
-            combined = payload_combine(
+        with phase(progress, "Assemble unified deployments", live=False) as stage:
+            combined = payload_assemble_lcm(
                 child_dirs,
                 combined_dir,
                 publisher=publisher,
                 profiles=profiles,
                 accepted=publisher.namespace,
                 target_accepted=publisher.namespace,
-                form="directory",
+                fail_on_divergence=getattr(args, "fail_on_divergence", False),
             )
             stage.update(f"{len(child_dirs)} deployments · {getattr(combined, 'payloads', 0)} payloads")
+
+        # Release child staging directories and raw atom blobs before cache installation;
+        # combined_dir retains hardlinks to all companions referenced by the assembled core.
+        for child_dir in child_dirs:
+            shutil.rmtree(child_dir, ignore_errors=True)
+        shutil.rmtree(atom_dir, ignore_errors=True)
 
         with phase(progress, "Install unified core in cache", live=False) as stage:
             installed = payload_convert_cache(
@@ -319,11 +479,22 @@ def _export_unified(
                 cache,
                 profiles=profiles,
                 form="directory",
+                adopt_source=True,
             )
             stage.update(str(installed.entry_path))
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
+    if hasattr(combined, "total_bytes"):
+        print(
+            f"Weight sharing: total {_format_binary_bytes(combined.total_bytes)} "
+            f"(shared {_format_binary_bytes(getattr(combined, 'shared_bytes', 0))}, "
+            f"lcm-shards {_format_binary_bytes(getattr(combined, 'shard_bytes', 0))}, "
+            f"per-tp {_format_binary_bytes(getattr(combined, 'per_tp_bytes', 0))})"
+        )
+        divergences = getattr(combined, "divergences", ()) or ()
+        if divergences:
+            print(f"Diverged views routed per-TP: {len(divergences)}")
     print(f"Exported cache entry: {installed.entry_path}")
     if repository:
         print(f"Hugging Face target: {repository}")
@@ -331,6 +502,7 @@ def _export_unified(
 
 
 def export(args) -> int:
+    import math
     from ignition.parameters import ParameterContext
     from ignition.preparation.core_snapshot import export_options
     from .publishing import validate_repository
@@ -345,26 +517,42 @@ def export(args) -> int:
         raise UsageError("--tuning-gpus applies to local preparation; multi-host ranks retain their sharding")
     cache = configuration.directory('core_cache')
     destination = getattr(args, 'export_destination', None)
-    if getattr(args, 'no_weights', False) and not (cache / 'blobs').is_dir():
-        raise UsageError('--no-weights requires an existing blob cache; export or convert a core first')
+    tp_sizes = _parse_tp_sizes(getattr(args, 'tp', None))
     if destination is None:
-        parameters = resolve_parameters(model, args, configuration, multi_host=(args.ranks > 1))
+        tp_lcm_shards = math.lcm(*tp_sizes) if tp_sizes else None
+        parameters = resolve_parameters(
+            model, args, configuration, multi_host=(args.ranks > 1), lcm_shards=tp_lcm_shards,
+        )
         context = ParameterContext(
             recipe=model.recipe,
             checkpoint=model.checkpoint,
             root=parameters,
             defaults=model.recipe.parameters,
+            lcm_shards=tp_lcm_shards,
             explicit_flags=explicit_flags_from_args(args),
             command="export",
         )
-        unified_specs = parameters.unified_export_plan(
+        unified_entries = parameters.unified_export_entries(
             context, kernel_cache=configuration.directory('kernel_cache'),
         )
-        if unified_specs is not None:
+        if len(tp_sizes) > 1 or unified_entries is not None:
             return _export_unified(
-                args, configuration, model, unified_specs,
+                args, configuration, model, unified_entries,
                 cache=cache, repository=repository, parameters=parameters, context=context,
+                tp_sizes=tp_sizes,
             )
+        if len(tp_sizes) == 1:
+            requested_tp = tp_sizes[0]
+            if args.gpus:
+                selected = planning.parse_gpus(args.gpus)
+                if len(selected) != requested_tp:
+                    raise UsageError(
+                        f"--tp {requested_tp} disagrees with --gpus {args.gpus!r} ({len(selected)} GPUs)"
+                    )
+            else:
+                args.gpus = ",".join(str(i) for i in range(requested_tp))
+    if getattr(args, 'no_weights', False) and not (cache / 'blobs').is_dir():
+        raise UsageError('--no-weights requires an existing blob cache; export or convert a core first')
     weight_source = reuse_weights = None
     if getattr(args, 'reuse_weights', False):
         import flare_heliopause
@@ -376,9 +564,21 @@ def export(args) -> int:
             reuse_weights = json.loads(weight_source.metadata())
         except (ValueError, OSError) as error:
             raise UsageError(str(error)) from error
-    with export_options(cache, no_weights=getattr(args, 'no_weights', False) or reuse_weights is not None,
+    # Throwaway child exports under --_export-destination write directly to their
+    # destination without polluting core_cache blobs, models, or default refs.
+    export_cache = (
+        None
+        if destination is not None
+        and args.ranks == 1
+        and not getattr(args, 'no_weights', False)
+        and reuse_weights is None
+        else cache
+    )
+    with export_options(export_cache, no_weights=getattr(args, 'no_weights', False) or reuse_weights is not None,
                         reuse_weights=reuse_weights,
-                        kernel_cache=configuration.directory('kernel_cache')):
+                        kernel_cache=configuration.directory('kernel_cache'),
+                        lcm_atom_dir=getattr(args, 'lcm_atom_dir', None),
+                        lcm_shards=getattr(args, 'lcm_shards', None)):
         if args.ranks > 1:
             code, result = _export_hosts(args)
         elif destination is not None:
@@ -688,7 +888,9 @@ def debug_serve(args) -> int:
             **preparation_options)
     if plan.speculation is not None and plan.speculation.packed_verification:
         local_model = prepared.model if hasattr(prepared, "model") else prepared
-        if not any(signature.packed_token_capacity for signature in local_model.signatures.values()):
+        if not any(
+                signature.kind == "speculative" and signature.packed_token_capacity
+                for signature in local_model.signatures.values()):
             prepared.close()
             raise UsageError("this prepared recipe does not declare packed verification capacities")
         if plan.speculation.draft_prefix_selection == "gpu" and not any(

@@ -108,10 +108,7 @@ pub struct StartupSnapshot {
 #[derive(Clone, Default)]
 pub struct StartupObservation {
     latest: Arc<Mutex<Option<StartupSnapshot>>>,
-    /// The final snapshot of every phase that completed, oldest first. Only
-    /// unit tests record and read these, to check each phase's reported text
-    /// and counters; other builds retain the latest snapshot alone.
-    #[cfg(test)]
+    /// The final snapshot of every phase that completed, oldest first.
     completed: Arc<Mutex<Vec<StartupSnapshot>>>,
 }
 
@@ -123,8 +120,7 @@ impl StartupObservation {
     /// The final snapshots of the phases that completed, in completion order.
     /// A phase dropped without finishing is absent; `snapshot` shows it as a
     /// failure.
-    #[cfg(test)]
-    pub fn completed_phases(&self) -> Vec<StartupSnapshot> {
+    pub(crate) fn completed_phases(&self) -> Vec<StartupSnapshot> {
         self.completed.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -135,9 +131,8 @@ impl StartupObservation {
             sequence, stage: state.stage, status,
             label: state.label.chars().take(512).collect(),
             detail: state.detail.chars().take(512).collect(),
-            completed: state.completed, total: state.total, elapsed: state.started.elapsed(),
+            completed: state.completed, total: state.total, elapsed: state.elapsed.unwrap_or_else(|| state.started.elapsed()),
         };
-        #[cfg(test)]
         if status == StartupStatus::Complete {
             self.completed.lock().unwrap_or_else(|e| e.into_inner()).push(snapshot.clone());
         }
@@ -177,6 +172,60 @@ impl StartupProgress {
         let mut progress = Self::silent();
         progress.observation = Some(observation.clone());
         (progress, observation)
+    }
+
+    /// Replay phases completed in a background overlapped worker onto this progress sink.
+    pub(crate) fn replay_completed(&self, snapshots: &[StartupSnapshot]) {
+        for snapshot in snapshots {
+            let state = State {
+                stage: snapshot.stage,
+                label: snapshot.label.clone(),
+                detail: if snapshot.detail.is_empty() {
+                    "overlapped".to_owned()
+                } else {
+                    format!("{} · overlapped", snapshot.detail)
+                },
+                started: Instant::now(),
+                elapsed: Some(snapshot.elapsed),
+                completed: snapshot.completed,
+                total: snapshot.total,
+            };
+            if let Some(observation) = &self.observation {
+                observation.publish(&state, StartupStatus::Complete);
+            }
+            if self.enabled {
+                self.output
+                    .lock()
+                    .unwrap()
+                    .write(&state, self.terminal, Status::Ok);
+            }
+        }
+    }
+
+    /// Replay a failed phase from a background overlapped worker onto this progress sink.
+    pub(crate) fn replay_failed(&self, snapshot: &StartupSnapshot) {
+        let state = State {
+            stage: snapshot.stage,
+            label: snapshot.label.clone(),
+            detail: if snapshot.detail.is_empty() {
+                "overlapped".to_owned()
+            } else {
+                format!("{} · overlapped", snapshot.detail)
+            },
+            started: Instant::now(),
+            elapsed: Some(snapshot.elapsed),
+            completed: snapshot.completed,
+            total: snapshot.total,
+        };
+        if let Some(observation) = &self.observation {
+            observation.publish(&state, StartupStatus::Failed);
+        }
+        if self.enabled {
+            self.output
+                .lock()
+                .unwrap()
+                .write(&state, self.terminal, Status::Failed);
+        }
     }
 
     /// Whether phases write anything at all.
@@ -320,6 +369,10 @@ impl Phase {
         state.total = total;
         drop(state);
         self.publish(StartupStatus::Running);
+    }
+
+    pub(crate) fn completed(&self) -> u64 {
+        self.state.lock().unwrap().completed
     }
 
     pub fn detail(&self, detail: impl Into<String>) {

@@ -306,7 +306,8 @@ class UtilityScheduler:
         actions = candidates(views, catalog, self.value, lane_value=self.action_lane_value)
         return min(actions, key=lambda a: (
             -self.score(a), a.graph.duration_ms, min(clocks[lane.name] for lane in a.lanes),
-            a.graph.prefill_capacity + a.graph.decode_capacity * a.graph.width,
+            (a.graph.packed_token_capacity or a.graph.prefill_capacity)
+            + a.graph.decode_capacity * a.graph.width,
             a.graph.name, tuple(lane.name for lane in a.lanes)))
 
     def observe(self, duration_ms: float, committed: list[dict]):

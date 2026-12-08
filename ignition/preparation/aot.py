@@ -13,16 +13,18 @@ import pickle
 import struct
 import sys
 import tempfile
+import time
 import warnings
 import zipfile
 import zlib
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock, Thread
 from types import MappingProxyType
 
 import torch
@@ -37,7 +39,8 @@ from ignition import runtime_patches
 
 from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocation, _artifact_kernel_table,
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
-from .device_binding import bind_device, relocate_inductor, restore_device, restore_prepared_device
+from .device_binding import (_filter_static_autotuners, _needs_relocate_or_freeze,
+                             bind_device, relocate_inductor, restore_device, restore_prepared_device)
 from .host_memory import release_unused
 
 _GUARD_LOCK = RLock()
@@ -124,12 +127,22 @@ def _load_inductor(data, original, *, frozen=False):
     entry.compiled_fw.result.inductor_post_grad_graph_str = None
     entry.compiled_fw.result.cache_linemap = None
     relocate_inductor(entry, original, freeze_tuning=frozen)
-    if entry.compiled_fw.result._triton_bundle is not None:
+    graph = entry.compiled_fw.result
+    bundle = graph._triton_bundle
+    if not _needs_relocate_or_freeze(original, frozen):
+        retained = _filter_static_autotuners(bundle, graph.source_code)
+        if bundle is not None and (
+            len(retained) != len(bundle.static_autotuners)
+            or any(left is not right for left, right in zip(retained, bundle.static_autotuners))
+        ):
+            bundle = replace(bundle, static_autotuners=retained)
+            graph._triton_bundle = bundle
+    if bundle is not None:
         from .inductor_tuning import _materialize_selected_cubin, _sanitize_static_bundle
 
-        _sanitize_static_bundle(entry.compiled_fw.result._triton_bundle, frozen=frozen)
+        _sanitize_static_bundle(bundle, frozen=frozen)
         if frozen:
-            for tuner in entry.compiled_fw.result._triton_bundle.static_autotuners:
+            for tuner in bundle.static_autotuners:
                 for result in tuner.kernel.compile_results:
                     _materialize_selected_cubin(result)
     serialized = (
@@ -1176,13 +1189,209 @@ def _compile_priority_key(name, signature):
     return (-_COMPILE_KIND_WEIGHT.get(kind, 0), -(batch * tokens), -tokens, -batch, name)
 
 
-def _completed(pending):
+_COMPILATION_HEARTBEAT_SECONDS = 30.0
+_COMPILE_STATUS_RUNNING = "compiling"
+_COMPILE_STATUS_FAILING = "failing"
+_COMPILE_STATUS_DONE = "done"
+_COMPILE_STATUS_FAILED = "failed"
+_COMPILE_FAILURE_STATUSES = frozenset({_COMPILE_STATUS_FAILING, _COMPILE_STATUS_FAILED})
+_COMPILE_TERMINAL_STATUSES = frozenset({_COMPILE_STATUS_DONE, _COMPILE_STATUS_FAILED})
+
+
+class _CompilationCollectiveError(Exception):
+    """Signals a process-group collective failure during forward compilation."""
+
+
+class _PeerCompilationFailed(Exception):
+    """Signals that a peer rank reported compilation failure during a heartbeat."""
+
+
+def _group_timeout_seconds(group):
+    """Return a Gloo process group timeout in seconds when inspectable."""
+    if group is None:
+        try:
+            import torch.distributed as dist
+
+            if dist.is_initialized():
+                # Checked against PyTorch 2.x ProcessGroupGloo default-group lookup.
+                group = dist.distributed_c10d._get_default_group()
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            group = None
+    candidates = [] if group is None else [group]
+    get_backend = getattr(group, "_get_backend", None)
+    if callable(get_backend):
+        try:
+            candidates.insert(0, get_backend(torch.device("cpu")))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+    for candidate in candidates:
+        # Checked against PyTorch 2.x ProcessGroupGloo: configured timedelta lives on options._timeout.
+        options = getattr(candidate, "options", None)
+        for attr in ("_timeout", "timeout"):
+            timeout = getattr(options, attr, None)
+            if isinstance(timeout, timedelta):
+                seconds = timeout.total_seconds()
+                if seconds > 0:
+                    return seconds
+    return None
+
+
+def _compilation_timeouts(group):
+    """Return (heartbeat_interval, stall_timeout) in seconds derived from the Gloo group timeout."""
+    timeout = _group_timeout_seconds(group)
+    if timeout is None:
+        from .rank_group import _PREPARATION_TIMEOUT
+
+        # Safe for the two-hour preparation group timeout when backend metadata is unavailable.
+        return _COMPILATION_HEARTBEAT_SECONDS, _PREPARATION_TIMEOUT.total_seconds()
+    return min(_COMPILATION_HEARTBEAT_SECONDS, timeout / 4.0), timeout
+
+
+class _CompilationHeartbeat:
+    """Coordinate main-thread Gloo status heartbeats across compilation and bounded pool close."""
+
+    def __init__(self, group, rank_count):
+        self.group = group
+        self.rank_count = rank_count
+        self.heartbeat_interval, self.stall_timeout = _compilation_timeouts(group)
+        now = time.monotonic()
+        self.last_progress = now
+        self.next_heartbeat = now + self.heartbeat_interval
+        self.collective_error = None
+
+    def exchange_status(self, status):
+        import torch.distributed as dist
+
+        statuses = [None] * self.rank_count
+        dist.all_gather_object(statuses, status, group=self.group)
+        return statuses
+
+    def _send_heartbeat(self, status):
+        statuses = self.exchange_status(status)
+        self.next_heartbeat = time.monotonic() + self.heartbeat_interval
+        return statuses
+
+    def poll(self):
+        """Send a running heartbeat when due; raise on peer failure or collective fault."""
+        if time.monotonic() < self.next_heartbeat:
+            return
+        try:
+            statuses = self._send_heartbeat(_COMPILE_STATUS_RUNNING)
+        except Exception as failure:
+            raise _CompilationCollectiveError from failure
+        if any(state in _COMPILE_FAILURE_STATUSES for state in statuses):
+            raise _PeerCompilationFailed
+
+    def next_completed(self, pending):
+        """Wait for one pending item while honoring heartbeat and per-completion stall bounds."""
+        while True:
+            item = _pop_completed(pending)
+            if item is not None:
+                self.last_progress = time.monotonic()
+                return item
+            now = time.monotonic()
+            if now - self.last_progress >= self.stall_timeout:
+                raise TimeoutError(
+                    f"forward compilation made no progress for {self.stall_timeout:.1f}s"
+                )
+            self.poll()
+            now = time.monotonic()
+            remaining = min(self.next_heartbeat - now, self.last_progress + self.stall_timeout - now)
+            item = _completed(pending, timeout=max(0.0, remaining))
+            if item is not None:
+                self.last_progress = time.monotonic()
+                return item
+
+    def close_compiler(self, compiler_scope, compiler, *, closing_status):
+        """Close compiler_scope on a daemon thread with bounded heartbeating up to stall_timeout."""
+        if compiler is None:
+            compiler_scope.close()
+            return
+        # compiler_scope holds only CompilePool; transfer its exit callbacks on the main thread so
+        # enclosing ExitStack unwind never races a still-running closer after timeout or fault.
+        closing_scope = compiler_scope.pop_all()
+        close_done = Event()
+        close_error = None
+        close_timed_out = False
+
+        def run_close():
+            nonlocal close_error
+            try:
+                closing_scope.close()
+            except BaseException as failure:  # noqa: BLE001 - Re-raise on main thread after join.
+                close_error = failure
+            finally:
+                close_done.set()
+
+        closer = Thread(target=run_close, name="forward-compiler-close", daemon=True)
+        closer.start()
+        try:
+            if self.collective_error is None:
+                close_deadline = time.monotonic() + self.stall_timeout
+                while not close_done.is_set():
+                    now = time.monotonic()
+                    if now >= close_deadline:
+                        close_timed_out = True
+                        break
+                    if now >= self.next_heartbeat:
+                        try:
+                            self._send_heartbeat(closing_status)
+                        except Exception as failure:
+                            self.collective_error = failure
+                            break
+                        if close_done.is_set():
+                            break
+                        now = time.monotonic()
+                        if now >= close_deadline:
+                            close_timed_out = True
+                            break
+                    remaining = max(0.0, min(self.next_heartbeat, close_deadline) - now)
+                    close_done.wait(timeout=remaining)
+        finally:
+            if self.collective_error is not None:
+                closer.join(timeout=self.heartbeat_interval)
+                if closer.is_alive():
+                    self.collective_error.add_note(
+                        f"compiler shutdown still running after {self.heartbeat_interval:.1f}s "
+                        "following collective error"
+                    )
+            elif close_done.is_set():
+                closer.join()
+        if close_timed_out and not close_done.is_set() and self.collective_error is None:
+            raise TimeoutError(f"compiler shutdown timed out after {self.stall_timeout:.1f}s")
+        if close_error is not None:
+            raise close_error
+
+    def wait_for_peers(self, status):
+        """Hold finished ranks in lockstep status exchanges until every rank is terminal."""
+        # Each iteration blocks in Gloo until active peers reach their next heartbeat or finish.
+        while True:
+            statuses = self.exchange_status(status)
+            if all(state in _COMPILE_TERMINAL_STATUSES for state in statuses):
+                return
+
+
+def _pop_completed(pending):
+    for index, item in enumerate(pending):
+        future = item[-2].pending
+        if future is None or future.done():
+            return pending.pop(index)
+    return None
+
+
+def _completed(pending, *, timeout=None):
+    item = _pop_completed(pending)
+    if item is not None:
+        return item
+    if timeout is not None:
+        wait([item[-2].pending for item in pending], timeout=max(0.0, timeout),
+             return_when=FIRST_COMPLETED)
+        return _pop_completed(pending)
     while True:
-        for index, item in enumerate(pending):
-            future = item[-2].pending
-            if future is None or future.done():
-                return pending.pop(index)
         wait([item[-2].pending for item in pending], return_when=FIRST_COMPLETED)
+        item = _pop_completed(pending)
+        if item is not None:
+            return item
 
 
 def allocation_order(names, sizes, coordinator=None):
@@ -1792,8 +2001,10 @@ class ForwardCache:
         rank's own forward, unless an idle rank on the same host borrows it and compiles it from
         the owner's traced forward metadata. Compiler pools are budgeted for the host's ranks.
         Ranks on one host share its cache directory; a rank on another host receives the
-        artifacts it lacks from the ranks that compiled them. Every rank then binds the same
-        artifacts.
+        artifacts it lacks from the ranks that compiled them. While any rank compiles or closes
+        its compiler pool, all ranks periodically exchange compact status on the process group so
+        healthy compilations do not exhaust the Gloo timeout while preserving failure propagation
+        and dead-peer detection. Every rank then binds the same artifacts.
         """
         import torch.distributed as dist
         from ignition.progress import phase
@@ -1963,77 +2174,99 @@ class ForwardCache:
             mailed = [None] * len(ranks)
             dist.all_gather_object(mailed, sent, group=group)
             borrowed = [job for jobs in mailed for borrower, job in jobs if borrower == share]
+            heartbeat = _CompilationHeartbeat(group, len(ranks))
             try:
-                if error is not None:
-                    raise RuntimeError(error)
-                pending = []
+                try:
+                    if error is not None:
+                        raise RuntimeError(error)
+                    pending = []
 
-                def finish():
-                    unit, bound, path = _completed(pending)
-                    if bound.pending is not None:
-                        bound.pending.result()
-                    elif unit is not None and unit.kind == "forward" and materialize is None and not stream:
-                        # Restored and bound to this rank's own forward already.
-                        selected[unit.item_key] = bound
-                    if unit is not None:
-                        # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
-                        paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), bound.pending is not None
-                        stage.update(advance=1)
+                    def finish():
+                        unit, bound, path = heartbeat.next_completed(pending)
+                        if bound.pending is not None:
+                            bound.pending.result()
+                        elif unit is not None and unit.kind == "forward" and materialize is None and not stream:
+                            # Restored and bound to this rank's own forward already.
+                            selected[unit.item_key] = bound
+                        if unit is not None:
+                            # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
+                            paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), bound.pending is not None
+                            stage.update(advance=1)
 
-                for index in missing:
-                    unit = work[index]
-                    if (unit.item_key, unit.variant) in lent:
-                        continue
-                    if unit.kind == "stage":
-                        rep_stage = unit.payload[0][1]
-                        path = self._stage_path(rep_stage)
-                        future = compiler.submit(
-                            rep_stage.forward,
-                            path,
-                            example_args=rep_stage.example_args,
-                            isolate_outputs=rep_stage.isolate_outputs,
+                    for index in missing:
+                        heartbeat.poll()
+                        unit = work[index]
+                        if (unit.item_key, unit.variant) in lent:
+                            continue
+                        if unit.kind == "stage":
+                            rep_stage = unit.payload[0][1]
+                            path = self._stage_path(rep_stage)
+                            future = compiler.submit(
+                                rep_stage.forward,
+                                path,
+                                example_args=rep_stage.example_args,
+                                isolate_outputs=rep_stage.isolate_outputs,
+                            )
+                            bound = BoundForward(None, rep_stage.forward, False, future,
+                                                 takes_args=rep_stage.example_args is not None)
+                        else:
+                            name, forward = unit.target_key, unit.payload
+                            path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
+                            bound = BoundForward(None, forward, False, compiler.submit(forward, path))
+                        pending.append((unit, bound, path))
+                        if compiler is not None and len(pending) >= compiler.workers:
+                            finish()
+                    for index, unit in enumerate(work):
+                        heartbeat.poll()
+                        if index not in restored or (unit.item_key, unit.variant) in lent:
+                            continue
+                        bound, path = restored[index]
+                        if bound is None:
+                            paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), False
+                            stage.update(advance=1)
+                            continue
+                        pending.append((unit, bound, path))
+                        if compiler is not None and len(pending) >= compiler.workers:
+                            finish()
+                    for job in borrowed:
+                        heartbeat.poll()
+                        with open(job, 'rb') as file:
+                            payload, path = pickle.load(file)
+                        os.unlink(job)
+                        future = compiler.submit_payload(payload, Path(path))
+                        pending.append((None, BoundForward(None, None, False, future), path))
+                        if len(pending) >= compiler.workers:
+                            finish()
+                    while pending:
+                        finish()
+                    outcome = paths, None
+                except _PeerCompilationFailed:
+                    outcome = None, None
+                except _CompilationCollectiveError as failure:
+                    heartbeat.collective_error = failure.__cause__
+                except Exception as failure:
+                    outcome = None, f"{type(failure).__name__}: {failure}"
+                try:
+                    closing_status = (None if heartbeat.collective_error is not None
+                                      else _COMPILE_STATUS_FAILING if outcome[1] is not None
+                                      else _COMPILE_STATUS_RUNNING)
+                    heartbeat.close_compiler(compiler_scope, compiler, closing_status=closing_status)
+                except Exception as failure:
+                    if heartbeat.collective_error is not None:
+                        heartbeat.collective_error.add_note(
+                            f"compiler shutdown failed: {type(failure).__name__}: {failure}"
                         )
-                        bound = BoundForward(None, rep_stage.forward, False, future,
-                                             takes_args=rep_stage.example_args is not None)
                     else:
-                        name, forward = unit.target_key, unit.payload
-                        path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
-                        bound = BoundForward(None, forward, False, compiler.submit(forward, path))
-                    pending.append((unit, bound, path))
-                    if compiler is not None and len(pending) >= compiler.workers:
-                        finish()
-                for index, unit in enumerate(work):
-                    if index not in restored or (unit.item_key, unit.variant) in lent:
-                        continue
-                    bound, path = restored[index]
-                    if bound is None:
-                        paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), False
-                        stage.update(advance=1)
-                        continue
-                    pending.append((unit, bound, path))
-                    if compiler is not None and len(pending) >= compiler.workers:
-                        finish()
-                for job in borrowed:
-                    with open(job, 'rb') as file:
-                        payload, path = pickle.load(file)
-                    os.unlink(job)
-                    future = compiler.submit_payload(payload, Path(path))
-                    pending.append((None, BoundForward(None, None, False, future), path))
-                    if len(pending) >= compiler.workers:
-                        finish()
-                while pending:
-                    finish()
-                outcome = paths, None
-            except Exception as failure:
-                outcome = None, f"{type(failure).__name__}: {failure}"
-            try:
-                compiler_scope.close()
-            except Exception as failure:
-                outcome = None, outcome[1] or f"{type(failure).__name__}: {failure}"
-            outcomes = [None] * len(ranks)
-            dist.all_gather_object(outcomes, outcome, group=group)
-            for _, job in sent:
-                Path(job).unlink(missing_ok=True)
+                        outcome = None, outcome[1] or f"{type(failure).__name__}: {failure}"
+                if heartbeat.collective_error is not None:
+                    raise heartbeat.collective_error
+                status = _COMPILE_STATUS_FAILED if outcome[1] is not None else _COMPILE_STATUS_DONE
+                heartbeat.wait_for_peers(status)
+                outcomes = [None] * len(ranks)
+                dist.all_gather_object(outcomes, outcome, group=group)
+            finally:
+                for _, job in sent:
+                    Path(job).unlink(missing_ok=True)
             # Raise inside the phase so it ends as failed rather than complete. Every rank holds the same
             # outcomes, so every rank raises here and none skips a collective.
             failures = [(index, failure) for index, (_, failure) in zip(ranks, outcomes) if failure is not None]

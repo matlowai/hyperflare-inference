@@ -138,18 +138,24 @@ fn prestaged_bootstrap_needs_only_each_ranks_signed_local_files() {
                 .into_iter()
                 .map(|mut args| {
                     scope.spawn(move || {
-                        peer_on(&mut args, &mut StartupProgress::stderr_rows(), network())
+                        peer_on(
+                            &mut args,
+                            &mut StartupProgress::stderr_rows(),
+                            network(),
+                            runtime_core::RankCapability::default(),
+                        )
                     })
                 })
                 .collect::<Vec<_>>();
-            let joined = root_on(
-                &root,
+            let (negotiated, joined) = root_on(
+                root,
                 &publisher,
                 head.core.as_ref().unwrap(),
                 &head,
                 &progress,
                 reservation,
                 network(),
+                runtime_core::RankCapability::default(),
             )
             .unwrap();
             assert!(
@@ -160,7 +166,10 @@ fn prestaged_bootstrap_needs_only_each_ranks_signed_local_files() {
                 .map(|peer| peer.join().unwrap().unwrap())
                 .collect::<Vec<_>>();
             for peer in received {
-                assert_eq!(peer.authorized.envelope_digest(), root.envelope_digest());
+                assert_eq!(
+                    peer.authorized.envelope_digest(),
+                    negotiated.envelope_digest()
+                );
                 assert!(matches!(peer.membership, Membership::Peer(_)));
             }
         });
@@ -257,16 +266,23 @@ fn prestaged_bootstrap_rejects_missing_peer_core_mode_and_signed_identity() {
         let (core, publisher) =
             trust::load(head.core.as_ref().unwrap(), &head, &mut progress, None).unwrap();
         thread::scope(|scope| {
-            let pending = scope
-                .spawn(move || peer_on(&mut peer, &mut StartupProgress::stderr_rows(), network()));
+            let pending = scope.spawn(move || {
+                peer_on(
+                    &mut peer,
+                    &mut StartupProgress::stderr_rows(),
+                    network(),
+                    runtime_core::RankCapability::default(),
+                )
+            });
             let result = root_on(
-                &core,
+                core,
                 &publisher,
                 head.core.as_ref().unwrap(),
                 &head,
                 &progress,
                 reservation,
                 network(),
+                runtime_core::RankCapability::default(),
             );
             assert!(result.is_err(), "rank zero accepted {fault}");
             let peer = pending.join().unwrap();
@@ -325,4 +341,336 @@ fn distribution_plans_without_prestaged_keep_complete_source_mode() {
     assert!(!decoded.prestaged);
     assert_eq!(decoded.expected_envelope, plan.expected_envelope);
     assert_eq!(decoded.files.len(), plan.files.len());
+}
+
+#[test]
+fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() {
+    use flare_helios::core::{PayloadId, container, export as publish, schema::wire};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+
+    let temp = tempfile::tempdir().unwrap();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+    let publisher = Publisher {
+        name: "Cluster Test".into(),
+        namespace: "local-development".into(),
+        public_key,
+        development: true,
+    };
+
+    let core_dir = temp.path().join("unified-tp2");
+    fs::create_dir_all(&core_dir).unwrap();
+    let graph_path = temp.path().join("graph.bin");
+    fs::write(&graph_path, b"graph-bytes").unwrap();
+
+    let contract = flare_helios::runtime_core::wire::ServingContract {
+        model_id: "cluster-model".into(),
+        identity: "cluster-sm120".into(),
+        max_sequence_tokens: 8,
+        prefill_chunk_size: 1,
+        pages: 1,
+        state_rows: 1,
+        page_tokens: 1,
+        reserve_bytes: Some(2 * GIB),
+        model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
+            vocabulary: 8,
+            graphs: vec![flare_helios::runtime_core::wire::GraphContract {
+                graph: "decode".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let make_dep = |id: &str, export_id: &str, fixed_gib: u64, pooled: bool| {
+        let ranks = (0..2u32)
+            .map(|rank| {
+                let bytes = format!("{id}-rank{rank}-weights").repeat(16).into_bytes();
+                let payload_id = PayloadId::of(&bytes);
+                let raw = temp.path().join(format!("{id}-rank{rank}.bin"));
+                fs::write(&raw, &bytes).unwrap();
+                let mut allocations = vec![wire::Allocation {
+                    name: "device-0".into(),
+                    nbytes: fixed_gib * GIB,
+                    alignment: 4096,
+                    ..Default::default()
+                }];
+                if pooled {
+                    allocations.push(wire::Allocation {
+                        name: "pool-0".into(),
+                        nbytes: 0,
+                        alignment: 2 * MIB,
+                        address: Some(0x1_0000_0000),
+                        sizing: Some(flare_helios::runtime_core::wire::Sizing {
+                            capacity: flare_helios::runtime_core::wire::Capacity::DevicePool as i32,
+                            unit_bytes: 2 * MIB,
+                            minimum: 16,
+                            maximum: 1024,
+                        }),
+                        ..Default::default()
+                    });
+                }
+                let execution = if pooled {
+                    Some(flare_helios::runtime_core::wire::Execution {
+                        async_transfers: vec![flare_helios::runtime_core::wire::AsyncTransfer {
+                            name: "weights".into(),
+                            device_pool: "pool-0".into(),
+                            ring_capacity: 64,
+                            alignment: 4096,
+                            max_host_pool_bytes: 8 * GIB,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                };
+                publish::PublishRank {
+                    body: wire::RankBody {
+                        rank,
+                        deployment_id: id.into(),
+                        context: Some(Default::default()),
+                        allocations,
+                        initializers: vec![wire::Initializer {
+                            allocation: "device-0".into(),
+                            destination_offset: 0,
+                            source: Some(wire::PayloadUse {
+                                slice: Some(wire::PayloadSlice {
+                                    payload_id: payload_id.as_bytes().to_vec(),
+                                    offset: 0,
+                                    nbytes: bytes.len() as u64,
+                                }),
+                                role: wire::PayloadRole::Weights as i32,
+                            }),
+                        }],
+                        execution,
+                        graphs: vec![wire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    payloads: vec![publish::PublishPayload {
+                        role: wire::PayloadRole::Weights,
+                        relative: format!("weights/{id}/rank{rank}.safetensors"),
+                        source: container::Slice::new(
+                            Arc::new(File::open(&raw).unwrap()),
+                            0,
+                            bytes.len() as u64,
+                        )
+                        .unwrap()
+                        .into(),
+                        id: payload_id,
+                        tensor: None,
+                    }],
+                    resources: vec![publish::PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph_path.clone(),
+                        nbytes: 11,
+                    }],
+                }
+            })
+            .collect();
+        publish::PublishDeployment {
+            body: wire::DeploymentBody {
+                deployment_id: id.into(),
+                architecture: vec![12, 0],
+                tensor_parallel: 2,
+                contract: Some(contract.clone()),
+                cluster: Some(flare_helios::runtime_core::wire::Cluster {
+                    world: 2,
+                    export_id: export_id.into(),
+                }),
+                ..Default::default()
+            },
+            ranks,
+            payloads: vec![],
+        }
+    };
+
+    let request = publish::PublishRequest {
+        core: wire::CoreBody {
+            model_identity: "owner/cluster-model".into(),
+            hardware_identity: "gb202".into(),
+            frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
+            sampling_defaults: Some(
+                flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
+            ),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: publisher.namespace.clone(),
+                official_source: "local-development".into(),
+                development: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        payloads: vec![],
+        deployments: vec![
+            make_dep("gb202-tp2-fixed", "export-fixed", 45, false),
+            make_dep("gb202-tp2-pooled", "export-pooled", 6, true),
+        ],
+        core_id: [17u8; 32],
+        public_key,
+        accepted: publisher.namespace.clone(),
+        no_weights: false,
+    };
+    publish::publish(&request, &key, publish::Destination::Directory(&core_dir)).unwrap();
+    let primary = core_dir.join("model.safetensors");
+
+    let gpu = |free_gib: u64, total_gib: u64| runtime_core::RankCapability {
+        device: Some(runtime_core::DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: runtime_core::MemorySnapshot {
+                free: free_gib * GIB,
+                total: total_gib * GIB,
+            },
+            multi_processor_count: Some(188),
+        }),
+        host_ram: Some(runtime_core::MemorySnapshot {
+            free: 200 * GIB,
+            total: 256 * GIB,
+        }),
+    };
+
+    // Case 1: Rank 0 initially opens resident (96 GiB), peer 1 joins with 32 GiB -> cluster
+    // negotiates pooled, rank 0 reopens pooled, and distributes pooled rank 1 to peer 1.
+    let run_case = |label: &str,
+                    r0_cap: runtime_core::RankCapability,
+                    r1_cap: runtime_core::RankCapability|
+     -> Result<(String, String), String> {
+        let case_dir = temp.path().join(label);
+        fs::create_dir_all(&case_dir).unwrap();
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reservation.local_addr().unwrap().to_string();
+        let mut head = args(&case_dir, &primary, &publisher, 2, 0, &address);
+        head.prestaged = false;
+        let peer_dir = case_dir.join("peer");
+        fs::create_dir_all(&peer_dir).unwrap();
+        let profile = peer_dir.join("publisher.json");
+        fs::write(&profile, serde_json::to_vec(&vec![&publisher]).unwrap()).unwrap();
+        let Command::Run(mut peer_args) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "--rank",
+            "1",
+            "--rendezvous",
+            &address,
+            "--stage-only",
+            "--offline",
+            "--publisher-keys",
+            profile.to_str().unwrap(),
+            "--dangerously-approve-key",
+            &publisher.fingerprint(),
+            "--dangerously-accept-publisher",
+            &publisher.namespace,
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run");
+        };
+        peer_args.serving.trust_store = Some(peer_dir.join("trust.toml"));
+        peer_args.serving.hub.core_cache = Some(peer_dir.join("cache"));
+
+        // Rank 0 starts with resident (as its local 96 GiB GPU alone would choose).
+        let verified_r0 = runtime_core::VerifiedCore::open_deployment_id(
+            &primary,
+            std::slice::from_ref(&publisher),
+            "gb202-tp2-fixed",
+            None,
+        )
+        .unwrap();
+        let authorized_r0 = verified_r0.authorize(&publisher.namespace, false).unwrap();
+
+        let progress = StartupProgress::silent();
+        thread::scope(|scope| {
+            let peer_handle = scope.spawn(move || {
+                peer_on(
+                    &mut peer_args,
+                    &mut StartupProgress::silent(),
+                    network(),
+                    r1_cap,
+                )
+            });
+            let root_result = root_on(
+                authorized_r0,
+                &publisher,
+                &primary,
+                &head,
+                &progress,
+                reservation,
+                network(),
+                r0_cap,
+            );
+            match root_result {
+                Ok((negotiated_r0, _)) => {
+                    let received = peer_handle.join().unwrap().unwrap();
+                    Ok((
+                        negotiated_r0.deployment_id().unwrap().to_owned(),
+                        received.authorized.deployment_id().unwrap().to_owned(),
+                    ))
+                }
+                Err(err) => {
+                    let _ = peer_handle.join();
+                    Err(err.to_string())
+                }
+            }
+        })
+    };
+
+    // Heterogeneous 96 GiB + 32 GiB -> both switch to pooled.
+    let (r0_dep, r1_dep) = run_case("heterogeneous", gpu(94, 96), gpu(31, 32)).unwrap();
+    assert_eq!(r0_dep, "gb202-tp2-pooled");
+    assert_eq!(r1_dep, "gb202-tp2-pooled");
+
+    // Homogeneous 96 GiB + 96 GiB -> both keep resident.
+    let (r0_dep, r1_dep) = run_case("homogeneous", gpu(94, 96), gpu(94, 96)).unwrap();
+    assert_eq!(r0_dep, "gb202-tp2-fixed");
+    assert_eq!(r1_dep, "gb202-tp2-fixed");
+
+    // Infeasible peer (4 GiB) -> root rejects before sending Plan and names rank 1.
+    let err = run_case("infeasible", gpu(94, 96), gpu(4, 32)).unwrap_err();
+    assert!(err.contains("rank 1"), "{err}");
+
+    // Legacy v4 peer omitting capabilities (`RankCapability::default()`): root negotiates using
+    // rank 0's capabilities without rejecting the older peer.
+    let (r0_dep, r1_dep) = run_case(
+        "legacy-peer-96g",
+        gpu(94, 96),
+        runtime_core::RankCapability::default(),
+    )
+    .unwrap();
+    assert_eq!(r0_dep, "gb202-tp2-fixed");
+    assert_eq!(r1_dep, "gb202-tp2-fixed");
+
+    let (r0_dep, r1_dep) = run_case(
+        "legacy-peer-32g",
+        gpu(31, 32),
+        runtime_core::RankCapability::default(),
+    )
+    .unwrap();
+    assert_eq!(r0_dep, "gb202-tp2-pooled");
+    assert_eq!(r1_dep, "gb202-tp2-pooled");
+
+    // Backward-compatible Join JSON without `device`/`host_ram` deserializes cleanly, and
+    // serializing a default capability omits both fields.
+    let legacy_join = serde_json::json!({
+        "version": VERSION,
+        "rank": 1,
+        "endpoint": { "record": [1, 2], "port": 12345 }
+    });
+    let parsed: Join = serde_json::from_value(legacy_join).unwrap();
+    assert!(parsed.capability.device.is_none());
+    assert!(parsed.capability.host_ram.is_none());
+    let reencoded = serde_json::to_value(&parsed).unwrap();
+    assert!(reencoded.get("device").is_none());
+    assert!(reencoded.get("host_ram").is_none());
 }

@@ -141,7 +141,8 @@ fn signed_payload_fixture_identity(
                         0,
                         weights.len() as u64,
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                     id,
                 }],
                 resources: vec![export::PublishResource {
@@ -201,4 +202,95 @@ pub(crate) fn fixture(companions: &[&str]) -> Vec<u8> {
     result.resize(4096, b' ');
     result.extend(envelope);
     result
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_download_with_rank_preserves_default_ref() {
+    use flare_helios::core::{cache, derivation, reader};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (core_dir, _profile_path, publisher, commit) = signed_payload_fixture(temp.path());
+    let model_root = temp.path().join("models");
+    let store = cache::Root::open(&model_root).unwrap();
+
+    // Install a complete entry as the selected default refs/<model>.
+    let full_source = flare::cache_support::select_core_source(
+        reader::Metadata::open(&core_dir).unwrap(),
+        std::slice::from_ref(&publisher),
+        &[1],
+    )
+    .unwrap();
+    let full_staging = store.stage_named("owner_2Foffline", "gb10-tp1-full").unwrap();
+    let full_plan = store
+        .plan_acquisition(full_source, &derivation::Limits::default())
+        .unwrap();
+    let full_entry = store.install_planned_named(full_plan, full_staging).unwrap();
+    store.publish_entry(&full_entry).unwrap();
+
+    // Install a single-rank entry and record its offline source ref for --rank 0.
+    let rank0_source = flare::cache_support::select_core_source_with_rank(
+        reader::Metadata::open(&core_dir).unwrap(),
+        std::slice::from_ref(&publisher),
+        &[1],
+        Some(0),
+    )
+    .unwrap();
+    let rank0_staging = store
+        .stage_named("owner_2Foffline", "gb10-tp1-rank0-fixture")
+        .unwrap();
+    let rank0_plan = store
+        .plan_acquisition(rank0_source, &derivation::Limits::default())
+        .unwrap();
+    let rank0_entry = store
+        .install_planned_named(rank0_plan, rank0_staging)
+        .unwrap();
+
+    let options = crate::cli::HubOptions {
+        revision: Some("gb10".into()),
+        offline: true,
+        tensor_parallel: vec![1],
+        rank: Some(0),
+        core_cache: Some(model_root.clone()),
+        ..Default::default()
+    };
+    let expected_envelope = *flare_helios::core::PayloadId::of(
+        &reader::Metadata::open(rank0_entry.directory())
+            .unwrap()
+            .envelope,
+    )
+    .as_bytes();
+    super::remember_download(
+        &model_root,
+        "owner/offline",
+        "gb10",
+        &commit,
+        "model.safetensors",
+        &options,
+        0,
+        &rank0_entry,
+        expected_envelope,
+    )
+    .unwrap();
+
+    let startup = flare_helios::startup::StartupProgress::silent();
+    let returned = super::download(
+        "owner/offline@gb10",
+        &options,
+        0,
+        &[],
+        None,
+        std::slice::from_ref(&publisher),
+        &startup,
+    )
+    .unwrap();
+    assert_eq!(returned.id(), rank0_entry.id());
+    assert_eq!(
+        store
+            .resolve(full_entry.model())
+            .unwrap()
+            .map(|e| e.id().to_owned()),
+        Some(full_entry.id().to_owned()),
+        "flare-cli hub::download with --rank must not overwrite refs/<model>"
+    );
 }

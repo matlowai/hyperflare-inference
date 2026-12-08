@@ -808,6 +808,18 @@ enum RelocationKind { POINTER = 0; TENSOR_MAP = 1; }
 message Relocation { uint64 offset = 1; Reference target = 2; RelocationKind kind = 3; }
 message Blob { bytes data = 1; repeated Relocation relocations = 2; }
 message Attribute { int32 id = 1; Blob value = 2; }
+// Grid-scaling contract for a kernel node carrying `CU_LAUNCH_ATTRIBUTE_COOPERATIVE`.
+enum CooperativeGridPolicy {
+  // Default when omitted on a serialized kernel node; preserves largest-axis cooperative
+  // grid clamping for compatibility with cores exported without per-node policies.
+  COOPERATIVE_GRID_POLICY_UNSPECIFIED = 0;
+  // The kernel's largest grid dimension is a worker count that tolerates reduction to fit
+  // resident CTA capacity while preserving the other two dimensions.
+  COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS = 1;
+  // Captured cooperative grid dimensions are an exact execution invariant; loading must fail
+  // instead of clamping when resident CTA capacity is insufficient.
+  COOPERATIVE_GRID_POLICY_FIXED = 2;
+}
 message Kernel {
   uint64 function = 1;
   repeated uint32 grid = 2;
@@ -815,6 +827,7 @@ message Kernel {
   uint32 shared = 4;
   repeated Blob arguments = 5;
   repeated Attribute attributes = 6;
+  CooperativeGridPolicy cooperative_grid_policy = 7;
 }
 message Memset {
   Reference destination = 1;

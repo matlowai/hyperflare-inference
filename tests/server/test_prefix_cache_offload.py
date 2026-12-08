@@ -81,6 +81,8 @@ def server(tmp_path, name, drafts=5, flags=()):
             "--host", "127.0.0.1", "--port", str(port), "--mtp-draft-tokens", str(drafts), *flags]
     if publisher := os.environ.get("FLARE_TEST_PUBLISHER_KEYS"):
         args.extend(("--publisher-keys", publisher))
+    if trust_store := os.environ.get("FLARE_TEST_TRUST_STORE"):
+        args.extend(("--trust-store", trust_store))
     with log_path.open("w") as log:
         process = subprocess.Popen(args, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
         service = Service(f"http://127.0.0.1:{port}", process)

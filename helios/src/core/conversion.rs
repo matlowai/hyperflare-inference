@@ -184,7 +184,9 @@ pub fn pack_with(
         .collect();
     for location in &verified.locations.locations {
         if location.file.is_empty() {
-            locations.push(location.clone());
+            let mut embedded = location.clone();
+            embedded.external_repository_id = 0;
+            locations.push(embedded);
             continue;
         }
         let identity = PayloadId::from_bytes(
@@ -204,12 +206,14 @@ pub fn pack_with(
             payload_id: location.payload_id.clone(),
             file: String::new(),
             tensor: name,
+            external_repository_id: 0,
         });
     }
     let rewritten = wire::LocationSet {
         version: schema::FORMAT_VERSION,
         locations,
         available_deployments: verified.locations.available_deployments.clone(),
+        external_repositories: vec![],
     };
     schema::validate_locations(&rewritten)?;
 
@@ -325,7 +329,9 @@ pub fn unpack_with(
     let mut paths = BTreeSet::from(["model.safetensors".to_owned()]);
     for location in &verified.locations.locations {
         if location.file.is_empty() && primary_payload(&location.tensor) {
-            locations.push(location.clone());
+            let mut embedded = location.clone();
+            embedded.external_repository_id = 0;
+            locations.push(embedded);
             continue;
         }
         let identity = PayloadId::from_bytes(
@@ -350,12 +356,14 @@ pub fn unpack_with(
             payload_id: location.payload_id.clone(),
             file: relative,
             tensor: COMPANION_TENSOR.into(),
+            external_repository_id: 0,
         });
     }
     let rewritten = wire::LocationSet {
         version: schema::FORMAT_VERSION,
         locations,
         available_deployments: verified.locations.available_deployments.clone(),
+        external_repositories: vec![],
     };
     schema::validate_locations(&rewritten)?;
 
@@ -706,15 +714,34 @@ impl Verified {
                 )));
             }
         }
+        let retained_locations: Vec<wire::PayloadLocation> = metadata
+            .locations
+            .locations
+            .iter()
+            .filter(|location| needed.contains(&location.payload_id))
+            .cloned()
+            .collect();
+        let external_repositories = if selected.is_some() {
+            let referenced: BTreeSet<u32> = retained_locations
+                .iter()
+                .filter_map(|location| {
+                    (location.external_repository_id != 0)
+                        .then_some(location.external_repository_id)
+                })
+                .collect();
+            metadata
+                .locations
+                .external_repositories
+                .iter()
+                .filter(|hint| referenced.contains(&hint.id))
+                .cloned()
+                .collect()
+        } else {
+            metadata.locations.external_repositories.clone()
+        };
         let locations = wire::LocationSet {
             version: schema::FORMAT_VERSION,
-            locations: metadata
-                .locations
-                .locations
-                .iter()
-                .filter(|location| needed.contains(&location.payload_id))
-                .cloned()
-                .collect(),
+            locations: retained_locations,
             available_deployments: if selected.is_some() {
                 deployments
                     .iter()
@@ -724,6 +751,7 @@ impl Verified {
             } else {
                 metadata.locations.available_deployments.clone()
             },
+            external_repositories,
         };
         Ok(Self {
             metadata,
@@ -2012,7 +2040,9 @@ fn finish_plan_exceptions(
         let artifact = PublishPayload {
             role: wire::PayloadRole::Weights,
             relative,
-            source: pin_file(&raw, exception_offset).map_err(|e| invalid(e.to_string()))?,
+            source: pin_file(&raw, exception_offset)
+                .map_err(|e| invalid(e.to_string()))?
+                .into(),
             id: exception_id,
             tensor: None,
         };
@@ -2426,10 +2456,23 @@ pub fn emit_derivations(
         .filter(|location| !removed.contains(&location.payload_id))
         .cloned()
         .collect();
+    let referenced_repos: BTreeSet<u32> = remaining_locations
+        .iter()
+        .filter_map(|location| {
+            (location.external_repository_id != 0).then_some(location.external_repository_id)
+        })
+        .collect();
     let locations = wire::LocationSet {
         version: schema::FORMAT_VERSION,
         locations: remaining_locations,
         available_deployments: metadata.locations.available_deployments.clone(),
+        external_repositories: metadata
+            .locations
+            .external_repositories
+            .iter()
+            .filter(|hint| referenced_repos.contains(&hint.id))
+            .cloned()
+            .collect(),
     };
     schema::validate_locations(&locations)?;
     let encoded_locations = locations.encode_to_vec();
@@ -3302,7 +3345,7 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
                         &deployment.body.deployment_id,
                         u32::MAX,
                     ),
-                    source: payload_source,
+                    source: payload_source.into(),
                     id: PayloadId::from_bytes(
                         descriptor
                             .id
@@ -3458,7 +3501,7 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
             deployments[position].payloads.push(PublishPayload {
                 role: wire::PayloadRole::Weights,
                 relative,
-                source: payload_source,
+                source: payload_source.into(),
                 id: target,
                 tensor: None,
             });
@@ -3497,7 +3540,7 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
             payloads.push(PublishPayload {
                 role: wire::PayloadRole::Frontend,
                 relative: String::new(),
-                source: payload_source,
+                source: payload_source.into(),
                 id: PayloadId::from_bytes(
                     descriptor
                         .id
@@ -3611,6 +3654,1201 @@ pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Publ
     })();
     drop(sources);
     drop(source_scratch_guards);
+    result
+}
+
+struct AssembledSource {
+    metadata: Metadata,
+    core: wire::CoreBody,
+    deployments: Vec<CombineDeployment>,
+}
+
+enum CompanionSource {
+    /// Standalone single-tensor `flare.payload` companion file that can be hardlinked or copied.
+    DirectFile(PathBuf),
+    /// Slice inside a packed primary or multi-tensor companion that must be wrapped as a companion.
+    Slice(container::Slice),
+}
+
+struct CompanionCandidate {
+    priority: u8,
+    order: usize,
+    preferred_relative: String,
+    deployment_id: String,
+    rank: Option<u32>,
+    source_index: usize,
+    location: wire::PayloadLocation,
+}
+
+struct PlannedCompanion {
+    id: PayloadId,
+    nbytes: u64,
+    target_relative: String,
+    source: CompanionSource,
+}
+
+fn payload_id_from_bytes(bytes: &[u8]) -> Result<PayloadId> {
+    let raw: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| invalid("payload id must be 32 bytes"))?;
+    Ok(PayloadId::from_bytes(raw))
+}
+
+fn is_reserved_primary_tensor(name: &str) -> bool {
+    name == reader::MANIFEST
+        || name == reader::LOCATIONS
+        || name == reader::DERIVATIONS
+        || name.starts_with(reader::EXTERNAL_BODY_PREFIX)
+        || name.starts_with(container::ALIGNMENT_PREFIX)
+}
+
+fn companion_path_priority(relative: &str) -> u8 {
+    if relative.starts_with("weights/shared/")
+        || relative.starts_with("weights/shard-")
+        || relative.starts_with("weights/canonical/")
+    {
+        0
+    } else if relative.starts_with("weights/") && !relative.starts_with("weights/tp") {
+        1
+    } else if relative.starts_with("weights/") {
+        2
+    } else {
+        3
+    }
+}
+
+fn unique_companion_relative(
+    used: &mut BTreeSet<String>,
+    preferred: String,
+    deployment: &str,
+    rank: Option<u32>,
+    id: PayloadId,
+) -> Result<String> {
+    let valid = |candidate: &str, used: &BTreeSet<String>| {
+        candidate != "model.safetensors"
+            && schema::location_path(candidate).is_ok()
+            && container::validate_relative_path(candidate).is_ok()
+            && !container::path_conflicts(candidate, used)
+    };
+    if valid(&preferred, used) {
+        used.insert(preferred.clone());
+        return Ok(preferred);
+    }
+    let stem = preferred.trim_start_matches("weights/");
+    for index in 0..1024u32 {
+        let scoped = match rank {
+            Some(rank) => format!("weights/assembled/{deployment}/rank-{rank}/{index}-{stem}"),
+            None => format!("weights/assembled/{deployment}/shared/{index}-{stem}"),
+        };
+        if valid(&scoped, used) {
+            used.insert(scoped.clone());
+            return Ok(scoped);
+        }
+    }
+    let fallback = format!("weights/assembled/{id}.safetensors");
+    if valid(&fallback, used) {
+        used.insert(fallback.clone());
+        return Ok(fallback);
+    }
+    Err(invalid(format!(
+        "cannot assign a unique companion path to payload {id}"
+    )))
+}
+
+fn open_source_companion_or_slice(
+    metadata: &Metadata,
+    location: &wire::PayloadLocation,
+    expected_nbytes: u64,
+) -> Result<CompanionSource> {
+    if location.file.is_empty() {
+        let slice = metadata.primary().tensor(&location.tensor)?;
+        if slice.len() != expected_nbytes {
+            return Err(invalid(
+                "payload tensor length differs from its signed descriptor",
+            ));
+        }
+        return Ok(CompanionSource::Slice(slice));
+    }
+    let root = metadata
+        .path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (resolved, file) = container::open_relative(root, &location.file).map_err(|error| {
+        if location.external_repository_id != 0 {
+            invalid(format!(
+                "external payload companion {} (repository hint {}) is not materialized locally: {error}",
+                location.file, location.external_repository_id
+            ))
+        } else {
+            error
+        }
+    })?;
+    let companion = container::Container::open_pinned(file)?;
+    if companion.format() != container::PAYLOAD_FORMAT {
+        return Err(invalid("invalid payload companion format"));
+    }
+    let slice = companion.tensor(&location.tensor)?;
+    if slice.len() != expected_nbytes {
+        return Err(invalid(
+            "payload tensor length differs from its signed descriptor",
+        ));
+    }
+    let standalone = location.tensor == COMPANION_TENSOR
+        && companion.tensor_names().all(|name| {
+            name == COMPANION_TENSOR || name.starts_with(container::ALIGNMENT_PREFIX)
+        });
+    if standalone {
+        Ok(CompanionSource::DirectFile(resolved))
+    } else {
+        Ok(CompanionSource::Slice(slice))
+    }
+}
+
+fn read_source_slice(
+    metadata: &Metadata,
+    location: &wire::PayloadLocation,
+    expected_nbytes: u64,
+) -> Result<Vec<u8>> {
+    let slice = if location.file.is_empty() {
+        metadata.primary().tensor(&location.tensor)?
+    } else {
+        let root = metadata
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let (_, file) = container::open_relative(root, &location.file).map_err(|error| {
+            if location.external_repository_id != 0 {
+                invalid(format!(
+                    "external payload companion {} (repository hint {}) is not materialized locally: {error}",
+                    location.file, location.external_repository_id
+                ))
+            } else {
+                error
+            }
+        })?;
+        let companion = container::Container::open_pinned(file)?;
+        if companion.format() != container::PAYLOAD_FORMAT {
+            return Err(invalid("invalid payload companion format"));
+        }
+        companion.tensor(&location.tensor)?
+    };
+    if slice.len() != expected_nbytes {
+        return Err(invalid(
+            "payload tensor length differs from its signed descriptor",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(schema::size(expected_nbytes)?);
+    slice.copy_to(&mut bytes)?;
+    if bytes.len() as u64 != expected_nbytes {
+        return Err(invalid("payload length disagrees with its source slice"));
+    }
+    Ok(bytes)
+}
+
+fn install_one_companion(staging: &Path, item: &PlannedCompanion) -> Result<()> {
+    let destination = staging.join(&item.target_relative);
+    match &item.source {
+        CompanionSource::DirectFile(source_path) => {
+            if fs::hard_link(source_path, &destination).is_err() {
+                crate::core::cache::copy_file(source_path, &destination)
+                    .map_err(|e| invalid(format!("copy payload companion: {e}")))?;
+            }
+        }
+        CompanionSource::Slice(slice) => {
+            container::write_payload_companion_with(
+                staging,
+                &item.target_relative,
+                slice,
+                &mut |_| {},
+            )?;
+        }
+    }
+    let container = container::Container::open(&destination)?;
+    if container.format() != container::PAYLOAD_FORMAT {
+        return Err(invalid("invalid payload companion format"));
+    }
+    let staged_slice = container.tensor(COMPANION_TENSOR)?;
+    if staged_slice.len() != item.nbytes {
+        return Err(invalid(
+            "payload tensor length differs from its signed descriptor",
+        ));
+    }
+    if staged_slice.digest()? != item.id {
+        return Err(invalid(format!(
+            "payload {} content does not match its signed identity",
+            item.id
+        )));
+    }
+    Ok(())
+}
+
+fn install_and_verify_companions(staging: &Path, items: &[PlannedCompanion]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    for item in items {
+        if let Some(parent) = staging.join(&item.target_relative).parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| invalid(format!("create payload directory: {e}")))?;
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(8)
+        .min(items.len());
+    if workers <= 1 {
+        for item in items {
+            install_one_companion(staging, item)?;
+        }
+        return Ok(());
+    }
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let cursor = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results: Mutex<Vec<Option<Result<()>>>> =
+        Mutex::new((0..items.len()).map(|_| None).collect());
+    let mut spawn_error = None;
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let index = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    let outcome = install_one_companion(staging, item);
+                    if outcome.is_err() {
+                        failed.store(true, Ordering::Release);
+                    }
+                    results.lock().expect("companion install mutex")[index] = Some(outcome);
+                }
+            });
+            if let Err(error) = worker {
+                failed.store(true, Ordering::Release);
+                spawn_error = Some(error);
+                break;
+            }
+        }
+    });
+    if let Some(error) = spawn_error {
+        return Err(invalid(format!("spawn companion installer: {error}")));
+    }
+    let mut first_error = None;
+    let mut all_completed = true;
+    for outcome in results.into_inner().expect("companion install mutex") {
+        match outcome {
+            Some(Ok(())) => {}
+            Some(Err(err)) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            None => all_completed = false,
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    if !all_completed {
+        return Err(invalid(
+            "companion installation ended before completing all payloads",
+        ));
+    }
+    Ok(())
+}
+
+/// Assembles independently prepared deployments into one signed directory core
+/// by deduplicating shared companion payloads directly by `PayloadId` SHA-256.
+///
+/// Validates the same cross-deployment compatibility invariants as [`combine`]
+/// and re-signs `CoreBody`, `DeploymentBody`, and `RankBody` records under a
+/// fresh core identity without running derivation planning, weight inversion,
+/// local synthesis, executable recompression, or emitting `flare.derivations`.
+/// Each unique companion payload is linked or copied once and its SHA-256
+/// digest is verified once on publication.
+pub fn assemble_deployments(
+    request: &CombineRequest<'_>,
+) -> Result<crate::core::export::Published> {
+    use crate::core::export::{Published, PublishedPayload};
+    use ring::signature::KeyPair;
+
+    if request.sources.is_empty() {
+        return Err(invalid(
+            "assemble_deployments requires at least one prepared core",
+        ));
+    }
+    if request.output.exists() {
+        return Err(invalid(format!(
+            "destination exists: {}",
+            request.output.display()
+        )));
+    }
+
+    let mut sources = Vec::with_capacity(request.sources.len());
+    for path in request.sources {
+        let metadata = Metadata::open(path)?;
+        let envelope = protection::envelope(&metadata.envelope)?;
+        if envelope.deployments.is_empty() {
+            return Err(invalid("source core has no prepared deployment"));
+        }
+        let mut deployments = Vec::with_capacity(envelope.deployments.len());
+        let mut core: Option<wire::CoreBody> = None;
+        for deployment in 0..envelope.deployments.len() {
+            let verified = protection::verify_metadata(
+                &metadata,
+                request.publishers,
+                protection::Selection::Deployment {
+                    deployment,
+                    rank: None,
+                },
+            )?;
+            if core.is_none() {
+                core = Some(verified.core().clone());
+            }
+            let body = verified
+                .deployment()
+                .cloned()
+                .ok_or_else(|| invalid("source core has no prepared deployment"))?;
+            let mut ranks = verified.ranks().to_vec();
+            ranks.sort_by_key(|rank| rank.rank);
+            verified.authorize(request.accepted)?;
+            deployments.push(CombineDeployment { body, ranks });
+        }
+        sources.push(AssembledSource {
+            metadata,
+            core: core.ok_or_else(|| invalid("source core has no body"))?,
+            deployments,
+        });
+    }
+
+    let mut deployment_ids = BTreeSet::new();
+    let mut entries: Vec<(usize, usize, u32, bool, bool, bool)> = Vec::new();
+    for (source_index, source) in sources.iter().enumerate() {
+        for (deployment_index, deployment) in source.deployments.iter().enumerate() {
+            if !deployment_ids.insert(deployment.body.deployment_id.clone()) {
+                return Err(invalid("source cores repeat one deployment id"));
+            }
+            let tp = schema::effective_tensor_parallel(&deployment.body)
+                .ok_or_else(|| invalid("deployment has no ranks"))?;
+            let has_device_pool = deployment.ranks.iter().any(|r| {
+                r.allocations.iter().any(|a| {
+                    a.sizing
+                        .as_ref()
+                        .is_some_and(|s| s.capacity == runtime::Capacity::DevicePool as i32)
+                })
+            });
+            let has_async_transfers = deployment.ranks.iter().any(|r| {
+                r.execution
+                    .as_ref()
+                    .is_some_and(|e| !e.async_transfers.is_empty())
+            });
+            let has_external_extents = deployment.ranks.iter().any(|r| {
+                !r.external_extents.is_empty()
+                    || r.execution
+                        .as_ref()
+                        .is_some_and(|e| e.async_transfers.iter().any(|c| !c.extents.is_empty()))
+            });
+            entries.push((
+                source_index,
+                deployment_index,
+                tp,
+                has_external_extents,
+                has_async_transfers,
+                has_device_pool,
+            ));
+        }
+    }
+    entries.sort_by_key(
+        |(source, deployment, tp, has_extents, has_async, has_pool)| {
+            (*tp, *has_extents, *has_async, *has_pool, *source, *deployment)
+        },
+    );
+    let (canonical_source_index, canonical_deployment_index, canonical_tp, _, _, _) = entries[0];
+    if canonical_tp == 0 {
+        return Err(invalid("source deployment has no tensor-parallel size"));
+    }
+    let canonical_source = &sources[canonical_source_index];
+    let canonical_deployment = &canonical_source.deployments[canonical_deployment_index];
+
+    for source in &sources {
+        if source.core.model_identity != canonical_source.core.model_identity
+            || source.core.hardware_identity != canonical_source.core.hardware_identity
+            || source.core.frontend != canonical_source.core.frontend
+            || source.core.sampling_defaults != canonical_source.core.sampling_defaults
+            || source.core.publisher != canonical_source.core.publisher
+            || source.core.assets != canonical_source.core.assets
+        {
+            return Err(invalid(
+                "source cores do not describe the same prepared model",
+            ));
+        }
+        for deployment in &source.deployments {
+            if !deployment_preparation_compatible(&deployment.body, &canonical_deployment.body)? {
+                return Err(invalid(
+                    "source deployments disagree on checkpoint or preparation semantics",
+                ));
+            }
+            engram_semantics_compatible(
+                canonical_deployment.body.engram.as_ref(),
+                deployment.body.engram.as_ref(),
+            )?;
+        }
+    }
+
+    // Index locations per source in O(metadata log metadata).
+    let mut source_locations: Vec<BTreeMap<PayloadId, &wire::PayloadLocation>> =
+        Vec::with_capacity(sources.len());
+    for source in &sources {
+        let mut by_id = BTreeMap::new();
+        for location in &source.metadata.locations.locations {
+            let id = payload_id_from_bytes(&location.payload_id)?;
+            by_id.insert(id, location);
+        }
+        source_locations.push(by_id);
+    }
+
+    // Merge CoreBody.payloads across all sources, deduplicating identical (id, nbytes)
+    // and rejecting conflicting lengths for any digest across the entire core.
+    let mut global_catalog = Catalog::new();
+    let mut core_catalog = Catalog::new();
+    let mut merged_core_payloads: Vec<wire::PayloadDescriptor> = Vec::new();
+    let mut core_payload_owner: BTreeMap<PayloadId, usize> = BTreeMap::new();
+    let source_order = std::iter::once(canonical_source_index)
+        .chain((0..sources.len()).filter(|&index| index != canonical_source_index));
+    for source_index in source_order {
+        for descriptor in &sources[source_index].core.payloads {
+            global_catalog.insert(descriptor)?;
+            core_catalog.insert(descriptor)?;
+            let id = payload_id_from_bytes(&descriptor.id)?;
+            if let std::collections::btree_map::Entry::Vacant(slot) = core_payload_owner.entry(id) {
+                slot.insert(source_index);
+                merged_core_payloads.push(descriptor.clone());
+            }
+        }
+    }
+    for &(source_index, deployment_index, _, _, _, _) in &entries {
+        let deployment = &sources[source_index].deployments[deployment_index];
+        global_catalog.insert_all(&deployment.body.payloads)?;
+        for rank in &deployment.ranks {
+            global_catalog.insert_all(&rank.payloads)?;
+        }
+    }
+
+    let mut asset_tensor_names: BTreeMap<PayloadId, String> = BTreeMap::new();
+    for asset in &canonical_source.core.assets {
+        if let Some(slice) = asset.payload.as_ref().and_then(|u| u.slice.as_ref()) {
+            let id = payload_id_from_bytes(&slice.payload_id)?;
+            asset_tensor_names
+                .entry(id)
+                .or_insert_with(|| format!("frontend.{}", asset.name.replace('_', "-")));
+        }
+    }
+
+    let mut primary_tensors: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut used_primary_tensors: BTreeSet<String> = BTreeSet::new();
+    let mut located_primary: BTreeSet<PayloadId> = BTreeSet::new();
+    let mut primary_locations: Vec<wire::PayloadLocation> = Vec::new();
+    let mut published_map: BTreeMap<PayloadId, PublishedPayload> = BTreeMap::new();
+    let mut companion_candidates: BTreeMap<PayloadId, CompanionCandidate> = BTreeMap::new();
+    let mut companion_roles: BTreeMap<PayloadId, i32> = BTreeMap::new();
+    let mut companion_order = 0usize;
+
+    for (index, descriptor) in merged_core_payloads.iter().enumerate() {
+        let id = payload_id_from_bytes(&descriptor.id)?;
+        let owner = core_payload_owner[&id];
+        let (loc_source_index, location) = source_locations[owner]
+            .get(&id)
+            .map(|&loc| (owner, loc))
+            .or_else(|| {
+                source_locations
+                    .iter()
+                    .enumerate()
+                    .find_map(|(src_idx, map)| map.get(&id).map(|&loc| (src_idx, loc)))
+            })
+            .ok_or_else(|| {
+                invalid(format!(
+                    "core payload {id} has no location in its source core"
+                ))
+            })?;
+        let embed_in_primary = asset_tensor_names.contains_key(&id)
+            || (location.file.is_empty() && primary_payload(&location.tensor));
+        if embed_in_primary {
+            let bytes = read_source_slice(
+                &sources[loc_source_index].metadata,
+                location,
+                descriptor.nbytes,
+            )?;
+            if PayloadId::of(&bytes) != id {
+                return Err(invalid(format!(
+                    "payload {id} content does not match its signed identity"
+                )));
+            }
+            let preferred_tensor = if location.file.is_empty()
+                && !location.tensor.is_empty()
+                && !is_reserved_primary_tensor(&location.tensor)
+                && primary_payload(&location.tensor)
+            {
+                location.tensor.clone()
+            } else if let Some(name) = asset_tensor_names.get(&id) {
+                name.clone()
+            } else {
+                format!("frontend.payload-{index}")
+            };
+            let mut tensor = preferred_tensor.clone();
+            let mut suffix = 0u32;
+            while is_reserved_primary_tensor(&tensor) || !used_primary_tensors.insert(tensor.clone())
+            {
+                suffix += 1;
+                tensor = format!("{preferred_tensor}-{suffix}");
+            }
+            primary_tensors.push((tensor.clone(), bytes));
+            primary_locations.push(wire::PayloadLocation {
+                payload_id: id.as_bytes().to_vec(),
+                file: String::new(),
+                tensor: tensor.clone(),
+                external_repository_id: 0,
+            });
+            located_primary.insert(id);
+            published_map.insert(
+                id,
+                PublishedPayload {
+                    id,
+                    nbytes: descriptor.nbytes,
+                    role: wire::PayloadRole::Frontend as i32,
+                    relative: String::new(),
+                    tensor: Some(tensor),
+                },
+            );
+        } else {
+            let preferred = normalized_relative(&location.file, &location.tensor, id)
+                .unwrap_or_else(|| format!("weights/assembled/{id}.safetensors"));
+            let candidate = CompanionCandidate {
+                priority: companion_path_priority(&preferred),
+                order: companion_order,
+                preferred_relative: preferred,
+                deployment_id: canonical_deployment.body.deployment_id.clone(),
+                rank: None,
+                source_index: loc_source_index,
+                location: location.clone(),
+            };
+            companion_order += 1;
+            companion_candidates.entry(id).or_insert(candidate);
+        }
+    }
+
+    let mut next_resource_id = 1u64;
+    let mut resource_ids = BTreeSet::new();
+    let mut encoded_deployments: Vec<(u32, Vec<u8>)> = Vec::with_capacity(entries.len());
+    let mut encoded_ranks: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let mut core_deployment_commitments: Vec<wire::DeploymentCommitment> =
+        Vec::with_capacity(entries.len());
+    let mut available_deployments: Vec<String> = Vec::with_capacity(entries.len());
+
+    let mut record_companion = |source_index: usize,
+                                id: PayloadId,
+                                role: Option<i32>,
+                                deployment_id: &str,
+                                rank: Option<u32>,
+                                required: bool|
+     -> Result<()> {
+        if located_primary.contains(&id) {
+            return Ok(());
+        }
+        if let Some(role) = role {
+            companion_roles.entry(id).or_insert(role);
+        }
+        let Some(&location) = source_locations[source_index].get(&id) else {
+            if required {
+                return Err(invalid(format!(
+                    "payload {id} has no location in its source core"
+                )));
+            }
+            return Ok(());
+        };
+        let preferred = normalized_relative(&location.file, &location.tensor, id)
+            .unwrap_or_else(|| format!("weights/assembled/{id}.safetensors"));
+        let candidate = CompanionCandidate {
+            priority: companion_path_priority(&preferred),
+            order: companion_order,
+            preferred_relative: preferred,
+            deployment_id: deployment_id.to_owned(),
+            rank,
+            source_index,
+            location: location.clone(),
+        };
+        companion_order += 1;
+        match companion_candidates.entry(id) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(candidate);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if (candidate.priority, candidate.order) < (slot.get().priority, slot.get().order)
+                {
+                    slot.insert(candidate);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for (output_deployment_index, &(source_index, deployment_index, _, _, _, _)) in
+        entries.iter().enumerate()
+    {
+        let source = &sources[source_index];
+        let deployment = &source.deployments[deployment_index];
+        let mut dep_body = deployment.body.clone();
+        let deployment_id = dep_body.deployment_id.clone();
+        dep_body.ranks.clear();
+        let ranks_count =
+            u32::try_from(deployment.ranks.len()).map_err(|_| invalid("too many ranks"))?;
+        let mut dep_catalog = core_catalog.clone();
+        dep_catalog.insert_all(&dep_body.payloads)?;
+
+        for rank in &deployment.ranks {
+            let mut rank_body = rank.clone();
+            // Assign core-wide unique executable resource ids without recompressing frames.
+            for resource in &mut rank_body.resources {
+                resource.resource_id = next_resource_id;
+                next_resource_id = next_resource_id
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("executable resource id overflow"))?;
+            }
+            let mut rank_catalog = dep_catalog.clone();
+            schema::validate_rank(&rank_body, ranks_count, &mut rank_catalog, &mut resource_ids)?;
+            rank_body.try_visit_payload_uses(|use_| -> Result<()> {
+                match use_ {
+                    schema::RankPayloadUse::Initializer(_, Some(u))
+                    | schema::RankPayloadUse::StridedInitializer(_, Some(u))
+                    | schema::RankPayloadUse::ModuleGlobal(_, Some(u))
+                    | schema::RankPayloadUse::ExternalExtentDirectory(_, Some(u))
+                    | schema::RankPayloadUse::ExternalExtentSegment(_, u) => {
+                        let slice = u
+                            .slice
+                            .as_ref()
+                            .ok_or_else(|| invalid("payload consumer has no source slice"))?;
+                        let id = payload_id_from_bytes(&slice.payload_id)?;
+                        record_companion(
+                            source_index,
+                            id,
+                            Some(u.role),
+                            &deployment_id,
+                            Some(rank_body.rank),
+                            true,
+                        )?;
+                    }
+                    schema::RankPayloadUse::ExecutableResource(resource, Some(slice)) => {
+                        let role = match wire::ExecutableKind::try_from(resource.kind) {
+                            Ok(wire::ExecutableKind::Cubin) => wire::PayloadRole::Kernels as i32,
+                            Ok(wire::ExecutableKind::Graph) => wire::PayloadRole::Graphs as i32,
+                            _ => return Err(invalid("executable resource has no kind")),
+                        };
+                        let id = payload_id_from_bytes(&slice.payload_id)?;
+                        record_companion(
+                            source_index,
+                            id,
+                            Some(role),
+                            &deployment_id,
+                            Some(rank_body.rank),
+                            true,
+                        )?;
+                    }
+                    schema::RankPayloadUse::Initializer(_, None)
+                    | schema::RankPayloadUse::StridedInitializer(_, None)
+                    | schema::RankPayloadUse::ModuleGlobal(_, None)
+                    | schema::RankPayloadUse::ExternalExtentDirectory(_, None)
+                    | schema::RankPayloadUse::ExecutableResource(_, None) => {
+                        return Err(invalid("payload consumer has no source slice"));
+                    }
+                }
+                Ok(())
+            })?;
+            for desc in &rank_body.payloads {
+                let id = payload_id_from_bytes(&desc.id)?;
+                record_companion(
+                    source_index,
+                    id,
+                    None,
+                    &deployment_id,
+                    Some(rank_body.rank),
+                    false,
+                )?;
+            }
+            let encoded_rank = wire::RankBody::encode_to_vec(&rank_body);
+            dep_body.ranks.push(wire::RankCommitment {
+                rank: rank_body.rank,
+                body_digest: protection::sha256(&encoded_rank).to_vec(),
+            });
+            encoded_ranks.push((output_deployment_index as u32, rank_body.rank, encoded_rank));
+        }
+
+        if let Some(engram) = &dep_body.engram {
+            for table in &engram.tables {
+                let has_scales = schema::engram_encoding_has_scales(table.encoding)?;
+                let mut add_engram_use = |use_: Option<&wire::PayloadUse>| -> Result<()> {
+                    if let Some(use_) = use_
+                        && let Some(slice) = &use_.slice
+                    {
+                        let id = payload_id_from_bytes(&slice.payload_id)?;
+                        record_companion(
+                            source_index,
+                            id,
+                            Some(use_.role),
+                            &deployment_id,
+                            None,
+                            true,
+                        )?;
+                    }
+                    Ok(())
+                };
+                if table.shards.is_empty() {
+                    add_engram_use(table.weights.as_ref())?;
+                    if has_scales {
+                        add_engram_use(table.scales.as_ref())?;
+                    }
+                } else {
+                    for shard in &table.shards {
+                        add_engram_use(shard.weights.as_ref())?;
+                        if has_scales {
+                            add_engram_use(shard.scales.as_ref())?;
+                        }
+                    }
+                }
+            }
+        }
+        for desc in &dep_body.payloads {
+            let id = payload_id_from_bytes(&desc.id)?;
+            record_companion(source_index, id, None, &deployment_id, None, false)?;
+        }
+
+        schema::validate_deployment(&dep_body, &mut dep_catalog)?;
+        let encoded_dep = wire::DeploymentBody::encode_to_vec(&dep_body);
+        core_deployment_commitments.push(wire::DeploymentCommitment {
+            deployment_id: deployment_id.clone(),
+            body_digest: protection::sha256(&encoded_dep).to_vec(),
+        });
+        available_deployments.push(deployment_id);
+        encoded_deployments.push((output_deployment_index as u32, encoded_dep));
+    }
+
+    let mut ordered_candidates: Vec<(PayloadId, CompanionCandidate)> =
+        companion_candidates.into_iter().collect();
+    ordered_candidates.sort_by(|(left_id, left), (right_id, right)| {
+        (left.order, left_id).cmp(&(right.order, right_id))
+    });
+
+    let mut used_paths = BTreeSet::from(["model.safetensors".to_owned()]);
+    let mut planned_companions = Vec::with_capacity(ordered_candidates.len());
+    let mut locations = primary_locations;
+    for (id, candidate) in ordered_candidates {
+        let nbytes = global_catalog.length(id.as_bytes())?;
+        let role = companion_roles
+            .get(&id)
+            .copied()
+            .unwrap_or(wire::PayloadRole::Weights as i32);
+        let source = open_source_companion_or_slice(
+            &sources[candidate.source_index].metadata,
+            &candidate.location,
+            nbytes,
+        )?;
+        let target_relative = unique_companion_relative(
+            &mut used_paths,
+            candidate.preferred_relative,
+            &candidate.deployment_id,
+            candidate.rank,
+            id,
+        )?;
+        locations.push(wire::PayloadLocation {
+            payload_id: id.as_bytes().to_vec(),
+            file: target_relative.clone(),
+            tensor: COMPANION_TENSOR.into(),
+            external_repository_id: 0,
+        });
+        published_map.insert(
+            id,
+            PublishedPayload {
+                id,
+                nbytes,
+                role,
+                relative: target_relative.clone(),
+                tensor: None,
+            },
+        );
+        planned_companions.push(PlannedCompanion {
+            id,
+            nbytes,
+            target_relative,
+            source,
+        });
+    }
+
+    let mut core = canonical_source.core.clone();
+    core.format_version = schema::FORMAT_VERSION;
+    let mut core_id = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut core_id)
+        .map_err(|_| invalid("generate core identity"))?;
+    core.core_id = core_id.to_vec();
+    core.payloads = merged_core_payloads;
+    core.deployments = core_deployment_commitments;
+    if let Some(target) = request.target_publisher {
+        let recorded = canonical_source.core.publisher.as_ref();
+        core.publisher = Some(wire::PublisherMetadata {
+            namespace: target.namespace.clone(),
+            official_source: target.official_source.clone(),
+            development: target.development,
+            license_name: recorded.map_or_else(String::new, |p| p.license_name.clone()),
+            license_link: recorded.map_or_else(String::new, |p| p.license_link.clone()),
+            ranks: 0,
+        });
+    }
+    schema::validate_core(&core)?;
+
+    let public_key: [u8; 32] = request
+        .key
+        .public_key()
+        .as_ref()
+        .try_into()
+        .map_err(|_| invalid("invalid signing key"))?;
+    let mut builder =
+        protection::EnvelopeBuilder::new(wire::CoreBody::encode_to_vec(&core), public_key, core_id)?;
+    for (index, body) in encoded_deployments {
+        builder.deployment(index, body)?;
+    }
+    for (deployment, rank, body) in encoded_ranks {
+        builder.rank(deployment, rank, body)?;
+    }
+    let signed = builder.sign_envelope(request.key)?;
+
+    let publisher = crate::runtime_core::Publisher {
+        name: core
+            .publisher
+            .as_ref()
+            .map(|p| p.namespace.clone())
+            .unwrap_or_default(),
+        namespace: core
+            .publisher
+            .as_ref()
+            .map(|p| p.namespace.clone())
+            .unwrap_or_default(),
+        public_key,
+        development: core.publisher.as_ref().is_some_and(|p| p.development),
+    };
+    for deployment in 0..entries.len() {
+        let verified = protection::verify_with_bodies(
+            &signed.manifest,
+            signed.body_store(),
+            std::slice::from_ref(&publisher),
+            protection::Selection::Deployment {
+                deployment,
+                rank: None,
+            },
+        )?;
+        verified.authorize(request.target_accepted)?;
+    }
+
+    let location_set = wire::LocationSet {
+        version: schema::FORMAT_VERSION,
+        locations,
+        available_deployments,
+        external_repositories: vec![],
+    };
+    schema::validate_locations(&location_set)?;
+    let encoded_locations = location_set.encode_to_vec();
+
+    if let Some(parent) = request
+        .output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| invalid(format!("create assemble parent directory: {e}")))?;
+    }
+    let staging = unique_staging(request.output, "assembled")?;
+    fs::create_dir(&staging).map_err(|e| invalid(format!("create assemble staging: {e}")))?;
+    let result = (|| {
+        install_and_verify_companions(&staging, &planned_companions)?;
+        let primary = staging.join("model.safetensors");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&primary)
+            .map_err(|e| invalid(format!("create assembled primary: {e}")))?;
+        let mut writer = Writer::new(file, container::PAYLOAD_FORMAT)?;
+        writer.add(
+            reader::MANIFEST,
+            signed.manifest.len() as u64,
+            Source::Bytes(signed.manifest.clone()),
+        )?;
+        writer.add(
+            reader::LOCATIONS,
+            encoded_locations.len() as u64,
+            Source::Bytes(encoded_locations),
+        )?;
+        for (sha256, bytes) in &signed.external_bodies {
+            let name = reader::external_body_tensor(sha256);
+            writer.add(&name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
+        }
+        for (name, bytes) in primary_tensors {
+            writer.add(&name, bytes.len() as u64, Source::Bytes(bytes))?;
+        }
+        writer.finish()?;
+        container::sync_file(&primary)
+            .map_err(|e| invalid(format!("sync assembled primary: {e}")))?;
+        // Release verification handles before publishing the directory tree.
+        drop(Verified::open(&staging, None)?);
+        crate::core::cache::synchronize(&staging)?;
+        crate::core::cache::rename_noreplace(&staging, request.output).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                invalid(format!("destination exists: {}", request.output.display()))
+            } else {
+                invalid(format!("publish assembled core: {e}"))
+            }
+        })?;
+        sync_parent(request.output)?;
+        let mut payloads: Vec<PublishedPayload> = published_map.into_values().collect();
+        payloads.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(Published {
+            manifest: signed.manifest,
+            payloads,
+            directory: request.output.to_path_buf(),
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+/// Inputs for rewriting unsigned payload locations into external repository hints
+/// without modifying signed metadata or signatures.
+pub struct RelocateLocationsRequest<'a> {
+    pub source: &'a Path,
+    pub output: &'a Path,
+    pub external_repositories: Vec<wire::ExternalRepositoryHint>,
+    /// Maps each relocated payload identity to `(external_repository_id, remote_relative_path)`.
+    pub relocated: BTreeMap<PayloadId, (u32, String)>,
+}
+
+/// Keylessly rewrites unsigned `flare.locations` in a directory core so selected
+/// companion payloads resolve through external repository hints.
+///
+/// Primary tensors other than `flare.locations` are copied verbatim, preserving
+/// signed bodies, signatures, `flare.metadata`, and `flare.derivations` byte-for-byte.
+/// Relocated companion files are omitted from `output`; non-relocated local companion
+/// files are hardlinked (with copy fallback across filesystems).
+pub fn relocate_locations(request: &RelocateLocationsRequest<'_>) -> Result<()> {
+    if request.output.exists() {
+        return Err(invalid(format!(
+            "destination exists: {}",
+            request.output.display()
+        )));
+    }
+    let verified = Verified::open(request.source, None)?;
+    if !directory_form(request.source, &verified.metadata) {
+        return Err(invalid(
+            "relocate_locations applies only to directory cores, not packed cores",
+        ));
+    }
+
+    let mut incoming_hints: BTreeMap<u32, wire::ExternalRepositoryHint> = BTreeMap::new();
+    for hint in &request.external_repositories {
+        schema::validate_external_repository_hint(hint)?;
+        if incoming_hints.insert(hint.id, hint.clone()).is_some() {
+            return Err(invalid("duplicate external repository hint id"));
+        }
+    }
+
+    let mut source_by_id: BTreeMap<PayloadId, &wire::PayloadLocation> = BTreeMap::new();
+    for location in &verified.metadata.locations.locations {
+        let id = payload_id_from_bytes(&location.payload_id)?;
+        source_by_id.insert(id, location);
+    }
+
+    let mut relocated_paths: BTreeMap<&str, PayloadId> = BTreeMap::new();
+    for (payload_id, (hint_id, remote_path)) in &request.relocated {
+        let Some(existing) = source_by_id.get(payload_id) else {
+            return Err(invalid(format!(
+                "relocated payload {payload_id} is not present in source location set"
+            )));
+        };
+        if existing.file.is_empty() {
+            return Err(invalid(format!(
+                "cannot relocate primary-embedded payload {payload_id}"
+            )));
+        }
+        if *hint_id == 0 {
+            return Err(invalid(format!(
+                "relocated payload {payload_id} requires a nonzero external repository hint id"
+            )));
+        }
+        if remote_path.is_empty() {
+            return Err(invalid(format!(
+                "relocated payload {payload_id} requires a nonempty remote relative path"
+            )));
+        }
+        schema::location_path(remote_path)?;
+        if let Some(other) = relocated_paths.insert(remote_path.as_str(), *payload_id) {
+            return Err(invalid(format!(
+                "relocated payload {payload_id} remote path {remote_path:?} collides with relocated payload {other}"
+            )));
+        }
+    }
+
+    let mut rewritten_locations =
+        Vec::with_capacity(verified.metadata.locations.locations.len());
+    let mut non_relocated_repo_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut referenced_repo_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut retained_files: BTreeMap<&str, bool> = BTreeMap::new();
+
+    for location in &verified.metadata.locations.locations {
+        let id = payload_id_from_bytes(&location.payload_id)?;
+        if let Some((hint_id, remote_path)) = request.relocated.get(&id) {
+            referenced_repo_ids.insert(*hint_id);
+            rewritten_locations.push(wire::PayloadLocation {
+                payload_id: location.payload_id.clone(),
+                file: remote_path.clone(),
+                tensor: location.tensor.clone(),
+                external_repository_id: *hint_id,
+            });
+        } else {
+            if location.external_repository_id != 0 {
+                non_relocated_repo_ids.insert(location.external_repository_id);
+                referenced_repo_ids.insert(location.external_repository_id);
+            }
+            if !location.file.is_empty() {
+                let entry = retained_files.entry(location.file.as_str()).or_insert(false);
+                if location.external_repository_id == 0 {
+                    *entry = true;
+                }
+            }
+            rewritten_locations.push(location.clone());
+        }
+    }
+
+    for (remote_path, payload_id) in &relocated_paths {
+        if retained_files.contains_key(*remote_path) {
+            return Err(invalid(format!(
+                "relocated payload {payload_id} remote path {remote_path:?} collides with a retained companion path"
+            )));
+        }
+    }
+
+    let mut merged_hints = incoming_hints;
+    for existing_hint in &verified.metadata.locations.external_repositories {
+        if !non_relocated_repo_ids.contains(&existing_hint.id) {
+            continue;
+        }
+        match merged_hints.get(&existing_hint.id) {
+            Some(incoming) if incoming != existing_hint => {
+                return Err(invalid(format!(
+                    "external repository hint id {} collides with an existing hint",
+                    existing_hint.id
+                )));
+            }
+            Some(_) => {}
+            None => {
+                merged_hints.insert(existing_hint.id, existing_hint.clone());
+            }
+        }
+    }
+
+    let external_repositories: Vec<wire::ExternalRepositoryHint> = merged_hints
+        .into_iter()
+        .filter(|(id, _)| referenced_repo_ids.contains(id))
+        .map(|(_, hint)| hint)
+        .collect();
+
+    let rewritten = wire::LocationSet {
+        version: schema::FORMAT_VERSION,
+        locations: rewritten_locations,
+        available_deployments: verified.metadata.locations.available_deployments.clone(),
+        external_repositories,
+    };
+    schema::validate_locations(&rewritten)?;
+    let encoded_locations = rewritten.encode_to_vec();
+
+    let source_root = verified
+        .metadata
+        .path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+
+    // Resolve and validate every non-relocated local companion before staging.
+    let mut files_to_link: Vec<(&str, PathBuf)> = Vec::with_capacity(retained_files.len());
+    for (relative, required_local) in retained_files {
+        if required_local || source_root.join(relative).symlink_metadata().is_ok() {
+            let (resolved, _file) = container::open_relative(source_root, relative)?;
+            files_to_link.push((relative, resolved));
+        }
+    }
+
+    if let Some(parent) = request
+        .output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| invalid(format!("create relocate parent directory: {e}")))?;
+    }
+    let staging = unique_staging(request.output, "relocate")?;
+    fs::create_dir(&staging).map_err(|e| invalid(format!("create relocate staging: {e}")))?;
+    let result = (|| {
+        for (relative, source_path) in &files_to_link {
+            let destination = staging.join(relative);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| invalid(format!("create payload directory: {e}")))?;
+            }
+            if fs::hard_link(source_path, &destination).is_err() {
+                crate::core::cache::copy_file(source_path, &destination)
+                    .map_err(|e| invalid(format!("copy payload companion: {e}")))?;
+            }
+        }
+        let primary = staging.join("model.safetensors");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&primary)
+            .map_err(|e| invalid(format!("create relocated primary: {e}")))?;
+        let mut writer = Writer::new(file, verified.metadata.primary().format())?;
+        for name in verified.metadata.primary().tensor_names() {
+            if name == reader::LOCATIONS || name.starts_with(container::ALIGNMENT_PREFIX) {
+                continue;
+            }
+            let slice = verified.metadata.primary().tensor(name)?;
+            writer.add(name, slice.len(), Source::Slice(slice))?;
+        }
+        writer.add(
+            reader::LOCATIONS,
+            encoded_locations.len() as u64,
+            Source::Bytes(encoded_locations),
+        )?;
+        writer.finish()?;
+        container::sync_file(&primary)
+            .map_err(|e| invalid(format!("sync relocated primary: {e}")))?;
+        // Release verification handles before publishing the directory tree.
+        drop(Verified::open(&staging, None)?);
+        crate::core::cache::synchronize(&staging)?;
+        crate::core::cache::rename_noreplace(&staging, request.output).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                invalid(format!("destination exists: {}", request.output.display()))
+            } else {
+                invalid(format!("publish relocated core: {e}"))
+            }
+        })?;
+        sync_parent(request.output)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
     result
 }
 
@@ -3773,7 +5011,7 @@ fn publish_rank(
         payloads.push(PublishPayload {
             role: wire::PayloadRole::try_from(role).unwrap_or(wire::PayloadRole::Weights),
             relative,
-            source: payload_source,
+            source: payload_source.into(),
             id: payload_id,
             tensor: None,
         });
@@ -4118,19 +5356,23 @@ mod tests {
                     payload_id: weights.as_bytes().to_vec(),
                     file: "weights/layer-000.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: graph_id.as_bytes().to_vec(),
                     file: "deployments/sm120-tp1/rank-0/graphs.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: frontend_id.as_bytes().to_vec(),
                     file: String::new(),
                     tensor: "frontend.tokenizer".into(),
+                    external_repository_id: 0,
                 },
             ],
             available_deployments: vec!["sm120-tp1".into()],
+            external_repositories: vec![],
         };
         let derivations = wire::DerivationSet {
             version: derivation::DERIVATION_VERSION,
@@ -4368,19 +5610,23 @@ mod tests {
                     payload_id: weights_id.as_bytes().to_vec(),
                     file: "weights/layer.v2.safetensors".into(),
                     tensor: "part0".into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: graph_id.as_bytes().to_vec(),
                     file: "weights/layer.v2.safetensors".into(),
                     tensor: "part1".into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: PayloadId::of(b"tokenizer-json").as_bytes().to_vec(),
                     file: String::new(),
                     tensor: "frontend.tokenizer".into(),
+                    external_repository_id: 0,
                 },
             ],
             available_deployments: vec!["sm120-tp1".into()],
+            external_repositories: vec![],
         };
         let primary = base.directory.join("model.safetensors");
         let mut writer =
@@ -5365,7 +6611,8 @@ mod tests {
                             format!("weights/layer-000/rank-{index}.safetensors")
                         },
                         source: crate::core::export::pin_file(&weight, half.len() as u64)
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                         id: PayloadId::of(half),
                         tensor: None,
                     },
@@ -5380,7 +6627,8 @@ mod tests {
                             &weight_column,
                             column.len() as u64,
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                         id: PayloadId::of(column),
                         tensor: None,
                     },
@@ -5390,7 +6638,9 @@ mod tests {
                         source: {
                             let path = root.join(format!("state-{index}.bin"));
                             fs::write(&path, &state).unwrap();
-                            crate::core::export::pin_file(&path, state.len() as u64).unwrap()
+                            crate::core::export::pin_file(&path, state.len() as u64)
+                                .unwrap()
+                                .into()
                         },
                         id: PayloadId::of(&state),
                         tensor: None,
@@ -5439,7 +6689,8 @@ mod tests {
                         role,
                         relative: name.into(),
                         source: crate::core::export::pin_file(&path, bytes.len() as u64)
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                         id,
                         tensor: None,
                     });
@@ -5496,7 +6747,8 @@ mod tests {
                         role,
                         relative: name.into(),
                         source: crate::core::export::pin_file(&path, bytes.len() as u64)
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                         id,
                         tensor: None,
                     });
@@ -5565,7 +6817,8 @@ mod tests {
                             role,
                             relative: relative.into(),
                             source: crate::core::export::pin_file(&path, bytes.len() as u64)
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                             id,
                             tensor: None,
                         });
@@ -5667,7 +6920,8 @@ mod tests {
                     role: wire::PayloadRole::Frontend,
                     relative: String::new(),
                     source: crate::core::export::pin_file(&frontend_path, frontend.len() as u64)
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     id: frontend_id,
                     tensor: Some("frontend.tokenizer".into()),
                 },
@@ -5675,7 +6929,8 @@ mod tests {
                     role: wire::PayloadRole::Frontend,
                     relative: String::new(),
                     source: crate::core::export::pin_file(&template_path, template.len() as u64)
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     id: template_id,
                     tensor: Some("frontend.chat-template".into()),
                 },
@@ -5914,7 +7169,7 @@ mod tests {
         let payload = |id: PayloadId, path: &Path, nbytes: u64, relative: &str| PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: relative.into(),
-            source: crate::core::export::pin_file(path, nbytes).unwrap(),
+            source: crate::core::export::pin_file(path, nbytes).unwrap().into(),
             id,
             tensor: None,
         };
@@ -6201,7 +7456,9 @@ mod tests {
             payloads.push(PublishPayload {
                 role,
                 relative: name.into(),
-                source: crate::core::export::pin_file(&path, bytes.len() as u64).unwrap(),
+                source: crate::core::export::pin_file(&path, bytes.len() as u64)
+                    .unwrap()
+                    .into(),
                 id: PayloadId::of(bytes),
                 tensor: None,
             });
@@ -9767,7 +11024,8 @@ mod tests {
                 role: wire::PayloadRole::Weights,
                 relative: "weights/layer-0.safetensors".into(),
                 source: crate::core::export::pin_file(&weight_path, weight_bytes.len() as u64)
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                 id: weight_id,
                 tensor: None,
             }];
@@ -9780,7 +11038,8 @@ mod tests {
                     role: wire::PayloadRole::Weights,
                     relative: format!("deployments/{dep_id}/rank-0/extents-experts-dir.safetensors"),
                     source: crate::core::export::pin_file(&dir_path, dir_bytes.len() as u64)
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     id: dir_id,
                     tensor: None,
                 });
@@ -9788,7 +11047,8 @@ mod tests {
                     role: wire::PayloadRole::Weights,
                     relative: "weights/extents-experts-seg-0.safetensors".into(),
                     source: crate::core::export::pin_file(&seg_path, seg_bytes.len() as u64)
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     id: seg_id,
                     tensor: None,
                 });
@@ -10012,7 +11272,8 @@ mod tests {
                     role: wire::PayloadRole::Weights,
                     relative: "weights/small.safetensors".into(),
                     source: crate::core::export::pin_file(&small_path, small_weights.len() as u64)
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     id: small_id,
                     tensor: None,
                 },
@@ -10020,7 +11281,8 @@ mod tests {
                     role: wire::PayloadRole::Weights,
                     relative: "weights/extents-000.safetensors".into(),
                     source: crate::core::export::pin_file(&slab_path, shared_slab.len() as u64)
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     id: slab_id,
                     tensor: None,
                 },
@@ -10042,7 +11304,8 @@ mod tests {
                     role: wire::PayloadRole::Weights,
                     relative: format!("deployments/{dep_id}/rank-0/extents-dir.safetensors"),
                     source: crate::core::export::pin_file(&dir_path, dir_bytes.len() as u64)
-                        .unwrap(),
+                        .unwrap()
+                        .into(),
                     id: dir_id,
                     tensor: None,
                 });
@@ -10102,6 +11365,9 @@ mod tests {
                             destination_stride: 2048,
                             source_offset: 0,
                             nbytes: 2048,
+                            inner_count: 0,
+                            inner_source_stride: 0,
+                            inner_destination_stride: 0,
                         },
                         wire::StridedField {
                             allocation: "w2".into(),
@@ -10109,6 +11375,9 @@ mod tests {
                             destination_stride: 1024,
                             source_offset: 2048,
                             nbytes: 1024,
+                            inner_count: 0,
+                            inner_source_stride: 0,
+                            inner_destination_stride: 0,
                         },
                     ],
                 });
@@ -10255,5 +11524,1693 @@ mod tests {
             files.get(slab_id.as_bytes()).unwrap().read_at(0, &mut got).unwrap();
             assert_eq!(got, shared_slab);
         }
+    }
+
+    fn publish_multirank_core_for_assemble(
+        scratch: &Scratch,
+        label: &str,
+        dep_id: &str,
+        model_identity: &str,
+        rank_count: u32,
+        shared_weights: &[u8],
+        shared_relative: &str,
+        tokenizer: &[u8],
+        seed: u8,
+        key: &signature::Ed25519KeyPair,
+    ) -> PathBuf {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource, pin_file,
+        };
+
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let shared_id = PayloadId::of(shared_weights);
+        let tokenizer_id = PayloadId::of(tokenizer);
+
+        let write_blob = |name: &str, data: &[u8]| -> PathBuf {
+            let path = scratch.join(name);
+            fs::write(&path, data).unwrap();
+            path
+        };
+
+        let tok_path = write_blob(&format!("{label}-tokenizer.json"), tokenizer);
+        let shared_path = write_blob(&format!("{label}-shared.bin"), shared_weights);
+
+        let mut publish_ranks = Vec::with_capacity(rank_count as usize);
+        for rank in 0..rank_count {
+            let unique_weights: Vec<u8> = (0..128u8)
+                .map(|i| i.wrapping_add(seed).wrapping_add((rank as u8) * 17))
+                .collect();
+            let unique_id = PayloadId::of(&unique_weights);
+            let unique_path = write_blob(&format!("{label}-r{rank}-unique.bin"), &unique_weights);
+            let cubin_bytes = format!("CUBIN-{label}-r{rank}").into_bytes();
+            let graph_bytes = format!("GRAPH-{label}-r{rank}").into_bytes();
+            let cubin_path = write_blob(&format!("{label}-r{rank}.cubin"), &cubin_bytes);
+            let graph_path = write_blob(&format!("{label}-r{rank}.graph"), &graph_bytes);
+
+            let rank_body = wire::RankBody {
+                rank,
+                deployment_id: dep_id.into(),
+                context: Some(runtime::Context::default()),
+                allocations: vec![
+                    wire::Allocation {
+                        name: "shared".into(),
+                        nbytes: shared_weights.len() as u64,
+                        alignment: 256,
+                        address: Some(0x10_0000),
+                        memory: runtime::Memory::Device as i32,
+                        sizing: None,
+                        relocations: vec![],
+                    },
+                    wire::Allocation {
+                        name: "unique".into(),
+                        nbytes: unique_weights.len() as u64,
+                        alignment: 256,
+                        address: Some(0x20_0000),
+                        memory: runtime::Memory::Device as i32,
+                        sizing: None,
+                        relocations: vec![],
+                    },
+                ],
+                initializers: vec![
+                    wire::Initializer {
+                        allocation: "shared".into(),
+                        destination_offset: 0,
+                        source: Some(wire::PayloadUse {
+                            slice: Some(wire::PayloadSlice {
+                                payload_id: shared_id.as_bytes().to_vec(),
+                                offset: 0,
+                                nbytes: shared_weights.len() as u64,
+                            }),
+                            role: wire::PayloadRole::Weights as i32,
+                        }),
+                    },
+                    wire::Initializer {
+                        allocation: "unique".into(),
+                        destination_offset: 0,
+                        source: Some(wire::PayloadUse {
+                            slice: Some(wire::PayloadSlice {
+                                payload_id: unique_id.as_bytes().to_vec(),
+                                offset: 0,
+                                nbytes: unique_weights.len() as u64,
+                            }),
+                            role: wire::PayloadRole::Weights as i32,
+                        }),
+                    },
+                ],
+                modules: vec![wire::Module {
+                    name: "kernel".into(),
+                    cubin: 0,
+                    globals: vec![],
+                }],
+                functions: vec![wire::Function {
+                    module: "kernel".into(),
+                    symbol: "decode".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 1,
+                    node_count: 1,
+                    functions: vec![0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+
+            let shared_rank_relative = if rank == 0 {
+                shared_relative.to_owned()
+            } else {
+                format!("weights/{dep_id}/rank-{rank}/shared-dup.safetensors")
+            };
+            publish_ranks.push(PublishRank {
+                body: rank_body,
+                payloads: vec![
+                    PublishPayload {
+                        role: wire::PayloadRole::Weights,
+                        relative: shared_rank_relative,
+                        source: pin_file(&shared_path, shared_weights.len() as u64)
+                            .unwrap()
+                            .into(),
+                        id: shared_id,
+                        tensor: None,
+                    },
+                    PublishPayload {
+                        role: wire::PayloadRole::Weights,
+                        relative: format!("weights/{dep_id}/rank-{rank}/unique.safetensors"),
+                        source: pin_file(&unique_path, unique_weights.len() as u64)
+                            .unwrap()
+                            .into(),
+                        id: unique_id,
+                        tensor: None,
+                    },
+                ],
+                resources: vec![
+                    PublishResource {
+                        kind: wire::ExecutableKind::Cubin,
+                        path: cubin_path,
+                        nbytes: cubin_bytes.len() as u64,
+                    },
+                    PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph_path,
+                        nbytes: graph_bytes.len() as u64,
+                    },
+                ],
+            });
+        }
+
+        let out_dir = scratch.join(&format!("{label}-core"));
+        fs::create_dir_all(&out_dir).unwrap();
+        let request = PublishRequest {
+            core: wire::CoreBody {
+                model_identity: model_identity.into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(runtime::FrontendSettings::default()),
+                sampling_defaults: Some(runtime::DefaultSamplingParameters::default()),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/shared-model".into(),
+                    ..Default::default()
+                }),
+                assets: vec![wire::FrontendAsset {
+                    name: "tokenizer".into(),
+                    payload: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: tokenizer_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: tokenizer.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Frontend as i32,
+                    }),
+                    sha256: tokenizer_id.as_bytes().to_vec(),
+                }],
+                ..Default::default()
+            },
+            payloads: vec![PublishPayload {
+                role: wire::PayloadRole::Frontend,
+                relative: String::new(),
+                source: pin_file(&tok_path, tokenizer.len() as u64).unwrap().into(),
+                id: tokenizer_id,
+                tensor: Some("frontend.tokenizer".into()),
+            }],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: dep_id.into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: rank_count,
+                    contract: Some(runtime::ServingContract::default()),
+                    ..Default::default()
+                },
+                ranks: publish_ranks,
+                payloads: vec![],
+            }],
+            core_id: [seed; 32],
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+        crate::core::export::publish(&request, key, Destination::Directory(&out_dir)).unwrap();
+        out_dir
+    }
+
+    #[test]
+    fn assemble_deployments_deduplicates_shared_payloads_without_derivations() {
+        let scratch = Scratch::new("assemble-deployments");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+
+        let shared_weights: Vec<u8> = (0..4096u32).map(|i| ((i * 31) & 0xff) as u8).collect();
+        let shared_id = PayloadId::of(&shared_weights);
+        let tokenizer = b"{\"version\":\"1.0\"}".to_vec();
+
+        let tp2 = publish_multirank_core_for_assemble(
+            &scratch,
+            "tp2",
+            "sm120-tp2",
+            "example/shared-model",
+            2,
+            &shared_weights,
+            "weights/tp2/layer-000.safetensors",
+            &tokenizer,
+            11,
+            &key,
+        );
+        let tp4 = publish_multirank_core_for_assemble(
+            &scratch,
+            "tp4",
+            "sm120-tp4",
+            "example/shared-model",
+            4,
+            &shared_weights,
+            "weights/shared/layer-000.safetensors",
+            &tokenizer,
+            22,
+            &key,
+        );
+
+        let output = scratch.join("assembled");
+        let published = assemble_deployments(&CombineRequest {
+            sources: &[tp4.clone(), tp2.clone()],
+            output: &output,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap();
+
+        assert_eq!(published.directory, output);
+        let metadata = Metadata::open(&output).unwrap();
+        assert_eq!(published.manifest, metadata.envelope);
+        assert!(metadata.derivations.is_none());
+        assert!(
+            !metadata
+                .primary()
+                .tensor_names()
+                .any(|name| name == reader::DERIVATIONS)
+        );
+        assert!(metadata.locations.external_repositories.is_empty());
+        assert_eq!(
+            metadata.locations.available_deployments,
+            vec!["sm120-tp2", "sm120-tp4"]
+        );
+
+        // Shared weight payload is deduplicated to one LocationSet entry and one file on disk,
+        // preferring the canonical `weights/shared/...` path over `weights/tp2/...`.
+        let shared_locs: Vec<_> = metadata
+            .locations
+            .locations
+            .iter()
+            .filter(|loc| loc.payload_id == shared_id.as_bytes())
+            .collect();
+        assert_eq!(shared_locs.len(), 1);
+        assert_eq!(shared_locs[0].file, "weights/shared/layer-000.safetensors");
+        assert_eq!(shared_locs[0].tensor, COMPANION_TENSOR);
+        assert_eq!(shared_locs[0].external_repository_id, 0);
+        assert!(output.join("weights/shared/layer-000.safetensors").exists());
+        assert!(!output.join("weights/tp2/layer-000.safetensors").exists());
+
+        // Both deployments verify with globally unique resource ids and valid payload digests.
+        let mut all_resource_ids = BTreeSet::new();
+        for (deployment, expected_ranks, expected_id) in
+            [(0usize, 2usize, "sm120-tp2"), (1usize, 4usize, "sm120-tp4")]
+        {
+            let verified = protect::verify_metadata(
+                &metadata,
+                std::slice::from_ref(&publisher),
+                Selection::Deployment {
+                    deployment,
+                    rank: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(verified.deployment().unwrap().deployment_id, expected_id);
+            assert_eq!(verified.core().payloads.len(), 1);
+            assert_eq!(verified.ranks().len(), expected_ranks);
+            for rank in verified.ranks() {
+                for resource in &rank.resources {
+                    assert_ne!(resource.resource_id, 0);
+                    assert!(all_resource_ids.insert(resource.resource_id));
+                }
+            }
+            let required = reader::required_payloads(&verified).unwrap();
+            assert!(required.contains(shared_id.as_bytes().as_slice()));
+            let files = metadata
+                .payloads(verified.catalog(), required.iter().map(Vec::as_slice))
+                .unwrap();
+            files.verify().unwrap();
+            let mut got = vec![0u8; shared_weights.len()];
+            files
+                .get(shared_id.as_bytes())
+                .unwrap()
+                .read_at(0, &mut got)
+                .unwrap();
+            assert_eq!(got, shared_weights);
+            verified.authorize("example").unwrap();
+
+            // Individual rank selection also verifies cleanly.
+            let rank0 = protect::verify_metadata(
+                &metadata,
+                std::slice::from_ref(&publisher),
+                Selection::Deployment {
+                    deployment,
+                    rank: Some(0),
+                },
+            )
+            .unwrap();
+            assert_eq!(rank0.ranks().len(), 1);
+            Verified::open(&output, Some(&[deployment])).unwrap();
+        }
+        assert_eq!(all_resource_ids.len(), (2 + 4) * 2);
+    }
+
+    #[test]
+    fn assemble_deployments_rejects_incompatible_or_corrupt_sources() {
+        use std::io::{Seek, SeekFrom};
+
+        let scratch = Scratch::new("assemble-reject");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let shared = vec![0x5a; 512];
+        let tokenizer = b"{}".to_vec();
+
+        let core_a = publish_multirank_core_for_assemble(
+            &scratch,
+            "a",
+            "sm120-tp2",
+            "example/shared-model",
+            2,
+            &shared,
+            "weights/shared/layer-000.safetensors",
+            &tokenizer,
+            31,
+            &key,
+        );
+        let core_dup_id = publish_multirank_core_for_assemble(
+            &scratch,
+            "dup",
+            "sm120-tp2",
+            "example/shared-model",
+            2,
+            &shared,
+            "weights/shared/layer-000.safetensors",
+            &tokenizer,
+            32,
+            &key,
+        );
+        let core_other_model = publish_multirank_core_for_assemble(
+            &scratch,
+            "other-model",
+            "sm120-tp4",
+            "example/other-model",
+            4,
+            &shared,
+            "weights/shared/layer-000.safetensors",
+            &tokenizer,
+            33,
+            &key,
+        );
+
+        let dup_out = scratch.join("dup-out");
+        let err = assemble_deployments(&CombineRequest {
+            sources: &[core_a.clone(), core_dup_id],
+            output: &dup_out,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("repeat one deployment id"), "{err}");
+        assert!(!dup_out.exists());
+
+        let mismatch_out = scratch.join("mismatch-out");
+        let err = assemble_deployments(&CombineRequest {
+            sources: &[core_a.clone(), core_other_model],
+            output: &mismatch_out,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("same prepared model"),
+            "{err}"
+        );
+        assert!(!mismatch_out.exists());
+
+        // Tampering with the shared companion file must be rejected on digest verification.
+        let companion_path = core_a.join("weights/shared/layer-000.safetensors");
+        let offset = {
+            let container = Container::open(&companion_path).unwrap();
+            container.tensor(COMPANION_TENSOR).unwrap().offset()
+        };
+        {
+            let mut file = OpenOptions::new().write(true).open(&companion_path).unwrap();
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&[0xa5]).unwrap();
+            file.sync_all().unwrap();
+        }
+        let corrupt_out = scratch.join("corrupt-out");
+        let err = assemble_deployments(&CombineRequest {
+            sources: &[core_a],
+            output: &corrupt_out,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("content does not match its signed identity"),
+            "{err}"
+        );
+        assert!(!corrupt_out.exists());
+    }
+
+    #[test]
+    fn relocate_locations_rewrites_unsigned_locations_keylessly_and_omits_relocated_files() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource, pin_file,
+        };
+
+        let scratch = Scratch::new("relocate-locations");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+
+        let w0 = vec![0x11u8; 1024];
+        let w1 = vec![0x22u8; 1024];
+        let w_keep = vec![0x33u8; 512];
+        let tokenizer = b"{\"tokenizer\":true}".to_vec();
+        let w0_id = PayloadId::of(&w0);
+        let w1_id = PayloadId::of(&w1);
+        let w_keep_id = PayloadId::of(&w_keep);
+        let tok_id = PayloadId::of(&tokenizer);
+
+        let write_blob = |name: &str, data: &[u8]| -> PathBuf {
+            let path = scratch.join(name);
+            fs::write(&path, data).unwrap();
+            path
+        };
+        let w0_path = write_blob("w0.bin", &w0);
+        let w1_path = write_blob("w1.bin", &w1);
+        let w_keep_path = write_blob("wkeep.bin", &w_keep);
+        let tok_path = write_blob("tok.json", &tokenizer);
+        let cubin_path = write_blob("k.cubin", b"CUBIN");
+        let graph_path = write_blob("g.graph", b"GRAPH");
+
+        let source_dir = scratch.join("source");
+        fs::create_dir_all(&source_dir).unwrap();
+        let rank_body = wire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            context: Some(runtime::Context::default()),
+            allocations: vec![
+                wire::Allocation {
+                    name: "a0".into(),
+                    nbytes: w0.len() as u64,
+                    alignment: 256,
+                    address: Some(0x10_0000),
+                    memory: runtime::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                },
+                wire::Allocation {
+                    name: "a1".into(),
+                    nbytes: w1.len() as u64,
+                    alignment: 256,
+                    address: Some(0x20_0000),
+                    memory: runtime::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                },
+                wire::Allocation {
+                    name: "ak".into(),
+                    nbytes: w_keep.len() as u64,
+                    alignment: 256,
+                    address: Some(0x30_0000),
+                    memory: runtime::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                },
+            ],
+            initializers: vec![
+                wire::Initializer {
+                    allocation: "a0".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: w0_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: w0.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+                wire::Initializer {
+                    allocation: "a1".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: w1_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: w1.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+                wire::Initializer {
+                    allocation: "ak".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: w_keep_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: w_keep.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+            ],
+            modules: vec![wire::Module {
+                name: "kernel".into(),
+                cubin: 0,
+                globals: vec![],
+            }],
+            functions: vec![wire::Function {
+                module: "kernel".into(),
+                symbol: "decode".into(),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            }],
+            graphs: vec![wire::Graph {
+                name: "decode".into(),
+                resource: 1,
+                node_count: 1,
+                functions: vec![0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "example/thin-model".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(runtime::FrontendSettings::default()),
+                sampling_defaults: Some(runtime::DefaultSamplingParameters::default()),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/thin-model".into(),
+                    ..Default::default()
+                }),
+                assets: vec![wire::FrontendAsset {
+                    name: "tokenizer".into(),
+                    payload: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: tok_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: tokenizer.len() as u64,
+                        }),
+                        role: wire::PayloadRole::Frontend as i32,
+                    }),
+                    sha256: tok_id.as_bytes().to_vec(),
+                }],
+                ..Default::default()
+            },
+            payloads: vec![PublishPayload {
+                role: wire::PayloadRole::Frontend,
+                relative: String::new(),
+                source: pin_file(&tok_path, tokenizer.len() as u64).unwrap().into(),
+                id: tok_id,
+                tensor: Some("frontend.tokenizer".into()),
+            }],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: "sm120-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(runtime::ServingContract::default()),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: rank_body,
+                    payloads: vec![
+                        PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/layer-000.safetensors".into(),
+                            source: pin_file(&w0_path, w0.len() as u64).unwrap().into(),
+                            id: w0_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/layer-001.safetensors".into(),
+                            source: pin_file(&w1_path, w1.len() as u64).unwrap().into(),
+                            id: w1_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/local-keep.safetensors".into(),
+                            source: pin_file(&w_keep_path, w_keep.len() as u64).unwrap().into(),
+                            id: w_keep_id,
+                            tensor: None,
+                        },
+                    ],
+                    resources: vec![
+                        PublishResource {
+                            kind: wire::ExecutableKind::Cubin,
+                            path: cubin_path,
+                            nbytes: 5,
+                        },
+                        PublishResource {
+                            kind: wire::ExecutableKind::Graph,
+                            path: graph_path,
+                            nbytes: 5,
+                        },
+                    ],
+                }],
+                payloads: vec![],
+            }],
+            core_id: [41u8; 32],
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+        crate::core::export::publish(&request, &key, Destination::Directory(&source_dir)).unwrap();
+
+        let same_repo_hint = wire::ExternalRepositoryHint {
+            id: 1,
+            repository: String::new(),
+            commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+        };
+        let cross_repo_hint = wire::ExternalRepositoryHint {
+            id: 2,
+            repository: "org/weights".into(),
+            commit_sha: "fedcba9876543210fedcba9876543210fedcba98".into(),
+        };
+        let mut relocated = BTreeMap::new();
+        relocated.insert(w0_id, (1, "weights/layer-000.safetensors".to_owned()));
+        relocated.insert(w1_id, (2, "shards/layer-001.safetensors".to_owned()));
+
+        let thin_dir = scratch.join("thin");
+        relocate_locations(&RelocateLocationsRequest {
+            source: &source_dir,
+            output: &thin_dir,
+            external_repositories: vec![same_repo_hint.clone(), cross_repo_hint.clone()],
+            relocated,
+        })
+        .unwrap();
+
+        let source_meta = Metadata::open(&source_dir).unwrap();
+        let thin_meta = Metadata::open(&thin_dir).unwrap();
+        // Signed envelope (CoreBody, DeploymentBody, RankBody, signatures) is preserved byte-for-byte.
+        assert_eq!(thin_meta.envelope, source_meta.envelope);
+        assert_eq!(
+            tensor_bytes(thin_meta.primary(), "frontend.tokenizer"),
+            tokenizer
+        );
+        schema::validate_locations(&thin_meta.locations).unwrap();
+        assert_eq!(
+            thin_meta.locations.external_repositories,
+            vec![same_repo_hint.clone(), cross_repo_hint.clone()]
+        );
+
+        let verified = protect::verify_metadata(
+            &thin_meta,
+            std::slice::from_ref(&publisher),
+            Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )
+        .unwrap();
+        verified.authorize("example").unwrap();
+
+        let loc_for = |id: PayloadId| {
+            thin_meta
+                .locations
+                .locations
+                .iter()
+                .find(|loc| loc.payload_id == id.as_bytes())
+                .unwrap()
+        };
+        assert_eq!(loc_for(w0_id).external_repository_id, 1);
+        assert_eq!(loc_for(w0_id).file, "weights/layer-000.safetensors");
+        assert_eq!(loc_for(w0_id).tensor, COMPANION_TENSOR);
+        assert_eq!(loc_for(w1_id).external_repository_id, 2);
+        assert_eq!(loc_for(w1_id).file, "shards/layer-001.safetensors");
+        assert_eq!(loc_for(w1_id).tensor, COMPANION_TENSOR);
+        assert_eq!(loc_for(w_keep_id).external_repository_id, 0);
+        assert_eq!(loc_for(tok_id).external_repository_id, 0);
+
+        // Relocated companion files are absent; non-relocated companion files remain present.
+        assert!(!thin_dir.join("weights/layer-000.safetensors").exists());
+        assert!(!thin_dir.join("weights/layer-001.safetensors").exists());
+        assert!(!thin_dir.join("shards/layer-001.safetensors").exists());
+        for kept in [
+            "weights/local-keep.safetensors",
+            "deployments/sm120-tp1/rank-0/kernels.safetensors",
+            "deployments/sm120-tp1/rank-0/graphs.safetensors",
+        ] {
+            assert_eq!(
+                fs::read(thin_dir.join(kept)).unwrap(),
+                fs::read(source_dir.join(kept)).unwrap()
+            );
+        }
+
+        // Packing a thin core without materialized external companions fails with a clear error.
+        let pack_err = pack(&thin_dir, &scratch.join("packed.safetensors")).unwrap_err();
+        assert!(
+            pack_err.to_string().contains("not materialized locally"),
+            "{pack_err}"
+        );
+
+        // Second relocation merges existing referenced hints and rejects hint id collisions.
+        let colliding_hint = wire::ExternalRepositoryHint {
+            id: 1,
+            repository: "other/repo".into(),
+            commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        };
+        let mut second_relocated = BTreeMap::new();
+        second_relocated.insert(w_keep_id, (1, "weights/local-keep.safetensors".to_owned()));
+        let collision_out = scratch.join("collision");
+        let collision_err = relocate_locations(&RelocateLocationsRequest {
+            source: &thin_dir,
+            output: &collision_out,
+            external_repositories: vec![colliding_hint],
+            relocated: second_relocated,
+        })
+        .unwrap_err();
+        assert!(
+            collision_err.to_string().contains("collides with an existing hint"),
+            "{collision_err}"
+        );
+        assert!(!collision_out.exists());
+
+        let third_hint = wire::ExternalRepositoryHint {
+            id: 3,
+            repository: "org/more-weights".into(),
+            commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        };
+        let mut third_relocated = BTreeMap::new();
+        third_relocated.insert(w_keep_id, (3, "weights/local-keep.safetensors".to_owned()));
+        let thinner_dir = scratch.join("thinner");
+        relocate_locations(&RelocateLocationsRequest {
+            source: &thin_dir,
+            output: &thinner_dir,
+            external_repositories: vec![third_hint.clone()],
+            relocated: third_relocated,
+        })
+        .unwrap();
+        let thinner_meta = Metadata::open(&thinner_dir).unwrap();
+        assert_eq!(thinner_meta.envelope, source_meta.envelope);
+        assert_eq!(
+            thinner_meta.locations.external_repositories,
+            vec![same_repo_hint, cross_repo_hint, third_hint]
+        );
+        assert!(!thinner_dir.join("weights/local-keep.safetensors").exists());
+
+        // Fixture containing `flare.derivations` preserves derivations byte-for-byte as well.
+        let base = fixture(&scratch);
+        let base_meta = Metadata::open(&base.directory).unwrap();
+        let weight_id = PayloadId::of(&base.payload);
+        let deriv_out = scratch.join("deriv-relocated");
+        let hint = wire::ExternalRepositoryHint {
+            id: 1,
+            repository: String::new(),
+            commit_sha: "1111111111111111111111111111111111111111".into(),
+        };
+        let mut map = BTreeMap::new();
+        map.insert(weight_id, (1, "weights/layer-000.safetensors".to_owned()));
+        relocate_locations(&RelocateLocationsRequest {
+            source: &base.directory,
+            output: &deriv_out,
+            external_repositories: vec![hint],
+            relocated: map,
+        })
+        .unwrap();
+        let deriv_meta = Metadata::open(&deriv_out).unwrap();
+        assert_eq!(deriv_meta.envelope, base_meta.envelope);
+        assert_eq!(
+            tensor_bytes(deriv_meta.primary(), reader::DERIVATIONS),
+            tensor_bytes(base_meta.primary(), reader::DERIVATIONS)
+        );
+        assert!(!deriv_out.join("weights/layer-000.safetensors").exists());
+        assert!(
+            deriv_out
+                .join("deployments/sm120-tp1/rank-0/graphs.safetensors")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn relocate_locations_rejects_invalid_inputs_and_leaves_no_output() {
+        let scratch = Scratch::new("relocate-reject");
+        let base = fixture(&scratch);
+        let weight_id = PayloadId::of(&base.payload);
+        let frontend_id = PayloadId::of(b"tokenizer-json");
+        let unknown_id = PayloadId::of(b"absent-payload");
+        let valid_sha = "0123456789abcdef0123456789abcdef01234567".to_owned();
+
+        // Packed source core is rejected.
+        let packed = scratch.join("packed.safetensors");
+        pack(&base.directory, &packed).unwrap();
+        let packed_out = scratch.join("packed-out");
+        let mut map = BTreeMap::new();
+        map.insert(weight_id, (1, "weights/layer-000.safetensors".to_owned()));
+        let err = relocate_locations(&RelocateLocationsRequest {
+            source: &packed,
+            output: &packed_out,
+            external_repositories: vec![wire::ExternalRepositoryHint {
+                id: 1,
+                repository: String::new(),
+                commit_sha: valid_sha.clone(),
+            }],
+            relocated: map.clone(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("directory cores"), "{err}");
+        assert!(!packed_out.exists());
+
+        // Unknown payload id is rejected.
+        let unknown_out = scratch.join("unknown-out");
+        let mut unknown_map = BTreeMap::new();
+        unknown_map.insert(unknown_id, (1, "weights/absent.safetensors".to_owned()));
+        let err = relocate_locations(&RelocateLocationsRequest {
+            source: &base.directory,
+            output: &unknown_out,
+            external_repositories: vec![wire::ExternalRepositoryHint {
+                id: 1,
+                repository: String::new(),
+                commit_sha: valid_sha.clone(),
+            }],
+            relocated: unknown_map,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not present in source location set"),
+            "{err}"
+        );
+        assert!(!unknown_out.exists());
+
+        // Invalid commit SHA (short, uppercase, or non-hex) is rejected.
+        for (index, bad_sha) in [
+            "0123456789abcdef",
+            "0123456789ABCDEF0123456789abcdef01234567",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bad_sha_out = scratch.join(&format!("bad-sha-{index}"));
+            let err = relocate_locations(&RelocateLocationsRequest {
+                source: &base.directory,
+                output: &bad_sha_out,
+                external_repositories: vec![wire::ExternalRepositoryHint {
+                    id: 1,
+                    repository: String::new(),
+                    commit_sha: bad_sha.to_owned(),
+                }],
+                relocated: map.clone(),
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("commit_sha"), "{err}");
+            assert!(!bad_sha_out.exists());
+        }
+
+        // Primary-embedded payload relocation is rejected.
+        let primary_out = scratch.join("primary-out");
+        let mut primary_map = BTreeMap::new();
+        primary_map.insert(frontend_id, (1, "frontend/tokenizer.safetensors".to_owned()));
+        let err = relocate_locations(&RelocateLocationsRequest {
+            source: &base.directory,
+            output: &primary_out,
+            external_repositories: vec![wire::ExternalRepositoryHint {
+                id: 1,
+                repository: String::new(),
+                commit_sha: valid_sha.clone(),
+            }],
+            relocated: primary_map,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("primary-embedded payload"),
+            "{err}"
+        );
+        assert!(!primary_out.exists());
+
+        // Absent external repository hint id is rejected.
+        let missing_hint_out = scratch.join("missing-hint-out");
+        let err = relocate_locations(&RelocateLocationsRequest {
+            source: &base.directory,
+            output: &missing_hint_out,
+            external_repositories: vec![],
+            relocated: map.clone(),
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("absent external repository hint"),
+            "{err}"
+        );
+        assert!(!missing_hint_out.exists());
+
+        // Existing destination directory is never replaced.
+        let existing_out = scratch.join("existing-out");
+        fs::create_dir(&existing_out).unwrap();
+        fs::write(existing_out.join("keep"), b"keep").unwrap();
+        let err = relocate_locations(&RelocateLocationsRequest {
+            source: &base.directory,
+            output: &existing_out,
+            external_repositories: vec![wire::ExternalRepositoryHint {
+                id: 1,
+                repository: String::new(),
+                commit_sha: valid_sha,
+            }],
+            relocated: map,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("destination exists"), "{err}");
+        assert_eq!(fs::read(existing_out.join("keep")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn relocate_locations_rejects_remote_path_collisions() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource, pin_file,
+        };
+
+        let scratch = Scratch::new("relocate-collisions");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+
+        let source_dir = scratch.join("source");
+        fs::create_dir_all(&source_dir).unwrap();
+        let w0 = vec![0x11u8; 128];
+        let w1 = vec![0x22u8; 128];
+        let w_keep = vec![0x33u8; 128];
+        let w0_id = PayloadId::of(&w0);
+        let w1_id = PayloadId::of(&w1);
+        let w_keep_id = PayloadId::of(&w_keep);
+        let w0_path = scratch.join("w0.bin");
+        let w1_path = scratch.join("w1.bin");
+        let w_keep_path = scratch.join("w_keep.bin");
+        let graph_path = scratch.join("graph.bin");
+        fs::write(&w0_path, &w0).unwrap();
+        fs::write(&w1_path, &w1).unwrap();
+        fs::write(&w_keep_path, &w_keep).unwrap();
+        fs::write(&graph_path, b"graph").unwrap();
+
+        let rank_body = wire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            context: Some(runtime::Context::default()),
+            allocations: vec![wire::Allocation {
+                name: "w".into(),
+                nbytes: 384,
+                alignment: 256,
+                address: Some(0x1000),
+                memory: runtime::Memory::Device as i32,
+                sizing: None,
+                relocations: vec![],
+            }],
+            initializers: vec![
+                wire::Initializer {
+                    allocation: "w".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: w0_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 128,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+                wire::Initializer {
+                    allocation: "w".into(),
+                    destination_offset: 128,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: w1_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 128,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+                wire::Initializer {
+                    allocation: "w".into(),
+                    destination_offset: 256,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: w_keep_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 128,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                },
+            ],
+            graphs: vec![wire::Graph {
+                name: "decode".into(),
+                resource: 0,
+                node_count: 1,
+                edge_count: 0,
+                flags: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            ..Default::default()
+        };
+        let request = PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "example/collision-test".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/collision".into(),
+                    license_name: "Example".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: "sm120-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(runtime::ServingContract::default()),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: rank_body,
+                    payloads: vec![
+                        PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/layer-000.safetensors".into(),
+                            source: pin_file(&w0_path, 128).unwrap().into(),
+                            id: w0_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/layer-001.safetensors".into(),
+                            source: pin_file(&w1_path, 128).unwrap().into(),
+                            id: w1_id,
+                            tensor: None,
+                        },
+                        PublishPayload {
+                            role: wire::PayloadRole::Weights,
+                            relative: "weights/local-keep.safetensors".into(),
+                            source: pin_file(&w_keep_path, 128).unwrap().into(),
+                            id: w_keep_id,
+                            tensor: None,
+                        },
+                    ],
+                    resources: vec![PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph_path,
+                        nbytes: 5,
+                    }],
+                }],
+                payloads: vec![],
+            }],
+            core_id: [44u8; 32],
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+        crate::core::export::publish(&request, &key, Destination::Directory(&source_dir)).unwrap();
+
+        let hint1 = wire::ExternalRepositoryHint {
+            id: 1,
+            repository: "org/weights-a".into(),
+            commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+        };
+        let hint2 = wire::ExternalRepositoryHint {
+            id: 2,
+            repository: "org/weights--b".into(),
+            commit_sha: "fedcba9876543210fedcba9876543210fedcba98".into(),
+        };
+
+        // 1. Two relocated payloads targeting the same remote_path (even across different hints) must fail.
+        let mut dup_remote = BTreeMap::new();
+        dup_remote.insert(w0_id, (1, "weights/same.safetensors".to_owned()));
+        dup_remote.insert(w1_id, (2, "weights/same.safetensors".to_owned()));
+        let out1 = scratch.join("out-dup-remote");
+        let err = relocate_locations(&RelocateLocationsRequest {
+            source: &source_dir,
+            output: &out1,
+            external_repositories: vec![hint1.clone(), hint2.clone()],
+            relocated: dup_remote,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("collides with relocated payload"), "{err}");
+        assert!(!out1.exists());
+
+        // 2. Relocated payload colliding with a retained local companion must fail.
+        let mut hit_local = BTreeMap::new();
+        hit_local.insert(w0_id, (1, "weights/local-keep.safetensors".to_owned()));
+        let out2 = scratch.join("out-hit-local");
+        let err = relocate_locations(&RelocateLocationsRequest {
+            source: &source_dir,
+            output: &out2,
+            external_repositories: vec![hint1.clone()],
+            relocated: hit_local,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("collides with a retained companion"), "{err}");
+        assert!(!out2.exists());
+
+        // 3. Second chained relocation colliding with an earlier external companion path must fail.
+        let mut step1 = BTreeMap::new();
+        step1.insert(w0_id, (1, "weights/layer-000.safetensors".to_owned()));
+        let thin1 = scratch.join("thin-step1");
+        relocate_locations(&RelocateLocationsRequest {
+            source: &source_dir,
+            output: &thin1,
+            external_repositories: vec![hint1],
+            relocated: step1,
+        })
+        .unwrap();
+        let mut step2 = BTreeMap::new();
+        step2.insert(w1_id, (2, "weights/layer-000.safetensors".to_owned()));
+        let out3 = scratch.join("out-hit-prev-external");
+        let err = relocate_locations(&RelocateLocationsRequest {
+            source: &thin1,
+            output: &out3,
+            external_repositories: vec![hint2],
+            relocated: step2,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("collides with a retained companion"), "{err}");
+        assert!(!out3.exists());
+    }
+
+    #[test]
+    fn assemble_deployments_edge_cases_packed_engram_derivations_and_mismatches() {
+        let scratch = Scratch::new("assemble-edge-cases");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let shared = vec![0x6bu8; 512];
+        let tokenizer = b"{\"v\":1}".to_vec();
+
+        // 1. Mixed packed + directory sources assemble cleanly.
+        let dir_tp2 = publish_multirank_core_for_assemble(
+            &scratch,
+            "dir-tp2",
+            "sm120-tp2",
+            "example/edge-model",
+            2,
+            &shared,
+            "weights/shared/layer-000.safetensors",
+            &tokenizer,
+            51,
+            &key,
+        );
+        let dir_tp4 = publish_multirank_core_for_assemble(
+            &scratch,
+            "dir-tp4",
+            "sm120-tp4",
+            "example/edge-model",
+            4,
+            &shared,
+            "weights/tp4/layer-000.safetensors",
+            &tokenizer,
+            52,
+            &key,
+        );
+        let packed_tp2 = scratch.join("packed-tp2.safetensors");
+        pack(&dir_tp2, &packed_tp2).unwrap();
+        let mixed_out = scratch.join("mixed-assembled");
+        assemble_deployments(&CombineRequest {
+            sources: &[packed_tp2, dir_tp4.clone()],
+            output: &mixed_out,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap();
+        let mixed_meta = Metadata::open(&mixed_out).unwrap();
+        assert_eq!(
+            mixed_meta.locations.available_deployments,
+            vec!["sm120-tp2", "sm120-tp4"]
+        );
+        for dep in 0..2 {
+            let v = protect::verify_metadata(
+                &mixed_meta,
+                std::slice::from_ref(&publisher),
+                Selection::Deployment {
+                    deployment: dep,
+                    rank: None,
+                },
+            )
+            .unwrap();
+            let req = reader::required_payloads(&v).unwrap();
+            mixed_meta
+                .payloads(v.catalog(), req.iter().map(Vec::as_slice))
+                .unwrap()
+                .verify()
+                .unwrap();
+        }
+
+        // 2. Colliding deployment-scoped Engram companions disambiguate to `/shared/` and never `rank-4294967295`.
+        let mut used = BTreeSet::from(["engram/weights.safetensors".to_owned()]);
+        let disambiguated = unique_companion_relative(
+            &mut used,
+            "engram/weights.safetensors".to_owned(),
+            "sm120-tp2",
+            None,
+            PayloadId::of(b"engram-second"),
+        )
+        .unwrap();
+        assert!(
+            disambiguated.contains("/shared/"),
+            "deployment-scoped collision must use /shared/, got {disambiguated}"
+        );
+        assert!(
+            !disambiguated.contains("4294967295"),
+            "must never emit u32::MAX sentinel, got {disambiguated}"
+        );
+
+        let engram_tp1 = publish_source_full(
+            &scratch,
+            "engram-tp1",
+            1,
+            &[&[1, 2, 3, 4, 5, 6, 7, 8]],
+            &[&[11, 12, 13, 14, 15, 16, 17, 18]],
+            &key,
+            &publisher,
+            "example/engram-model",
+            EngramFixture::Tp1Shared,
+            None,
+            None,
+            false,
+        );
+        let engram_tp2 = publish_source_full(
+            &scratch,
+            "engram-tp2",
+            2,
+            &[&[1, 2, 3, 4], &[5, 6, 7, 8]],
+            &[&[11, 12, 15, 16], &[13, 14, 17, 18]],
+            &key,
+            &publisher,
+            "example/engram-model",
+            EngramFixture::Partitioned,
+            None,
+            None,
+            false,
+        );
+        // Rewrite engram-tp2's first engram shard file path so it collides with engram-tp1's path.
+        {
+            let meta = Metadata::open(&engram_tp2).unwrap();
+            let mut locs = meta.locations.clone();
+            let first_engram = locs
+                .locations
+                .iter_mut()
+                .find(|l| l.file == "engram/weights-rank-0.safetensors")
+                .unwrap();
+            fs::rename(
+                engram_tp2.join("engram/weights-rank-0.safetensors"),
+                engram_tp2.join("engram/tp1-weights.safetensors"),
+            )
+            .unwrap();
+            first_engram.file = "engram/tp1-weights.safetensors".into();
+            let manifest = meta.primary().tensor(reader::MANIFEST).unwrap();
+            let primary_path = engram_tp2.join("model.safetensors");
+            let temp_primary = engram_tp2.join("model.collide-tmp");
+            let mut out = File::create(&temp_primary).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(reader::MANIFEST, manifest.len(), Source::Slice(manifest))
+                .unwrap();
+            let encoded = locs.encode_to_vec();
+            writer
+                .add(reader::LOCATIONS, encoded.len() as u64, Source::Bytes(encoded))
+                .unwrap();
+            for name in meta.primary().tensor_names() {
+                if name == reader::MANIFEST
+                    || name == reader::LOCATIONS
+                    || name.starts_with(container::ALIGNMENT_PREFIX)
+                {
+                    continue;
+                }
+                let t = meta.primary().tensor(name).unwrap();
+                writer.add(name, t.len(), Source::Slice(t)).unwrap();
+            }
+            writer.finish().unwrap();
+            drop(out);
+            drop(meta);
+            fs::rename(temp_primary, primary_path).unwrap();
+        }
+        let engram_out = scratch.join("engram-assembled");
+        assemble_deployments(&CombineRequest {
+            sources: &[engram_tp1.clone(), engram_tp2],
+            output: &engram_out,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap();
+        let engram_meta = Metadata::open(&engram_out).unwrap();
+        assert!(
+            engram_meta
+                .locations
+                .locations
+                .iter()
+                .all(|loc| !loc.file.contains("4294967295")),
+            "assembled engram locations must never contain rank-4294967295: {:?}",
+            engram_meta.locations.locations
+        );
+        assert!(
+            engram_meta
+                .locations
+                .locations
+                .iter()
+                .any(|loc| loc.file.contains("/shared/")),
+            "colliding engram companion must disambiguate under /shared/: {:?}",
+            engram_meta.locations.locations
+        );
+
+        // 3. Mismatched Engram semantics (compressed_vocabulary 8 vs 9) must be rejected.
+        let engram_bad = publish_source_full(
+            &scratch,
+            "engram-bad",
+            2,
+            &[&[1, 2, 3, 4], &[5, 6, 7, 8]],
+            &[&[11, 12, 15, 16], &[13, 14, 17, 18]],
+            &key,
+            &publisher,
+            "example/engram-model",
+            EngramFixture::PartitionedMismatch,
+            None,
+            None,
+            false,
+        );
+        let bad_engram_out = scratch.join("engram-mismatch");
+        assert!(
+            assemble_deployments(&CombineRequest {
+                sources: &[engram_tp1.clone(), engram_bad],
+                output: &bad_engram_out,
+                publishers: std::slice::from_ref(&publisher),
+                accepted: "example",
+                target_accepted: "example",
+                target_publisher: None,
+                key: &key,
+            })
+            .is_err()
+        );
+        assert!(!bad_engram_out.exists());
+
+        // 4. Mismatched PreparationManifest (recipe disagreement) must be rejected.
+        let prep_a = publish_source_full(
+            &scratch,
+            "prep-a",
+            1,
+            &[&[1, 2, 3, 4, 5, 6, 7, 8]],
+            &[&[11, 12, 13, 14, 15, 16, 17, 18]],
+            &key,
+            &publisher,
+            "example/prep-model",
+            EngramFixture::None,
+            Some(runtime::PreparationManifest {
+                version: 1,
+                recipe: "recipe-a".into(),
+                ..Default::default()
+            }),
+            None,
+            false,
+        );
+        let prep_b = publish_source_full(
+            &scratch,
+            "prep-b",
+            2,
+            &[&[1, 2, 3, 4], &[5, 6, 7, 8]],
+            &[&[11, 12, 15, 16], &[13, 14, 17, 18]],
+            &key,
+            &publisher,
+            "example/prep-model",
+            EngramFixture::None,
+            Some(runtime::PreparationManifest {
+                version: 1,
+                recipe: "recipe-b".into(),
+                ..Default::default()
+            }),
+            None,
+            false,
+        );
+        let bad_prep_out = scratch.join("prep-mismatch");
+        let err = assemble_deployments(&CombineRequest {
+            sources: &[prep_a, prep_b],
+            output: &bad_prep_out,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("checkpoint or preparation semantics"),
+            "unexpected error: {err}"
+        );
+        assert!(!bad_prep_out.exists());
+
+        // 5. Source core containing `flare.derivations` is assembled without emitting `flare.derivations`.
+        let deriv_base = fixture(&scratch);
+        let deriv_assembled = scratch.join("deriv-assembled");
+        let deriv_pub = assemble_deployments(&CombineRequest {
+            sources: &[deriv_base.directory.clone()],
+            output: &deriv_assembled,
+            publishers: &deriv_base.publishers,
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap();
+        let deriv_out_meta = Metadata::open(&deriv_pub.directory).unwrap();
+        assert!(deriv_out_meta.derivations.is_none());
+        assert!(
+            !deriv_out_meta
+                .primary()
+                .tensor_names()
+                .any(|name| name == reader::DERIVATIONS)
+        );
+
+        // 6. Conflicting PayloadDescriptor.nbytes for the same PayloadId across sources is rejected.
+        let make_signed_with_extra_descriptor =
+            |name: &str, dep_id: &str, extra_id: PayloadId, extra_nbytes: u64| -> PathBuf {
+                let dir = scratch.join(name);
+                fs::create_dir_all(&dir).unwrap();
+                let w = vec![0x7au8; 64];
+                let w_id = PayloadId::of(&w);
+                let g = b"graph-bytes".to_vec();
+                let (g_stored, g_meta) = crate::core::protection::compress(&g).unwrap();
+                let g_id = PayloadId::of(&g_stored);
+                let write_comp = |rel: &str, data: &[u8]| {
+                    let p = dir.join(rel);
+                    fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    let mut out = File::create(&p).unwrap();
+                    let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+                    writer
+                        .add(COMPANION_TENSOR, data.len() as u64, Source::Bytes(data.to_vec()))
+                        .unwrap();
+                    writer.finish().unwrap();
+                };
+                write_comp("weights/w.safetensors", &w);
+                let graph_rel = format!("deployments/{dep_id}/rank-0/graphs.safetensors");
+                write_comp(&graph_rel, &g_stored);
+
+                let rank = wire::RankBody {
+                    rank: 0,
+                    deployment_id: dep_id.into(),
+                    context: Some(runtime::Context::default()),
+                    allocations: vec![wire::Allocation {
+                        name: "w".into(),
+                        nbytes: 64,
+                        alignment: 256,
+                        address: Some(0x1000),
+                        memory: runtime::Memory::Device as i32,
+                        sizing: None,
+                        relocations: vec![],
+                    }],
+                    initializers: vec![wire::Initializer {
+                        allocation: "w".into(),
+                        destination_offset: 0,
+                        source: Some(wire::PayloadUse {
+                            slice: Some(wire::PayloadSlice {
+                                payload_id: w_id.as_bytes().to_vec(),
+                                offset: 0,
+                                nbytes: 64,
+                            }),
+                            role: wire::PayloadRole::Weights as i32,
+                        }),
+                    }],
+                    resources: vec![wire::ExecutableResource {
+                        resource_id: 1,
+                        kind: wire::ExecutableKind::Graph as i32,
+                        stored: Some(wire::PayloadSlice {
+                            payload_id: g_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: g_stored.len() as u64,
+                        }),
+                        decoded_nbytes: g.len() as u64,
+                        chunk_nbytes: schema::MAX_CHUNK as u32,
+                        chunk_sha256: g_meta.chunk_sha256,
+                    }],
+                    graphs: vec![wire::Graph {
+                        name: "decode".into(),
+                        resource: 1,
+                        node_count: 1,
+                        ..Default::default()
+                    }],
+                    payloads: vec![
+                        wire::PayloadDescriptor {
+                            id: w_id.as_bytes().to_vec(),
+                            nbytes: 64,
+                        },
+                        wire::PayloadDescriptor {
+                            id: g_id.as_bytes().to_vec(),
+                            nbytes: g_stored.len() as u64,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let rank_bytes = rank.encode_to_vec();
+                let dep = wire::DeploymentBody {
+                    deployment_id: dep_id.into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(runtime::ServingContract::default()),
+                    ranks: vec![wire::RankCommitment {
+                        rank: 0,
+                        body_digest: protect::sha256(&rank_bytes).to_vec(),
+                    }],
+                    payloads: vec![
+                        wire::PayloadDescriptor {
+                            id: w_id.as_bytes().to_vec(),
+                            nbytes: 64,
+                        },
+                        wire::PayloadDescriptor {
+                            id: g_id.as_bytes().to_vec(),
+                            nbytes: g_stored.len() as u64,
+                        },
+                        wire::PayloadDescriptor {
+                            id: extra_id.as_bytes().to_vec(),
+                            nbytes: extra_nbytes,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let dep_bytes = dep.encode_to_vec();
+                let core = wire::CoreBody {
+                    format_version: schema::FORMAT_VERSION,
+                    core_id: vec![0x77; 32],
+                    model_identity: "example/conflict-nbytes".into(),
+                    hardware_identity: "sm120".into(),
+                    publisher: Some(wire::PublisherMetadata {
+                        namespace: "example".into(),
+                        official_source: "https://example.invalid/conflict".into(),
+                        license_name: "Example".into(),
+                        ..Default::default()
+                    }),
+                    frontend: Some(Default::default()),
+                    sampling_defaults: Some(Default::default()),
+                    deployments: vec![wire::DeploymentCommitment {
+                        deployment_id: dep_id.into(),
+                        body_digest: protect::sha256(&dep_bytes).to_vec(),
+                    }],
+                    ..Default::default()
+                };
+                let mut builder =
+                    protect::EnvelopeBuilder::new(core.encode_to_vec(), public_key, [0x77; 32])
+                        .unwrap();
+                builder.deployment(0, dep_bytes).unwrap();
+                builder.rank(0, 0, rank_bytes).unwrap();
+                let envelope = builder.sign(&key).unwrap();
+                let locs = wire::LocationSet {
+                    version: schema::FORMAT_VERSION,
+                    locations: vec![
+                        wire::PayloadLocation {
+                            payload_id: w_id.as_bytes().to_vec(),
+                            file: "weights/w.safetensors".into(),
+                            tensor: COMPANION_TENSOR.into(),
+                            external_repository_id: 0,
+                        },
+                        wire::PayloadLocation {
+                            payload_id: g_id.as_bytes().to_vec(),
+                            file: graph_rel,
+                            tensor: COMPANION_TENSOR.into(),
+                            external_repository_id: 0,
+                        },
+                    ],
+                    available_deployments: vec![dep_id.into()],
+                    external_repositories: vec![],
+                }
+                .encode_to_vec();
+                let mut out = File::create(dir.join("model.safetensors")).unwrap();
+                let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+                writer
+                    .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                    .unwrap();
+                writer
+                    .add(reader::LOCATIONS, locs.len() as u64, Source::Bytes(locs))
+                    .unwrap();
+                writer.finish().unwrap();
+                dir
+            };
+        let conflict_id = PayloadId::of(b"shared-id-conflict");
+        let conflict_a =
+            make_signed_with_extra_descriptor("conflict-a", "sm120-tp1-a", conflict_id, 128);
+        let conflict_b =
+            make_signed_with_extra_descriptor("conflict-b", "sm120-tp1-b", conflict_id, 256);
+        let conflict_out = scratch.join("conflict-out");
+        assert!(
+            assemble_deployments(&CombineRequest {
+                sources: &[conflict_a, conflict_b],
+                output: &conflict_out,
+                publishers: std::slice::from_ref(&publisher),
+                accepted: "example",
+                target_accepted: "example",
+                target_publisher: None,
+                key: &key,
+            })
+            .is_err(),
+            "conflicting PayloadDescriptor.nbytes for one PayloadId must be rejected"
+        );
+        assert!(!conflict_out.exists());
     }
 }

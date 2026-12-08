@@ -359,6 +359,16 @@ fn companion_name(
     Err(format!("cannot assign a unique companion path to payload {identity}").into())
 }
 
+/// Outcome of [`Root::deduplicate_staged_companions`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeduplicationReport {
+    /// Companion files replaced with hardlinks to verified shared objects under `blobs/`.
+    pub deduplicated: usize,
+    /// Verified companion files kept as standalone staged copies because deduplication was skipped
+    /// (for example, a pre-existing corrupt blob under `blobs/` or cross-device hardlink failure).
+    pub skipped: usize,
+}
+
 impl Root {
     /// Valid optional derivation sources for already located selected targets.
     ///
@@ -512,6 +522,18 @@ impl Drop for PlanPins {
 /// objects, the selected catalog, ordered derivations, and the minimal remote
 /// payload locations. Fields are private so callers cannot present a plan built
 /// from different metadata.
+/// One remote companion file required by an acquisition plan, with its optional
+/// external Hugging Face repository locator from unsigned `flare.locations`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RemoteFile {
+    /// Relative companion path within the target repository and core layout.
+    pub relative: String,
+    /// Optional `(repository, commit_sha)` when the payload location names an
+    /// external repository hint. An empty `repository` string names the core's
+    /// own repository at `commit_sha`.
+    pub external_repository: Option<(String, String)>,
+}
+
 pub struct AcquisitionPlan<'a> {
     source: CoreSource<'a>,
     required: BTreeMap<Vec<u8>, (PayloadId, u64)>,
@@ -519,13 +541,27 @@ pub struct AcquisitionPlan<'a> {
     available: BTreeMap<PayloadId, PathBuf>,
     derivations: Vec<derivation::Derivation>,
     remote: BTreeMap<Vec<u8>, (String, String)>,
+    remote_external: BTreeMap<Vec<u8>, (String, String)>,
     local: BTreeSet<Vec<u8>>,
     retained_available: BTreeSet<PayloadId>,
     progress: Option<progress::AcquisitionProgress>,
     pins: Option<PlanPins>,
+    adopt_companions: bool,
 }
 
 impl AcquisitionPlan<'_> {
+    /// Adopt canonical companion wrapper files from the source directory by
+    /// hardlinking instead of copying when installing into the cache.
+    ///
+    /// Callers must own the synced source companion files and must not modify
+    /// them after installation because adopted files become immutable cache
+    /// objects. Non-canonical wrappers and cross-filesystem sources fall back
+    /// to copying automatically.
+    pub fn adopt_companions(mut self) -> Self {
+        self.adopt_companions = true;
+        self
+    }
+
     /// Minimal non-primary files that must be fetched before installation.
     pub fn remote_files(&self) -> Vec<String> {
         let files: BTreeSet<String> = self
@@ -535,6 +571,22 @@ impl AcquisitionPlan<'_> {
             .map(|(file, _)| file.clone())
             .collect();
         files.into_iter().collect()
+    }
+
+    /// Minimal non-primary files that must be fetched before installation,
+    /// retaining any unsigned external repository hint for each companion file.
+    pub fn remote_specs(&self) -> Vec<RemoteFile> {
+        let mut specs = BTreeSet::new();
+        for (id, (file, _)) in &self.remote {
+            if file.is_empty() {
+                continue;
+            }
+            specs.insert(RemoteFile {
+                relative: file.clone(),
+                external_repository: self.remote_external.get(id).cloned(),
+            });
+        }
+        specs.into_iter().collect()
     }
 
     /// Rebind the plan to a transport copy whose primary and relative companion
@@ -675,6 +727,26 @@ impl Root {
         progress: Option<&progress::AcquisitionProgress>,
     ) -> Result<AcquisitionPlan<'a>> {
         let progress = progress.cloned();
+        let ext_hints: BTreeMap<u32, (String, String)> = source
+            .metadata
+            .locations
+            .external_repositories
+            .iter()
+            .map(|hint| (hint.id, (hint.repository.clone(), hint.commit_sha.clone())))
+            .collect();
+        let placed_external: BTreeMap<Vec<u8>, (String, String)> = source
+            .metadata
+            .locations
+            .locations
+            .iter()
+            .filter_map(|location| {
+                (location.external_repository_id != 0).then(|| {
+                    ext_hints
+                        .get(&location.external_repository_id)
+                        .map(|hint| (location.payload_id.clone(), hint.clone()))
+                })?
+            })
+            .collect();
         let placed: BTreeMap<Vec<u8>, (String, String)> = source
             .metadata
             .locations
@@ -1109,6 +1181,10 @@ impl Root {
                 remote.remove(identity.as_bytes().as_slice());
             }
         }
+        let remote_external: BTreeMap<Vec<u8>, (String, String)> = remote
+            .keys()
+            .filter_map(|id| placed_external.get(id).map(|hint| (id.clone(), hint.clone())))
+            .collect();
         Ok(AcquisitionPlan {
             source,
             required,
@@ -1116,10 +1192,12 @@ impl Root {
             available,
             derivations: ordered,
             remote,
+            remote_external,
             local,
             retained_available,
             progress,
             pins,
+            adopt_companions: false,
         })
     }
 
@@ -1167,10 +1245,12 @@ impl Root {
             available,
             derivations,
             remote,
+            remote_external: _,
             local,
             retained_available,
             progress,
             pins: _pins,
+            adopt_companions,
         } = plan;
         let placed: BTreeMap<Vec<u8>, (String, String)> = source
             .metadata
@@ -1248,6 +1328,7 @@ impl Root {
                     payload_id: id,
                     file,
                     tensor,
+                    external_repository_id: 0,
                 });
                 continue;
             }
@@ -1258,6 +1339,7 @@ impl Root {
                 payload_id: id,
                 file: companion,
                 tensor: COMPANION_TENSOR.to_string(),
+                external_repository_id: 0,
             });
         }
         let remote_ids: BTreeSet<Vec<u8>> = remote.keys().cloned().collect();
@@ -1316,8 +1398,10 @@ impl Root {
                 fs::create_dir_all(parent).map_err(failure)?;
             }
             let groups: Vec<Vec<RemoteEntry>> = by_file.into_values().collect();
-            const INSTALL_WORKERS: usize = 8;
-            let worker_count = groups.len().min(INSTALL_WORKERS).max(1);
+            let worker_count = groups
+                .len()
+                .min(install_worker_limit_for_host(crate::os::total_host_memory()))
+                .max(1);
             if worker_count == 1 {
                 for group in &groups {
                     let payloads = source
@@ -1325,13 +1409,12 @@ impl Root {
                         .payloads(&catalog, group.iter().map(|entry| entry.id.as_slice()))?;
                     for entry in group {
                         let slice = payloads.get(&entry.id)?.clone();
-                        let object = self.insert_payload(
+                        let object = self.install_remote_slice(
                             entry.identity,
-                            slice.len(),
-                            ProgressReader {
-                                inner: SliceReader { slice: slice.clone(), offset: 0 },
-                                progress: progress.clone(),
-                            },
+                            slice,
+                            &entry.file,
+                            adopt_companions && !entry.embedded,
+                            progress.as_ref(),
                         )?;
                         if let Some(companion) = &entry.companion {
                             staging.link_shared(&object, companion)?;
@@ -1387,13 +1470,12 @@ impl Root {
                                         return Ok(());
                                     }
                                     let slice = payloads.get(&entry.id)?.clone();
-                                    let object = self.insert_payload(
+                                    let object = self.install_remote_slice(
                                         entry.identity,
-                                        slice.len(),
-                                        ProgressReader {
-                                            inner: SliceReader { slice, offset: 0 },
-                                            progress: progress_ref.clone(),
-                                        },
+                                        slice,
+                                        &entry.file,
+                                        adopt_companions && !entry.embedded,
+                                        progress_ref.as_ref(),
                                     )?;
                                     if let Some(companion) = &entry.companion {
                                         staging_ref.link_shared(&object, companion)?;
@@ -1433,6 +1515,7 @@ impl Root {
                             payload_id: entry.id,
                             file: entry.file,
                             tensor: entry.tensor,
+                            external_repository_id: 0,
                         });
                     } else {
                         let companion = entry.companion.expect("non-embedded entry has companion");
@@ -1446,6 +1529,7 @@ impl Root {
                             payload_id: entry.id,
                             file: companion,
                             tensor: COMPANION_TENSOR.to_string(),
+                            external_repository_id: 0,
                         });
                     }
                 }
@@ -1487,7 +1571,12 @@ impl Root {
                 if derivation_sources.contains(&identity) {
                     source_files.insert(identity, SourceBacking::Primary(tensor.clone()));
                 }
-                locations.push(wire::PayloadLocation { payload_id: id, file, tensor });
+                locations.push(wire::PayloadLocation {
+                    payload_id: id,
+                    file,
+                    tensor,
+                    external_repository_id: 0,
+                });
                 continue;
             }
             let Ok(companion) = companion_name(&file, &tensor, identity, &mut used) else {
@@ -1505,6 +1594,7 @@ impl Root {
                 payload_id: id,
                 file: companion,
                 tensor: COMPANION_TENSOR.to_string(),
+                external_repository_id: 0,
             });
         }
 
@@ -1577,6 +1667,7 @@ impl Root {
                 payload_id: identity.as_bytes().to_vec(),
                 file: companion,
                 tensor: COMPANION_TENSOR.to_string(),
+                external_repository_id: 0,
             });
         }
         for id in required.keys() {
@@ -1586,6 +1677,136 @@ impl Root {
         }
         write_primary(&staging, &source, locations, progress.as_ref())?;
         staging.commit()
+    }
+
+    /// Install verified single-tensor companion files in a staged directory core
+    /// into the shared content-addressed blob store and replace them with hardlinks
+    /// to those shared blobs.
+    ///
+    /// Staged-companion structural, symlink, path-escape, format, extra-tensor, and
+    /// digest violations return `Err`. Recoverable blob-store obstacles (such as a
+    /// pre-existing corrupt blob under `blobs/` or cross-device hardlink failure)
+    /// skip only the affected companion, leaving its verified staged copy intact and
+    /// continuing to deduplicate remaining companions.
+    pub fn deduplicate_staged_companions(
+        &self,
+        staging: &Staging,
+        primary: &Path,
+    ) -> Result<DeduplicationReport> {
+        if staging.root.path() != self.path() {
+            return Err("staging tree belongs to another cache".into());
+        }
+        let metadata = reader::Metadata::open(primary)?;
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for location in &metadata.locations.locations {
+            if !location.file.is_empty() {
+                *counts.entry(location.file.as_str()).or_default() += 1;
+            }
+        }
+        let mut report = DeduplicationReport::default();
+        for location in &metadata.locations.locations {
+            if location.file.is_empty()
+                || location.tensor != COMPANION_TENSOR
+                || counts.get(location.file.as_str()).copied().unwrap_or(0) != 1
+            {
+                continue;
+            }
+            validate_relative_path(&location.file)?;
+            let path = staging.directory().join(&location.file);
+            match fs::symlink_metadata(&path) {
+                Ok(info) if info.file_type().is_symlink() => {
+                    return Err(format!("staged companion {} is a symlink", location.file).into());
+                }
+                Ok(info) if info.is_file() => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "staged companion {} is not a regular file",
+                        location.file
+                    )
+                    .into());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(failure(error)),
+            }
+            let identity = PayloadId::from_bytes(
+                location
+                    .payload_id
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "payload identity is not 32 bytes".to_string())?,
+            );
+            // Open every path component without following symlinks before inspecting headers.
+            let (_resolved, file) = open_relative(staging.directory(), &location.file)?;
+            let container = Container::open_pinned(file)?;
+            if container.format() != PAYLOAD_FORMAT {
+                return Err(format!(
+                    "staged companion {} has unsupported container format {:?}",
+                    location.file,
+                    container.format()
+                )
+                .into());
+            }
+            let payload_tensors: Vec<&str> = container.payload_names().collect();
+            if payload_tensors.as_slice() != [COMPANION_TENSOR] {
+                return Err(format!(
+                    "staged companion {} is not a single-tensor {} container (found {:?})",
+                    location.file, COMPANION_TENSOR, payload_tensors
+                )
+                .into());
+            }
+            let slice = container.tensor(COMPANION_TENSOR)?;
+            let actual = slice.digest()?;
+            if actual != identity {
+                return Err(format!(
+                    "staged companion {} digest {actual} does not match its declared identity {identity}",
+                    location.file
+                )
+                .into());
+            }
+            let object = if let Some(existing) = self.payload(identity)? {
+                if validate_hit(&existing, identity, slice.len(), None).is_err() {
+                    // Pre-existing cached blob is corrupt on disk; preserve the verified
+                    // staged companion and continue deduplicating remaining files.
+                    report.skipped += 1;
+                    continue;
+                }
+                existing
+            } else {
+                match self.insert_payload(
+                    identity,
+                    slice.len(),
+                    SliceReader { slice, offset: 0 },
+                ) {
+                    Ok(object) => object,
+                    Err(_) if self.payload(identity)?.is_some() => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let parent = path
+                .parent()
+                .ok_or_else(|| "staged companion has no parent directory".to_string())?;
+            let temp = parent.join(format!(".dedup-{}.safetensors", token()));
+            {
+                let _publication = Lock::shared(self.publication_lock())?;
+                match fs::hard_link(object.path(), &temp) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                        report.skipped += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(failure(error)),
+                }
+            }
+            if let Err(error) = fs::rename(&temp, &path) {
+                let _ = fs::remove_file(&temp);
+                return Err(failure(error));
+            }
+            report.deduplicated += 1;
+        }
+        Ok(report)
     }
 
     /// Open or create the cache directory structure under `root`.
@@ -1960,6 +2181,36 @@ impl Root {
             let _ = remove_file(&staged);
         }
         result
+    }
+
+    /// Install one planned payload slice into the object store, adopting a
+    /// canonical companion file by hardlink when enabled and falling back to
+    /// copying otherwise.
+    fn install_remote_slice(
+        &self,
+        identity: PayloadId,
+        slice: Slice,
+        label: &str,
+        adopt: bool,
+        progress: Option<&progress::AcquisitionProgress>,
+    ) -> Result<PayloadObject> {
+        if adopt
+            && let Some(object) = self.adopt_companion(identity, &slice, label)?
+        {
+            if let Some(progress) = progress {
+                progress.record_local_source_bytes(slice.len());
+                progress.record_verification_bytes(slice.len());
+            }
+            return Ok(object);
+        }
+        self.insert_payload(
+            identity,
+            slice.len(),
+            ProgressReader {
+                inner: SliceReader { slice, offset: 0 },
+                progress: progress.cloned(),
+            },
+        )
     }
 
     /// Adopt the complete, durable companion wrapper file that holds `slice` as
@@ -3807,6 +4058,17 @@ impl<'a> CoreSource<'a> {
 /// source header grant nothing: any other `frontend.*` entry is ignored, and
 /// asset bytes keep their signed lengths. The primary streams into its staged
 /// file, so no payload-sized buffer is ever formed.
+const INSTALL_WORKERS: usize = 8;
+const LOW_RAM_INSTALL_WORKERS: usize = 4;
+const LOW_RAM_THRESHOLD_BYTES: u64 = 16 << 30;
+
+fn install_worker_limit_for_host(total_host_ram: Option<u64>) -> usize {
+    match total_host_ram {
+        Some(bytes) if bytes > 0 && bytes < LOW_RAM_THRESHOLD_BYTES => LOW_RAM_INSTALL_WORKERS,
+        _ => INSTALL_WORKERS,
+    }
+}
+
 fn write_primary(
     staging: &Staging,
     source: &CoreSource<'_>,
@@ -3847,6 +4109,7 @@ fn write_primary(
         version: metadata.locations.version,
         locations,
         available_deployments: source.deployments.clone(),
+        external_repositories: Vec::new(),
     }
     .encode_to_vec();
     writer.add(
@@ -6071,7 +6334,7 @@ mod tests {
             published.push(PublishPayload {
                 role: pwire::PayloadRole::Weights,
                 relative: format!("weights/{name}.safetensors"),
-                source: export::pin_file(&path, bytes.len() as u64).unwrap(),
+                source: export::pin_file(&path, bytes.len() as u64).unwrap().into(),
                 id: PayloadId::of(bytes),
                 tensor: None,
             });
@@ -6214,6 +6477,7 @@ mod tests {
             version: metadata.locations.version,
             locations: preserved,
             available_deployments: metadata.locations.available_deployments.clone(),
+            external_repositories: metadata.locations.external_repositories.clone(),
         };
         let bytes = Message::encode_to_vec(&set);
         writer
@@ -6291,6 +6555,7 @@ mod tests {
             version: metadata.locations.version,
             locations: preserved,
             available_deployments: metadata.locations.available_deployments.clone(),
+            external_repositories: metadata.locations.external_repositories.clone(),
         };
         let bytes = Message::encode_to_vec(&set);
         writer
@@ -6349,7 +6614,7 @@ mod tests {
         let payload = |relative: &str, path: &std::path::Path, bytes: &[u8]| PublishPayload {
             role: pwire::PayloadRole::Weights,
             relative: relative.into(),
-            source: export::pin_file(path, bytes.len() as u64).unwrap(),
+            source: export::pin_file(path, bytes.len() as u64).unwrap().into(),
             id: PayloadId::of(bytes),
             tensor: None,
         };
@@ -6406,7 +6671,9 @@ mod tests {
         let asset_payload = PublishPayload {
             role: pwire::PayloadRole::Frontend,
             relative: String::new(),
-            source: export::pin_file(&asset_path, asset_bytes.len() as u64).unwrap(),
+            source: export::pin_file(&asset_path, asset_bytes.len() as u64)
+                .unwrap()
+                .into(),
             id: asset_id,
             tensor: Some("frontend.tokenizer".into()),
         };
@@ -6612,6 +6879,7 @@ mod tests {
                 payload_id: id.as_bytes().to_vec(),
                 file: "model.safetensors.safetensors".into(),
                 tensor: "leaf".into(),
+                external_repository_id: 0,
             }],
             None,
             &[],
@@ -6674,11 +6942,13 @@ mod tests {
                     payload_id: first_id.as_bytes().to_vec(),
                     file: "weights/container.safetensors".into(),
                     tensor: "part".into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: second_id.as_bytes().to_vec(),
                     file: "weights/container/part.safetensors.safetensors".into(),
                     tensor: "leaf".into(),
+                    external_repository_id: 0,
                 },
             ],
             None,
@@ -7115,11 +7385,13 @@ mod tests {
                     payload_id: target_id.as_bytes().to_vec(),
                     file: "weights/target.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: source_id.as_bytes().to_vec(),
                     file: "weights/source.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
             ],
             Some(wire::DerivationSet {
@@ -7203,6 +7475,7 @@ mod tests {
                 payload_id: target_id.as_bytes().to_vec(),
                 file: "weights/target.safetensors".into(),
                 tensor: COMPANION_TENSOR.into(),
+                external_repository_id: 0,
             }],
             Some(wire::DerivationSet {
                 version: derivation::DERIVATION_VERSION,
@@ -7285,11 +7558,13 @@ mod tests {
                     payload_id: target_id.as_bytes().to_vec(),
                     file: "weights/target.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: canonical_id.as_bytes().to_vec(),
                     file: "weights/canonical.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
             ],
             Some(wire::DerivationSet {
@@ -7366,21 +7641,25 @@ mod tests {
                     payload_id: target_id.as_bytes().to_vec(),
                     file: "weights/target.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: target2_id.as_bytes().to_vec(),
                     file: "weights/target2.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: source_id.as_bytes().to_vec(),
                     file: "weights/source.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: source2_id.as_bytes().to_vec(),
                     file: "weights/source2.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
             ],
             Some(wire::DerivationSet {
@@ -7653,11 +7932,13 @@ mod tests {
                     payload_id: target_id.as_bytes().to_vec(),
                     file: "weights/target.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: source_id.as_bytes().to_vec(),
                     file: "weights/source.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
             ],
             Some(wire::DerivationSet {
@@ -7765,11 +8046,13 @@ mod tests {
                     payload_id: target_id.as_bytes().to_vec(),
                     file: "weights/target.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: source_id.as_bytes().to_vec(),
                     file: "weights/source.safetensors".into(),
                     tensor: COMPANION_TENSOR.into(),
+                    external_repository_id: 0,
                 },
             ],
             Some(wire::DerivationSet {
@@ -8142,11 +8425,13 @@ mod tests {
                     payload_id: first_id.as_bytes().to_vec(),
                     file: String::new(),
                     tensor: "part0".into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: second_id.as_bytes().to_vec(),
                     file: String::new(),
                     tensor: "part1".into(),
+                    external_repository_id: 0,
                 },
             ],
             &[("part0", first), ("part1", second)],
@@ -8201,11 +8486,13 @@ mod tests {
                     payload_id: first_id.as_bytes().to_vec(),
                     file: "weights/container.safetensors".into(),
                     tensor: "part0".into(),
+                    external_repository_id: 0,
                 },
                 wire::PayloadLocation {
                     payload_id: second_id.as_bytes().to_vec(),
                     file: "weights/container.safetensors".into(),
                     tensor: "part1".into(),
+                    external_repository_id: 0,
                 },
             ],
             None,
@@ -8260,6 +8547,7 @@ mod tests {
             payload_id: id.as_bytes().to_vec(),
             file: format!("weights/{name}.safetensors"),
             tensor: COMPANION_TENSOR.into(),
+            external_repository_id: 0,
         };
         let unusable = wire::Derivation {
             target_payload_id: target2_id.as_bytes().to_vec(),
@@ -8380,7 +8668,7 @@ mod tests {
             PublishPayload {
                 role: pwire::PayloadRole::Weights,
                 relative: format!("weights/{name}.safetensors"),
-                source: export::pin_file(&path, bytes.len() as u64).unwrap(),
+                source: export::pin_file(&path, bytes.len() as u64).unwrap().into(),
                 id: PayloadId::of(bytes),
                 tensor: None,
             }
@@ -8860,6 +9148,423 @@ mod tests {
             "pruning without a default ref must not create one"
         );
     }
+
+    #[test]
+    fn install_worker_limit_caps_low_ram_hosts() {
+        assert_eq!(install_worker_limit_for_host(Some(8 << 30)), 4);
+        assert_eq!(install_worker_limit_for_host(Some(15 << 30)), 4);
+        assert_eq!(install_worker_limit_for_host(Some(16 << 30)), 8);
+        assert_eq!(install_worker_limit_for_host(Some(128 << 30)), 8);
+        assert_eq!(install_worker_limit_for_host(None), 8);
+    }
+
+    #[test]
+    fn acquisition_plan_exposes_external_repository_hints_and_install_clears_them() {
+        use prost::Message;
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let directory = temporary.0.join("external-hint");
+        let bytes = b"external-weight-payload-bytes";
+        let id = PayloadId::of(bytes);
+        let publisher = publish_fixture(&directory, &[("target", bytes)], &[(id, 0)]);
+
+        let sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let metadata = reader::Metadata::open(&directory).unwrap();
+        let mut locations = metadata.locations.clone();
+        locations.external_repositories.push(wire::ExternalRepositoryHint {
+            id: 1,
+            repository: "example-org/example-weights".into(),
+            commit_sha: sha.into(),
+        });
+        let target_loc = locations
+            .locations
+            .iter_mut()
+            .find(|loc| loc.payload_id == id.as_bytes().as_slice())
+            .unwrap();
+        target_loc.external_repository_id = 1;
+        let expected_relative = target_loc.file.clone();
+
+        let path = directory.join("model.safetensors");
+        let temp_primary = directory.join("primary.ext");
+        let mut out = File::create(&temp_primary).unwrap();
+        let mut writer =
+            crate::core::container::Writer::new(&mut out, crate::core::container::PAYLOAD_FORMAT)
+                .unwrap();
+        for name in metadata.primary().tensor_names() {
+            if name == reader::LOCATIONS
+                || name.starts_with(crate::core::container::ALIGNMENT_PREFIX)
+            {
+                continue;
+            }
+            let tensor = metadata.primary().tensor(name).unwrap();
+            writer
+                .add(
+                    name,
+                    tensor.len(),
+                    crate::core::container::Source::Slice(tensor),
+                )
+                .unwrap();
+        }
+        let encoded = locations.encode_to_vec();
+        writer
+            .add(
+                reader::LOCATIONS,
+                encoded.len() as u64,
+                crate::core::container::Source::Bytes(encoded),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        out.sync_all().unwrap();
+        drop(out);
+        drop(metadata);
+        replace_sealed(&temp_primary, &path);
+
+        let selection = protection::Selection::Deployment {
+            deployment: 0,
+            rank: None,
+        };
+        let core = CoreSource::open(&directory, std::slice::from_ref(&publisher), selection)
+            .unwrap();
+        let plan = root
+            .plan_acquisition(core, &derivation::Limits::default())
+            .unwrap();
+        let spec = plan
+            .remote_specs()
+            .into_iter()
+            .find(|s| s.relative == expected_relative)
+            .expect("external payload must appear in remote_specs");
+        assert_eq!(
+            spec.external_repository,
+            Some(("example-org/example-weights".into(), sha.into()))
+        );
+
+        let entry = root.install_planned(plan, "ext-model", "entry").unwrap();
+        let installed = reader::Metadata::open(entry.directory()).unwrap();
+        assert!(installed.locations.external_repositories.is_empty());
+        assert!(
+            installed
+                .locations
+                .locations
+                .iter()
+                .all(|loc| loc.external_repository_id == 0)
+        );
+    }
+
+    #[test]
+    fn deduplicate_staged_companions_shares_inodes_through_blob_store() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let source_dir = temporary.0.join("dedup-source");
+        let bytes = b"shared-lcm-shard-bytes-0123456789";
+        let id = PayloadId::of(bytes);
+        let _publisher = publish_fixture(&source_dir, &[("shard", bytes)], &[(id, 0)]);
+
+        let staging = root.stage("dedup-model", "entry-1").unwrap();
+        super::copy_tree(&source_dir, staging.directory()).unwrap();
+        let report = root
+            .deduplicate_staged_companions(&staging, &staging.directory().join("model.safetensors"))
+            .unwrap();
+        assert!(report.deduplicated >= 1);
+        assert_eq!(report.skipped, 0);
+        let entry1 = staging.commit().unwrap();
+        let blob = root.payload(id).unwrap().expect("blob must be installed");
+
+        let staging2 = root.stage("dedup-model", "entry-2").unwrap();
+        super::copy_tree(&source_dir, staging2.directory()).unwrap();
+        let report2 = root
+            .deduplicate_staged_companions(
+                &staging2,
+                &staging2.directory().join("model.safetensors"),
+            )
+            .unwrap();
+        assert_eq!(report2, report);
+        let entry2 = staging2.commit().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = reader::Metadata::open(entry1.directory()).unwrap();
+            let loc = meta
+                .locations
+                .locations
+                .iter()
+                .find(|loc| loc.payload_id == id.as_bytes().as_slice())
+                .unwrap();
+            let ino_blob = fs::metadata(blob.path()).unwrap().ino();
+            let ino1 = fs::metadata(entry1.directory().join(&loc.file)).unwrap().ino();
+            let ino2 = fs::metadata(entry2.directory().join(&loc.file)).unwrap().ino();
+            assert_eq!(ino_blob, ino1);
+            assert_eq!(ino_blob, ino2);
+        }
+    }
+
+    #[test]
+    fn deduplicate_staged_companions_rejects_symlinks_multi_tensor_wrong_format_and_corruption() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let source_dir = temporary.0.join("dedup-adv-source");
+        let bytes = b"adversarial-companion-payload-bytes";
+        let id = PayloadId::of(bytes);
+        let _publisher = publish_fixture(&source_dir, &[("shard", bytes)], &[(id, 0)]);
+
+        let meta = reader::Metadata::open(&source_dir).unwrap();
+        let loc = meta
+            .locations
+            .locations
+            .iter()
+            .find(|loc| loc.payload_id == id.as_bytes().as_slice())
+            .unwrap()
+            .clone();
+
+        // 1. Symlink staged companion must be rejected without following or mutating target.
+        #[cfg(unix)]
+        {
+            let staging = root.stage("adv-symlink", "entry").unwrap();
+            super::copy_tree(&source_dir, staging.directory()).unwrap();
+            let target_outside = temporary.0.join("outside-target.safetensors");
+            fs::copy(staging.directory().join(&loc.file), &target_outside).unwrap();
+            let staged_path = staging.directory().join(&loc.file);
+            fs::remove_file(&staged_path).unwrap();
+            std::os::unix::fs::symlink(&target_outside, &staged_path).unwrap();
+            let err = root
+                .deduplicate_staged_companions(
+                    &staging,
+                    &staging.directory().join("model.safetensors"),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+            assert!(fs::symlink_metadata(&staged_path).unwrap().file_type().is_symlink());
+            assert!(root.payload(id).unwrap().is_none());
+            staging.abort();
+        }
+
+        // 2. Multi-tensor companion (extra tensor alongside flare.payload) must be rejected without data loss.
+        {
+            let staging = root.stage("adv-multitensor", "entry").unwrap();
+            super::copy_tree(&source_dir, staging.directory()).unwrap();
+            let staged_path = staging.directory().join(&loc.file);
+            let extra = b"preserve-me-extra-tensor";
+            {
+                let mut file = File::create(&staged_path).unwrap();
+                let mut writer = Writer::new(&mut file, PAYLOAD_FORMAT).unwrap();
+                writer
+                    .add(
+                        COMPANION_TENSOR,
+                        bytes.len() as u64,
+                        Source::Bytes(bytes.to_vec()),
+                    )
+                    .unwrap();
+                writer
+                    .add("extra.keep", extra.len() as u64, Source::Bytes(extra.to_vec()))
+                    .unwrap();
+                writer.finish().unwrap();
+                file.sync_all().unwrap();
+            }
+            let err = root
+                .deduplicate_staged_companions(
+                    &staging,
+                    &staging.directory().join("model.safetensors"),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("single-tensor"), "unexpected error: {err}");
+            // Verify both tensors remain intact on disk.
+            let container = Container::open(&staged_path).unwrap();
+            let mut got_extra = vec![0u8; extra.len()];
+            container
+                .tensor("extra.keep")
+                .unwrap()
+                .read_at(0, &mut got_extra)
+                .unwrap();
+            assert_eq!(got_extra, extra);
+            assert_eq!(
+                container.tensor(COMPANION_TENSOR).unwrap().digest().unwrap(),
+                id
+            );
+            assert!(root.payload(id).unwrap().is_none());
+            staging.abort();
+        }
+
+        // 3. Unsupported container format must be rejected without modifying the staged file.
+        {
+            let staging = root.stage("adv-format", "entry").unwrap();
+            super::copy_tree(&source_dir, staging.directory()).unwrap();
+            let staged_path = staging.directory().join(&loc.file);
+            {
+                let mut file = File::create(&staged_path).unwrap();
+                let mut writer = Writer::new(&mut file, "foreign-format").unwrap();
+                writer
+                    .add(
+                        COMPANION_TENSOR,
+                        bytes.len() as u64,
+                        Source::Bytes(bytes.to_vec()),
+                    )
+                    .unwrap();
+                writer.finish().unwrap();
+                file.sync_all().unwrap();
+            }
+            let err = root
+                .deduplicate_staged_companions(
+                    &staging,
+                    &staging.directory().join("model.safetensors"),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unsupported container format"), "unexpected error: {err}");
+            assert!(root.payload(id).unwrap().is_none());
+            staging.abort();
+        }
+
+        // 4. Corrupt staged companion must fail digest verification without poisoning blobs/.
+        {
+            let staging = root.stage("adv-corrupt-staged", "entry").unwrap();
+            super::copy_tree(&source_dir, staging.directory()).unwrap();
+            let staged_path = staging.directory().join(&loc.file);
+            let mut bad_bytes = bytes.to_vec();
+            bad_bytes[0] ^= 0xff;
+            {
+                let mut file = File::create(&staged_path).unwrap();
+                let mut writer = Writer::new(&mut file, PAYLOAD_FORMAT).unwrap();
+                writer
+                    .add(
+                        COMPANION_TENSOR,
+                        bad_bytes.len() as u64,
+                        Source::Bytes(bad_bytes),
+                    )
+                    .unwrap();
+                writer.finish().unwrap();
+                file.sync_all().unwrap();
+            }
+            let err = root
+                .deduplicate_staged_companions(
+                    &staging,
+                    &staging.directory().join("model.safetensors"),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("does not match"), "unexpected error: {err}");
+            assert!(
+                root.payload(id).unwrap().is_none(),
+                "corrupt staged companion must never populate blobs/"
+            );
+            staging.abort();
+        }
+
+        // 5. Corrupt pre-existing cached blob skips only that companion without replacing it,
+        //    while continuing to deduplicate remaining healthy companions (including aligned ones).
+        {
+            let source2_dir = temporary.0.join("dedup-partial-source");
+            let bytes_a = b"companion-a-corrupt-existing-blob-bytes";
+            let bytes_b = b"companion-b-healthy-aligned-payload-bytes";
+            let id_a = PayloadId::of(bytes_a);
+            let id_b = PayloadId::of(bytes_b);
+            let _publisher2 = publish_fixture(
+                &source2_dir,
+                &[("shard-a", bytes_a), ("shard-b", bytes_b)],
+                &[(id_a, 0), (id_b, 8)],
+            );
+            let meta2 = reader::Metadata::open(&source2_dir).unwrap();
+            let loc_a = meta2
+                .locations
+                .locations
+                .iter()
+                .find(|l| l.payload_id == id_a.as_bytes().as_slice())
+                .unwrap()
+                .clone();
+            let loc_b = meta2
+                .locations
+                .locations
+                .iter()
+                .find(|l| l.payload_id == id_b.as_bytes().as_slice())
+                .unwrap()
+                .clone();
+
+            // Pre-populate and tamper blob A in place.
+            let inserted = root
+                .insert_payload(id_a, bytes_a.len() as u64, bytes_a.as_slice())
+                .unwrap();
+            let blob_a_path = inserted.path().to_path_buf();
+            drop(inserted);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&blob_a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            #[cfg(not(unix))]
+            {
+                let mut perms = fs::metadata(&blob_a_path).unwrap().permissions();
+                perms.set_readonly(false);
+                fs::set_permissions(&blob_a_path, perms).unwrap();
+            }
+            let mut blob_raw = fs::read(&blob_a_path).unwrap();
+            let last = blob_raw.len() - 1;
+            blob_raw[last] ^= 0xff;
+            fs::write(&blob_a_path, &blob_raw).unwrap();
+
+            let staging = root.stage("adv-partial-corrupt-blob", "entry").unwrap();
+            super::copy_tree(&source2_dir, staging.directory()).unwrap();
+            // Rewrite staged companion B with an alignment padding tensor alongside
+            // flare.payload to confirm aligned companions are accepted for deduplication.
+            let staged_b = staging.directory().join(&loc_b.file);
+            {
+                let pad_len = 4096usize;
+                let end_b = pad_len + bytes_b.len();
+                let mut header = format!(
+                    r#"{{"__metadata__":{{"format":"{PAYLOAD_FORMAT}"}},"align.000000":{{"dtype":"U8","shape":[{pad_len}],"data_offsets":[0,{pad_len}]}},"{COMPANION_TENSOR}":{{"dtype":"U8","shape":[{}],"data_offsets":[{pad_len},{end_b}]}}}}"#,
+                    bytes_b.len()
+                )
+                .into_bytes();
+                let total_prefix = 8 + header.len();
+                let header_pad = (4096 - total_prefix % 4096) % 4096;
+                header.resize(header.len() + header_pad, b' ');
+                let mut raw = Vec::with_capacity(8 + header.len() + end_b);
+                raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+                raw.extend_from_slice(&header);
+                raw.resize(raw.len() + pad_len, 0u8);
+                raw.extend_from_slice(bytes_b);
+                fs::write(&staged_b, &raw).unwrap();
+            }
+
+            let report = root
+                .deduplicate_staged_companions(
+                    &staging,
+                    &staging.directory().join("model.safetensors"),
+                )
+                .unwrap();
+            assert_eq!(report.skipped, 1, "corrupt blob A must be skipped");
+            assert!(
+                report.deduplicated >= 1,
+                "healthy aligned companion B must still be deduplicated"
+            );
+
+            // Staged companion A must still hold original verified bytes, not the corrupt blob.
+            let staged_a = staging.directory().join(&loc_a.file);
+            let container_a = Container::open(&staged_a).unwrap();
+            assert_eq!(
+                container_a.tensor(COMPANION_TENSOR).unwrap().digest().unwrap(),
+                id_a
+            );
+            // Companion B must be installed in blobs/ and hardlinked to staged_b.
+            let blob_b = root
+                .payload(id_b)
+                .unwrap()
+                .expect("healthy companion B must populate blobs/");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_ne!(
+                    fs::metadata(&staged_a).unwrap().ino(),
+                    fs::metadata(&blob_a_path).unwrap().ino()
+                );
+                assert_eq!(
+                    fs::metadata(&staged_b).unwrap().ino(),
+                    fs::metadata(blob_b.path()).unwrap().ino()
+                );
+            }
+            staging.abort();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -9263,7 +9968,9 @@ mod selection_tests {
                     payloads: vec![PublishPayload {
                         role: pwire::PayloadRole::Weights,
                         relative: "weights/rank-0/weight.safetensors".into(),
-                        source: export::pin_file(&weight_path, weight.len() as u64).unwrap(),
+                        source: export::pin_file(&weight_path, weight.len() as u64)
+                            .unwrap()
+                            .into(),
                         id,
                         tensor: None,
                     }],

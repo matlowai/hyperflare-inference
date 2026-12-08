@@ -1,448 +1,279 @@
 # Prepared model contract
 
 Helios serves captured programs through one `ModelRuntime` and one `Server`.
-Ignition recipes declare their inputs, storage, frontend syntax, and capacities
-in a typed Protobuf `ServingContract`: `DeploymentBody.contract` in
-payload-format cores and `ModelIndex.contract` in logical-resource cores
-([core carriers](manifest.md#native-runtime-core)). Its versioned
-`ModelContract` is decoded as `model::PreparedContract`; there is no per-model
-native implementation or model-name dispatch.
-
-The [Protobuf schema](proto/runtime_core.proto) defines the wire contract.
-The [execution manifest](manifest.md) describes physical buffers, graph handles,
-transport, and completion records. The
-[runtime core design](../docs/runtime-core-design.md) specifies resource
-ownership, signatures, loading, and cache allocation.
+Ignition recipes declare inputs, storage, frontend syntax, and capacities in a
+typed Protobuf `ServingContract` (`DeploymentBody.contract` in payload cores;
+`ModelIndex.contract` in legacy cores; see
+[core carriers](../docs/runtime-core-design.md#2-the-preparation-boundary)).
+`ModelContract` decodes to `model::PreparedContract` with no per-model native
+implementation or model-name dispatch. Wire types live in
+[proto/runtime_core.proto](proto/runtime_core.proto), physical transport in
+[manifest.md](manifest.md), and loading/ownership in
+[runtime-core-design.md](../docs/runtime-core-design.md).
 
 ## Ownership and bootstrap
 
-Recipes in `ignition/recipes/` declare semantic metadata beside their captured
-catalogs. `ignition/preparation/contract.py` provides reusable declarations for
-shared admission, sampling, state transfer, and paged-text components. A recipe
-may bind different buffer names to the same value source. It cannot install
-native scheduling or state-update code.
+Recipes in external packages such as
+[`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes)
+declare semantic metadata alongside captured catalogs;
+`ignition/preparation/contract.py` provides reusable declarations for shared
+admission, sampling, state transfer, and paged-text components. Recipes may bind
+multiple buffer names to one value source but cannot install native scheduling
+or state-update code.
 
 Build Helios with `server,runtime-core`. `NativeModel::load` selects graph
-capacities, loads each rank's resources, and backs declared cache storage.
-`NativeModel::manifests` exposes the resulting execution geometry.
-`Bootstrap::load` validates the prepared contract and loads the tokenizer, chat
-template, and typed frontend settings. `Server::start` starts the native model
-workers and listener. Tensor-parallel peers on the serving host use
-`RankPeers::Threads`; ranks on other hosts connect as `RankPeers::Processes`.
+capacities, loads rank resources, and backs cache storage (`NativeModel::manifests`
+exposes the resulting geometry); `Bootstrap::load` validates the contract and
+loads tokenizer, chat template, and frontend settings; `Server::start` starts
+workers and listener (`RankPeers::Threads` on one host, `RankPeers::Processes`
+across hosts). The native owner retains graphs, CUDA contexts, weights, caches,
+mapped allocations, and workspaces through confirmed drain, with no Python
+calls, CUDA allocation, compilation, or capture during serving. Missing variants
+or inconsistent contracts fail startup; out-of-capacity requests fail admission.
 
-The native owner retains graphs, CUDA contexts, weights, cache storage, mapped
-allocations, and workspaces through confirmed execution drain. Serving performs
-no Python calls, CUDA allocation, compilation, or graph capture. Missing graph
-variants and inconsistent contracts fail startup; requests outside prepared
-capacities fail admission.
-
-Payload cores use `CoreBody.format_version` 2 with a signed payload
-envelope and unsigned `LocationSet`. Each executable resource is one zstd
-level-3 frame with a signed decoded length and compressed-chunk commitments.
-Execution ABI, prepared model contract, and payload format are independent
-version domains. Execution ABI labels do not gate loading; the runtime validates
-the declared layouts and operations. Engine upgrades must preserve support for
-previously supported models without re-export.
-
-Payload format 2 and logical-resource cores with `ProtectedIndex.version` 6
-encode each executable resource as one mandatory zstd level-3 frame.
-Logical-resource cores with `ProtectedIndex.version` 4 are read through the
-authenticated AES-GCM chunk reader. In payload cores, the signed `ExecutableResource` binds its
-stored frame, signed decoded length,
-resource id and kind. `chunk_nbytes` is 4 MiB and `chunk_sha256` covers
-compressed bytes with count `ceil(stored.nbytes / 4 MiB)`. The decoder window is
-capped at 8 MiB and rejects truncated or extra frames, trailing bytes, and
-decoded length mismatch. `authorize` requires the supplied acceptance string to
-exactly equal the signed publisher namespace; signatures authenticate the stored
-frame and its decoded length, while acceptance records trust and license terms.
+Execution ABI, prepared model contract, and container payload format are
+independent version domains. ABI labels do not gate loading; Helios validates
+declared layouts and operations so engine upgrades load supported cores without
+re-export. Container framing, compression, and signatures are specified in
+[the core format design](../docs/core-format-design.md).
 
 ## Serving metadata
 
-`ServingContract` holds the served identifier and aliases, cache identity,
-context and prefill extents, prepared page and snapshot capacities, selected
-concurrency, speculative widths, and serving defaults. Load-time selection may
-reduce captured concurrency and speculative width, ignores any `COPY_DRAFT`
-graphs present in an exported core, and packs inactive sentinel values into any
-bound `COPY_TOKEN_*` or `COPY_GRAMMAR_*` input buffers. Physical cache capacities
-are chosen after graph loading and replace preparation's working-set counts.
-Core defaults fill missing settings; explicit startup options take precedence.
+`ServingContract` declares served names/aliases, cache identity, context and
+prefill extents, prepared page/snapshot capacities, selected concurrency,
+speculative widths, and serving defaults. Load-time selection may narrow
+concurrency and speculative width, ignores any `COPY_DRAFT` graphs, and packs
+inactive sentinels into bound `COPY_TOKEN_*` or `COPY_GRAMMAR_*` inputs.
+Physical cache capacities replace preparation counts after graph load. Core
+defaults fill missing settings while explicit startup options win. Optional
+preparation metadata and weight catalogs do not affect serving even when absent
+or using unfamiliar versions.
 
-The optional core rebuild manifest and per-rank weight catalogs describe
-preparation inputs and stored tensor views. They do not select serving behavior.
-Missing fields, or catalog versions unknown to a serving runtime, leave the
-serving contract and replay path unchanged.
+`ModelContract` (`proto/runtime_core.proto`) carries semantic version 1, 2, or 3
+(exporters write 3), `vocabulary`, `input_vocabulary`, `vision`, `cache`,
+`graphs`, `frontend`, and optional `core_parameters`. Enum zero is unspecified,
+unknown identifiers/versions/semantic JSON fields are rejected, enum numbers are
+stable, and removed wire fields or values must be reserved. Two fields require
+strict structural validation:
 
-`ModelContract` contains:
-
-| Field | Meaning |
-|---|---|
-| `version` | Semantic contract version, 1, 2, or 3; exporters write 3 |
-| `vocabulary` | Valid sampled token range and histogram/mask geometry |
-| `input_vocabulary` | Valid input range, including declared nonsampled image sentinels |
-| `vision` | Feature-slot and per-window feature capacities, patch-to-feature ratio, and captured patch capacities |
-| `cache` | Logical page tokens, attention-history storage, and page-table views |
-| `graphs` | Per-program operation, value bindings, persistent-state accesses, and resource dependencies |
-| `frontend` | Independent parser and image implementation identifiers plus their syntax and layout data |
-| `core_parameters` | Ordered per-request FP32 core parameters, each with a unique nonempty name, finite default, and optional inclusive range |
-
-Every enum has an unspecified zero value, which cannot select an implementation.
-Unknown identifiers, unsupported versions, and unknown semantic JSON fields are
-rejected. Enum numbers are stable; removed wire fields and values must be
-reserved.
+- `vision` (`VisionCapacity` / `VisionCapabilities`) must decode non-null:
+  text-only cores encode explicit zeros (`feature_slots`, `features_per_request`,
+  `max_images`, `patches_per_feature` equal to `0` and empty `patch_capacities`),
+  and absent/null `vision` fails with `invalid type: null, expected struct
+  VisionCapabilities`.
+- Every graph contract's `embedding_tables` indices are checked against the
+  core's embedding-table catalog length; cores without embedding-table resources
+  require empty `embedding_tables` on every graph, and out-of-range entries fail
+  with `graph requires an absent embedding-table resource`.
 
 ## Host values and graph state
 
-Each `GraphContract` names one captured program and declares its operation.
-The operation must agree with the execution catalog. A `ValueBinding` names a
-registered transport destination and an enum-selected source:
+Each `GraphContract` names a captured program whose operation agrees with the
+execution catalog and binds transport destinations to `ValueSource` entries
+(`proto/runtime_core.proto`). `InputIndexing` is explicit (`SCALAR`,
+`SUBMISSION_ROW`, `ACTIVE_ROW`, `REQUEST_ROW`, `PACKED_TOKEN`) with explicit
+offsets and padding: active rows omit inactive tails, submission rows pad across
+request capacity, packed-token indices follow lane token counts, omitted
+transfers retain device bytes, and scratch needs no host source. Transport owns
+`frame_index` and `submission_sequence`.
 
-| Sources | Values supplied by shared packing |
-|---|---|
-| Request identity and lane geometry | Slot, generation, live-row count, query length, lookahead query length, speculative prefix ceiling, sampling decision, and mixed prefill row |
-| Tokens and positions | Prompt tokens, prompt lookahead tokens, scored-prefill target tokens, completed pending token, prompt positions, image feature/context indices, and image feature slot |
-| Cache bindings | Page tables, live state rows, restore source, snapshot destination, and consumed-token endpoints |
-| Admission sampling | Seed bits, sampling parameters, output limit, EOS IDs, full prompt histogram, and grammar mask |
-| Copied proposals | Candidate IDs, count, generation, consumed endpoint, and per-position grammar masks |
-| Constants | Declared integer values and inactive-row padding |
-| Image tensors | Named outputs of the selected image layout implementation |
-| Declared core parameters | One named FP32 value per request row on text forward graphs, bound independently of sampling storage |
+`CORE_PARAMETER` (`ValueSource` 43) binds a nonempty `ValueBinding.parameter`
+matching a unique `ModelContract.core_parameters` entry (nonempty name, finite
+FP32 default, optional inclusive range); other sources leave `parameter` empty.
+Destinations must be contiguous width-one FP32 buffers covering request capacity
+with `SUBMISSION_ROW`, `ACTIVE_ROW`, or `REQUEST_ROW` indexing, zero offset and
+padding, and empty `tensor`. Only text forward graphs (`PREFILL`,
+`TERMINAL_PREFILL`, `SCORED_PREFILL`, `RESUME`, `DECODE`, `SPECULATIVE`,
+`MIXED`) may bind it (never `VISION`, `INIT`, `RESTORE`, `SNAPSHOT`), every
+selected text forward graph must bind every declared parameter, and declarations
+require at least one such graph. Inactive `SUBMISSION_ROW` lanes get `0.0`.
+Admission applies defaults, clamps finite FP32 values to inclusive ranges
+(accepting any finite FP32 when `range` is omitted), canonicalizes `-0.0` to
+`+0.0`, and rejects unknown names or out-of-range numbers (non-finite, above
+`f32::MAX`, or nonzero underflow to FP32 zero). `SAMPLING_PARAMETERS` remains
+six columns.
 
-Indexing is explicit: scalar, submission row, active row, physical request row,
-or packed token. Active rows omit inactive tails; submission rows initialize
-padding across the request capacity. Packed-token indices follow each lane's
-actual token count. Integer offsets and padding are declared separately.
-Omitted transfers retain device bytes; scratch buffers need no host value source.
+Prefill-capable graphs (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`,
+`MIXED`) may bind paired advisory lookahead inputs (`PROMPT_LOOKAHEAD_TOKEN` 41
+on `lookahead_token_ids`, `PACKED_TOKEN`; `PROMPT_LOOKAHEAD_LENGTH` 42 on
+`lookahead_query_lengths`, `Int32`, `SUBMISSION_ROW`, zero offset/padding).
+Packing supplies prompt tokens following each active prefill lane's chunk up to
+buffer capacity (bounded per lane in multi-lane prefill by chunk length and
+remaining budget); lanes with no following chunk and non-prefill mixed lanes get
+zero.
 
-`CORE_PARAMETER` (`ValueSource` 43) requires a nonempty `ValueBinding.parameter`
-matching one unique `ModelContract.core_parameters` declaration; every other
-value source leaves `ValueBinding.parameter` empty. Its destination is a
-contiguous width-one FP32 buffer covering at least the prepared request capacity
-with `SUBMISSION_ROW`, `ACTIVE_ROW`, or `REQUEST_ROW` indexing, zero value
-offset, zero padding, and an empty `tensor` field. `CORE_PARAMETER` bindings
-belong only to text forward graphs (`PREFILL`, `TERMINAL_PREFILL`,
-`SCORED_PREFILL`, `RESUME`, `DECODE`, `SPECULATIVE`, and `MIXED`), not `VISION`,
-`INIT`, `RESTORE`, or `SNAPSHOT` graphs. Every selected text forward graph must
-bind every declared core parameter, and a core with declarations requires at
-least one selected text forward graph, ensuring every forward submission writes
-each active lane's resolved value rather than reading stale slot contents.
-Inactive rows of a `SUBMISSION_ROW` core-parameter binding receive `0.0`. Shared
-admission fills omitted names from declared defaults, clamps finite FP32 request
-values to declared inclusive ranges, accepts any finite FP32 value when `range`
-is omitted, canonicalizes `-0.0` to `+0.0`, and rejects unknown names and values
-outside the finite FP32 range (non-finite numbers, magnitude above `f32::MAX`,
-or nonzero values underflowing to FP32 zero). The six-column
-`SAMPLING_PARAMETERS` layout remains unchanged.
-
-The execution transport owns frame index and submission sequence.
-
-Prefill-capable graphs (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`, `MIXED`)
-may optionally declare the paired advisory lookahead inputs
-`PROMPT_LOOKAHEAD_TOKEN` (`ValueSource` 41, `lookahead_token_ids`, `PACKED_TOKEN`,
-zero offset and zero padding) and `PROMPT_LOOKAHEAD_LENGTH` (`ValueSource` 42,
-`lookahead_query_lengths`, `Int32`, `SUBMISSION_ROW`, zero offset and zero
-padding). For each active prefill lane, shared packing supplies the remaining
-prompt tokens immediately following the current chunk within the lookahead token
-buffer's capacity (giving a single active prefill lane up to the full capacity
-and bounding each lane in a multi-lane prefill batch by its current chunk length
-and remaining budget). Lanes with no following chunk and non-prefill lanes in
-mixed steps receive zero length.
-
-`GraphContract.tuned_bindings` names persistent buffers populated by captured
-startup tuning graphs. Each binding declares the buffer and its producer graph
-name, matching the physical execution descriptor exactly. Producers belong to
-the execution manifest's separate tuning catalog. Their outputs cannot overlap
-request inputs, writable graph state, or cache storage. Startup executes required
-producers before exposing the dependent serving graphs; selection logic belongs
-to the captured producer. See [startup tuning bindings](manifest.md#startup-tuning-bindings).
-
-Shared packing resolves sources, types, extents, and indexing once at startup.
-It uses bounded host staging, initializes admission histograms once, and uploads
-only newly assigned page-table entries. Physical slot generations invalidate
-remembered page-table lengths. Buffers remain alive through execution drain.
-
-A `StateView` describes a byte offset, row stride, and byte extent within a
-registered persistent buffer. Each graph lists read, write, or read/write
-accesses. Device-owned pending tokens name a readable state view. Initialization,
-restoration, prefill, terminal prefill, scored prefill, resume, decode,
-speculative generation, and mixed generation declare writes when they produce
-that state. A host-owned pending token instead declares a value binding.
-Completion dependencies are derived for each selected graph from its actual
-inputs, rather than from the union of another operation's inputs.
+`GraphContract.tuned_bindings` references startup tuning graphs whose outputs
+execute before serving and cannot overlap inputs, writable state, or caches
+([startup tuning bindings](manifest.md#startup-tuning-bindings)). Packing
+resolves bindings once at startup with bounded staging, builds prompt histograms
+once, uploads only fresh page-table entries (invalidated on slot generation
+change), and retains buffers through drain. `StateView` declares offset, stride,
+and extent in persistent buffers with `READ`/`WRITE`/`READ_WRITE` accesses;
+device-owned pending tokens name a readable `StateView` written by producing
+graphs, host-owned ones use a `ValueBinding`, and completion dependencies derive
+per selected graph from its own inputs.
 
 ### Optional terminal prefill
 
-A prepared model under contract version 3 may optionally declare
-`TERMINAL_PREFILL` (`GraphOperation` 14, execution graph kind
-`terminal_prefill`) alongside `PREFILL` for a subset of aligned prefill token
-capacities. Models with asymmetric encoder and decoder prefill use `PREFILL`
-at those capacities to skip trailing continuation layers on intermediate chunks
-and use `TERMINAL_PREFILL` to rebuild complete continuation state at prompt
-ends, prefix-checkpoint boundaries, conditioned-window boundaries, and
-penultimate chunks leaving at most the tail-protection window.
+Under contract version 3, `TERMINAL_PREFILL` (`GraphOperation` 14) may pair with
+`PREFILL` on a subset of aligned prefill capacities so asymmetric
+encoder/decoder models skip trailing continuation layers on intermediate chunks
+and rebuild full state at prompt ends, checkpoint boundaries,
+conditioned-window boundaries, and penultimate chunks leaving at most the
+tail-protection window. Helios derives that tail-protection window as the
+largest `PREFILL` capacity absent from `TERMINAL_PREFILL` (those smaller
+`PREFILL` graphs compute complete state); absent `TERMINAL_PREFILL` capacities
+fall back to `PREFILL`.
 
-Helios derives the tail-protection window from the prepared catalog as the
-largest `PREFILL` capacity absent from the `TERMINAL_PREFILL` catalog; those
-smaller `PREFILL` graphs execute complete continuation state. When a model
-declares no `TERMINAL_PREFILL` graphs, or omits a capacity from the terminal
-catalog, Helios falls back to `PREFILL` with no contract version change.
+### Optional packed multi-request prefill
+
+Under contract version 3, a prepared model may additionally declare multi-request
+`PREFILL` and `TERMINAL_PREFILL` graphs (`2 <= B <= request_slots`,
+`1 <= W <= P`, 64-aligned `max(64, B) <= P <= B * W`,
+`P <= prefill_chunk_size`, `draft_tokens == 0`). Single-request prefill (`B == 1`)
+retains `packed_token_capacity == 0`, and `SCORED_PREFILL` stays `B == 1`.
+Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
+`IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and `IMAGE_RIGHT_CONTEXT` when
+`B >= 2`. `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
+`QUERY_LENGTH` and `SAMPLE_ENABLED` (enabling sampling independently per
+completing lane), packs active tokens contiguously within `P`, and rejects
+image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
 
 ### Complete speculative generation
 
-`SPECULATIVE` is one complete captured generation operation: proposal generation,
-optional confidence and prefix allocation, target verification, and accepted-state
-commit. There are no standalone proposal or verification operations. `DECODE`
-remains ordinary one-token generation. Width-one speculative programs draw no
-proposals and preserve the draft context needed for wider rounds.
+`SPECULATIVE` runs proposal generation, optional GPU confidence/prefix
+allocation, verification, and commit in one captured graph (no standalone
+proposal or verification operations exist); `DECODE` is single-token generation,
+and width-one speculative graphs draw zero proposals (`D = 0`) while keeping
+draft context. Physical extents `B`, `D`, `W`, and `P` are declared in
+[manifest.md#serving-graph-transport](manifest.md#serving-graph-transport). Lane
+limits cannot exceed `min(D + 1, W)` or request output/context limits; the host
+selects cohort and program from completed observations before proposal draws.
 
-Each speculative descriptor declares four independent physical extents:
+Each speculative graph binds either `QUERY_LENGTH` (exact host lengths summing
+to `<= P`) or `SPECULATIVE_PREFIX_LIMIT` (immutable ceilings for GPU causal
+allocation within `P`, with cache reservations covering full ceilings that may
+sum above `P`). GPU allocation multiplies fresh causal FP32 confidence in FP64
+from one pending position per lane, selecting the highest immediate-frontier
+survival probability (ties break by shorter prefix, then original slot; later
+confidence cannot admit a predecessor). Rank-zero confidence broadcasts before
+allocation, cross-rank validation suppresses commit on any rejection, and
+allocation uses no RNG draws. Confidence-producing graphs set
+`confidence_width == D` and write contiguous FP32
+`proposal_confidence[2, request_capacity, draft_capacity]` (`request_capacity =
+Execution.max_active.next_power_of_two()`, `draft_capacity` in
+`1..=completion_token_capacity - 1`) by frame and submission row.
 
-| Extent | Metadata | Meaning |
-|---|---|---|
-| B | `batch_capacity` | Captured request rows |
-| D | `draft_tokens` | Actual proposal draws performed by the captured program |
-| W | `token_capacity` / `verify_tokens` | Per-request target capacity, including the pending token |
-| P | `packed_token_capacity` | Total target rows, explicit even when P = B × W |
+The terminal completion reports offers, accepted drafts, and emitted tokens,
+validated against lane ceilings and `P` before advancing state. Compatible
+decode, speculative, and barrier-free non-terminal prefill graphs may occupy
+both frames; grammar constraints, host-fed pending tokens, history inputs,
+unknown/stale costs, checkpoint/logprobs barriers, and phase transitions require
+completion feedback. String and token-sequence host stops do not disable
+two-frame pipelining or force width one (a matched stop retires any in-flight
+frame without leaking output or publishing a checkpoint). Cancellation keeps
+slots, pages, mailboxes, scratch, and owners through the terminal fence. Engram
+uses two host staging frames per table, reused only after all participating
+ranks retire. Execution and snapshot rows partition by the maximum
+`state_rows_per_request` across selected graphs; graphs own all state updates.
 
-D is not inferred from W: rectangular programs usually have D = W − 1, while a
-confidence program can generate a full block and verify a shorter useful prefix.
-Lane limits cannot exceed `min(D + 1, W)` or request output/context limits.
-The host chooses the cohort and physical program from completed observations
-before that program generates proposals.
+## Sampling and RNG
 
-A speculative program binds exactly one length source. `QUERY_LENGTH` supplies
-exact host-selected per-lane lengths whose total fits P. `SPECULATIVE_PREFIX_LIMIT`
-supplies immutable ceilings; the captured program writes actual query lengths
-and allocates causal prefixes within P. The ceilings may sum to more than P,
-so cache reservations must cover each lane's full ceiling. These bindings derive
-allocation ownership without a model flag or model-name branch.
+Sampling executes inside captured graphs. With replicated TP sampling state,
+rank zero's sample and validity drive every rank via captured broadcasts before
+dependent work or state commits: learned draft proposals broadcast chosen token
+and exact FP32 proposal distribution (at most 64 token/probability pairs), and
+verification broadcasts accepted prefix, output tokens, validity, and RNG
+reservation (replicated floating-point math need not be bit-identical).
 
-Device allocation consumes fresh causal confidence within the complete graph.
-Every lane starts with one pending position. Allocation selects the highest
-immediate-frontier survival probability, multiplying FP32 confidence values in
-FP64. Ties prefer shorter prefixes and then original request slots. Later
-confidence cannot admit a predecessor. Rank-zero confidence is broadcast before
-allocation, and validation agreement suppresses commit on all ranks if a rank
-rejects the cohort. Allocation consumes no random draws; the captured proposal
-and target programs retain their declared RNG reservations.
+Temperature, top-k, top-p, min-p, and penalties share one captured FlashInfer
+sampling path: temperature must be positive (zero is rejected), ABI 6 accepts
+only `sampling_mode="general"`, bounded top-k is unimplemented, and threshold
+ties must never truncate to a fixed candidate count. A captured operation builds
+each slot's penalty histogram from the full prompt token buffer exactly once at
+admission (including on prefix hits); prefill never increments prompt counts
+again, each sampled output token increments once after sampling (including
+prefill and resume-sampling graphs, not on subsequent decode consumption), and
+the histogram stays outside every checkpoint.
 
-A program producing confidence declares `confidence_width`, equal to its actual
-D. `proposal_confidence` is contiguous FP32 storage with shape
-`[2, request_capacity, draft_capacity]`, where
-`request_capacity = Execution.max_active.next_power_of_two()` and
-`draft_capacity` is in draft depth `1..=completion_token_capacity - 1` covering
-every declared output width. Frame index selects the completion frame, and
-submitted rows retain their lane order. There is no unframed confidence layout.
-
-The single terminal completion reports actual offers, accepted drafts, and
-emitted tokens. Helios validates each offer against its reserved lane ceiling
-and the aggregate P before updating request state. Compatible decode and
-speculative programs may occupy both execution frames. Host-fed pending tokens,
-grammar, host stops, history inputs, unknown or stale costs, and operations that
-change phase require completion feedback. Cancellation suppresses publication
-while retaining slots, pages, mailboxes, scratch, and captured owners through
-the terminal fence. Engram uses two host staging frames per table; a frame cannot
-be reused until every participating rank retires its consumer.
-
-`state_rows_per_request` is a per-graph storage requirement. The runtime uses the
-maximum among selected graphs to partition execution and snapshot rows. It is
-not a model capability flag. Captured programs perform state updates and accepted
-speculative-state commits; native code manages the declared storage.
+Server-owned device state stores per-request seeds and counters passed to
+FlashInfer's sampler: each request draws one row with Philox subsequence `0` and
+word offset `4 * counter` for batch-invariant RNG streams, advancing counters
+once per successful live sample and leaving inactive, invalid, or terminal lanes
+unchanged. Never capture PyTorch generator-backed RNG in graphs launched
+directly by Rust because raw replay bypasses PyTorch's replay wrapper
+bookkeeping. Recipes declare complete model-card defaults in
+`DefaultSamplingParameters` (ignoring `generation_config.json` and
+`config.json`; unspecified filters disabled, penalties neutral; missing/invalid
+defaults reject load). Optional inclusive `ranges` (each containing its default
+with valid endpoints) clamp numeric request values; absent ranges fix parameters
+at declared defaults (including cores without range metadata), while seed stays
+request-controlled.
 
 ## Attention histories and cache policy
 
-`CacheContract.page_tokens` is the logical token count represented by one page
-ID. History regions identify paged key/value, paged latent, sliding-window,
-recurrent, or continuation storage. Paged regions name their actual cache planes
-and compression ratio in tokens per record. Sliding windows declare their token
-extent. Continuation rows preserve partial pages, recurrent and compression
-state, saved hidden vectors, and other histories computed by captured programs.
+`CacheContract.page_tokens` sets logical tokens per page ID. History regions
+declare paged KV, paged latent, sliding-window, recurrent, or continuation
+storage (naming cache planes, tokens per record, or window extent); each
+`PageTableView` names its buffer and page offset, supporting shifted draft views
+without model-family branching. Shared allocation, prefix reuse, eviction,
+preemption, readmission, and offload consume this storage contract.
 
-Each page-table view declares its destination buffer and page offset. A shifted
-draft view therefore expresses the extra page it references without selecting
-policy by model family. Shared allocation, prefix reuse, eviction, preemption,
-readmission, and offload consume the same storage contract.
+`CompletionCursor` declares committed state and lag behind target consumption:
+successful speculative lanes report draft cursor `max(consumed_tokens -
+lag_tokens, 0)` (or `-1` without a draft cache), sampled IDs must fit
+`vocabulary`, ABI 6 field 12 remains `-1`, and the scheduler independently
+validates generations, submission order, accepted counts, and endpoints.
+Snapshots preserve committed state at exact consumed endpoints; immutable
+checkpoints own complete pages while continuation storage holds partial-page
+payloads copied to private writable pages on restore. Cancellation and
+preemption hold resources through their final GPU fence; failed execution never
+publishes a checkpoint.
 
-A completion cursor names committed state and its lag behind target consumption.
-For a successful speculative lane, the reported draft cursor must equal
-`max(consumed_tokens - lag_tokens, 0)`. A graph with no draft cursor reports -1.
-Sampled IDs must fit the vocabulary; the ABI6 reserved model field remains -1.
-The scheduler independently validates generations, submission order, accepted
-counts, and request endpoints before retiring any lane.
-
-Snapshots preserve complete committed state at exact token endpoints. Immutable
-checkpoints own complete pages; partial-page payloads remain in continuation
-storage. Restore copies those payloads to private writable pages. Cancellation
-and preemption retain resources through their final GPU fence. Failed execution
-cannot publish a successful checkpoint.
-
-Prefix-history roots include every declared core parameter in declaration order,
-including zero values, encoded as length-prefixed name bytes and canonical FP32
-bits (`-0.0` canonicalized to `+0.0`). A core with no declared core parameters
-hashes only the domain tag and core identity into the prefix root. Admission
-plans retain the resolved parameter map through pool lookup retries, preemption,
-and readmission, and input packing verifies that every uploaded parameter bit
-pattern matches the admission plan's prefix-history value.
+Prefix-history roots hash every declared `CoreParameter` in declaration order
+(including zeros) as length-prefixed name bytes and canonical FP32 bits (`-0.0`
+-> `+0.0`); cores without parameters hash only domain tag and core identity.
+Admission retains the resolved parameter map across pool retries, preemption,
+and readmission, and packing verifies bit-exact agreement on every upload.
 
 ## Frontend implementations
 
-Tool parsers, reasoning parsers, image preparation, and image layouts each have
-an independent enum selector. Implementations are reusable syntax or image
-algorithms, not model identities. Qwen Coder function tags, GLM argument tags,
-MiniMax XML, Gemma call, tagged JSON (`TAGGED_JSON`, parameterized by nonempty
-distinct contract `open` and `close` delimiters), and tool-free outputs may be
-paired with think-tag reasoning (`THINK_TAGS`) using any nonempty distinct
-`open` and `close` delimiters. DSML tool syntax supports only fixed
-`<think>`/`</think>` think-tag reasoning (or no reasoning). XTML tool syntax
-and XTML think reasoning require each other.
-Wrapping newlines, tag separators, assistant boundaries, and reasoning terminal
-markers are explicit syntax data. A reasoning terminal marker must be the
-declared tool syntax's opener. Reasoning delimiters that the frontend tokenizer
-encodes as one token delimit output only when generated as that token. A close
-delimiter generated as its token ends reasoning once; a later one is protocol
-markup that the parser drops instead of emitting as answer content, while a
-plain-text spelling that is not the token remains text. A structured answer
-stays an opaque grammar-constrained document, so literal delimiters inside it
-remain answer text.
+Independent enums in `proto/runtime_core.proto` (lines 455–501) select tool
+parsers, reasoning parsers, image preparation, and image layouts as reusable
+algorithms. `TAGGED_JSON` and `THINK_TAGS` require nonempty distinct `open` and
+`close` delimiters; `DSML` pairs only with fixed `<think>`/`</think>` or no
+reasoning; `XTML` and `XTML_THINK` require each other; and `RECIPIENT_HEADERS`
+pairs with `ATEM`. Wrapping newlines, tag separators, assistant boundaries, and
+reasoning terminal markers (matching the declared tool opener) are explicit
+data. Single-token reasoning delimiters act only when emitted as that token (the
+first close token ends reasoning, later close tokens drop as protocol markup,
+plain-text spellings stay text, and structured answers stay opaque).
 
-The shared prompt path determines initial reasoning state from an open assistant
-envelope, excluding completed user, tool, and assistant messages. When a template
-resumes the assistant turn after an embedded tool response, only text after the
-last message end marker can open reasoning. For a Jinja prompt the shared path
-finds these markers in the rendered text and ignores a spelling that request
-text wrote (`RenderedPrompt::ordinary`). A segmented Jinja template (such as Kimi's)
-records no ranges. Neither do the DeepSeek encoders, which require a generation
-header that follows all request text and reject continuation, or the TML
-encoder, which decides from control token IDs and tokenizes request text as
-ordinary text. Prefix-boundary
-rules declare message roles and rendering constraints. Image token layout data
-declares feature IDs and atomic spans; custom image layout code produces token
-positions, feature mappings, and vision tensors. The generic graph packer binds
-those tensors to declared destinations.
+Initial reasoning derives from an open assistant envelope excluding completed
+messages (after an embedded tool response, only text past the last message end
+marker opens reasoning). Jinja prompts skip spellings inside
+`RenderedPrompt::ordinary`; segmented Jinja, DeepSeek native encoders (requiring
+a trailing generation header and rejecting continuation), and the TML encoder
+(deciding from control token IDs and tokenizing request text as ordinary) record
+no ordinary ranges. Image layout data declares feature IDs and atomic spans;
+layout code produces positions, mappings, and vision tensors for generic packing.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
-frames. The `self` recipient carries reasoning; `commentary` and `user` carry
-visible content. Tool recipients contain ATEM `<atem:function_calls>` blocks
-with named invocations and schema-typed scalar or JSON parameters. These two
-syntax identifiers are paired because their parser consumes complete recipient
-frames. A frame carries one invocation; parallel calls use consecutive assistant
-frames. The generic `tool` recipient accepts the request's registered invocation
-names. A named tool recipient requires the invocation to match that exact name.
-`<|eom|>` closes an internal message and permits another assistant
-header. Generation ends only at the core's EOS IDs. Header controls delimit
-frames only when observed as their tokenizer tokens. An initially open
-`<|start|>assistant` header accepts the generated recipient suffix; assistant
-continuation starts inside the prepared reasoning, content, or tool body.
-Structured-output grammars preserve recipient frames and constrain the user
-answer while allowing the registered tool recipients.
+frames (`self` = reasoning; `commentary`/`user` = visible content; tool
+recipients hold one ATEM `<atem:function_calls>` invocation per frame with
+parallel calls in consecutive frames; `tool` accepts any registered name, named
+tools require exact match; `<|eom|>` closes an internal message while generation
+stops only on core EOS IDs). Header controls delimit only as tokenizer tokens;
+open `<|start|>assistant` accepts the recipient suffix, continuation begins
+inside the prepared body, and structured-output grammars preserve frames while
+constraining user answers and allowing registered tool recipients.
 
-`OutputPipeline` selects reusable parsers. The shared presentation layer emits
-JSON or SSE while preserving streamed tool IDs and argument fragments. The same
-reasoning/tool envelope constrains structured output through llguidance; literal
-tags inside a structured answer remain answer text. EOS, output limits, user
-stops, cancellation, and execution failures retain distinct termination semantics.
-
-The only runtime frontend assets are tokenizer data and the chat template.
-EOS tokens, template tokens, image settings, and complete sampling defaults are
-typed Protobuf metadata. Recipes declare model-card sampling recommendations;
-Helios reads no checkpoint config files or model cards. Explicit request values
-win over prepared defaults.
-
-Frontend identifiers cannot select scheduling, cache policy, text-graph input
-packing, or completion behavior. Boolean flags, callbacks, schema names, and
-other enum values cannot disguise per-model runtime policy. Every field must
-state a concrete syntax, storage, geometry, or dataflow requirement whose meaning
-is independent of model identity.
-
-## String stops
-
-`stop` accepts null, one nonempty string or an array of up to four nonempty
-strings totaling at most 4096 UTF-8 bytes. An empty array disables string stops.
-String stops cannot be combined with token-stop IDs/sequences or structured
-output. Matching uses incremental decoded text, including reasoning and tool
-envelopes, before presentation. The first completed match removes the matched
-string and its suffix, including text within the same sampled token. Partial
-UTF-8 and overlapping stop prefixes remain buffered until resolved. Normal
-EOS or output-limit termination flushes an unmatched prefix.
-
-String stops use the host-stop scheduler barrier: width one and one outstanding
-round while such a request is active. The worker determines the match before
-submitting another round. Usage and raw-token observation count the complete
-sampled token crossing a stop; visible text excludes the stop. The response
-finishes with `stop`, including responses containing earlier completed calls.
-A matched stop cancels the private publication candidate after its GPU fence;
-previous immutable cached prefixes remain unchanged.
-
-## Token and timing observation
-
-Chat requests may set `return_token_ids=true`. JSON responses include
-`prompt_token_ids` at the top level and raw generated IDs in
-`choices[0].token_ids`. SSE includes prompt IDs in its first chunk and emits
-one metadata-only chunk per generated ID, with `delta={}` and
-`choices[0].token_ids=[id]`. Text, reasoning and tool deltas carry no duplicate
-IDs. Observations include EOS and tokens omitted by stop-token presentation.
-They retain normal EOS termination, prefix lookup, output limits and scheduling.
-
-`return_token_timestamps=true` requires `return_token_ids=true` and adds an
-aligned `choices[0].token_timestamps_ns` array. These host timestamps mark
-validated active-request completions immediately after `scheduler.complete`,
-before grammar advancement, stop handling or output parsing. They do not mark
-GPU kernel completion or socket delivery. Nanoseconds are relative to a
-process-local monotonic origin initialized at native runtime startup. Unobserved
-requests read no per-token clock and emit no observation events.
-
-Observed terminal responses include `reused_prompt_tokens` and ordinary token
-usage. Timed responses also include one top-level `performance` object with
-`ingress_ns`, `enqueue_ns` and `reused_prompt_tokens`. Ingress is chat-handler
-entry after HTTP JSON decoding, before waiting for frontend preparation;
-enqueue is immediately before submitting the prepared request to the model
-queue. Both timestamps use the token timestamp origin.
-
-`stream_options.include_usage=true` emits a final usage-only SSE chunk with
-`choices=[]` before `[DONE]`; preceding chunks have `usage=null`. Otherwise an
-observed stream includes usage on its terminal choice chunk. Observation flags
-and `include_usage` accept only booleans or null; null is equivalent to false.
-The response event budget includes one observation per generated token when
-requested, in addition to presentation events. Observation changes no CUDA
-graph, device allocation or replay ABI.
-
-`stop_token_ids` and `stop_token_sequences` accept explicit vocabulary IDs.
-At most sixteen sequences of at most 64 tokens are supported. Matching tokens
-are omitted from presentation; pending prefixes are buffered until resolved.
-A host stop cancels remaining scheduling and discards the private unpublished
-candidate. It does not rewrite consumed model history or free in-flight storage.
-
-HTTP admission allows at most `queue_capacity + max_active` requests, including
-CPU preparation, queued generation, and streamed responses awaiting delivery. Admitted
-requests wait asynchronously for one of `frontend_workers` CPU preparation
-slots. The native ingress channel and pending admission deque each hold at most
-`queue_capacity` requests. A dropped response cancels its request. Each response's
-event queue can hold its complete validated output budget, optional token
-observations and prompt scores, and terminal events. Queue storage grows as
-events arrive; it is not allocated at the full capacity on admission. A connected
-reader may pause and resume without losing output or blocking graph scheduling.
-Finished responses release model slots and KV resources but retain their host
-admission permit until the reader releases the response. This bounds retained
-output by admitted requests and their prompt and output limits. The native
-`event_capacity` setting is a minimum, not a cap on a response's event budget.
-HTTP shutdown allows five
-seconds for connection drain, then drops remaining connections; CUDA ownership
-remains governed by its separate stream-drain confirmation.
-
-Full HTTP ingress returns 429; invalid request preparation returns 400.
-Scheduler admission rejection returns 503 for nonstream requests. Temporary
-page shortages wait for shared cache reclamation and preemption. Admission
-rejection does not cancel other requests or mark the model unhealthy. Model execution, device and output errors
-return 500. After SSE headers have been sent, either admission rejection or
-execution failure emits one terminal `error` event under HTTP 200, without
-`[DONE]`. Admission rejection uses a distinct native event; error text does not
-determine the status code.
-
-`/metrics` exposes native Prometheus counters and gauges for request lifecycle,
-graph launches, prefix reuse, snapshot publication and eviction, and resource
-capacity. Metric labels contain no request identifiers, prompt contents, or token IDs.
-`flare_mixed_grammar_decode_steps_total` counts successful decode and speculative
-submissions whose actual request lanes include both constrained and unconstrained
-requests. `flare_constrained_max_inflight` records the maximum outstanding
-executor frames immediately after a successful constrained submission. It is zero
-before any constrained submission and must remain one afterward. Both
-measurements cover the lifetime of the native model worker.
+`OutputPipeline` drives JSON/SSE emission (preserving streamed tool IDs and
+argument fragments) and llguidance constraints with distinct termination
+semantics. Only `tokenizer.json` and the chat template are frontend payload
+assets (EOS/template tokens, image settings, and sampling defaults are typed
+Protobuf metadata; explicit request values win). Per
+[the core principles](../docs/core-principles.md), frontend identifiers never
+select scheduling, cache, text-graph packing, or completion policy. For HTTP
+validation, stops, observation, admission, status codes, and `/metrics`, see
+[the native inference APIs](../docs/api.md).

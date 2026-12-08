@@ -207,6 +207,6 @@ pub fn recovered_keys(root: &Path) -> Vec<Key> {
     selene_manager::disk::recover(root, "")
         .unwrap()
         .iter()
-        .flat_map(|namespace| namespace.records.iter().map(|(header, _, _)| header.key))
+        .flat_map(|namespace| namespace.records.iter().map(|record| record.header.key))
         .collect()
 }

@@ -1912,9 +1912,14 @@ mod tests {
             fn new() -> Self {
                 let staging = Arena::new(1 << 20).unwrap();
                 let (base, len) = staging.mapping();
-                // SAFETY: the arena stays mapped and in place for the life of the instance.
+                // SAFETY: `staging` keeps the arena mapped while owned by `device`.
                 let device = unsafe {
-                    rdma::Device::open(base, len, crate::testing::rdma_address().unwrap())
+                    rdma::Device::open_owned(
+                        base,
+                        len,
+                        Arc::new(staging.clone()),
+                        crate::testing::rdma_address().unwrap(),
+                    )
                 }
                 .unwrap();
                 Self { staging, device }

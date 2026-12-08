@@ -92,13 +92,44 @@ pub(super) fn compile_strict_validators(
     compiler: &crate::grammar::GrammarCompiler,
     request: &super::inference::Request,
 ) -> Result<std::collections::HashMap<String, crate::grammar::TextGrammar>> {
+    compile_strict_validators_with_raw_policy(compiler, request, false)
+}
+
+pub(super) fn compile_strict_validators_requiring_raw(
+    compiler: &crate::grammar::GrammarCompiler,
+    request: &super::inference::Request,
+) -> Result<std::collections::HashMap<String, crate::grammar::TextGrammar>> {
+    compile_strict_validators_with_raw_policy(compiler, request, true)
+}
+
+fn compile_strict_validators_with_raw_policy(
+    compiler: &crate::grammar::GrammarCompiler,
+    request: &super::inference::Request,
+    require_raw: bool,
+) -> Result<std::collections::HashMap<String, crate::grammar::TextGrammar>> {
     use std::collections::{HashMap, hash_map::Entry};
     let mut validators = HashMap::new();
     for tool in request.tools.iter().filter(|tool| tool.strict) {
         match validators.entry(tool.native_name()) {
-            Entry::Occupied(e) => return Err(format!("ambiguous strict tool name {:?}", e.key()).into()),
+            Entry::Occupied(e) => {
+                return Err(format!("ambiguous strict tool name {:?}", e.key()).into());
+            }
             Entry::Vacant(e) => {
-                let validator = crate::grammar::strict::validate_strict_tool_schema(compiler, e.key(), &tool.parameters)?;
+                if require_raw && tool.declared_parameters && tool.raw_parameters.is_none() {
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Grammar,
+                        format!(
+                            "strict tool {:?} is missing raw JSON parameters for exact bound validation",
+                            e.key()
+                        ),
+                    ));
+                }
+                let validator = crate::grammar::strict::validate_strict_tool_schema_with_raw(
+                    compiler,
+                    e.key(),
+                    &tool.parameters,
+                    tool.raw_parameters.as_deref(),
+                )?;
                 e.insert(validator);
             }
         }
@@ -109,7 +140,9 @@ pub(super) fn compile_strict_validators(
                 None => validators.contains_key(&tool.name),
                 Some(_) => validators.contains_key(&tool.native_name()),
             };
-            if conflict { return Err(format!("ambiguous strict tool name {:?}", tool.native_name()).into()); }
+            if conflict {
+                return Err(format!("ambiguous strict tool name {:?}", tool.native_name()).into());
+            }
         }
     }
     Ok(validators)
@@ -360,7 +393,7 @@ pub(super) fn prepare_validated_inference(
     let stop_sequences = opts.token_stops.clone();
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
-    super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty(), grammar.is_some())?;
+    super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
     if grammar.is_some() && !stop_sequences.is_empty() {
         return Err("structured output cannot be combined with custom token stops".into());
     }
@@ -1114,6 +1147,7 @@ mod tests {
             namespace_description: None,
             description: String::new(),
             parameters,
+            raw_parameters: None,
             declared_parameters: true,
             strict: true,
             custom: false,

@@ -60,7 +60,7 @@ impl TokenStops {
     }
 }
 
-pub(super) fn validate_strings(strings: &[String], token_stops: bool, grammar: bool) -> Result<()> {
+pub(super) fn validate_strings(strings: &[String], token_stops: bool) -> Result<()> {
     if strings.len() > 4
         || strings.iter().any(String::is_empty)
         || strings.iter().map(String::len).sum::<usize>() > 4096
@@ -76,12 +76,6 @@ pub(super) fn validate_strings(strings: &[String], token_stops: bool, grammar: b
             "stop cannot be combined with stop_token_ids or stop_token_sequences",
         ));
     }
-    if !strings.is_empty() && grammar {
-        return Err(Error::admission(
-            AdmissionError::Invalid,
-            "structured output cannot be combined with string stops",
-        ));
-    }
     Ok(())
 }
 
@@ -92,7 +86,7 @@ struct StringStops {
 }
 impl StringStops {
     fn new(strings: Vec<String>) -> Result<Self> {
-        validate_strings(&strings, false, false)?;
+        validate_strings(&strings, false)?;
         Ok(Self {
             strings,
             held: String::new(),
@@ -296,11 +290,11 @@ mod tests {
             Error::Admission(AdmissionError::Invalid(_))
         ));
         assert!(matches!(
-            validate_strings(&[String::new()], false, false).unwrap_err(),
+            validate_strings(&[String::new()], false).unwrap_err(),
             Error::Admission(AdmissionError::Invalid(_))
         ));
         assert!(matches!(
-            validate_strings(&["end".into()], true, false).unwrap_err(),
+            validate_strings(&["end".into()], true).unwrap_err(),
             Error::Admission(AdmissionError::Invalid(_))
         ));
     }
@@ -463,11 +457,11 @@ pub(super) mod string_tests {
             vec!["a".into(); 5],
             vec!["x".repeat(4097)],
         ] {
-            assert!(validate_strings(&values, false, false).is_err());
+            assert!(validate_strings(&values, false).is_err());
         }
-        assert!(validate_strings(&["STOP".into()], true, false).is_err());
-        assert!(validate_strings(&["STOP".into()], false, true).is_err());
-        assert!(validate_strings(&[], true, true).is_ok());
+        assert!(validate_strings(&["STOP".into()], true).is_err());
+        assert!(validate_strings(&["STOP".into()], false).is_ok());
+        assert!(validate_strings(&[], true).is_ok());
     }
     #[test]
     fn held_spans_release_before_later_token_controls_and_clipped_tokens_have_no_control() {

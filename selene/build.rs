@@ -9,7 +9,8 @@ fn main() {
         let mut build = cc::Build::new();
         build.cpp(true).std("c++17");
         if build.get_compiler().is_like_msvc() {
-            build.flag("/fp:strict");
+            // Match esaxx-rs (transitive via tokenizers) and WinUI's static MSVC CRT.
+            build.flag("/fp:strict").static_crt(true);
         } else {
             build.flag("-fno-fast-math").flag("-ffp-contract=off");
         }

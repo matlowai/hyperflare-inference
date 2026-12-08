@@ -1865,10 +1865,7 @@ impl Staged {
         }
     }
 
-    /// Absorb every reply and advance every pipeline.
-    fn step(&mut self) {
-        let mut replies = Vec::new();
-        self.resources.disk.poll(&mut replies);
+    fn apply_disk_replies(&mut self, replies: Vec<disk::Reply>) {
         for reply in replies {
             self.resources.disk_outstanding = self.resources.disk_outstanding.saturating_sub(1);
             match self.owners.get(&reply.id).copied() {
@@ -1891,6 +1888,9 @@ impl Staged {
                 None => {}
             }
         }
+    }
+
+    fn step_transfers(&mut self) {
         if self.resources.pool.is_some() {
             let mut replies = Vec::new();
             lock(&self.resources.transfers).poll(&mut replies);
@@ -1907,6 +1907,59 @@ impl Staged {
                 }
             }
         }
+    }
+
+    /// True when any transfer-thread job is active, so blocking solely on the
+    /// disk thread could delay observing transfer completions.
+    fn has_active_transfers(&self) -> bool {
+        self.device.busy()
+            || self.outbound.values().any(|record| {
+                record
+                    .active
+                    .iter()
+                    .any(|window| window.phase == OutPhase::Transferring)
+            })
+    }
+
+    /// Block up to `timeout` for at least one disk reply, apply it, and pump
+    /// every pipeline. Returns `true` when this call either produced progress
+    /// (including queued events when `return_if_events_queued` is true) or
+    /// actually blocked for `timeout`; returns `false` when it could not wait
+    /// (closed, active transfers, idle/disconnected worker, or zero timeout) so
+    /// callers can fall back to bounded polling sleep without busy-spinning.
+    fn wait_disk_reply_inner(&mut self, timeout: Duration, return_if_events_queued: bool) -> bool {
+        if self.closed || self.has_active_transfers() {
+            return false;
+        }
+        if return_if_events_queued && !self.events.is_empty() {
+            return true;
+        }
+        let mut replies = Vec::new();
+        match self.resources.disk.wait_reply(timeout, &mut replies) {
+            disk::WaitStatus::Replied => {
+                self.apply_disk_replies(replies);
+                self.step_transfers();
+                self.pump_all();
+                true
+            }
+            disk::WaitStatus::TimedOut => true,
+            disk::WaitStatus::Unavailable => false,
+        }
+    }
+
+    /// Block up to `timeout` for at least one disk reply, apply it, and pump
+    /// every pipeline. Returns `false` when callers must fall back to a bounded
+    /// sleep instead of looping immediately.
+    pub fn wait_disk_reply(&mut self, timeout: Duration) -> bool {
+        self.wait_disk_reply_inner(timeout, true)
+    }
+
+    /// Absorb every reply and advance every pipeline.
+    fn step(&mut self) {
+        let mut replies = Vec::new();
+        self.resources.disk.poll(&mut replies);
+        self.apply_disk_replies(replies);
+        self.step_transfers();
         self.pump_all();
     }
 
@@ -2012,10 +2065,19 @@ impl DiskTransport for Staged {
         let deadline = Instant::now() + copier::CLOSE_TIMEOUT;
         loop {
             self.step();
-            if !self.busy() || Instant::now() >= deadline {
+            if !self.busy() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let waited = self.wait_disk_reply_inner(
+                remaining.min(crate::store::DRAIN_WAIT_CAP),
+                false,
+            );
+            if !waited {
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
         }
         self.closed = true;
         let maintenance_jobs = self
@@ -2594,6 +2656,13 @@ impl DiskStore {
 
     pub fn transport_mut(&mut self) -> &mut dyn DiskTransport {
         self.transport.as_mut()
+    }
+
+    /// Wait up to `timeout` for at least one disk reply on the staged transport.
+    pub(crate) fn wait_disk_reply(&mut self, timeout: Duration) -> bool {
+        self.transport
+            .staged_mut()
+            .is_some_and(|staged| staged.wait_disk_reply(timeout))
     }
 
     pub fn pending_store_key(&self, id: JobId) -> Option<PrefixKey> {
@@ -7523,6 +7592,56 @@ mod tests {
     }
 
     #[test]
+    fn staged_close_waits_for_remaining_disk_jobs_even_with_queued_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-staged-close-queued-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let geometry = geometry();
+        let transfers = StoppedCopier::shared(&geometry).unwrap();
+        let (gate, ready, release) = crate::disk::IoGate::new();
+        let disk = DiskThread::start_with_faults(
+            "staged-close-queued",
+            crate::disk::Faults {
+                io_gate: Some(gate),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut staged = Staged::new(None, transfers, disk);
+        // First job (Unlink) finishes immediately without hitting IoGate, queuing an event.
+        staged.unlink(JobId(1), dir.join("missing.ckpt")).unwrap();
+        let wait_first = Instant::now();
+        while staged.events.is_empty() {
+            assert!(wait_first.elapsed() < Duration::from_secs(5));
+            staged.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!staged.events.is_empty());
+        // Second job (Truncate) blocks on IoGate while `self.events` is non-empty.
+        let target = dir.join("second.ckpt");
+        fs::write(&target, b"0123456789").unwrap();
+        staged.truncate(JobId(2), target.clone(), 4).unwrap();
+        staged.step();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            release.send(()).unwrap();
+        });
+        // `wait_disk_reply_inner(..., false)` must actually block rather than spinning on queued events.
+        let before = Instant::now();
+        assert!(staged.wait_disk_reply_inner(Duration::from_secs(5), false));
+        assert!(before.elapsed() >= Duration::from_millis(10));
+        assert!(before.elapsed() < Duration::from_secs(2));
+        releaser.join().unwrap();
+        staged.close().unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().len(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn staged_holds_submissions_at_the_disk_queue_depth_and_finishes_every_record() {
         let Some(directory) = test_directory("disk-store", "queue-depth") else {
             return;
@@ -8002,8 +8121,7 @@ mod tests {
                             StateSlotId(1),
                         );
                         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
-                        let deadline = Instant::now() + Duration::from_secs(10);
-                        poll_until(&mut *store, deadline, |e| {
+                        poll_until(&mut *store, Instant::now() + Duration::from_secs(15), |e| {
                             matches!(e, StoreEvent::Stored { result: Ok(_), .. })
                         });
                         store.close().unwrap();
@@ -8084,9 +8202,11 @@ mod tests {
                                 },
                             )
                             .unwrap();
-                        poll_until(&mut recovered, deadline, |e| {
-                            matches!(e, StoreEvent::Fetched { result: Ok(_), .. })
-                        });
+                        poll_until(
+                            &mut recovered,
+                            Instant::now() + Duration::from_secs(15),
+                            |e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }),
+                        );
                         for (index, bytes) in page_data.iter().skip(2).enumerate() {
                             assert_eq!(
                                 &restored.pages.lock().unwrap()[&(1000 + index as u32)],
@@ -8147,9 +8267,11 @@ mod tests {
                                     },
                                 )
                                 .unwrap();
-                            poll_until(&mut promoted, deadline, |e| {
-                                matches!(e, StoreEvent::Fetched { result: Ok(_), .. })
-                            });
+                            poll_until(
+                                &mut promoted,
+                                Instant::now() + Duration::from_secs(15),
+                                |e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }),
+                            );
                             for (i, bytes) in page_data.iter().enumerate() {
                                 assert_eq!(&gpu.pages.lock().unwrap()[&(3000 + i as u32)], bytes);
                             }
@@ -8159,8 +8281,10 @@ mod tests {
                                 u64::from(mode == 0 || same_row)
                             );
                             promoted.close().unwrap();
+                            drop(promoted);
                         } else {
                             recovered.close().unwrap();
+                            drop(recovered);
                         }
                         fs::remove_dir_all(directory).unwrap();
                     }

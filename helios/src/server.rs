@@ -30,6 +30,8 @@ mod session;
 pub use session::{LoadedSession, ServingSession};
 pub(crate) mod token_spans;
 pub use config::Bootstrap;
+#[cfg(feature = "runtime-core")]
+pub(crate) use config::{PreloadedFrontend, preload_frontend};
 pub use dashboard::view;
 pub use metrics::Snapshot;
 pub use inference::{LoopBreakerMode, Options as RequestOptions};

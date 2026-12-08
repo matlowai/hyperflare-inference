@@ -251,16 +251,12 @@ impl RankCodec {
                     1
                 };
                 if batch_cap > 1 && job.pages.len() > 1 {
-                    // Pipeline up to 4 batches per lock acquisition so host slab copies overlap
-                    // with GPU encoding while bounding mutex hold time and span-list allocation
-                    // so concurrent foreground restores can still acquire the codec between waves.
-                    const MAX_PIPELINE_BATCHES: usize = 4;
-                    let wave_pages = batch_cap * MAX_PIPELINE_BATCHES;
                     let mut page_offset = 0usize;
-                    for wave in job.pages.chunks(wave_pages) {
-                        let mut owned_batches: Vec<(Vec<PackedUnit>, Vec<Vec<DeviceSpan>>)> =
-                            Vec::with_capacity(wave.len().div_ceil(batch_cap));
-                        for chunk in wave.chunks(batch_cap) {
+                    if copy_gate.is_some() {
+                        // With CopyEngineGate attached, acquire and yield per batch and drop
+                        // the gate lease immediately after D2H sync before CPU slab emission
+                        // and literal hashing so peer-copy graphs never wait on host memcpy.
+                        for chunk in job.pages.chunks(batch_cap) {
                             let mut units = Vec::with_capacity(chunk.len());
                             let mut spans_per_page = Vec::with_capacity(chunk.len());
                             for (i, (page, _)) in chunk.iter().enumerate() {
@@ -277,31 +273,86 @@ impl RankCodec {
                                     ..Default::default()
                                 });
                             }
-                            owned_batches.push((units, spans_per_page));
                             page_offset += chunk.len();
+                            let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
+                                copy_gate,
+                                &gpu.codec,
+                                |guard, ce| {
+                                    let start = Instant::now();
+                                    let res = guard.encode_pages_batch_with_release(
+                                        page_plan,
+                                        &units,
+                                        &self.gpu_profile,
+                                        &spans_per_page,
+                                        stream,
+                                        event,
+                                        || {
+                                            ce.take();
+                                        },
+                                        |unit, bytes| capture.push_slice(unit, bytes),
+                                    );
+                                    Ok((
+                                        sync_on_err(stream, res).map_err(decode_error)?,
+                                        start.elapsed(),
+                                    ))
+                                },
+                            )?;
+                            stats.transform_ns += elapsed.as_nanos() as u64;
+                            stored += stored_len;
                         }
-                        let batch_refs: Vec<(&[PackedUnit], &[Vec<DeviceSpan>])> = owned_batches
-                            .iter()
-                            .map(|(u, s)| (u.as_slice(), s.as_slice()))
-                            .collect();
-                        let (stored_len, elapsed) =
-                            with_gpu_codec_locked(copy_gate, &gpu.codec, |guard| {
-                                let start = Instant::now();
-                                let res = guard.encode_pages_batches_with(
-                                    page_plan,
-                                    &batch_refs,
-                                    &self.gpu_profile,
-                                    stream,
-                                    event,
-                                    |unit, bytes| capture.push_slice(unit, bytes),
-                                );
-                                Ok((
-                                    sync_on_err(stream, res).map_err(decode_error)?,
-                                    start.elapsed(),
-                                ))
-                            })?;
-                        stats.transform_ns += elapsed.as_nanos() as u64;
-                        stored += stored_len;
+                    } else {
+                        // Without CopyEngineGate, pipeline up to 4 batches per lock acquisition
+                        // so host slab copies overlap with GPU encoding while bounding mutex
+                        // hold time and span-list allocation for concurrent restores.
+                        const MAX_PIPELINE_BATCHES: usize = 4;
+                        let wave_pages = batch_cap * MAX_PIPELINE_BATCHES;
+                        for wave in job.pages.chunks(wave_pages) {
+                            let mut owned_batches: Vec<(Vec<PackedUnit>, Vec<Vec<DeviceSpan>>)> =
+                                Vec::with_capacity(wave.len().div_ceil(batch_cap));
+                            for chunk in wave.chunks(batch_cap) {
+                                let mut units = Vec::with_capacity(chunk.len());
+                                let mut spans_per_page = Vec::with_capacity(chunk.len());
+                                for (i, (page, _)) in chunk.iter().enumerate() {
+                                    spans_per_page.push(device_spans(
+                                        geometry,
+                                        layout,
+                                        false,
+                                        u64::from(page.0),
+                                    )?);
+                                    units.push(PackedUnit {
+                                        kind: Kind::Page as i32,
+                                        logical_index: first + (page_offset + i) as u64,
+                                        stored_rank: rank as u32,
+                                        ..Default::default()
+                                    });
+                                }
+                                owned_batches.push((units, spans_per_page));
+                                page_offset += chunk.len();
+                            }
+                            let batch_refs: Vec<(&[PackedUnit], &[Vec<DeviceSpan>])> =
+                                owned_batches
+                                    .iter()
+                                    .map(|(u, s)| (u.as_slice(), s.as_slice()))
+                                    .collect();
+                            let (stored_len, elapsed) =
+                                with_gpu_codec_locked(None, &gpu.codec, |guard| {
+                                    let start = Instant::now();
+                                    let res = guard.encode_pages_batches_with(
+                                        page_plan,
+                                        &batch_refs,
+                                        &self.gpu_profile,
+                                        stream,
+                                        event,
+                                        |unit, bytes| capture.push_slice(unit, bytes),
+                                    );
+                                    Ok((
+                                        sync_on_err(stream, res).map_err(decode_error)?,
+                                        start.elapsed(),
+                                    ))
+                                })?;
+                            stats.transform_ns += elapsed.as_nanos() as u64;
+                            stored += stored_len;
+                        }
                     }
                     transferred += (page_bytes * job.pages.len()) as u64;
                 } else {
@@ -313,16 +364,21 @@ impl RankCodec {
                             stored_rank: rank as u32,
                             ..Default::default()
                         };
-                        let (stored_len, elapsed) =
-                            with_gpu_codec_locked(copy_gate, &gpu.codec, |guard| {
+                        let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
+                            copy_gate,
+                            &gpu.codec,
+                            |guard, ce| {
                                 let start = Instant::now();
-                                let res = guard.encode_from_device_with(
+                                let res = guard.encode_from_device_with_release(
                                     page_plan,
                                     base_unit,
                                     &self.gpu_profile,
                                     &spans,
                                     stream,
                                     event,
+                                    || {
+                                        ce.take();
+                                    },
                                     |unit, bytes| {
                                         let slen = unit.stored_length;
                                         capture.push_slice(unit, bytes);
@@ -333,7 +389,8 @@ impl RankCodec {
                                     sync_on_err(stream, res).map_err(decode_error)?,
                                     start.elapsed(),
                                 ))
-                            })?;
+                            },
+                        )?;
                         stats.transform_ns += elapsed.as_nanos() as u64;
                         stored += stored_len;
                         transferred += page_bytes as u64;
@@ -349,15 +406,18 @@ impl RankCodec {
                         ..Default::default()
                     };
                     let (stored_len, elapsed) =
-                        with_gpu_codec_locked(copy_gate, &gpu.codec, |guard| {
+                        with_gpu_codec_releasing_gate(copy_gate, &gpu.codec, |guard, ce| {
                             let start = Instant::now();
-                            let res = guard.encode_from_device_with(
+                            let res = guard.encode_from_device_with_release(
                                 &self.cpu.gpu_row,
                                 base_unit,
                                 &self.gpu_profile,
                                 &spans,
                                 stream,
                                 event,
+                                || {
+                                    ce.take();
+                                },
                                 |unit, bytes| {
                                     let slen = unit.stored_length;
                                     capture.push_slice(unit, bytes);
@@ -876,6 +936,20 @@ fn partition_restore_pages_by(
     runs
 }
 
+/// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex
+/// (preserving lock order) and exposes the gate lease to `f` so capture paths can release
+/// `CopyEngineGate` immediately after D2H sync while still holding the codec mutex for CPU
+/// slab emission out of pinned staging memory.
+fn with_gpu_codec_releasing_gate<T, R>(
+    copy_gate: Option<&TimedGate<'_>>,
+    codec: &Mutex<T>,
+    f: impl FnOnce(&mut T, &mut Option<crate::offload::copy_gate::OffloadBatchGuard<'_>>) -> Result<R>,
+) -> Result<R> {
+    let mut ce = copy_gate.map(TimedGate::enter_offload_batch);
+    let mut guard = codec.lock().unwrap();
+    f(&mut guard, &mut ce)
+}
+
 /// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex so
 /// background capture threads waiting on active peer-copy graphs never hold the codec mutex.
 fn with_gpu_codec_locked<T, R>(
@@ -883,9 +957,7 @@ fn with_gpu_codec_locked<T, R>(
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    let _ce = copy_gate.map(TimedGate::enter_offload_batch);
-    let mut guard = codec.lock().unwrap();
-    f(&mut guard)
+    with_gpu_codec_releasing_gate(copy_gate, codec, |guard, _ce| f(guard))
 }
 
 /// Non-blockingly acquires the GPU codec mutex and an immediate `CopyEngineGate` offload
@@ -1775,5 +1847,80 @@ mod tests {
             .unwrap(),
             Some(2)
         );
+    }
+
+    #[test]
+    fn with_gpu_codec_releasing_gate_unblocks_peer_graph_before_cpu_emission_and_yields_per_batch() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let codec_mutex = Arc::new(Mutex::new(0usize));
+        let emit_entered = Arc::new(Barrier::new(2));
+        let emit_release = Arc::new(Barrier::new(2));
+        let batches_started = Arc::new(AtomicUsize::new(0));
+
+        let g = Arc::clone(&gate);
+        let m = Arc::clone(&codec_mutex);
+        let ee = Arc::clone(&emit_entered);
+        let er = Arc::clone(&emit_release);
+        let bs = Arc::clone(&batches_started);
+        let capture = std::thread::spawn(move || {
+            let timed_gate = TimedGate::new(&g);
+            for batch in 0..2 {
+                with_gpu_codec_releasing_gate(Some(&timed_gate), &m, |count, ce| {
+                    bs.fetch_add(1, Ordering::Release);
+                    *count += 1;
+                    // Simulated D2H sync completed: release CopyEngineGate before CPU slab memcpy.
+                    ce.take();
+                    if batch == 0 {
+                        ee.wait();
+                        er.wait();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+        });
+
+        // Wait until batch 0 has dropped CopyEngineGate and entered simulated CPU slab emission.
+        emit_entered.wait();
+        // Codec mutex remains held to protect pinned staging memory during CPU emission.
+        assert!(
+            codec_mutex.try_lock().is_err(),
+            "codec mutex must stay held during CPU slab emission from pinned staging"
+        );
+        // Peer-copy graph must enter immediately while batch 0 is still performing CPU slab emission.
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        emit_release.wait();
+
+        // While peer_guard is held, batch 1 must yield and block at CopyEngineGate instead of
+        // running back-to-back under batch 0's lease.
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        assert_eq!(
+            batches_started.load(Ordering::Acquire),
+            1,
+            "batch 1 must not start while a waiting peer-copy graph holds CopyEngineGate"
+        );
+        assert!(
+            codec_mutex.try_lock().is_ok(),
+            "batch 1 waiting at CopyEngineGate must not hold the codec mutex"
+        );
+
+        drop(peer_guard);
+        capture.join().unwrap();
+        assert_eq!(batches_started.load(Ordering::Acquire), 2);
+        assert_eq!(*codec_mutex.lock().unwrap(), 2);
+
+        // Error before ce.take() still releases CopyEngineGate cleanly on return.
+        let timed_gate = TimedGate::new(&gate);
+        let err = with_gpu_codec_releasing_gate(Some(&timed_gate), &codec_mutex, |_count, ce| {
+            assert!(ce.is_some());
+            Err::<(), _>(invalid("simulated D2H failure"))
+        });
+        assert!(err.is_err());
+        let _peer_after_err = gate.enter_peer_graph().unwrap();
     }
 }

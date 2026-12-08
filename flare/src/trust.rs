@@ -554,13 +554,25 @@ pub fn review(root: &Path, options: &ReviewOptions) -> Result<Review> {
         .map(u32::try_from)
         .transpose()
         .map_err(|_| "rank exceeds the core rank domain")?;
-    let (core, selected_deployment) = if let Some(deployment_id) = &options.deployment_id
-        && is_payload
-    {
-        (
-            VerifiedCore::open_deployment_id(root, &resolved.profiles, deployment_id, rank_u32)?,
-            None,
-        )
+    let (core, selected_deployment) = if let Some(deployment_id) = &options.deployment_id {
+        if !is_payload {
+            return Err("--deployment applies only to payload-format cores".into());
+        }
+        let verified =
+            VerifiedCore::open_deployment_id(root, &resolved.profiles, deployment_id, rank_u32)?;
+        if let Some(expected_tp) = options.tensor_parallel {
+            let actual_tp = verified
+                .identity()
+                .map_err(|e| e.to_string())?
+                .tensor_parallel;
+            if actual_tp > 0 && actual_tp != expected_tp {
+                return Err(format!(
+                    "deployment {deployment_id:?} has tensor-parallel size {actual_tp}, but --tensor-parallel requested {expected_tp}"
+                )
+                .into());
+            }
+        }
+        (verified, None)
     } else if let Some(selection) = &options.capability_selection {
         VerifiedCore::open_for_capabilities(
             root,
@@ -875,6 +887,7 @@ mod tests {
         file.write_all(&(header.len() as u64).to_le_bytes())
             .unwrap();
         file.write_all(&header).unwrap();
+        drop(file);
         let options = ReviewOptions {
             trust_store: Some(dir.path().join("trust.toml")),
             ..Default::default()

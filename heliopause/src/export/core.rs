@@ -810,7 +810,7 @@ fn publish_payload_with_fd_limits(
             core_payloads.push(payload_export::PublishPayload {
                 role: pwire::PayloadRole::Frontend,
                 relative: String::new(),
-                source,
+                source: source.into(),
                 id,
                 tensor: Some(tensor),
             });
@@ -857,6 +857,10 @@ fn publish_payload_with_fd_limits(
         };
         let mut leases: LeaseMap = BTreeMap::new();
         let mut engram_payloads = Vec::new();
+        let root_atom_dir = ranks[0]
+            .weight_payload
+            .as_ref()
+            .and_then(|sources| sources.lcm_atom_dir.as_deref());
         let engram = if let Some(engram) = reused_engram {
             Some(cached_engram(
                 engram,
@@ -864,6 +868,7 @@ fn publish_payload_with_fd_limits(
                     .as_ref()
                     .ok_or_else(|| invalid("Engram reuse requires the core cache"))?,
                 &deployment_id,
+                root_atom_dir.is_some(),
                 &mut engram_payloads,
                 &mut leases,
             )?)
@@ -872,7 +877,7 @@ fn publish_payload_with_fd_limits(
                 .engram
                 .as_ref()
                 .map(|engram| {
-                    core_engram(
+                    core_engram_with_atoms(
                         engram,
                         root_payload,
                         &staging,
@@ -880,16 +885,21 @@ fn publish_payload_with_fd_limits(
                         &mut engram_payloads,
                         cache_root.as_ref(),
                         &mut leases,
+                        root_atom_dir,
                     )
                 })
                 .transpose()?
         };
         // Cache object leases stay alive until publication completes, so GC cannot unlink a declared
         // payload between lookup and its slice reaching the publisher.
+        let mut atom_sources: BTreeMap<
+            helios_core::core::PayloadId,
+            payload_export::PayloadSource,
+        > = BTreeMap::new();
         let mut rank_plans = Vec::with_capacity(ranks.len());
         for (position, rank) in ranks.iter().enumerate() {
             assembly.detail(format!("rank {position}"));
-            rank_plans.push(rank_plan(
+            rank_plans.push(rank_plan_with_atoms(
                 rank,
                 position as u32,
                 rank_count,
@@ -898,8 +908,37 @@ fn publish_payload_with_fd_limits(
                 &deployment_id,
                 cache_root.as_ref(),
                 &mut leases,
+                &mut atom_sources,
             )?);
             assembly.advance(1);
+        }
+        // When multiple ranks reference the same PayloadId under the same shared
+        // relative path, keep the canonical path on the first occurrence and give
+        // later occurrences unique placeholders so preflight passes while
+        // publication deduplicates by PayloadId.
+        let mut seen_cross_rank_ids: BTreeSet<helios_core::core::PayloadId> = BTreeSet::new();
+        let mut used_cross_rank_paths: BTreeSet<String> = engram_payloads
+            .iter()
+            .map(|payload| payload.relative.clone())
+            .collect();
+        let mut dedup_counter = 0u64;
+        for (rank_pos, plan) in rank_plans.iter_mut().enumerate() {
+            for payload in &mut plan.payloads {
+                if seen_cross_rank_ids.insert(payload.id) {
+                    used_cross_rank_paths.insert(payload.relative.clone());
+                } else if !used_cross_rank_paths.insert(payload.relative.clone()) {
+                    loop {
+                        let candidate = format!(
+                            "weights/dedup/rank-{rank_pos}-{dedup_counter}.safetensors"
+                        );
+                        dedup_counter += 1;
+                        if used_cross_rank_paths.insert(candidate.clone()) {
+                            payload.relative = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         #[allow(deprecated)]
         let deployment = pwire::DeploymentBody {
@@ -980,6 +1019,7 @@ fn publish_payload_with_fd_limits(
                     return Err(invalid("cached weight source changed during publication"));
                 }
             }
+            write_rank_atom_manifests(staging_entry.directory(), ranks)?;
             let commit = progress.phase("Commit core", None);
             let payload_ids: Vec<String> = published
                 .payloads
@@ -1084,6 +1124,7 @@ fn publish_payload_with_fd_limits(
             publisher.signing_key(),
             payload_export::Destination::Directory(&core_directory),
         )?;
+        write_rank_atom_manifests(&core_directory, ranks)?;
         let commit = progress.phase("Commit core", None);
         let payload_ids: Vec<String> = published
             .payloads
@@ -1406,6 +1447,8 @@ fn random_id() -> Result<[u8; 32]> {
 
 fn safe_group(name: &str) -> Result<String> {
     let safe = !name.is_empty()
+        && name != "."
+        && name != ".."
         && name.len() <= 96
         && name
             .bytes()
@@ -1417,12 +1460,41 @@ fn safe_group(name: &str) -> Result<String> {
     }
 }
 
+pub(crate) fn safe_relative_stem(name: &str) -> Result<String> {
+    if name.is_empty() || name.starts_with('/') || name.ends_with('/') {
+        return Err(invalid("unsafe relative weight payload stem"));
+    }
+    let mut parts = Vec::new();
+    for component in name.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            return Err(invalid("unsafe relative weight payload stem"));
+        }
+        parts.push(safe_group(component)?);
+    }
+    if parts.is_empty() || parts.len() > 4 {
+        return Err(invalid("unsafe relative weight payload stem"));
+    }
+    Ok(parts.join("/"))
+}
+
+fn write_rank_atom_manifests(directory: &Path, ranks: &[RankOutput]) -> Result<()> {
+    for (position, rank) in ranks.iter().enumerate() {
+        if let Some(sources) = rank.weight_payload.as_ref()
+            && !sources.lcm_atoms.is_empty()
+        {
+            super::lcm_atoms::write_rank_manifest(directory, position as u32, &sources.lcm_atoms)?;
+        }
+    }
+    Ok(())
+}
+
 fn estimated_export_fds(
     ranks: &[RankOutput],
     core_payloads: usize,
     has_cache: bool,
 ) -> (usize, usize, usize) {
     let mut distinct_cached = BTreeSet::new();
+    let mut has_lcm_atoms = false;
     let mut uncached_groups = 0usize;
     let mut external_extent_cached_leases = 0usize;
     for rank in ranks {
@@ -1437,6 +1509,9 @@ fn estimated_export_fds(
                 } else if !group.spans.is_empty() {
                     uncached_groups += 1;
                 }
+            }
+            if !sources.lcm_atoms.is_empty() {
+                has_lcm_atoms = true;
             }
             if let Some(engram) = &sources.engram {
                 for source in super::weight_reuse::engram_uses(engram) {
@@ -1501,6 +1576,11 @@ fn estimated_export_fds(
     } else {
         0
     };
+    // LCM atoms use lazy path-backed sources opened and closed per worker rather
+    // than retaining one file descriptor per distinct atom.
+    if has_lcm_atoms {
+        uncached_groups = uncached_groups.saturating_add(1);
+    }
     let cached_leases = distinct_cached
         .len()
         .saturating_add(engram_cached_leases)
@@ -1655,6 +1735,7 @@ fn cached_engram(
     engram: &helios_core::core::schema::wire::Engram,
     root: &helios_core::core::cache::Root,
     deployment: &str,
+    canonical_shards: bool,
     installed: &mut Vec<helios_core::core::export::PublishPayload>,
     leases: &mut LeaseMap,
 ) -> Result<helios_core::core::schema::wire::Engram> {
@@ -1671,8 +1752,18 @@ fn cached_engram(
             ),
         ];
         for (position, shard) in table.shards.iter().enumerate() {
-            planes.extend([(format!("deployments/{deployment}/engram-{index}-shard-{position}-weights.safetensors"), &shard.weights),
-                (format!("deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"), &shard.scales)]);
+            let (weights_path, scales_path) = if canonical_shards {
+                (
+                    format!("weights/shard-{position:02}/engram-{index}-weights.safetensors"),
+                    format!("weights/shard-{position:02}/engram-{index}-scales.safetensors"),
+                )
+            } else {
+                (
+                    format!("deployments/{deployment}/engram-{index}-shard-{position}-weights.safetensors"),
+                    format!("deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"),
+                )
+            };
+            planes.extend([(weights_path, &shard.weights), (scales_path, &shard.scales)]);
         }
         for (relative, source) in planes {
             let Some(source) = source else { continue };
@@ -1693,7 +1784,7 @@ fn cached_engram(
             installed.push(PublishPayload {
                 role: pwire::PayloadRole::Weights,
                 relative,
-                source: object.slice().clone(),
+                source: object.slice().clone().into(),
                 id,
                 tensor: None,
             });
@@ -1702,6 +1793,7 @@ fn cached_engram(
     Ok(engram.clone())
 }
 
+#[cfg(test)]
 fn core_engram(
     engram: &wire::Engram,
     payload: &[FilePart],
@@ -1710,6 +1802,22 @@ fn core_engram(
     installed: &mut Vec<helios_core::core::export::PublishPayload>,
     cache: Option<&helios_core::core::cache::Root>,
     leases: &mut LeaseMap,
+) -> Result<helios_core::core::schema::wire::Engram> {
+    core_engram_with_atoms(
+        engram, payload, staging, deployment, installed, cache, leases, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn core_engram_with_atoms(
+    engram: &wire::Engram,
+    payload: &[FilePart],
+    staging: &Path,
+    deployment: &str,
+    installed: &mut Vec<helios_core::core::export::PublishPayload>,
+    cache: Option<&helios_core::core::cache::Root>,
+    leases: &mut LeaseMap,
+    atom_dir: Option<&Path>,
 ) -> Result<helios_core::core::schema::wire::Engram> {
     use helios_core::core::schema::wire as pwire;
 
@@ -1762,25 +1870,46 @@ fn core_engram(
                 ));
             }
             let mut shard_plans = Vec::with_capacity(table.shards.len());
-            let mut shard_ranks = BTreeSet::new();
+            let mut current_rank: Option<u32> = None;
+            let mut expected_row = 0u64;
             for (position, shard) in table.shards.iter().enumerate() {
-                if !shard_ranks.insert(shard.rank) {
-                    return Err(invalid(format!(
-                        "engram table repeats shard rank {}",
-                        shard.rank
-                    )));
+                let rank_ok = match current_rank {
+                    None => shard.rank == 0,
+                    Some(prev) => shard.rank == prev || shard.rank == prev + 1,
+                };
+                if !rank_ok || shard.first_row != expected_row || shard.rows == 0 {
+                    return Err(invalid(
+                        "engram partitions must cover table rows in rank order",
+                    ));
                 }
+                current_rank = Some(shard.rank);
+                expected_row = expected_row
+                    .checked_add(shard.rows)
+                    .ok_or_else(|| invalid("engram partition overflow"))?;
                 let weights_span = shard
                     .weights
                     .as_ref()
                     .ok_or_else(|| invalid("engram shard lacks weights"))?;
+                let (weights_relative, scales_relative) = if atom_dir.is_some() {
+                    (
+                        format!("weights/shard-{position:02}/engram-{index}-weights.safetensors"),
+                        format!("weights/shard-{position:02}/engram-{index}-scales.safetensors"),
+                    )
+                } else {
+                    (
+                        format!(
+                            "deployments/{deployment}/engram-{index}-shard-{position}-weights.safetensors"
+                        ),
+                        format!(
+                            "deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"
+                        ),
+                    )
+                };
                 let weights_idx = jobs.len();
                 jobs.push(PlaneJob {
                     span: weights_span,
                     staging_name: format!("engram-{index}-shard-{position}-w.payload"),
-                    relative: format!(
-                        "deployments/{deployment}/engram-{index}-shard-{position}-weights.safetensors"
-                    ),
+                    relative: weights_relative,
                 });
                 let scales_idx =
                     helios_core::core::schema::engram_scales(table.encoding, &shard.scales)?.map(
@@ -1789,9 +1918,7 @@ fn core_engram(
                             jobs.push(PlaneJob {
                                 span: scales_span,
                                 staging_name: format!("engram-{index}-shard-{position}-s.payload"),
-                                relative: format!(
-                                    "deployments/{deployment}/engram-{index}-shard-{position}-scales.safetensors"
-                                ),
+                                relative: scales_relative,
                             });
                             idx
                         },
@@ -1804,6 +1931,9 @@ fn core_engram(
                     scales_idx,
                 ));
             }
+            if expected_row != table.rows {
+                return Err(invalid("engram partitions must cover all table rows"));
+            }
             plans.push(TablePlan::Partitioned(shard_plans));
         }
     }
@@ -1813,15 +1943,36 @@ fn core_engram(
         jobs.len(),
         ENGRAM_ASSEMBLY_WORKERS,
         |index| jobs[index].span.nbytes,
-        |index| {
+        |index| -> Result<(
+            (
+                helios_core::core::PayloadId,
+                u64,
+                helios_core::core::export::PayloadSource,
+            ),
+            Option<helios_core::core::cache::PayloadObject>,
+        )> {
             let job = &jobs[index];
-            resolve_payload_source(
+            if let Some(atom_dir) = atom_dir
+                && cache.is_none()
+            {
+                let pieces = locate(payload, job.span)?;
+                let id = stream_pieces(&pieces, None)?;
+                let source = super::lcm_atoms::store_pieces_as_atom_blob(
+                    atom_dir,
+                    &pieces,
+                    id,
+                    job.span.nbytes,
+                )?;
+                return Ok(((id, job.span.nbytes, source), None));
+            }
+            let ((id, nbytes, slice), opened) = resolve_payload_source(
                 payload,
                 job.span,
                 staging,
                 &job.staging_name,
                 cache.map(|root| (root, existing_leases)),
-            )
+            )?;
+            Ok(((id, nbytes, slice.into()), opened))
         },
         |error| invalid(format!("spawn Engram plane worker: {error}")),
         || invalid("Engram plane worker panicked"),
@@ -1836,18 +1987,19 @@ fn core_engram(
         }
     };
 
-    for (job, ((id, _, slice), opened)) in jobs.iter().zip(&mut resolved) {
-        let source = if let Some(object) = opened.take() {
-            let leased = leases.entry(*id).or_insert(object).slice().clone();
-            *slice = leased.clone();
+    for (job, ((id, _, source), opened)) in jobs.iter().zip(&mut resolved) {
+        let publish_source = if let Some(object) = opened.take() {
+            let leased: helios_core::core::export::PayloadSource =
+                leases.entry(*id).or_insert(object).slice().clone().into();
+            *source = leased.clone();
             leased
         } else {
-            slice.clone()
+            source.clone()
         };
         installed.push(helios_core::core::export::PublishPayload {
             role: pwire::PayloadRole::Weights,
             relative: job.relative.clone(),
-            source,
+            source: publish_source,
             id: *id,
             tensor: None,
         });
@@ -1991,6 +2143,7 @@ impl StateFile {
 /// groups are deployment/rank scoped. Every other retained byte — unclassified
 /// captures, residual state, module globals — is appended to one per-rank
 /// initial-state payload with signed slices.
+#[allow(dead_code)]
 fn rank_plan(
     rank: &RankOutput,
     rank_index: u32,
@@ -2000,6 +2153,35 @@ fn rank_plan(
     deployment_id: &str,
     cache: Option<&helios_core::core::cache::Root>,
     leases: &mut LeaseMap,
+) -> Result<helios_core::core::export::PublishRank> {
+    let mut atom_sources = BTreeMap::new();
+    rank_plan_with_atoms(
+        rank,
+        rank_index,
+        tensor_parallel,
+        peers,
+        staging,
+        deployment_id,
+        cache,
+        leases,
+        &mut atom_sources,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rank_plan_with_atoms(
+    rank: &RankOutput,
+    rank_index: u32,
+    tensor_parallel: u32,
+    peers: &[wire::PeerMemory],
+    staging: &Path,
+    deployment_id: &str,
+    cache: Option<&helios_core::core::cache::Root>,
+    leases: &mut LeaseMap,
+    atom_sources: &mut BTreeMap<
+        helios_core::core::PayloadId,
+        helios_core::core::export::PayloadSource,
+    >,
 ) -> Result<helios_core::core::export::PublishRank> {
     use helios_core::core::{export as payload_export, schema::wire as pwire};
     let bundle = &rank.index.ranks[0];
@@ -2017,6 +2199,8 @@ fn rank_plan(
     }
     let mut payloads = Vec::new();
     let mut initializers = Vec::new();
+    let mut strided_initializers = Vec::new();
+    let mut rank_payload_ids: BTreeSet<helios_core::core::PayloadId> = BTreeSet::new();
     let mut state = StateFile::new(staging.join(format!("rank-{rank_index}-state.payload")))?;
     let canonical = tensor_parallel == 1;
     // A cached initial-state object and locally staged module globals are two payloads with the
@@ -2084,13 +2268,15 @@ fn rank_plan(
                 } else {
                     format!("weights/tp{tensor_parallel}/rank-{rank_index}/{base}.safetensors")
                 };
-                payloads.push(payload_export::PublishPayload {
-                    role,
-                    relative,
-                    source: object.slice().clone(),
-                    id,
-                    tensor: None,
-                });
+                if rank_payload_ids.insert(id) {
+                    payloads.push(payload_export::PublishPayload {
+                        role,
+                        relative,
+                        source: object.slice().clone().into(),
+                        id,
+                        tensor: None,
+                    });
+                }
                 if group.spans.is_empty() {
                     return Err(invalid(format!(
                         "declared payload {} has no spans",
@@ -2178,13 +2364,15 @@ fn rank_plan(
             } else {
                 pwire::PayloadRole::Weights
             };
-            payloads.push(payload_export::PublishPayload {
-                role,
-                relative,
-                source: payload_export::pin_file(&path, nbytes)?,
-                id,
-                tensor: None,
-            });
+            if rank_payload_ids.insert(id) {
+                payloads.push(payload_export::PublishPayload {
+                    role,
+                    relative,
+                    source: payload_export::pin_file(&path, nbytes)?.into(),
+                    id,
+                    tensor: None,
+                });
+            }
             let mut offset = 0u64;
             for span in &group.spans {
                 if span.nbytes == 0 {
@@ -2203,6 +2391,51 @@ fn rank_plan(
                     }),
                 });
                 offset += span.nbytes;
+            }
+        }
+        if !sources.lcm_atoms.is_empty() {
+            let atom_dir = sources
+                .lcm_atom_dir
+                .as_deref()
+                .ok_or_else(|| invalid("LCM atoms require lcm_atom_dir"))?;
+            for atom in &sources.lcm_atoms {
+                let id = helios_core::core::PayloadId::parse(&atom.payload_id_hex)?;
+                let source = match atom_sources.get(&id) {
+                    Some(existing) => {
+                        if existing.len() != atom.nbytes {
+                            return Err(invalid(format!(
+                                "LCM atom {id} length {} differs from cached source length {}",
+                                atom.nbytes,
+                                existing.len()
+                            )));
+                        }
+                        existing.clone()
+                    }
+                    None => {
+                        let resolved =
+                            super::lcm_atoms::atom_blob_source(atom_dir, id, atom.nbytes)?;
+                        atom_sources.insert(id, resolved.clone());
+                        resolved
+                    }
+                };
+                if rank_payload_ids.insert(id) {
+                    payloads.push(payload_export::PublishPayload {
+                        role: super::lcm_atoms::atom_payload_role(atom),
+                        relative: format!(
+                            "weights/atoms/rank-{rank_index}/{}.safetensors",
+                            atom.payload_id_hex
+                        ),
+                        source,
+                        id,
+                        tensor: None,
+                    });
+                }
+                match super::lcm_atoms::atom_initializer_binding(atom, id, 0)? {
+                    super::lcm_atoms::AtomInitBinding::Plain(init) => initializers.push(init),
+                    super::lcm_atoms::AtomInitBinding::Strided(strided) => {
+                        strided_initializers.push(strided)
+                    }
+                }
             }
         }
     } else {
@@ -2324,17 +2557,21 @@ fn rank_plan(
     // One initial-state payload per rank carries residual state and globals.
     let (state_id, state_nbytes, state_path) = state.finish()?;
     if state_nbytes > 0 {
-        payloads.push(payload_export::PublishPayload {
-            role: pwire::PayloadRole::InitialState,
-            relative: if cached_state {
-                format!("deployments/{deployment_id}/rank-{rank_index}/initial-state-globals.safetensors")
-            } else {
-                format!("deployments/{deployment_id}/rank-{rank_index}/initial-state.safetensors")
-            },
-            source: payload_export::pin_file(&state_path, state_nbytes)?,
-            id: state_id,
-            tensor: None,
-        });
+        if rank_payload_ids.insert(state_id) {
+            payloads.push(payload_export::PublishPayload {
+                role: pwire::PayloadRole::InitialState,
+                relative: if cached_state {
+                    format!(
+                        "deployments/{deployment_id}/rank-{rank_index}/initial-state-globals.safetensors"
+                    )
+                } else {
+                    format!("deployments/{deployment_id}/rank-{rank_index}/initial-state.safetensors")
+                },
+                source: payload_export::pin_file(&state_path, state_nbytes)?.into(),
+                id: state_id,
+                tensor: None,
+            });
+        }
         for initializer in &mut initializers {
             if let Some(use_) = initializer.source.as_mut()
                 && let Some(slice) = use_.slice.as_mut()
@@ -2383,12 +2620,16 @@ fn rank_plan(
             attributes: function.attributes.clone(),
         })
         .collect();
+    let extent_atom_dir = rank
+        .weight_payload
+        .as_ref()
+        .and_then(|sources| sources.lcm_atom_dir.as_deref());
     let resolve_extent_file = |path: &Path,
                                leases: &mut LeaseMap|
      -> Result<(
         helios_core::core::PayloadId,
         u64,
-        helios_core::core::container::Slice,
+        payload_export::PayloadSource,
     )> {
         let nbytes = fs::metadata(path)?.len();
         if nbytes == 0 {
@@ -2403,9 +2644,13 @@ fn rank_plan(
             && let Some(object) = lease_payload(root, leases, id)?
             && object.length() == nbytes
         {
-            return Ok((id, nbytes, object.slice().clone()));
+            return Ok((id, nbytes, object.slice().clone().into()));
         }
-        Ok((id, nbytes, pinned))
+        if let Some(atom_dir) = extent_atom_dir {
+            let source = super::lcm_atoms::store_slice_as_atom_blob(atom_dir, &pinned, id)?;
+            return Ok((id, nbytes, source));
+        }
+        Ok((id, nbytes, pinned.into()))
     };
     let mut external_extents = Vec::with_capacity(rank.external_extents.len());
     for ext in &rank.external_extents {
@@ -2414,30 +2659,36 @@ fn rank_plan(
         let dir_relative = format!(
             "deployments/{deployment_id}/rank-{rank_index}/extents-{safe_ch}-dir.safetensors"
         );
-        payloads.push(payload_export::PublishPayload {
-            role: pwire::PayloadRole::Weights,
-            relative: dir_relative,
-            source: dir_source,
-            id: dir_id,
-            tensor: None,
-        });
+        if rank_payload_ids.insert(dir_id) {
+            payloads.push(payload_export::PublishPayload {
+                role: pwire::PayloadRole::Weights,
+                relative: dir_relative,
+                source: dir_source.into(),
+                id: dir_id,
+                tensor: None,
+            });
+        }
         let mut segment_uses = Vec::with_capacity(ext.segments.len());
         for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
             let (seg_id, seg_nbytes, seg_source) = resolve_extent_file(seg_path, leases)?;
-            let seg_relative = if canonical {
-                format!("weights/extents-{safe_ch}-seg-{seg_idx}.safetensors")
-            } else {
-                format!(
+            let seg_relative = match ext.segment_names.get(seg_idx) {
+                Some(name) if !name.is_empty() => {
+                    format!("weights/{}.safetensors", safe_relative_stem(name)?)
+                }
+                _ if canonical => format!("weights/extents-{safe_ch}-seg-{seg_idx}.safetensors"),
+                _ => format!(
                     "weights/tp{tensor_parallel}/rank-{rank_index}/extents-{safe_ch}-seg-{seg_idx}.safetensors"
-                )
+                ),
             };
-            payloads.push(payload_export::PublishPayload {
-                role: pwire::PayloadRole::Weights,
-                relative: seg_relative,
-                source: seg_source,
-                id: seg_id,
-                tensor: None,
-            });
+            if rank_payload_ids.insert(seg_id) {
+                payloads.push(payload_export::PublishPayload {
+                    role: pwire::PayloadRole::Weights,
+                    relative: seg_relative,
+                    source: seg_source.into(),
+                    id: seg_id,
+                    tensor: None,
+                });
+            }
             segment_uses.push(pwire::PayloadUse {
                 slice: Some(pwire::PayloadSlice {
                     payload_id: seg_id.as_bytes().to_vec(),
@@ -2462,28 +2713,39 @@ fn rank_plan(
     }
 
     let mut seen_strided: HashMap<PathBuf, (helios_core::core::PayloadId, u64)> = HashMap::new();
-    let mut strided_initializers = Vec::with_capacity(rank.strided_initializers.len());
+    strided_initializers.reserve(rank.strided_initializers.len());
     for (strided_idx, init) in rank.strided_initializers.iter().enumerate() {
         let (seg_id, seg_nbytes) = if let Some(&cached) = seen_strided.get(&init.source_path) {
             cached
         } else {
             let (id, nbytes, source) = resolve_extent_file(&init.source_path, leases)?;
-            let stem = match &init.payload_name {
-                Some(name) if !name.is_empty() => safe_group(name)?,
-                _ => format!("strided-seg-{strided_idx}"),
+            let relative = match &init.payload_name {
+                Some(name) if !name.is_empty() => {
+                    let stem = safe_relative_stem(name)?;
+                    if stem.contains('/') || canonical {
+                        format!("weights/{stem}.safetensors")
+                    } else {
+                        format!("weights/tp{tensor_parallel}/rank-{rank_index}/{stem}.safetensors")
+                    }
+                }
+                _ => {
+                    let stem = format!("strided-seg-{strided_idx}");
+                    if canonical {
+                        format!("weights/{stem}.safetensors")
+                    } else {
+                        format!("weights/tp{tensor_parallel}/rank-{rank_index}/{stem}.safetensors")
+                    }
+                }
             };
-            let relative = if canonical {
-                format!("weights/{stem}.safetensors")
-            } else {
-                format!("weights/tp{tensor_parallel}/rank-{rank_index}/{stem}.safetensors")
-            };
-            payloads.push(payload_export::PublishPayload {
-                role: pwire::PayloadRole::Weights,
-                relative,
-                source,
-                id,
-                tensor: None,
-            });
+            if rank_payload_ids.insert(id) {
+                payloads.push(payload_export::PublishPayload {
+                    role: pwire::PayloadRole::Weights,
+                    relative,
+                    source: source.into(),
+                    id,
+                    tensor: None,
+                });
+            }
             seen_strided.insert(init.source_path.clone(), (id, nbytes));
             (id, nbytes)
         };
@@ -2520,6 +2782,9 @@ fn rank_plan(
                     destination_stride: f.destination_stride,
                     source_offset: f.source_offset,
                     nbytes: f.nbytes,
+                    inner_count: f.inner_count,
+                    inner_source_stride: f.inner_source_stride,
+                    inner_destination_stride: f.inner_destination_stride,
                 })
                 .collect(),
         });
@@ -3295,7 +3560,7 @@ mod payload_export_tests {
         let payload = || payload_export::PublishPayload {
             role: pwire::PayloadRole::Weights,
             relative: invalid.into(),
-            source: payload_export::pin_file(&source, 4).unwrap(),
+            source: payload_export::pin_file(&source, 4).unwrap().into(),
             id: PayloadId::of(b"test"),
             tensor: None,
         };
@@ -3489,6 +3754,7 @@ mod payload_export_tests {
                 storage: "state".into(),
                 ..Default::default()
             },
+            ..Default::default()
         });
         let first = publish_payload(
             Path::new(""),
@@ -3839,6 +4105,7 @@ mod payload_export_tests {
                 payload_id: vec![],
             },
             views: vec![],
+            ..Default::default()
         });
         let published = publish_payload(
             Path::new(""),
@@ -3937,6 +4204,7 @@ mod payload_export_tests {
                 payload_id: vec![],
             },
             views: vec![],
+            ..Default::default()
         });
         assert!(
             publish_payload(
@@ -4143,6 +4411,7 @@ mod payload_export_tests {
                 packing_parameters: None,
                 statistics_domain: "tensor".into(),
             }],
+            ..Default::default()
         });
         let output = base.join("core");
         let published = publish_payload(
@@ -4745,6 +5014,7 @@ mod payload_export_tests {
             views: vec![],
             cached: vec![],
             engram: None,
+            ..Default::default()
         });
         let ranks = [rank0, empty_rank(Some("gb202"))];
         let (assembly, leases, uncached) = estimated_export_fds(&ranks, 1, true);
@@ -5509,15 +5779,15 @@ mod payload_export_tests {
         assert!(assembly.join("engram-2-shard-1-w.payload").exists());
         assert!(assembly.join("engram-2-shard-3-w.payload").exists());
         assert!(std::sync::Arc::ptr_eq(
-            installed[3].source.file(),
-            installed[5].source.file()
+            installed[3].source.as_slice().unwrap().file(),
+            installed[5].source.as_slice().unwrap().file()
         ));
         assert!(std::sync::Arc::ptr_eq(
-            installed[3].source.file(),
+            installed[3].source.as_slice().unwrap().file(),
             leases[&dup_scales_id].slice().file()
         ));
         assert!(std::sync::Arc::ptr_eq(
-            installed[10].source.file(),
+            installed[10].source.as_slice().unwrap().file(),
             leases[&bf16_shard_id].slice().file()
         ));
         for payload in &installed {
@@ -5559,7 +5829,12 @@ mod payload_export_tests {
         );
         for rank in 1..4usize {
             let mut actual = vec![0u8; 16];
-            installed[10 + rank].source.read_at(0, &mut actual).unwrap();
+            installed[10 + rank]
+                .source
+                .open_slice()
+                .unwrap()
+                .read_at(0, &mut actual)
+                .unwrap();
             let mut expected = vec![0x60 + rank as u8; 8];
             expected.extend(std::iter::repeat_n(0x70 + rank as u8, 8));
             assert_eq!(actual, expected);
@@ -5887,9 +6162,9 @@ mod payload_export_tests {
     }
 
     #[test]
-    fn duplicate_engram_shard_rank_is_rejected_without_output_or_source_mutation() {
+    fn multi_shard_rank_succeeds_and_invalid_engram_shard_order_is_rejected_without_mutation() {
         let base = std::env::temp_dir().join(format!(
-            "flare-engram-duplicate-rank-{}",
+            "flare-engram-shard-order-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
@@ -5897,8 +6172,8 @@ mod payload_export_tests {
         let sources = base.join("sources");
         let weights = vec![0x31; 32];
         let scales = vec![0x42; 8];
-        fs::write(sources.join("duplicate-w.bin"), &weights).unwrap();
-        fs::write(sources.join("duplicate-s.bin"), &scales).unwrap();
+        fs::write(sources.join("shard-w.bin"), &weights).unwrap();
+        fs::write(sources.join("shard-s.bin"), &scales).unwrap();
         let mut rank = staged_rank_seeded(&sources, 0x77);
         rank.index.engram = Some(wire::Engram {
             token_map: vec![1, 2],
@@ -5918,12 +6193,12 @@ mod payload_export_tests {
                     primes: vec![],
                     offsets: vec![],
                 }),
-                weight_buffer: "duplicate_weights".into(),
-                scale_buffer: "duplicate_scales".into(),
-                hash_buffer: "duplicate_hashes".into(),
-                ready_event: "duplicate_ready".into(),
+                weight_buffer: "shard_weights".into(),
+                scale_buffer: "shard_scales".into(),
+                hash_buffer: "shard_hashes".into(),
+                ready_event: "shard_ready".into(),
                 encoding: wire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
-                request_buffer: "duplicate_requests".into(),
+                request_buffer: "shard_requests".into(),
                 prefetch_buffer: String::new(),
                 global_scale: 1.0,
                 shards: vec![
@@ -5963,7 +6238,7 @@ mod payload_export_tests {
         rank.payload.push(FilePart {
             offset: 12288,
             source: FileSource {
-                path: sources.join("duplicate-w.bin"),
+                path: sources.join("shard-w.bin"),
                 offset: 0,
                 nbytes: weights.len() as u64,
             },
@@ -5971,15 +6246,17 @@ mod payload_export_tests {
         rank.payload.push(FilePart {
             offset: 12320,
             source: FileSource {
-                path: sources.join("duplicate-s.bin"),
+                path: sources.join("shard-s.bin"),
                 offset: 0,
                 nbytes: scales.len() as u64,
             },
         });
-        let output = base.join("core");
-        let error = publish_payload(
-            &output,
-            &[rank],
+
+        // Two contiguous shards owned by rank 0 in a 1-rank export publish cleanly.
+        let valid_output = base.join("valid-core");
+        publish_payload(
+            &valid_output,
+            std::slice::from_ref(&rank),
             vec![],
             None,
             &publisher(),
@@ -5987,14 +6264,31 @@ mod payload_export_tests {
             false,
             "directory",
         )
-        .expect_err("duplicate shard ranks must fail before publication");
+        .expect("contiguous multi-shard rank 0 must publish cleanly");
+        assert!(valid_output.exists());
+
+        // Non-monotonic shard rank order must fail before publication without mutating sources.
+        let mut bad_rank = rank;
+        bad_rank.index.engram.as_mut().unwrap().tables[0].shards[1].rank = 2;
+        let output = base.join("bad-core");
+        let error = publish_payload(
+            &output,
+            &[bad_rank],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .expect_err("skipped shard ranks must fail before publication");
         assert!(
-            error.to_string().contains("repeats shard rank"),
+            error.to_string().contains("must cover table rows in rank order"),
             "{error}"
         );
         assert!(!output.exists());
-        assert_eq!(fs::read(sources.join("duplicate-w.bin")).unwrap(), weights);
-        assert_eq!(fs::read(sources.join("duplicate-s.bin")).unwrap(), scales);
+        assert_eq!(fs::read(sources.join("shard-w.bin")).unwrap(), weights);
+        assert_eq!(fs::read(sources.join("shard-s.bin")).unwrap(), scales);
 
         let (gap_w0, gap_w1) = (vec![0x51; 16], vec![0x52; 32]);
         fs::write(sources.join("gap-w0.bin"), &gap_w0).unwrap();
@@ -6138,6 +6432,7 @@ mod payload_export_tests {
                 payload_id: state_id.as_bytes().to_vec(),
             },
             views: vec![],
+            ..Default::default()
         });
         let published = publish_payload(
             Path::new(""),
@@ -6244,6 +6539,7 @@ mod payload_export_tests {
                     ..Default::default()
                 },
                 views: vec![],
+                ..Default::default()
             });
             let output = base.join("core");
             publish_payload(
@@ -6326,6 +6622,7 @@ mod payload_export_tests {
                 ..Default::default()
             },
             views: vec![],
+            ..Default::default()
         });
         let output = base.join("core");
         let error = publish_payload(
@@ -6387,6 +6684,7 @@ mod payload_export_tests {
                     payload_id: vec![],
                 },
                 views: vec![],
+                ..Default::default()
             });
             let mut all = Vec::new();
             for _ in 0..ranks {
@@ -6736,6 +7034,7 @@ mod payload_export_tests {
             views: Vec::new(),
             cached: Vec::new(),
             engram: None,
+            ..Default::default()
         });
 
         publish_payload(
@@ -6807,6 +7106,7 @@ mod payload_export_tests {
             channel: "experts".into(),
             directory: dir_path.clone(),
             segments: vec![seg0_path.clone(), seg1_path.clone()],
+            segment_names: vec![],
         }];
 
         // 1. FD preflight accounts for directory + 2 segments (3 cached leases or 3 pinned FDs).
@@ -6862,7 +7162,10 @@ mod payload_export_tests {
                 .find(|payload| payload.id == id)
                 .expect("external extent payload in rank plan");
             // Cached payload slice starts past the 4 KiB safetensors header, not at raw offset 0.
-            assert_eq!(payload.source.offset(), helios_core::core::container::ALIGNMENT);
+            assert_eq!(
+                payload.source.as_slice().unwrap().offset(),
+                helios_core::core::container::ALIGNMENT
+            );
         }
 
         // 4. `--reuse-weights` `open_source` recognizes external_extents weight payloads and fails if one is missing.
@@ -6990,5 +7293,1099 @@ mod packing_metadata_tests {
         };
         let (_, packing, _) = super::prepared_provenance(&absent);
         assert!(packing.is_none());
+    }
+}
+
+#[cfg(test)]
+mod lcm_pipeline_tests {
+    use super::*;
+    use super::super::protection::Publisher as ExportPublisher;
+
+    fn publisher() -> ExportPublisher {
+        ExportPublisher::from_seed(
+            &[9u8; 32],
+            "t".into(),
+            "https://huggingface.co/t/model".into(),
+            false,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn staged_rank(root: &Path) -> RankOutput {
+        let weight = vec![0x11u8; 64];
+        let cubin = b"cubin-bytes".to_vec();
+        let graph = b"graph-bytes".to_vec();
+        for (name, bytes) in [
+            ("storage-0.bin", &weight),
+            ("cubin.bin", &cubin),
+            ("graph.bin", &graph),
+        ] {
+            fs::write(root.join(name), bytes).unwrap();
+        }
+        let mut bundle = wire::BundleIndex {
+            architecture: vec![12, 0],
+            context: Some(Default::default()),
+            allocations: vec![wire::Allocation {
+                name: "device-0".into(),
+                nbytes: weight.len() as u64,
+                alignment: 256,
+                file: Some("storage-0.bin".into()),
+                data_spans: vec![wire::Span {
+                    offset: 0,
+                    nbytes: weight.len() as u64,
+                    filename: String::new(),
+                }],
+                address: Some(0x10000),
+                ..Default::default()
+            }],
+            modules: vec![wire::Module {
+                name: "kernel".into(),
+                file: "cubin.bin".into(),
+                globals: vec![],
+            }],
+            functions: vec![wire::Function {
+                module: "kernel".into(),
+                symbol: "decode".into(),
+                ..Default::default()
+            }],
+            graphs: vec![wire::GraphIndex {
+                name: "decode".into(),
+                resource: "graph.bin".into(),
+                node_count: 1,
+                functions: vec![0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        bundle.resources.insert(
+            "storage-0.bin".into(),
+            wire::Span {
+                offset: 0,
+                nbytes: weight.len() as u64,
+                filename: String::new(),
+            },
+        );
+        bundle.resources.insert(
+            "cubin.bin".into(),
+            wire::Span {
+                offset: weight.len() as u64,
+                nbytes: cubin.len() as u64,
+                filename: String::new(),
+            },
+        );
+        bundle.resources.insert(
+            "graph.bin".into(),
+            wire::Span {
+                offset: (weight.len() + cubin.len()) as u64,
+                nbytes: graph.len() as u64,
+                filename: String::new(),
+            },
+        );
+        RankOutput {
+            index: wire::ModelIndex {
+                version: 4,
+                ranks: vec![bundle],
+                contract: Some(wire::ServingContract {
+                    model_id: "t/model".into(),
+                    identity: "t/model".into(),
+                    max_sequence_tokens: 8,
+                    prefill_chunk_size: 1,
+                    pages: 1,
+                    state_rows: 1,
+                    page_tokens: 1,
+                    model_contract: Some(wire::ModelContract {
+                        vocabulary: 8,
+                        graphs: vec![wire::GraphContract {
+                            graph: "decode".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                ..Default::default()
+            },
+            payload: vec![
+                FilePart {
+                    offset: 0,
+                    source: FileSource {
+                        path: root.join("storage-0.bin"),
+                        offset: 0,
+                        nbytes: weight.len() as u64,
+                    },
+                },
+                FilePart {
+                    offset: weight.len() as u64,
+                    source: FileSource {
+                        path: root.join("cubin.bin"),
+                        offset: 0,
+                        nbytes: cubin.len() as u64,
+                    },
+                },
+                FilePart {
+                    offset: (weight.len() + cubin.len()) as u64,
+                    source: FileSource {
+                        path: root.join("graph.bin"),
+                        offset: 0,
+                        nbytes: graph.len() as u64,
+                    },
+                },
+            ],
+            allocations: vec![],
+            module_globals: vec![],
+            external: vec![],
+            staging: Some(root.to_path_buf()),
+            weight_payload: None,
+            hardware: Some("sm120".into()),
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
+            payload_leases: Default::default(),
+        }
+    }
+
+    #[test]
+    fn capture_to_core_to_lcm_assembly_pipeline_deduplicates_named_extents_and_reconstructs_all_regions()
+    -> Result<()> {
+        use helios_core::core::{
+            PayloadId, container, protection, reader::Metadata, schema, schema::wire as pwire,
+        };
+        use helios_core::runtime_core::Publisher as RuntimePublisher;
+
+        let dir = tempfile::tempdir()?;
+        let atom_dir = dir.path().join("atoms");
+        let slab_path = dir.path().join("slab.bin");
+        let flag_path = dir.path().join("flag.bin");
+        let ext_dir_path = dir.path().join("experts.dir");
+
+        // 4 KiB-aligned segment shared between resident strided_initializer and offload external_extents.
+        let mut slab_bytes = vec![0u8; 4096];
+        for (i, b) in slab_bytes.iter_mut().enumerate() {
+            *b = ((i * 7 + 13) & 0xFF) as u8;
+        }
+        let flag_bytes = 1i32.to_le_bytes().to_vec();
+        let ext_dir_bytes = vec![0u8; helios_core::async_transfer::EXTENT_ENTRY_BYTES * 2];
+        fs::write(&slab_path, &slab_bytes)?;
+        fs::write(&flag_path, &flag_bytes)?;
+        fs::write(&ext_dir_path, &ext_dir_bytes)?;
+
+        // Build deterministic 1024-byte allocation:
+        // [0..64):    norm.weight (Stable, Replicated)
+        // [64..128):  tuned.scale (Tuned, Replicated)
+        // [128..192): proj.col2d  (Stable, Partitioned lcm_shards=2: 2 rows x 2 shards x 16B)
+        // [192..256): residual initial_state (unclaimed)
+        // [256..320): zero_ranges (excluded from initial_state)
+        // [320..736): 3D strided initializer region on resident (2 outer x 3 inner x 32B, outer=256, inner=64)
+        // [736..740): 4-byte flag region initialized by strided_initializer ("shared/repack-flag")
+        // [740..1024): zero-padded tail in zero_ranges
+        let mut alloc_bytes = vec![0u8; 1024];
+        for i in 0..64usize {
+            alloc_bytes[i] = (0x10 + i) as u8;
+            alloc_bytes[64 + i] = (0x50 + i) as u8;
+            alloc_bytes[128 + i] = (0x90 + i) as u8;
+            alloc_bytes[192 + i] = (0xC0 + i) as u8;
+        }
+        // Populate non-zero sentinel bytes inside zero_ranges so we verify they are excluded and stay zero.
+        alloc_bytes[256..320].fill(0xEE);
+        // Populate covered region bytes that must be excluded by 3D strided initializer on resident.
+        alloc_bytes[320..736].fill(0xDD);
+        alloc_bytes[736..740].fill(0xCC);
+
+        let build_child = |stage_name: &str, deployment_id: &str, resident: bool| -> Result<RankOutput> {
+            let stage = dir.path().join(stage_name);
+            fs::create_dir_all(&stage)?;
+            let storage_path = stage.join("storage-0.bin");
+            let cubin_path = stage.join("cubin.bin");
+            let graph_path = stage.join("graph.bin");
+            fs::write(&storage_path, &alloc_bytes)?;
+            fs::write(&cubin_path, b"cubin-bytes")?;
+            fs::write(&graph_path, b"graph-bytes")?;
+
+            let mut bundle = wire::BundleIndex {
+                architecture: vec![12, 0],
+                context: Some(Default::default()),
+                allocations: vec![
+                    wire::Allocation {
+                        name: "device-0".into(),
+                        nbytes: 1024,
+                        alignment: 256,
+                        file: Some("storage-0.bin".into()),
+                        data_spans: vec![wire::Span {
+                            offset: 0,
+                            nbytes: 1024,
+                            filename: String::new(),
+                        }],
+                        address: Some(0x10000),
+                        ..Default::default()
+                    },
+                    wire::Allocation {
+                        name: "zero-scratch".into(),
+                        nbytes: 256,
+                        alignment: 256,
+                        address: Some(0x20000),
+                        ..Default::default()
+                    },
+                ],
+                modules: vec![wire::Module {
+                    name: "kernel".into(),
+                    file: "cubin.bin".into(),
+                    globals: vec![],
+                }],
+                functions: vec![wire::Function {
+                    module: "kernel".into(),
+                    symbol: "decode".into(),
+                    ..Default::default()
+                }],
+                graphs: vec![wire::GraphIndex {
+                    name: "decode".into(),
+                    resource: "graph.bin".into(),
+                    node_count: 1,
+                    functions: vec![0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            bundle.resources.insert(
+                "storage-0.bin".into(),
+                wire::Span {
+                    offset: 0,
+                    nbytes: 1024,
+                    filename: String::new(),
+                },
+            );
+            bundle.resources.insert(
+                "cubin.bin".into(),
+                wire::Span {
+                    offset: 1024,
+                    nbytes: 11,
+                    filename: String::new(),
+                },
+            );
+            bundle.resources.insert(
+                "graph.bin".into(),
+                wire::Span {
+                    offset: 1035,
+                    nbytes: 11,
+                    filename: String::new(),
+                },
+            );
+            let mut index = wire::ModelIndex {
+                version: 4,
+                ranks: vec![bundle],
+                contract: Some(wire::ServingContract {
+                    model_id: "t/model".into(),
+                    identity: "t/model".into(),
+                    max_sequence_tokens: 8,
+                    prefill_chunk_size: 1,
+                    pages: 1,
+                    state_rows: 1,
+                    page_tokens: 1,
+                    model_contract: Some(wire::ModelContract {
+                        vocabulary: 8,
+                        graphs: vec![wire::GraphContract {
+                            graph: "decode".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                ..Default::default()
+            };
+            if !resident {
+                index.ranks[0].execution = Some(wire::Execution {
+                    async_transfers: vec![wire::AsyncTransfer {
+                        name: "experts".into(),
+                        alignment: 4096,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
+
+            let allocations = vec![
+                super::super::Allocation {
+                    name: "device-0".into(),
+                    address: 0x10000,
+                    nbytes: 1024,
+                    alignment: 256,
+                    initialize: "snapshot".into(),
+                    relocations: vec![],
+                    preserve_address: false,
+                    memory: "device".into(),
+                    snapshot_spans: None,
+                    sizing: None,
+                },
+                super::super::Allocation {
+                    name: "zero-scratch".into(),
+                    address: 0x20000,
+                    nbytes: 256,
+                    alignment: 256,
+                    initialize: "zero".into(),
+                    relocations: vec![],
+                    preserve_address: false,
+                    memory: "device".into(),
+                    snapshot_spans: None,
+                    sizing: None,
+                },
+            ];
+            let mut views = vec![
+                serde_json::json!({
+                    "name": "norm.weight",
+                    "group": "layer-0",
+                    "storage": "stable",
+                    "partition": {"kind": "replicated"},
+                    "element_bytes": 1,
+                    "shape": [64],
+                    "stride": [1],
+                    "address": 0x10000
+                }),
+                serde_json::json!({
+                    "name": "tuned.scale",
+                    "group": "layer-0",
+                    "storage": "tuned",
+                    "partition": {"kind": "replicated"},
+                    "element_bytes": 1,
+                    "shape": [64],
+                    "stride": [1],
+                    "address": 0x10040
+                }),
+                serde_json::json!({
+                    "name": "proj.col2d",
+                    "group": "layer-0",
+                    "storage": "stable",
+                    "partition": {
+                        "kind": "partitioned",
+                        "lcm_shards": 2,
+                        "parts": [
+                            {"shard_index": 0, "byte_offset": 0, "outer_rows": 2, "outer_stride_bytes": 32, "atom_row_bytes": 16},
+                            {"shard_index": 1, "byte_offset": 16, "outer_rows": 2, "outer_stride_bytes": 32, "atom_row_bytes": 16}
+                        ]
+                    },
+                    "element_bytes": 1,
+                    "shape": [2, 32],
+                    "stride": [32, 1],
+                    "address": 0x10080
+                }),
+            ];
+            if resident {
+                // View wholly covered by the 3D strided initializer must be excluded automatically.
+                views.push(serde_json::json!({
+                    "name": "slab.covered",
+                    "group": "layer-1",
+                    "storage": "stable",
+                    "partition": {"kind": "opaque"},
+                    "element_bytes": 1,
+                    "shape": [416],
+                    "stride": [1],
+                    "address": 0x10000 + 320
+                }));
+            }
+
+            let strided_inputs = if resident {
+                vec![
+                    super::super::StridedInitializerInput {
+                        source_path: slab_path.clone(),
+                        source_offset: 0,
+                        record_stride: 128,
+                        record_count: 2,
+                        fields: vec![super::super::StridedFieldInput {
+                            address: 0x10000 + 320,
+                            destination_stride: 256,
+                            source_offset: 0,
+                            nbytes: 32,
+                            inner_count: 3,
+                            inner_source_stride: 32,
+                            inner_destination_stride: 64,
+                        }],
+                        payload_name: Some("shard-00/extents-experts-seg-000".into()),
+                    },
+                    super::super::StridedInitializerInput {
+                        source_path: flag_path.clone(),
+                        source_offset: 0,
+                        record_stride: 4,
+                        record_count: 1,
+                        fields: vec![super::super::StridedFieldInput {
+                            address: 0x10000 + 736,
+                            destination_stride: 4,
+                            source_offset: 0,
+                            nbytes: 4,
+                            inner_count: 0,
+                            inner_source_stride: 0,
+                            inner_destination_stride: 0,
+                        }],
+                        payload_name: Some("shared/repack-flag".into()),
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            let resolved_strided = if resident {
+                vec![
+                    super::super::ResolvedStridedInitializer {
+                        source_path: slab_path.clone(),
+                        source_offset: 0,
+                        record_stride: 128,
+                        record_count: 2,
+                        fields: vec![super::super::ResolvedStridedField {
+                            allocation: "device-0".into(),
+                            destination_offset: 320,
+                            destination_stride: 256,
+                            source_offset: 0,
+                            nbytes: 32,
+                            inner_count: 3,
+                            inner_source_stride: 32,
+                            inner_destination_stride: 64,
+                        }],
+                        payload_name: Some("shard-00/extents-experts-seg-000".into()),
+                    },
+                    super::super::ResolvedStridedInitializer {
+                        source_path: flag_path.clone(),
+                        source_offset: 0,
+                        record_stride: 4,
+                        record_count: 1,
+                        fields: vec![super::super::ResolvedStridedField {
+                            allocation: "device-0".into(),
+                            destination_offset: 736,
+                            destination_stride: 4,
+                            source_offset: 0,
+                            nbytes: 4,
+                            inner_count: 0,
+                            inner_source_stride: 0,
+                            inner_destination_stride: 0,
+                        }],
+                        payload_name: Some("shared/repack-flag".into()),
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            let external_extents = if !resident {
+                vec![super::super::ExternalExtentInput {
+                    channel: "experts".into(),
+                    directory: ext_dir_path.clone(),
+                    segments: vec![slab_path.clone()],
+                    segment_names: vec!["shard-00/extents-experts-seg-000".into()],
+                }]
+            } else {
+                vec![]
+            };
+
+            let mut zero_ranges = vec![(0x10000 + 256, 64), (0x10000 + 740, 284)];
+            if !resident {
+                zero_ranges.push((0x10000 + 320, 420));
+            }
+            let capture_req = super::super::CaptureRequest {
+                path: stage.join("rank.sources"),
+                cupti_path: None,
+                context: 0,
+                rank: 0,
+                world_size: 1,
+                local_ranks: None,
+                publisher: None,
+                granularity: 256,
+                peer_addresses: vec![],
+                peer_mappings: vec![],
+                graphs: vec![],
+                allocations: allocations.clone(),
+                discover_allocations: false,
+                kernels: vec![],
+                modules: BTreeMap::new(),
+                reservations: vec![],
+                events: BTreeMap::new(),
+                numeric: vec![],
+                inactive: vec![],
+                roots: vec![],
+                parameter_layouts: BTreeMap::new(),
+                zero_ranges,
+                device_address_floor: 0,
+                device_identity: super::super::DeviceIdentity::None,
+                execution: None,
+                external_extents: external_extents.clone(),
+                strided_initializers: strided_inputs,
+                deployment_id: Some(deployment_id.into()),
+                server: None,
+                transports: vec![],
+                rebuild_weights: None,
+                weight_payload: Some(serde_json::json!({"version": 1, "views": views})),
+                core_data: None,
+                options: super::super::ExportOptions {
+                    cache: None,
+                    no_weights: false,
+                    remote_cache: false,
+                    reuse_weights: None,
+                    lcm_atom_dir: Some(atom_dir.clone()),
+                    lcm_shards: Some(2),
+                },
+                sources: true,
+            };
+            let mut rank = RankOutput {
+                index,
+                payload: vec![
+                    FilePart {
+                        offset: 0,
+                        source: FileSource {
+                            path: storage_path,
+                            offset: 0,
+                            nbytes: 1024,
+                        },
+                    },
+                    FilePart {
+                        offset: 1024,
+                        source: FileSource {
+                            path: cubin_path,
+                            offset: 0,
+                            nbytes: 11,
+                        },
+                    },
+                    FilePart {
+                        offset: 1035,
+                        source: FileSource {
+                            path: graph_path,
+                            offset: 0,
+                            nbytes: 11,
+                        },
+                    },
+                ],
+                allocations,
+                module_globals: vec![],
+                external: vec![],
+                staging: Some(stage),
+                weight_payload: None,
+                hardware: Some("sm120".into()),
+                external_extents,
+                strided_initializers: resolved_strided,
+                deployment_id: Some(deployment_id.into()),
+                payload_leases: Default::default(),
+            };
+            let resolved_weights =
+                super::super::capture::resolve_staged_weight_payload(&capture_req, &mut rank)?;
+            rank.weight_payload = resolved_weights;
+            Ok(rank)
+        };
+
+        let res_rank = build_child("stage-res", "sm120-tp1-res", true)?;
+        let off_rank = build_child("stage-off", "sm120-tp1-off", false)?;
+
+        // Confirm `slab.covered` was excluded from LCM atoms while `tuned.scale` kept `tuned` storage.
+        let res_atoms = &res_rank.weight_payload.as_ref().unwrap().lcm_atoms;
+        assert!(res_atoms.iter().all(|a| a.view_name != "slab.covered"));
+        assert!(
+            res_atoms
+                .iter()
+                .any(|a| a.view_name == "tuned.scale" && a.storage == "tuned")
+        );
+
+        let signer = publisher();
+        let pub_info = RuntimePublisher {
+            name: signer.namespace.clone(),
+            namespace: signer.namespace.clone(),
+            public_key: signer.public_key().try_into().unwrap(),
+            development: signer.development,
+        };
+        let child_res = dir.path().join("child-res");
+        let child_off = dir.path().join("child-off");
+        publish_payload(
+            &child_res,
+            std::slice::from_ref(&res_rank),
+            vec![],
+            None,
+            &signer,
+            None,
+            false,
+            "directory",
+        )?;
+        publish_payload(
+            &child_off,
+            std::slice::from_ref(&off_rank),
+            vec![],
+            None,
+            &signer,
+            None,
+            false,
+            "directory",
+        )?;
+
+        // Child exports with `cache=None` write sidecars and hardlink atom blobs directly.
+        assert!(child_res.join("lcm-atoms-rank-0.json").is_file());
+        assert!(child_off.join("lcm-atoms-rank-0.json").is_file());
+        assert!(child_res.join("weights/shard-00/extents-experts-seg-000.safetensors").is_file());
+        assert!(child_off.join("weights/shard-00/extents-experts-seg-000.safetensors").is_file());
+        assert!(child_res.join("weights/shared/repack-flag.safetensors").is_file());
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for atom in res_atoms {
+                let blob = atom_dir
+                    .join("blobs")
+                    .join(format!("{}.safetensors", atom.payload_id_hex));
+                let child_atom = child_res
+                    .join("weights/atoms/rank-0")
+                    .join(format!("{}.safetensors", atom.payload_id_hex));
+                assert_eq!(fs::metadata(&blob)?.ino(), fs::metadata(&child_atom)?.ino());
+            }
+        }
+
+        // Verify unique PayloadDescriptors inside RankBody.payloads.
+        let child_meta = Metadata::open(&child_res)?;
+        let child_verified = protection::verify_metadata(
+            &child_meta,
+            std::slice::from_ref(&pub_info),
+            protection::Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )?;
+        let rank_ids: Vec<&[u8]> = child_verified.ranks()[0]
+            .payloads
+            .iter()
+            .map(|d| d.id.as_slice())
+            .collect();
+        let unique_rank_ids: BTreeSet<&[u8]> = rank_ids.iter().copied().collect();
+        assert_eq!(rank_ids.len(), unique_rank_ids.len());
+        assert!(child_verified.ranks()[0].initializers.iter().any(|init| {
+            init.destination_offset == 64
+                && init.source.as_ref().map(|u| u.role) == Some(pwire::PayloadRole::TunedWeights as i32)
+        }));
+
+        // Assemble both child cores and verify resident strided_initializer + offload external_extents
+        // deduplicate onto ONE single `weights/shard-00/extents-experts-seg-000.safetensors` companion
+        // and share one inode across atom_dir/blobs, both child exports, and the assembled core.
+        let assembled = dir.path().join("assembled");
+        let report = super::super::lcm_atoms::assemble_lcm_deployments(
+            &super::super::lcm_atoms::LcmAssembleRequest {
+                sources: &[child_res.clone(), child_off.clone()],
+                output: &assembled,
+                publishers: std::slice::from_ref(&pub_info),
+                accepted: &signer.namespace,
+                target_accepted: &signer.namespace,
+                key: signer.signing_key(),
+                fail_on_divergence: true,
+            },
+        )?;
+        assert_eq!(report.deployments, 2);
+        assert!(report.divergences.is_empty());
+
+        let meta = Metadata::open(&assembled)?;
+        assert!(meta.derivations.is_none());
+        let slab_id = PayloadId::of(&slab_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let blob_slab = atom_dir
+                .join("blobs")
+                .join(format!("{}.safetensors", slab_id.to_hex()));
+            let res_slab = child_res.join("weights/shard-00/extents-experts-seg-000.safetensors");
+            let off_slab = child_off.join("weights/shard-00/extents-experts-seg-000.safetensors");
+            let asm_slab = assembled.join("weights/shard-00/extents-experts-seg-000.safetensors");
+            let ino = fs::metadata(&blob_slab)?.ino();
+            assert_eq!(fs::metadata(&res_slab)?.ino(), ino);
+            assert_eq!(fs::metadata(&off_slab)?.ino(), ino);
+            assert_eq!(fs::metadata(&asm_slab)?.ino(), ino);
+        }
+        let slab_locs: Vec<&pwire::PayloadLocation> = meta
+            .locations
+            .locations
+            .iter()
+            .filter(|l| l.payload_id == slab_id.as_bytes())
+            .collect();
+        assert_eq!(slab_locs.len(), 1);
+        assert_eq!(
+            slab_locs[0].file,
+            "weights/shard-00/extents-experts-seg-000.safetensors"
+        );
+        assert!(
+            meta.locations
+                .locations
+                .iter()
+                .any(|l| l.file == "weights/shared/repack-flag.safetensors")
+        );
+
+        // Verify byte-exact reconstruction of `device-0` for both deployments.
+        for dep_idx in 0..2 {
+            let verified = protection::verify_metadata(
+                &meta,
+                std::slice::from_ref(&pub_info),
+                protection::Selection::Deployment {
+                    deployment: dep_idx,
+                    rank: None,
+                },
+            )?;
+            let dep = verified.deployment().unwrap();
+            let rank = &verified.ranks()[0];
+            let mut out = vec![0u8; 1024];
+            let mut locs = BTreeMap::new();
+            for loc in &meta.locations.locations {
+                locs.insert(loc.payload_id.clone(), loc);
+            }
+            let open_payload = |pid: &[u8]| -> container::Slice {
+                let loc = locs[pid];
+                let (_, file) = container::open_relative(&assembled, &loc.file).unwrap();
+                container::Container::open_pinned(file)
+                    .unwrap()
+                    .tensor(&loc.tensor)
+                    .unwrap()
+            };
+            for init in &rank.initializers {
+                if init.allocation != "device-0" {
+                    continue;
+                }
+                let s = init.source.as_ref().unwrap().slice.as_ref().unwrap();
+                let dst = init.destination_offset as usize;
+                open_payload(&s.payload_id)
+                    .read_at(s.offset, &mut out[dst..dst + s.nbytes as usize])
+                    .unwrap();
+            }
+            for strided in &rank.strided_initializers {
+                let s = strided.source.as_ref().unwrap().slice.as_ref().unwrap();
+                let slice = open_payload(&s.payload_id);
+                for field in &strided.fields {
+                    if field.allocation != "device-0" {
+                        continue;
+                    }
+                    let (ic, inner_src, inner_dst) = schema::normalize_strided_inner(
+                        field.nbytes,
+                        field.inner_count,
+                        field.inner_source_stride,
+                        field.inner_destination_stride,
+                    )
+                    .unwrap();
+                    for o in 0..strided.record_count {
+                        for i in 0..ic {
+                            let src = s.offset
+                                + o * strided.record_stride
+                                + field.source_offset
+                                + i * inner_src;
+                            let dst = (field.destination_offset
+                                + o * field.destination_stride
+                                + i * inner_dst) as usize;
+                            slice
+                                .read_at(src, &mut out[dst..dst + field.nbytes as usize])
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+            let mut expected = vec![0u8; 1024];
+            expected[0..256].copy_from_slice(&alloc_bytes[0..256]);
+            if dep.deployment_id == "sm120-tp1-res" {
+                for o in 0..2usize {
+                    for i in 0..3usize {
+                        let src = o * 128 + i * 32;
+                        let dst = 320 + o * 256 + i * 64;
+                        expected[dst..dst + 32].copy_from_slice(&slab_bytes[src..src + 32]);
+                    }
+                }
+                expected[736..740].copy_from_slice(&flag_bytes);
+            }
+            assert_eq!(out, expected, "deployment {}", dep.deployment_id);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lcm_atoms_2500_stress_publishes_and_assembles_with_o1_fds_and_no_cache_writes() -> Result<()> {
+        use helios_core::core::{
+            PayloadId, container, protection, reader::Metadata,
+        };
+        use helios_core::runtime_core::Publisher as RuntimePublisher;
+
+        const ATOM_COUNT: usize = 2_500;
+        const ATOM_BYTES: usize = 32;
+        let total_bytes = (ATOM_COUNT * ATOM_BYTES) as u64;
+
+        let dir = tempfile::tempdir()?;
+        let atom_dir = dir.path().join("atoms");
+        let stage = dir.path().join("stage");
+        fs::create_dir_all(&stage)?;
+
+        // Build 2,500 distinct 32-byte replicated views inside one allocation.
+        let mut raw = vec![0u8; ATOM_COUNT * ATOM_BYTES];
+        let mut views = Vec::with_capacity(ATOM_COUNT);
+        for i in 0..ATOM_COUNT {
+            let off = i * ATOM_BYTES;
+            raw[off..off + 8].copy_from_slice(&(i as u64).to_le_bytes());
+            raw[off + 8..off + 16].copy_from_slice(&((i as u64) ^ 0xA5A5_5A5A_1234_5678).to_le_bytes());
+            raw[off + 16..off + 24].copy_from_slice(&((i as u64).wrapping_mul(31)).to_le_bytes());
+            raw[off + 24..off + 32].copy_from_slice(&((i as u64).wrapping_add(99)).to_le_bytes());
+            views.push(super::super::weight_payload::WeightViewInput {
+                name: format!("layer.atom_{i:04}"),
+                group: format!("layer-{:02}", i / 100),
+                storage: super::super::weight_payload::StorageClass::Stable,
+                alias_of: None,
+                sources: vec![],
+                packing: "uint8".into(),
+                packing_parameters: None,
+                statistics_domain: String::new(),
+                partition: Some(super::super::weight_payload::PartitionSpec::Replicated),
+                element_bytes: 1,
+                shape: vec![ATOM_BYTES as u64],
+                stride: vec![1],
+                address: 0x10000 + off as u64,
+            });
+        }
+        let allocs = vec![super::super::weight_payload::WeightAllocationInput {
+            name: "device-0".into(),
+            address: 0x10000,
+            nbytes: total_bytes,
+        }];
+        let retained = BTreeSet::from(["device-0"]);
+        let atoms = super::super::lcm_atoms::extract_atoms(
+            &atom_dir,
+            &views,
+            &allocs,
+            &retained,
+            &mut |_, off, dst| {
+                dst.copy_from_slice(&raw[off as usize..off as usize + dst.len()]);
+                Ok(())
+            },
+        )?;
+        assert_eq!(atoms.len(), ATOM_COUNT);
+        let distinct_ids: BTreeSet<&str> = atoms.iter().map(|a| a.payload_id_hex.as_str()).collect();
+        assert_eq!(distinct_ids.len(), ATOM_COUNT);
+
+        let mut bare = staged_rank(&stage);
+        bare.index.ranks[0].allocations[0].nbytes = total_bytes;
+        bare.index.ranks[0].allocations[0].data_spans[0].nbytes = total_bytes;
+        bare.hardware = Some("sm120".into());
+
+        let mut with_atoms = bare.clone();
+        with_atoms.weight_payload = Some(super::super::WeightPayloadSources {
+            initial_state: super::super::WeightPayloadGroup {
+                name: super::super::weight_payload::INITIAL_STATE_PAYLOAD.into(),
+                storage: "state".into(),
+                ..Default::default()
+            },
+            lcm_atom_dir: Some(atom_dir.clone()),
+            lcm_atoms: atoms.clone(),
+            ..Default::default()
+        });
+
+        // FD preflight must count 2,500 lazy path-backed atoms as O(1) (at most 1 extra FD).
+        let (bare_req, _, bare_uncached) = estimated_export_fds(std::slice::from_ref(&bare), 0, false);
+        let (atom_req, _, atom_uncached) =
+            estimated_export_fds(std::slice::from_ref(&with_atoms), 0, false);
+        assert_eq!(atom_uncached, bare_uncached + 1);
+        assert_eq!(atom_req, bare_req + 1);
+
+        let signer = publisher();
+        let child_dir = dir.path().join("child-2500");
+        publish_payload_with_fd_limits(
+            &child_dir,
+            std::slice::from_ref(&with_atoms),
+            vec![],
+            None,
+            &signer,
+            None,
+            false,
+            "directory",
+            Some(DescriptorLimits {
+                open: 64,
+                soft: Some(1024),
+                hard: Some(4096),
+            }),
+        )?;
+
+        let pub_info = RuntimePublisher {
+            name: signer.namespace.clone(),
+            namespace: signer.namespace.clone(),
+            public_key: signer.public_key().try_into().unwrap(),
+            development: signer.development,
+        };
+        // Verify every child atom companion sequentially (O(1) open FDs) and confirm
+        // Linux hardlinking from `atom_dir/blobs/` into `child_dir/weights/atoms/rank-0/`.
+        let child_meta = Metadata::open(&child_dir)?;
+        let child_verified = protection::verify_metadata(
+            &child_meta,
+            std::slice::from_ref(&pub_info),
+            protection::Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )?;
+        assert_eq!(child_verified.ranks()[0].initializers.len(), ATOM_COUNT);
+        for loc in &child_meta.locations.locations {
+            if loc.file.starts_with("weights/atoms/") {
+                let id = PayloadId::from_bytes(loc.payload_id.as_slice().try_into()?);
+                let (_, file) = container::open_relative(&child_dir, &loc.file)?;
+                let slice = container::Container::open_pinned(file)?.tensor(&loc.tensor)?;
+                assert_eq!(slice.digest()?, id);
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let blob = atom_dir.join("blobs").join(format!("{id}.safetensors"));
+                    assert_eq!(
+                        fs::metadata(&blob)?.ino(),
+                        fs::metadata(child_dir.join(&loc.file))?.ino()
+                    );
+                }
+            }
+        }
+
+        // Assemble all 2,500 atoms with O(1) open FDs and verify byte-exact reconstruction.
+        let assembled = dir.path().join("assembled-2500");
+        let report = super::super::lcm_atoms::assemble_lcm_deployments(
+            &super::super::lcm_atoms::LcmAssembleRequest {
+                sources: &[child_dir],
+                output: &assembled,
+                publishers: std::slice::from_ref(&pub_info),
+                accepted: &signer.namespace,
+                target_accepted: &signer.namespace,
+                key: signer.signing_key(),
+                fail_on_divergence: true,
+            },
+        )?;
+        assert_eq!(report.deployments, 1);
+        assert_eq!(report.shared_bytes, total_bytes);
+        assert!(report.divergences.is_empty());
+
+        let meta = Metadata::open(&assembled)?;
+        let verified = protection::verify_metadata(
+            &meta,
+            std::slice::from_ref(&pub_info),
+            protection::Selection::Deployment {
+                deployment: 0,
+                rank: None,
+            },
+        )?;
+        let required = helios_core::core::reader::required_payloads(&verified)?;
+        meta.payloads(verified.catalog(), required.iter().map(Vec::as_slice))?
+            .verify()?;
+        let mut reconstructed = vec![0u8; raw.len()];
+        let mut locs = BTreeMap::new();
+        for loc in &meta.locations.locations {
+            locs.insert(loc.payload_id.clone(), loc);
+        }
+        for init in &verified.ranks()[0].initializers {
+            if init.allocation != "device-0" {
+                continue;
+            }
+            let s = init.source.as_ref().unwrap().slice.as_ref().unwrap();
+            let loc = locs[&s.payload_id];
+            let (_, file) = container::open_relative(&assembled, &loc.file)?;
+            let slice = container::Container::open_pinned(file)?.tensor(&loc.tensor)?;
+            let dst = init.destination_offset as usize;
+            slice.read_at(s.offset, &mut reconstructed[dst..dst + s.nbytes as usize])?;
+        }
+        assert_eq!(reconstructed, raw);
+        let _ = PayloadId::of(&reconstructed);
+        Ok(())
+    }
+
+    #[test]
+    fn core_engram_with_atoms_deduplicates_multi_piece_plane_without_staging_copy() -> Result<()> {
+        use helios_core::core::PayloadId;
+
+        let dir = tempfile::tempdir()?;
+        let p0 = dir.path().join("shard-0.bin");
+        let p1 = dir.path().join("shard-1.bin");
+        let b0: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+        let b1: Vec<u8> = (17u8..=255).cycle().take(4096).collect();
+        fs::write(&p0, &b0)?;
+        fs::write(&p1, &b1)?;
+        let mut combined = b0.clone();
+        combined.extend_from_slice(&b1);
+        let expected_id = PayloadId::of(&combined);
+
+        let parts = vec![
+            FilePart {
+                offset: 0,
+                source: FileSource {
+                    path: p0,
+                    offset: 0,
+                    nbytes: b0.len() as u64,
+                },
+            },
+            FilePart {
+                offset: b0.len() as u64,
+                source: FileSource {
+                    path: p1,
+                    offset: 0,
+                    nbytes: b1.len() as u64,
+                },
+            },
+        ];
+        let engram = wire::Engram {
+            token_map: vec![1, 2],
+            pad_token_id: 0,
+            compressed_vocabulary: 4,
+            tables: vec![wire::EngramTable {
+                layer: 1,
+                rows: 4,
+                embedding_width: 1024,
+                scale_block: 0,
+                encoding: helios_core::core::schema::wire::engram_table::Encoding::Bf16 as i32,
+                weights: Some(wire::Span {
+                    offset: 0,
+                    nbytes: combined.len() as u64,
+                    ..Default::default()
+                }),
+                scales: None,
+                shards: vec![],
+                ..Default::default()
+            }],
+        };
+        let atom_dir = dir.path().join("atoms");
+        let stage1 = dir.path().join("stage1");
+        let stage2 = dir.path().join("stage2");
+        fs::create_dir_all(&stage1)?;
+        fs::create_dir_all(&stage2)?;
+
+        let mut inst1 = Vec::new();
+        let mut leases1 = BTreeMap::new();
+        core_engram_with_atoms(
+            &engram,
+            &parts,
+            &stage1,
+            "sm120-tp1-offload",
+            &mut inst1,
+            None,
+            &mut leases1,
+            Some(&atom_dir),
+        )?;
+        assert_eq!(inst1.len(), 1);
+        assert_eq!(inst1[0].id, expected_id);
+        assert_eq!(fs::read_dir(&stage1)?.count(), 0);
+        let blob_path = atom_dir
+            .join("blobs")
+            .join(format!("{}.safetensors", expected_id.to_hex()));
+        assert!(blob_path.is_file());
+
+        #[cfg(unix)]
+        let ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&blob_path)?.ino()
+        };
+
+        let mut inst2 = Vec::new();
+        let mut leases2 = BTreeMap::new();
+        core_engram_with_atoms(
+            &engram,
+            &parts,
+            &stage2,
+            "sm120-tp2-offload",
+            &mut inst2,
+            None,
+            &mut leases2,
+            Some(&atom_dir),
+        )?;
+        assert_eq!(inst2.len(), 1);
+        assert_eq!(inst2[0].id, expected_id);
+        assert_eq!(fs::read_dir(&stage2)?.count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&blob_path)?.ino(), ino_before);
+        }
+        let mut read_back = Vec::new();
+        inst2[0].source.copy_to(&mut read_back)?;
+        assert_eq!(read_back, combined);
+        Ok(())
     }
 }

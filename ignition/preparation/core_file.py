@@ -44,7 +44,7 @@ def _options(path):
     """Forward explicit export options; absent cache stays absent for native."""
     from .core_snapshot import _OPTIONS
     options = _OPTIONS.get()
-    return dict(cache=None if options is None else str(options.cache),
+    return dict(cache=None if options is None or options.cache is None else str(options.cache),
                 no_weights=False if options is None else options.no_weights)
 
 

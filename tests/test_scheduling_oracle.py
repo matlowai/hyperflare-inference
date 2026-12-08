@@ -305,3 +305,131 @@ def test_oracle_sweep_writes_expected_metrics_and_labels_ratio_comparison(tmp_pa
     assert float(rows["episode_ratio"]["elapsed_ms"]) == 101
     assert float(rows["rollout"]["surplus_gap"]) == 0
     assert float(rows["rollout_twice"]["surplus_gap"]) == 0
+
+
+def test_oracle_enumerates_and_transitions_packed_prefill_cohorts():
+    from dataclasses import asdict
+    from scripts.scheduling_sim.continuation import SerialReference
+
+    solo = Graph("prefill-256", 5.0, prefill_capacity=256)
+    packed = Graph("packed-b3-w256-p320", 6.0, prefill_capacity=256,
+                   prefill_batch_capacity=3, packed_token_capacity=320)
+    decode = Graph("decode-b2", 2.0, decode_capacity=2)
+    jobs = (
+        Job("p0", 256, ((1, 0.5), (2, 0.5))),
+        Job("p1", 160, ((1, 1.0),)),
+        Job("p2", 160, ((1, 1.0),)),
+    )
+    oracle = Oracle(jobs, (solo, packed, decode))
+
+    packed_actions = [a for a in oracle.choices(oracle.root) if a.graph is packed]
+    # Only (1, 2) fits within P=320 (160 + 160 == 320); any cohort containing p0 (256) exceeds 320.
+    assert [a.prefills for a in packed_actions] == [(1, 2)]
+    assert all(a.prefill is None and not a.decodes for a in packed_actions)
+
+    # Mixed finishing + continuing packed transition with stochastic output prior.
+    wider = Graph("packed-b2-w128-p256", 4.0, prefill_capacity=128,
+                  prefill_batch_capacity=2, packed_token_capacity=256)
+    mixed_jobs = (
+        Job("short", 96, ((1, 0.4), (2, 0.6))),
+        Job("long", 200, ((1, 1.0),)),
+    )
+    mixed_oracle = Oracle(mixed_jobs, (solo, wider, decode))
+    action = Decision(wider, prefills=(0, 1))
+    immediate, branches = mixed_oracle.transition(mixed_oracle.root, action)
+    assert immediate.prefill_tokens == 96 + 128
+    assert immediate.output_tokens == pytest.approx(1.0)
+    assert len(branches) == 2
+    assert branches[0] == (pytest.approx(0.6), (Progress(0, 1, 0.0, False), Progress(72, 0, 0.0, False)))
+    assert branches[1] == (pytest.approx(0.4), (Progress(0, 1, 0.0, True), Progress(72, 0, 0.0, False)))
+
+    # SerialReference matches Oracle.transition on packed actions.
+    ref = SerialReference(mixed_oracle, Objective(64), time_value=1.0)
+    expected = Metrics()
+    for chance, successor in branches:
+        expected = expected.plus(ref.metrics(successor), chance)
+    assert asdict(ref.expected_after(mixed_oracle.root, action)) == pytest.approx(asdict(expected))
+    assert asdict(ref.immediate_metrics(mixed_oracle.root, action)) == pytest.approx(asdict(immediate))
+
+
+def test_greedy_packed_prefill_selector_compared_against_exact_oracle():
+    from scripts.scheduling_sim.model import Value, View
+    from scripts.scheduling_sim.scheduler import choose
+
+    graphs = (
+        Graph("prefill-256", 5.0, prefill_capacity=256),
+        Graph("packed-b2-w256-p320", 6.0, prefill_capacity=256,
+              prefill_batch_capacity=2, packed_token_capacity=320),
+        Graph("decode-b2", 2.0, decode_capacity=2),
+    )
+    jobs = (
+        Job("a", 256, ((1, 1.0),)),
+        Job("b", 160, ((1, 1.0),)),
+        Job("c", 160, ((1, 1.0),)),
+    )
+    oracle = Oracle(jobs, graphs)
+    objective = Objective(decode_value=64.0)
+    value = Value(64.0)
+    by_name = {j.name: i for i, j in enumerate(jobs)}
+
+    def greedy_policy(state):
+        views = [
+            View(jobs[i].name, p.prefill, 1, jobs[i].acceptance, jobs[i].weight)
+            for i, p in enumerate(state)
+            if not p.done
+        ]
+        action = choose(views, graphs, value)
+        prefill_indices = tuple(sorted(by_name[lane.name] for lane in action.lanes if lane.prefill))
+        decode_indices = tuple(sorted(by_name[lane.name] for lane in action.lanes if not lane.prefill))
+        if action.graph.prefill_batch_capacity >= 2:
+            return Decision(action.graph, prefills=prefill_indices)
+        return Decision(action.graph, prefill=prefill_indices[0] if prefill_indices else None, decodes=decode_indices)
+
+    greedy = oracle.evaluate(greedy_policy, objective)
+    optimal = oracle.solve(objective)
+    priced = oracle.solve_priced(objective, time_value=1.0)
+    greedy_surplus = objective.net_work(greedy.metrics) - 1.0 * greedy.metrics.elapsed_ms
+    priced_surplus = objective.net_work(priced.metrics) - 1.0 * priced.metrics.elapsed_ms
+
+    # Optimal schedule packs (b, c) into 320 tokens (6 ms) + solo a (5 ms) = 11 ms, vs 15 ms solo.
+    assert optimal.metrics.elapsed_ms == pytest.approx(11.0)
+    assert greedy.metrics.elapsed_ms == pytest.approx(11.0)
+    assert greedy.rate <= optimal.rate + 1e-12
+    assert greedy_surplus <= priced_surplus + 1e-12
+    assert optimal.first is not None
+    assert greedy.first is not None
+    assert (optimal.first.graph.prefill_batch_capacity == 2
+            or greedy.first.graph.prefill_batch_capacity == 2)
+
+
+def test_packed_prefill_selector_skips_unpairable_high_density_lane():
+    from scripts.scheduling_sim.model import Value, View
+    from scripts.scheduling_sim.scheduler import candidates
+
+    value = Value(64.0)
+    # B * W > P: shape (2, 256, 320); lane "a" (256 tokens, weight 2.0 -> val 640, density 2.5)
+    # dominates both total value and density over "b"/"c" (val 224, density 1.4) yet cannot
+    # pair with either (256 + 160 > 320).
+    bw_gt_p = Graph("packed-b2-w256-p320", 6.0, prefill_capacity=256,
+                    prefill_batch_capacity=2, packed_token_capacity=320)
+    views_bw_gt_p = [
+        View("a", 256, 1, (), weight=2.0),
+        View("b", 160, 1, (), weight=1.0),
+        View("c", 160, 1, (), weight=1.0),
+    ]
+    actions = candidates(views_bw_gt_p, (bw_gt_p,), value)
+    assert len(actions) == 1
+    assert tuple(lane.name for lane in actions[0].lanes) == ("b", "c")
+
+    # W == P: shape (2, 256, 256); lane "a" (density 2.5) consumes the full packed budget alone,
+    # beating "b"/"c" (val 164, density 1.64) in both greedy passes if not filtered out.
+    w_eq_p = Graph("packed-b2-w256-p256", 5.0, prefill_capacity=256,
+                   prefill_batch_capacity=2, packed_token_capacity=256)
+    views_w_eq_p = [
+        View("a", 256, 1, (), weight=2.0),
+        View("b", 100, 1, (), weight=1.0),
+        View("c", 100, 1, (), weight=1.0),
+    ]
+    actions = candidates(views_w_eq_p, (w_eq_p,), value)
+    assert len(actions) == 1
+    assert tuple(lane.name for lane in actions[0].lanes) == ("b", "c")

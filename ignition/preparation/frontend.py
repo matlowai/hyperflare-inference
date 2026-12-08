@@ -268,8 +268,11 @@ def prepare_frontend(snapshot, *, eos_token_ids, image_spec: ImageProcessorSpec 
     if image_spec is not None and not isinstance(image_spec, ImageProcessorSpec):
         raise TypeError("image_spec must be an ImageProcessorSpec")
     if overlay is not None:
+        from ignition.declaration import CheckpointOverlay
         from .checkpoint import checkpoint_assets_root
 
+        if not isinstance(overlay, CheckpointOverlay):
+            raise TypeError("overlay must be a CheckpointOverlay")
         snapshot = checkpoint_assets_root(snapshot, overlay)
     snapshot = Path(snapshot)
     if type(eos_token_ids) is int:

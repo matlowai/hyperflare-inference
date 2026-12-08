@@ -484,9 +484,40 @@ impl ScheduledStep {
         } else if self.draft_tokens != 0 {
             return Err("proposal depth belongs only to speculative steps".into());
         }
-        if self.packed_token_capacity != 0 && (self.kind != GraphKind::Speculative
-            || self.packed_token_capacity < self.batch_capacity
-            || self.packed_token_capacity > self.batch_capacity.saturating_mul(self.token_capacity)) {
+        if matches!(self.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+            && self.batch_capacity >= 2
+        {
+            if !crate::execution::valid_packed_prefill_geometry(
+                self.batch_capacity,
+                self.token_capacity,
+                self.packed_token_capacity,
+                REQUEST_LANES,
+                None,
+            ) || self.lanes.is_empty()
+                || self.lanes.len() > self.batch_capacity
+                || self
+                    .lanes
+                    .iter()
+                    .any(|lane| lane.tokens == 0 || lane.tokens > self.token_capacity)
+                || self
+                    .lanes
+                    .iter()
+                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))
+                    .is_none_or(|sum| sum > self.packed_token_capacity)
+                || self.lanes.iter().enumerate().any(|(i, lane)| {
+                    self.lanes[..i]
+                        .iter()
+                        .any(|other| other.request.slot == lane.request.slot)
+                })
+            {
+                return Err("packed prefill lanes exceed their captured geometry".into());
+            }
+        } else if self.packed_token_capacity != 0
+            && (self.kind != GraphKind::Speculative
+                || self.packed_token_capacity < self.batch_capacity
+                || self.packed_token_capacity
+                    > self.batch_capacity.saturating_mul(self.token_capacity))
+        {
             return Err("speculative physical token capacity is invalid".into());
         }
         match &self.mixed {
@@ -581,6 +612,7 @@ pub struct ScheduledPlan {
     origin: PlanOrigin,
     selected_cost: SelectedCost,
     checkpoint_plans: Vec<checkpoints::CapturePlan>,
+    cold_seed_prefill: bool,
 }
 
 impl ScheduledPlan {
@@ -603,6 +635,7 @@ struct Submission {
     expected_tokens: [f64; REQUEST_LANES],
     origin: PlanOrigin,
     timing: SubmittedTiming,
+    cold_seed_prefill: bool,
 }
 impl std::ops::Deref for Submission {
     type Target = ScheduledStep;
@@ -705,6 +738,7 @@ pub struct RequestScheduler {
     unaliased_page_ranges: Vec<std::ops::Range<u32>>,
     page_snapshot_refs: Vec<u32>,
     freeable_prefix_scratch: std::cell::RefCell<Vec<i32>>,
+    projection_scratch: std::cell::RefCell<cache_memory::ProjectionScratch>,
     retired: Vec<RetiredRequest>,
     submissions: BTreeMap<Fence, Submission>,
     completed: Fence,
@@ -721,6 +755,7 @@ pub struct RequestScheduler {
     terminal_prefill_catalog: Vec<usize>,
     terminal_prefill_window: usize,
     scored_prefill_catalog: Vec<usize>,
+    packed_prefill_catalog: Vec<(GraphKind, usize, usize, usize)>,
     mixed_catalog: Vec<(usize, usize, usize)>,
     forecasts: rounds::Forecasts,
     costs: cost::ActionCosts,
@@ -811,6 +846,9 @@ impl RequestScheduler {
             unaliased_page_ranges: Vec::new(),
             page_snapshot_refs: vec![0; limits.pages as usize],
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
+            projection_scratch: std::cell::RefCell::new(
+                cache_memory::ProjectionScratch::default(),
+            ),
             retired: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
@@ -827,6 +865,7 @@ impl RequestScheduler {
             terminal_prefill_catalog: Vec::new(),
             terminal_prefill_window: 0,
             scored_prefill_catalog: Vec::new(),
+            packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
             forecasts,
             costs: cost::ActionCosts::default(),
@@ -918,6 +957,37 @@ impl RequestScheduler {
         Ok(())
     }
 
+    pub fn packed_prefill_graphs(
+        &mut self,
+        shapes: &[(GraphKind, usize, usize, usize)],
+    ) -> Result<()> {
+        if self.submitted != Fence(0) || self.slots.iter().any(|s| s.request.is_some()) {
+            return Err("packed prefill graphs must be selected before admission".into());
+        }
+        let mut catalog = shapes.to_vec();
+        catalog.sort_unstable_by_key(|&(kind, batch, width, packed)| {
+            (kind as u8, batch, width, packed)
+        });
+        if catalog.iter().any(|&(kind, batch, width, packed)| {
+            !matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                || !crate::execution::valid_packed_prefill_geometry(
+                    batch,
+                    width,
+                    packed,
+                    self.limits.request_slots,
+                    Some(self.limits.prefill_chunk_size),
+                )
+        }) || catalog.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err(
+                "packed prefill shapes must be distinct aligned multi-request capacities within the chunk size"
+                    .into(),
+            );
+        }
+        self.packed_prefill_catalog = catalog;
+        Ok(())
+    }
+
     fn recompute_terminal_prefill_window(&mut self) {
         self.terminal_prefill_window = if self.terminal_prefill_catalog.is_empty() {
             0
@@ -933,6 +1003,27 @@ impl RequestScheduler {
 
     pub(super) fn is_non_terminal_prefill(&self, kind: GraphKind, capacity: usize) -> bool {
         kind == GraphKind::Prefill && self.terminal_prefill_catalog.binary_search(&capacity).is_ok()
+    }
+
+    pub(super) fn is_non_terminal_prefill_step(
+        &self,
+        kind: GraphKind,
+        batch: usize,
+        capacity: usize,
+        packed: usize,
+    ) -> bool {
+        if batch <= 1 {
+            self.is_non_terminal_prefill(kind, capacity)
+        } else {
+            kind == GraphKind::Prefill
+                && self
+                    .packed_prefill_catalog
+                    .binary_search_by_key(
+                        &(GraphKind::TerminalPrefill as u8, batch, capacity, packed),
+                        |&(k, b, w, p)| (k as u8, b, w, p),
+                    )
+                    .is_ok()
+        }
     }
 
     pub(super) fn terminal_prefill_window(&self) -> usize {
@@ -2895,6 +2986,9 @@ impl RequestScheduler {
                 return Err("execution plan has stale request state".into());
             }
         }
+        if step.lanes.len() > step.batch_capacity {
+            return Err("scheduled step exceeds batch capacity".into());
+        }
         let mut needed = Vec::new();
         for lane in &step.lanes {
             let request = self.request(lane.request)?;
@@ -2947,7 +3041,12 @@ impl RequestScheduler {
         for lane in &step.lanes { self.promote_request_anchor(lane.request)?; }
         self.commit_checkpoint_plans(&plan.checkpoint_plans)?;
         self.commit_checkpoint_copies(step)?;
-        let non_terminal_prefill = self.is_non_terminal_prefill(step.kind, step.token_capacity);
+        let non_terminal_prefill = self.is_non_terminal_prefill_step(
+            step.kind,
+            step.batch_capacity,
+            step.token_capacity,
+            step.packed_token_capacity,
+        );
         for (row, (handle, pages, next_consumed_ceiling)) in needed.into_iter().enumerate() {
             let lane_kind = step.lane_kind(row);
             let request = self.request_mut(handle)?;
@@ -2978,6 +3077,7 @@ impl RequestScheduler {
         if let PlanOrigin::RefreshStart(target) = origin {
             self.costs.record_attempt(target);
         }
+        let cold_seed_prefill = plan.cold_seed_prefill;
         let expected_finish_ns = self
             .now_ns
             .saturating_add(self.window_remaining().unwrap_or(0))
@@ -2992,6 +3092,7 @@ impl RequestScheduler {
                 expected_tokens,
                 origin,
                 timing: submitted_timing,
+                cold_seed_prefill,
             },
         );
         Ok(())
@@ -3204,6 +3305,11 @@ impl RequestScheduler {
         let submission = self.submissions.remove(&fence).unwrap();
         self.refresh.complete(submission.origin, timing);
         self.observe_execution(&submission.step, timing);
+        if submission.cold_seed_prefill
+            && !self.costs.has_measured_prefill_peer(submission.step.kind)
+        {
+            self.costs.arm_cold_seed_backoff(submission.step.kind);
+        }
         let step = submission.step;
         let now_ns = self.now_ns;
         // One population update per round: this path for host estimates, `observe_packed_forecasts` for GPU confidence.
@@ -3230,6 +3336,8 @@ impl RequestScheduler {
                 let Ok(request) = self.request_mut(lane.request) else {
                     continue;
                 };
+                let was_terminal_cleanup =
+                    kind == GraphKind::Snapshot && policy::terminal_cleanup(request);
                 request.pending -= 1;
                 if record.status == 3 {
                     request.error_code = Some(record.error_code);
@@ -3260,6 +3368,9 @@ impl RequestScheduler {
                         }
                     }
                     request.phase = request.prompt_phase();
+                }
+                if was_terminal_cleanup {
+                    self.costs.clear_cold_seed_backoff();
                 }
                 continue;
             }
@@ -3477,7 +3588,22 @@ impl RequestScheduler {
             }
         }
         for lane in &step.lanes {
-            let release = self.request_mut(lane.request).ok().and_then(|request| request.checkpoint_capture.take());
+            let release = self.request_mut(lane.request).ok().and_then(|request| {
+                // Keep a `checkpoint_capture` armed for a later pipelined prefill chunk
+                // (`pending > 0 && capture.endpoint > consumed_tokens`); only drop/refund
+                // captures that belong to this step, errored out, or have no remaining steps.
+                let stale = request.checkpoint_capture.is_some_and(|capture| {
+                    request.error_code.is_some()
+                        || request.pending == 0
+                        || capture.endpoint <= request.consumed_tokens
+                });
+                if !stale {
+                    return None;
+                }
+                let capture = request.checkpoint_capture.take()?;
+                request.checkpoints.refund_copy(capture.copy_ns);
+                Some(capture)
+            });
             if let Some(capture) = release { self.release_snapshot(capture.snapshot); }
         }
         self.observe_service(fence, &submission.participants, &useful_tokens, timing);

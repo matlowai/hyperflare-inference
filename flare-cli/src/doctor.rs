@@ -1700,6 +1700,7 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         assert_eq!(reads, vec![(0x100, 4), (0x120, 4)]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn iommu_check_distinguishes_off_identity_dma_and_old_kernels() {
         let dir = tempfile::tempdir().unwrap();
@@ -1741,6 +1742,7 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
         assert_eq!(fallback_unknown.status, CheckStatus::Unverified);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn acs_check_against_synthetic_sysfs_reports_pass_fail_and_unverified() {
         let dir = tempfile::tempdir().unwrap();

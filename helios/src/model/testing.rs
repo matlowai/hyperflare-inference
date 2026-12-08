@@ -181,9 +181,13 @@ pub fn metadata() -> PreparedContract {
                     inputs.extend([
                         binding("token_ids", PromptToken, PackedToken, 0, 0),
                         binding("prefill_positions", PromptPosition, PackedToken, 0, 0),
-                        binding("vision_token_indices", ImageFeatureIndex, PackedToken, 0, 0),
-                        binding("vision_feature_slot", ImageFeatureSlot, Scalar, 0, -1),
                     ]);
+                    if batch == 1 {
+                        inputs.extend([
+                            binding("vision_token_indices", ImageFeatureIndex, PackedToken, 0, 0),
+                            binding("vision_feature_slot", ImageFeatureSlot, Scalar, 0, -1),
+                        ]);
+                    }
                 }
                 graphs.push(GraphContract { tuned_bindings: vec![],
                     graph: format!("{kind:?}-{batch}-{width}"),
@@ -357,16 +361,27 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 GraphOperation::Speculative => GraphKind::Speculative,
                 _ => unreachable!(),
             };
-            GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: if kind == GraphKind::Speculative { fields[2].parse::<usize>().unwrap() - 1 } else { 0 }, packed_token_capacity: if kind == GraphKind::Speculative { fields[1].parse::<usize>().unwrap() * fields[2].parse::<usize>().unwrap() } else { 0 },
+            let batch_capacity: usize = fields[1].parse().unwrap();
+            let width: usize = fields[2].parse().unwrap();
+            let packed_token_capacity = if kind == GraphKind::Speculative {
+                batch_capacity * width
+            } else if matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                && batch_capacity >= 2
+            {
+                config.limits.prefill_chunk_size
+            } else {
+                0
+            };
+            GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: if kind == GraphKind::Speculative { width - 1 } else { 0 }, packed_token_capacity,
                 name: g.graph.clone(),
                 kind,
                 sampling_mode: SamplingMode::General,
                 handle: 1,
-                batch_capacity: fields[1].parse().unwrap(),
+                batch_capacity,
                 token_capacity: if kind == GraphKind::Prefill {
                     config.limits.prefill_chunk_size
                 } else {
-                    fields[2].parse().unwrap()
+                    width
                 },
                 prefill_capacity: 0,
                 estimated_duration_ns: 1000,

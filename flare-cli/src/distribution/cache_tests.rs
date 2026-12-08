@@ -65,7 +65,32 @@ pub(super) fn fixture(parent: &Path, export: &str) -> (Vec<PathBuf>, Vec<FileSpe
     fixture_tps(parent, export, &[2, 4])
 }
 
-fn fixture_tps(
+pub(crate) fn fixture_authorized(
+    parent: &Path,
+    export: &str,
+    tp: u32,
+) -> (PathBuf, AuthorizedCore, Publisher) {
+    let (files, _, plan) = fixture_tps(parent, export, &[tp]);
+    let core_dir = files
+        .iter()
+        .find(|path| path.ends_with("model.safetensors"))
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let authorized = runtime_core::VerifiedCore::open_tensor_parallel(
+        &core_dir,
+        std::slice::from_ref(&plan.publisher),
+        tp,
+        Some(1),
+    )
+    .unwrap()
+    .authorize(&plan.publisher.namespace, true)
+    .unwrap();
+    (core_dir, authorized, plan.publisher)
+}
+
+pub(super) fn fixture_tps(
     parent: &Path,
     export: &str,
     tensor_parallel: &[u32],
@@ -193,7 +218,8 @@ fn fixture_tps_signed(
                                 0,
                                 weights.len() as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id,
                             tensor: None,
                         }];
@@ -206,7 +232,8 @@ fn fixture_tps_signed(
                                     0,
                                     shared_weights.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id: shared_id,
                                 tensor: None,
                             });
