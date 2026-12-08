@@ -35,6 +35,7 @@ impl LoadedSession {
         let mut bootstrap =
             Bootstrap::load_with_preloaded(&config.to_string(), &manifest, preloaded)?;
         bootstrap.server.log_to_stderr = false;
+        bootstrap.server.lora_patcher = owner.lora_patcher();
         Ok(Self {
             manifest,
             peers,

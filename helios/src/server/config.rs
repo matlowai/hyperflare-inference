@@ -436,6 +436,8 @@ impl Bootstrap {
             log_to_stderr: true,
             scheduling_policy,
             kvlink_nvme_offload_dir,
+            #[cfg(feature = "runtime-core")]
+            lora_patcher: None,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()

@@ -966,6 +966,8 @@ pub struct ModelRuntime {
     sender: mpsc::SyncSender<Vec<Incoming>>,
     kv_sender: mpsc::SyncSender<KvControlCommand>,
     kvlink_nvme_offload_dir: Option<std::path::PathBuf>,
+    #[cfg(feature = "runtime-core")]
+    lora_patcher: Option<Arc<Mutex<crate::runtime_core::LoraPatcher>>>,
     stop: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     config: Arc<ModelConfig>,
@@ -1066,6 +1068,8 @@ impl ModelRuntime {
                 policy,
                 log_to_stderr,
                 None,
+                #[cfg(feature = "runtime-core")]
+                None,
             )
         }
     }
@@ -1084,6 +1088,8 @@ impl ModelRuntime {
         policy: crate::scheduler::PolicyConfig,
         log_to_stderr: bool,
         kvlink_nvme_offload_dir: Option<std::path::PathBuf>,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: Option<Arc<Mutex<crate::runtime_core::LoraPatcher>>>,
     ) -> std::result::Result<Self, super::StartFailure> {
         crate::model::catalog::validate(&config, &manifest)?;
         super::observation::initialize_clock();
@@ -1099,6 +1105,8 @@ impl ModelRuntime {
             .and_then(|binding| binding.inputs());
         let worker_input_store = input_store.clone();
         let worker_nvme_offload_dir = kvlink_nvme_offload_dir.clone();
+        #[cfg(feature = "runtime-core")]
+        let worker_lora_patcher = lora_patcher.clone();
         let config = Arc::new(config);
         let (sender, receiver) = mpsc::sync_channel(queue_capacity);
         let (kv_sender, kv_receiver) = mpsc::sync_channel(64);
@@ -1292,6 +1300,8 @@ impl ModelRuntime {
                     executor.manifest().context,
                     executor.manifest().device,
                     worker_nvme_offload_dir,
+                    #[cfg(feature = "runtime-core")]
+                    worker_lora_patcher,
                 );
                 if worker.config.contract.vision.enabled() {
                     worker.image_preparation = Some(ImagePreparation::new(worker_input_store));
@@ -1340,6 +1350,8 @@ impl ModelRuntime {
                 sender,
                 kv_sender,
                 kvlink_nvme_offload_dir,
+                #[cfg(feature = "runtime-core")]
+                lora_patcher,
                 stop,
                 healthy,
                 config,

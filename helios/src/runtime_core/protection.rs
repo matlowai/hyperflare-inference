@@ -326,6 +326,37 @@ pub(super) enum FilesRef {
     Payload(PayloadSource),
 }
 
+impl FilesRef {
+    /// Returns `(rank_allocation_names, prepared_weight_catalog)` for `rank` from the signed
+    /// `RankBody` metadata (used by the post-load in-place VRAM LoRA patcher).
+    pub(super) fn rank_weight_catalog(
+        &self,
+        rank: usize,
+    ) -> Result<(Vec<String>, crate::core::schema::wire::PreparedWeightCatalog)> {
+        match self {
+            Self::Legacy(_) => Err(invalid(
+                "in-place LoRA patching requires a core with a signed PreparedWeightCatalog",
+            )),
+            Self::Payload(source) => {
+                let body = source
+                    .authorized
+                    .verified()
+                    .ranks()
+                    .iter()
+                    .find(|body| body.rank as usize == rank)
+                    .ok_or_else(|| invalid(format!("rank {rank} missing from verified core")))?;
+                let alloc_names = body.allocations.iter().map(|a| a.name.clone()).collect();
+                let catalog = crate::core::prepared_weights::catalog(body)?
+                    .ok_or_else(|| {
+                        invalid(format!("rank {rank} core lacks a PreparedWeightCatalog"))
+                    })?
+                    .into_owned();
+                Ok((alloc_names, catalog))
+            }
+        }
+    }
+}
+
 /// Distinct companion containers a closure needs, plus the primary. Opens are refused before any
 /// companion is opened when the process limit cannot cover them.
 fn open_file_budget(current: u64, required: u64, limit: u64) -> Result<()> {

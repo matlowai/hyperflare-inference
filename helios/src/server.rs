@@ -158,6 +158,9 @@ pub struct ServerConfig {
     pub scheduling_policy: crate::scheduler::PolicyConfig,
     /// Opt-in NVMe offload directory for KVLink immutable `.kvb2` bricks (default `None` = SSD OFF).
     pub kvlink_nvme_offload_dir: Option<std::path::PathBuf>,
+    /// Optional post-load in-place VRAM LoRA patcher attached from `NativeModel`.
+    #[cfg(feature = "runtime-core")]
+    pub lora_patcher: Option<Arc<Mutex<crate::runtime_core::LoraPatcher>>>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -175,6 +178,8 @@ impl Default for ServerConfig {
             capacity_hint: String::new(),
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
             kvlink_nvme_offload_dir: None,
+            #[cfg(feature = "runtime-core")]
+            lora_patcher: None,
         }
     }
 }
@@ -338,6 +343,8 @@ impl Server {
                 config.scheduling_policy,
                 config.log_to_stderr,
                 config.kvlink_nvme_offload_dir.clone(),
+                #[cfg(feature = "runtime-core")]
+                config.lora_patcher.clone(),
             )?
         });
         let state = Arc::new(HttpState {
@@ -636,6 +643,8 @@ fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize)
         .route("/v1/kv/offload", post(http::kv_offload).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/kv/reload", post(http::kv_reload).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/kv/register_kvb3", post(http::kv_register_kvb3).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/lora/status", get(http::lora_status).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/lora/scale", post(http::lora_scale).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .route("/health", get(health))
         .route("/metrics", get(metrics))

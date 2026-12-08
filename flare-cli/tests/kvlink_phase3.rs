@@ -3891,3 +3891,344 @@ fn stage30_loop_breaker_profile_parsing_hysteresis_and_telemetry() {
         assert!(snap.triggered);
     }
 }
+
+#[test]
+fn lora_patcher_fp8_e4m3fn_mxfp8_block_and_scale_swizzle_round_trip() {
+    use flare_helios::runtime_core::lora_patch::{
+        e4m3fn_to_f32, e8m0_to_f32, f32_to_e4m3fn_rne, quantize_mxfp8_block_32, scale_mma_index,
+        verify_mxfp8_scale_swizzle,
+    };
+
+    // Exhaustive E4M3FN round-trip across all 256 byte patterns + NaN/saturation/RNE ties.
+    assert!(e4m3fn_to_f32(0x7F).is_nan());
+    assert!(e4m3fn_to_f32(0xFF).is_nan());
+    assert_eq!(e4m3fn_to_f32(0x00), 0.0);
+    assert_eq!(e4m3fn_to_f32(0x80), -0.0);
+    assert_eq!(e4m3fn_to_f32(0x01), 1.0 / 512.0);
+    assert_eq!(e4m3fn_to_f32(0x08), 1.0 / 64.0);
+    assert_eq!(e4m3fn_to_f32(0x7E), 448.0);
+    assert_eq!(e4m3fn_to_f32(0xFE), -448.0);
+    for code in 0u8..=255 {
+        if (code & 0x7F) == 0x7F {
+            assert_eq!(f32_to_e4m3fn_rne(f32::NAN), 0x7F);
+            continue;
+        }
+        assert_eq!(f32_to_e4m3fn_rne(e4m3fn_to_f32(code)), code);
+    }
+    assert_eq!(f32_to_e4m3fn_rne(500.0), 0x7E);
+    assert_eq!(f32_to_e4m3fn_rne(-500.0), 0xFE);
+    assert_eq!(f32_to_e4m3fn_rne(f32::INFINITY), 0x7E);
+    assert_eq!(f32_to_e4m3fn_rne(f32::NEG_INFINITY), 0xFE);
+    assert_eq!(f32_to_e4m3fn_rne(7.5 / 512.0), 0x08);
+    assert_eq!(f32_to_e4m3fn_rne(0.5 / 512.0), 0x00);
+    assert_eq!(f32_to_e4m3fn_rne(1.5 / 512.0), 0x02);
+
+    // E8M0 + exact zero MXFP8 block -> (127, [0; 32]).
+    assert_eq!(e8m0_to_f32(0), 0.0);
+    assert_eq!(e8m0_to_f32(127), 1.0);
+    assert_eq!(e8m0_to_f32(128), 2.0);
+    assert_eq!(quantize_mxfp8_block_32(&[0.0; 32]), (127, [0u8; 32]));
+
+    // MXFP8 non-zero block + `scale_rows <-> scale_mma` swizzle round-trip & corruption fail-closed.
+    let rows = 256usize;
+    let k_blocks = 8usize;
+    let mma_strides = [16u64, 4, (k_blocks / 4 * 512) as u64, 1, 512];
+    let mut scale_rows = vec![0u8; rows * k_blocks];
+    let mut scale_mma = vec![0u8; rows * k_blocks];
+    for m in 0..rows {
+        for kb in 0..k_blocks {
+            let v = (((m * 13 + kb * 7) % 200) + 20) as u8;
+            scale_rows[m * k_blocks + kb] = v;
+            scale_mma[scale_mma_index(m, kb, &mma_strides)] = v;
+        }
+    }
+    verify_mxfp8_scale_swizzle("swizzle_test", rows, k_blocks, &scale_rows, &scale_mma, &mma_strides)
+        .unwrap();
+    scale_mma[17] ^= 1;
+    assert!(
+        verify_mxfp8_scale_swizzle("swizzle_test", rows, k_blocks, &scale_rows, &scale_mma, &mma_strides)
+            .is_err()
+    );
+}
+
+#[test]
+fn lora_patcher_bf16_mxfp8_2buffer_toggle_and_fail_closed_loader() {
+    use flare_helios::core::schema::wire::{PreparedWeightCatalog, PreparedWeightView};
+    use flare_helios::runtime_core::lora_patch::{
+        LoraPatcher, LoraScaleRequest, LoraStatus, bf16_to_f32, f32_to_bf16_rne,
+        load_peft_adapter, quantize_mxfp8_block_32, resolve_lora_plan, scale_mma_index,
+        verify_mxfp8_scale_swizzle,
+    };
+
+    let write_adapter = |dir: &std::path::Path, r: u32, alpha: f32, tensors: &[(&str, &str, &[usize], Vec<u8>)]| {
+        std::fs::write(
+            dir.join("adapter_config.json"),
+            serde_json::to_vec(&json!({"r": r, "lora_alpha": alpha, "use_rslora": false})).unwrap(),
+        )
+        .unwrap();
+        let mut header = Map::new();
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in tensors {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            let end = data.len();
+            header.insert(
+                (*name).to_owned(),
+                json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
+            );
+        }
+        let hbytes = serde_json::to_vec(&header).unwrap();
+        let mut raw = Vec::with_capacity(8 + hbytes.len() + data.len());
+        raw.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&hbytes);
+        raw.extend_from_slice(&data);
+        std::fs::write(dir.join("adapter_model.safetensors"), raw).unwrap();
+    };
+    let to_f32_bytes = |vals: &[f32]| -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+
+    // 1. BF16 + MXFP8 end-to-end 2-buffer toggle & scale ramp on mock device memory.
+    let dir = tempfile::tempdir().unwrap();
+    let r = 2usize;
+    let bf16_a: Vec<f32> = (0..(r * 8)).map(|i| (i as f32 + 1.0) * 0.05).collect();
+    let bf16_b: Vec<f32> = (0..(4 * r)).map(|i| (i as f32 - 3.5) * 0.1).collect();
+    let mx_a: Vec<f32> = (0..(r * 128)).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
+    let mx_b: Vec<f32> = (0..(128 * r)).map(|i| ((i % 13) as f32 - 6.0) * 0.01).collect();
+    write_adapter(
+        dir.path(),
+        r as u32,
+        4.0,
+        &[
+            (
+                "base_model.model.model.language_model.hyper_connection_mixer.input_mix_weight_down.lora_A.weight",
+                "F32",
+                &[r, 8],
+                to_f32_bytes(&bf16_a),
+            ),
+            (
+                "base_model.model.model.language_model.hyper_connection_mixer.input_mix_weight_down.lora_B.weight",
+                "F32",
+                &[4, r],
+                to_f32_bytes(&bf16_b),
+            ),
+            (
+                "base_model.model.model.language_model.layers.3.self_attn.o_proj.lora_A.weight",
+                "F32",
+                &[r, 128],
+                to_f32_bytes(&mx_a),
+            ),
+            (
+                "base_model.model.model.language_model.layers.3.self_attn.o_proj.lora_B.weight",
+                "F32",
+                &[128, r],
+                to_f32_bytes(&mx_b),
+            ),
+        ],
+    );
+
+    let mma_strides = [16u64, 4, 512, 1, 512];
+    let catalog = PreparedWeightCatalog {
+        version: 1,
+        views: vec![
+            PreparedWeightView {
+                name: "weights.tree.model.language_model.hyper_connection_mixer.input_mix_weight_down.weight".into(),
+                dtype: "bfloat16".into(),
+                element_bytes: 2,
+                shape: vec![4, 8],
+                stride: vec![8, 1],
+                allocation: 0,
+                offset: 0,
+                nbytes: 64,
+                ..Default::default()
+            },
+            PreparedWeightView {
+                name: "weights.layers[3].attention['o_proj'].weight.values".into(),
+                dtype: "float8_e4m3fn".into(),
+                element_bytes: 1,
+                shape: vec![128, 128],
+                stride: vec![128, 1],
+                allocation: 1,
+                offset: 0,
+                nbytes: 128 * 128,
+                ..Default::default()
+            },
+            PreparedWeightView {
+                name: "weights.layers[3].attention['o_proj'].weight.scale_rows".into(),
+                dtype: "float8_e8m0fnu".into(),
+                element_bytes: 1,
+                shape: vec![1, 128, 4],
+                stride: vec![512, 4, 1],
+                allocation: 2,
+                offset: 0,
+                nbytes: 512,
+                ..Default::default()
+            },
+            PreparedWeightView {
+                name: "weights.layers[3].attention['o_proj'].weight.scale_mma".into(),
+                dtype: "float8_e8m0fnu".into(),
+                element_bytes: 1,
+                shape: vec![32, 4, 1, 4, 1, 1],
+                stride: vec![16, 4, 512, 1, 512, 512],
+                allocation: 3,
+                offset: 0,
+                nbytes: 512,
+                ..Default::default()
+            },
+        ],
+        unavailable: vec![],
+    };
+
+    let mut bf16_orig = Vec::with_capacity(64);
+    for i in 0..32 {
+        bf16_orig.extend_from_slice(&f32_to_bf16_rne((i as f32) * 0.25 - 4.0).to_le_bytes());
+    }
+    let mut mx_vals_orig = vec![0u8; 128 * 128];
+    let mut mx_sr_orig = vec![0u8; 512];
+    let mut mx_sm_orig = vec![0u8; 512];
+    for m in 0..128 {
+        for kb in 0..4 {
+            let mut blk = [0.0f32; 32];
+            for j in 0..32 {
+                blk[j] = (((m + kb * 32 + j) % 29) as f32 - 14.0) * 0.05;
+            }
+            let (sc, codes) = quantize_mxfp8_block_32(&blk);
+            mx_vals_orig[m * 128 + kb * 32..m * 128 + kb * 32 + 32].copy_from_slice(&codes);
+            mx_sr_orig[m * 4 + kb] = sc;
+            mx_sm_orig[scale_mma_index(m, kb, &mma_strides)] = sc;
+        }
+    }
+    let mut regions = std::collections::HashMap::new();
+    regions.insert(0x1000, bf16_orig.clone());
+    regions.insert(0x2000, mx_vals_orig.clone());
+    regions.insert(0x3000, mx_sr_orig.clone());
+    regions.insert(0x4000, mx_sm_orig.clone());
+
+    let mut patcher = LoraPatcher::load_on_mock(dir.path(), 0.5, &catalog, regions, |alloc| {
+        match alloc {
+            0 => Ok((0x1000, 64)),
+            1 => Ok((0x2000, 128 * 128)),
+            2 => Ok((0x3000, 512)),
+            3 => Ok((0x4000, 512)),
+            _ => Err("bad alloc".into()),
+        }
+    })
+    .unwrap();
+
+    // Verify BF16 exact values & MXFP8 swizzle preservation.
+    let patched_bf16 = patcher.mock_read_region(0x1000);
+    for row in 0..4 {
+        for col in 0..8 {
+            let off = (row * 8 + col) * 2;
+            let orig = bf16_to_f32(u16::from_le_bytes([bf16_orig[off], bf16_orig[off + 1]]));
+            let delta = bf16_b[row * 2] * bf16_a[col] + bf16_b[row * 2 + 1] * bf16_a[8 + col];
+            assert_eq!(
+                u16::from_le_bytes([patched_bf16[off], patched_bf16[off + 1]]),
+                f32_to_bf16_rne(orig + delta)
+            );
+        }
+    }
+    verify_mxfp8_scale_swizzle(
+        "patched_o_proj",
+        128,
+        4,
+        &patcher.mock_read_region(0x3000),
+        &patcher.mock_read_region(0x4000),
+        &mma_strides,
+    )
+    .unwrap();
+
+    // Toggle to 0.0 -> cache_hit=true & bit-exact restore of pristine bytes!
+    let r0 = patcher.apply_scale(0.0).unwrap();
+    assert!(r0.cache_hit);
+    assert_eq!(r0.status.scale, 0.0);
+    assert_eq!(patcher.mock_read_region(0x1000), bf16_orig);
+    assert_eq!(patcher.mock_read_region(0x2000), mx_vals_orig);
+    assert_eq!(patcher.mock_read_region(0x3000), mx_sr_orig);
+    assert_eq!(patcher.mock_read_region(0x4000), mx_sm_orig);
+
+    // Toggle back to 0.5 -> cache_hit=true (2-buffer host cache!) & exact patched bytes!
+    let r1 = patcher.apply_scale(0.5).unwrap();
+    assert!(r1.cache_hit);
+    assert_eq!(patcher.mock_read_region(0x1000), patched_bf16);
+
+    // Ramp to 0.35 -> cache_hit=false, updates cached_scale & DTO JSON schema!
+    let r2 = patcher.apply_scale(0.35).unwrap();
+    assert!(!r2.cache_hit);
+    let r2_json = serde_json::to_value(&r2).unwrap();
+    assert_eq!(r2_json["enabled"], true);
+    assert!((r2_json["scale"].as_f64().unwrap() - 0.35).abs() < 1e-6);
+    assert!((r2_json["effective_scale"].as_f64().unwrap() - 0.70).abs() < 1e-6);
+    assert_eq!(r2_json["cache_hit"], false);
+    assert!(r2_json["apply_ms"].is_f64());
+
+    // DTO checks for disabled status & scale request.
+    let disabled = LoraStatus::disabled();
+    assert!(!disabled.enabled);
+    assert!(disabled.adapter_path.is_none());
+    let req: LoraScaleRequest = serde_json::from_value(json!({"scale": 0.35})).unwrap();
+    assert!((req.scale - 0.35).abs() < 1e-6);
+
+    // 2. Safetensors prefix strip + fail-closed unmatched module check.
+    let bad_dir = tempfile::tempdir().unwrap();
+    write_adapter(
+        bad_dir.path(),
+        2,
+        16.0,
+        &[
+            (
+                "base_model.model.model.language_model.layers.0.mlp.nonexistent.lora_A.weight",
+                "F32",
+                &[2, 8],
+                to_f32_bytes(&[1.0; 16]),
+            ),
+            (
+                "base_model.model.model.language_model.layers.0.mlp.nonexistent.lora_B.weight",
+                "F32",
+                &[4, 2],
+                to_f32_bytes(&[2.0; 8]),
+            ),
+        ],
+    );
+    let bad_adapter = load_peft_adapter(bad_dir.path()).unwrap();
+    assert_eq!(
+        bad_adapter.pairs[0].module,
+        "model.language_model.layers.0.mlp.nonexistent"
+    );
+    let err = resolve_lora_plan(&bad_adapter, &catalog).unwrap_err();
+    assert!(err.to_string().contains("unmatched"), "{err}");
+}
+
+#[test]
+fn lora_patcher_real_peft_v4_nomoe_matches_warmind_catalog_312_of_312_exact_bytes() {
+    use flare_helios::runtime_core::lora_patch::{
+        load_peft_adapter, read_unverified_prepared_weight_catalog, resolve_lora_plan,
+    };
+
+    let adapter_dir = std::path::Path::new(
+        "/mnt/weights/ai/kvlink/hf_kvlink_glue_dpo_qwen4_35b_a3b/peft_v4_nomoe",
+    );
+    let warmind_dir = std::path::Path::new(
+        "/mnt/weights/ai/flare/models/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202",
+    );
+    assert!(
+        adapter_dir.exists() && warmind_dir.exists(),
+        "expected peft_v4_nomoe and WARMIND core on /mnt/weights"
+    );
+    let adapter = load_peft_adapter(adapter_dir).unwrap();
+    assert_eq!(adapter.config.r, 8);
+    assert_eq!(adapter.config.lora_alpha, 16.0);
+    assert!((adapter.config.effective_scale(0.35) - 0.70).abs() < 1e-6);
+    assert_eq!(adapter.pairs.len(), 312);
+
+    let catalog = read_unverified_prepared_weight_catalog(warmind_dir, 0).unwrap();
+    let plan = resolve_lora_plan(&adapter, &catalog).unwrap();
+    assert_eq!(plan.matched_pairs, 312);
+    assert_eq!(plan.total_target_bytes, 1_713_635_328);
+    eprintln!(
+        "[warmind lora plan] matched_pairs={} target_groups={} total_target_bytes={}",
+        plan.matched_pairs,
+        plan.groups.len(),
+        plan.total_target_bytes
+    );
+}

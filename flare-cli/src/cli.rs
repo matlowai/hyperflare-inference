@@ -28,6 +28,16 @@ fn parse_kvlink_nvme_offload_dir(raw: &str) -> std::result::Result<PathBuf, Stri
     flare_helios::kvlink::validate_nvme_offload_dir(raw).map_err(|e| e.to_string())
 }
 
+fn parse_lora_scale(raw: &str) -> std::result::Result<f32, String> {
+    let val: f32 = raw
+        .parse()
+        .map_err(|_| format!("invalid --lora-scale value {raw:?}: expected a finite float"))?;
+    if !val.is_finite() {
+        return Err(format!("--lora-scale must be finite, got {raw:?}"));
+    }
+    Ok(val)
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "flare",
@@ -1258,6 +1268,15 @@ pub struct ServingOptions {
     #[arg(long, value_name = "DIR", value_parser = parse_kvlink_nvme_offload_dir, help_heading = "Prefix cache options")]
     pub kvlink_nvme_offload_dir: Option<PathBuf>,
 
+    /// Optional PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
+    /// patched in-place into VRAM after weight loading (TP=1, zero extra VRAM, zero graph overhead).
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub lora_peft: Option<PathBuf>,
+
+    /// Initial user LoRA scale applied when `--lora-peft` is set (0.0 snapshots base weights without modifying VRAM initially) [default: 1.0].
+    #[arg(long, value_name = "SCALE", default_value_t = 1.0, value_parser = parse_lora_scale, allow_hyphen_values = true, help_heading = "Serving options")]
+    pub lora_scale: f32,
+
     /// Drain DRAM to local disk or the pool at shutdown. Use 90s or 2m to limit the drain, or off to disable it [default: prefix_cache.drain_on_shutdown, else off].
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "on",
         value_name = "DURATION|on|off", value_parser = parse_drain_on_shutdown, help_heading = "Prefix cache options")]
@@ -1475,6 +1494,14 @@ impl ServingOptions {
                 directory.display().to_string(),
             ]);
         }
+        if let Some(lora_dir) = &self.lora_peft {
+            options.extend([
+                "--lora-peft".into(),
+                lora_dir.display().to_string(),
+                "--lora-scale".into(),
+                self.lora_scale.to_string(),
+            ]);
+        }
         if let Some(timeout) = self.prefix_cache_drain_on_shutdown {
             let value = match timeout {
                 std::time::Duration::MAX => "on".into(),
@@ -1546,6 +1573,8 @@ impl ServingOptions {
                 }),
             },
             cluster_rank,
+            lora_peft: self.lora_peft.clone(),
+            lora_scale: self.lora_scale,
         }
     }
 }

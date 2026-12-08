@@ -28,6 +28,7 @@ pub struct NativeModel {
     gpu_codec_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     cluster: Option<ClusterRank>,
     roce: Vec<Option<RoceSpec>>,
+    lora_patcher: Option<std::sync::Arc<std::sync::Mutex<super::LoraPatcher>>>,
     #[cfg(feature = "server")]
     preloaded_frontend: Option<crate::server::PreloadedFrontend>,
 }
@@ -514,6 +515,19 @@ impl NativeModel {
         if cores.is_empty() || cores.len() != devices.len() {
             return Err(invalid("model rank count differs from its cores"));
         }
+        let lora_catalog = if options.lora_peft.is_some() {
+            if cores.len() != 1 || cluster.is_some() {
+                return Err(invalid(
+                    "in-place --lora-peft patching currently supports TP=1 single-rank cores only",
+                ));
+            }
+            if !options.lora_scale.is_finite() {
+                return Err(invalid("--lora-scale must be a finite float"));
+            }
+            Some(files.rank_weight_catalog(0)?)
+        } else {
+            None
+        };
         for core in &cores {
             core.validate()?;
             Files::validate(&files, core)?;
@@ -803,6 +817,7 @@ impl NativeModel {
             gpu_codec_cubins,
             cluster,
             roce,
+            lora_patcher: None,
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
@@ -1418,12 +1433,49 @@ impl NativeModel {
                 options.pool_ram_limit.is_none(),
                 progress,
             )?;
+            if let (Some(lora_dir), Some((alloc_names, catalog))) =
+                (&options.lora_peft, lora_catalog.as_ref())
+            {
+                let phase = progress.phase("Apply LoRA adapter", None);
+                let rank0 = &model.ranks[0];
+                let patcher = super::LoraPatcher::load_on_cuda(
+                    lora_dir,
+                    options.lora_scale,
+                    catalog,
+                    rank0.driver_arc(),
+                    rank0.context_handle(),
+                    |alloc_idx| {
+                        let name = alloc_names.get(alloc_idx as usize).ok_or_else(|| {
+                            invalid(format!(
+                                "PreparedWeightView allocation index {alloc_idx} out of bounds (len={})",
+                                alloc_names.len()
+                            ))
+                        })?;
+                        rank0.allocation_span(name)
+                    },
+                )?;
+                let st = patcher.status();
+                phase.finish(format!(
+                    "{} pairs · {:.2} GiB · scale={:.3} (eff={:.3})",
+                    st.matched_pairs,
+                    st.target_bytes as f64 / (1u64 << 30) as f64,
+                    st.scale,
+                    st.effective_scale,
+                ));
+                model.lora_patcher = Some(std::sync::Arc::new(std::sync::Mutex::new(patcher)));
+            }
         }
         #[cfg(feature = "server")]
         {
             model.preloaded_frontend = frontend_preload.join();
         }
         Ok(model)
+    }
+
+    pub fn lora_patcher(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<super::LoraPatcher>>> {
+        self.lora_patcher.clone()
     }
 
     #[cfg(feature = "server")]

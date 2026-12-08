@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::format::{Core, invalid};
 use crate::{Result, execution::REQUEST_LANES};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LoadOptions {
     pub kv_cache_limit: super::KvCacheLimit,
     pub memory_limit: Option<super::MemoryLimit>,
@@ -44,6 +44,38 @@ pub struct LoadOptions {
     pub prefix_cache: crate::offload::PrefixCacheOffload,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
+    /// Optional PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)
+    /// applied in-place to VRAM right after `Load weights` (zero extra VRAM, TP=1).
+    pub lora_peft: Option<std::path::PathBuf>,
+    /// Initial user LoRA scale applied when `lora_peft` is set (default `1.0`; `0.0` snapshots
+    /// pristine base weights without modifying VRAM initially).
+    pub lora_scale: f32,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            kv_cache_limit: Default::default(),
+            memory_limit: None,
+            pool_vram_limit: None,
+            pool_ram_limit: None,
+            embedding_table_storage: None,
+            embedding_table_cache_bytes: None,
+            embedding_table_resident_scales: None,
+            no_embedding_table_prefetch: false,
+            embedding_table_workers: None,
+            max_concurrency: None,
+            mtp_draft_tokens: None,
+            mtp_verification_token_budget: None,
+            mtp_max_verification_token_budget: None,
+            adaptive_verification: None,
+            device_labels: None,
+            prefix_cache: Default::default(),
+            cluster_rank: None,
+            lora_peft: None,
+            lora_scale: 1.0,
+        }
+    }
 }
 
 impl LoadOptions {

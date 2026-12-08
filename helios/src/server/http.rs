@@ -1042,6 +1042,37 @@ pub(super) async fn kv_register_kvb3(
     }
 }
 
+/// `GET /v1/lora/status`: Returns live post-load in-place VRAM LoRA patcher status.
+pub(super) async fn lora_status(State(state): State<Arc<HttpState>>) -> Response {
+    Json(state.model.lora_status()).into_response()
+}
+
+/// `POST /v1/lora/scale`: Applies an arbitrary LoRA scale in-place to VRAM while idle
+/// (`400` if no adapter loaded or non-finite scale; `409 Conflict` while requests/GPU active).
+pub(super) async fn lora_scale(
+    State(state): State<Arc<HttpState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let body = match read_kv_body(&state, request).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let req: crate::kvlink::LoraScaleRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return error(
+                Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                format!("invalid /v1/lora/scale payload: {err}"),
+            );
+        }
+    };
+    match state.model.lora_set_scale(req.scale).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

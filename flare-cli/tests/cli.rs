@@ -609,3 +609,42 @@ fn device_capabilities_subcommand_reports_json_with_host_ram_and_empty_mask() {
     let total = host_ram["total"].as_u64().unwrap();
     assert!(total > 0 && free <= total, "{free} / {total}");
 }
+
+#[test]
+fn lora_peft_and_scale_cli_validation() {
+    let help = flare(&["run", "--help"]);
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("--lora-peft"), "{stdout}");
+    assert!(stdout.contains("--lora-scale"), "{stdout}");
+
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing-core");
+    let core_arg = missing.to_str().unwrap();
+
+    // Valid finite scales (including 0.0, 0.35, and negative) pass CLI parsing and reach core access.
+    for scale in ["0.0", "0.35", "-0.25"] {
+        let out = flare(&[
+            "run",
+            core_arg,
+            "--lora-peft",
+            "/mnt/weights/ai/kvlink/hf_kvlink_glue_dpo_qwen4_35b_a3b/peft_v4_nomoe",
+            "--lora-scale",
+            scale,
+        ]);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("cannot access core"), "scale={scale}: {err}");
+    }
+
+    // Non-finite scales (`NaN`, `inf`) must be rejected at CLI parse time before core loading.
+    for bad in ["NaN", "inf", "-inf"] {
+        let out = flare(&["run", core_arg, "--lora-scale", bad]);
+        assert!(!out.status.success(), "expected CLI rejection for {bad}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !err.contains("cannot access core"),
+            "must fail before core loading for {bad}: {err}"
+        );
+    }
+}

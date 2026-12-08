@@ -3204,6 +3204,53 @@ pub struct KvReloadResponse {
     pub elapsed_ms: f64,
 }
 
+/// Live status payload returned by `GET /v1/lora/status`.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct LoraStatus {
+    pub enabled: bool,
+    pub adapter_path: Option<String>,
+    pub scale: f32,
+    pub effective_scale: f32,
+    pub rank: u32,
+    pub lora_alpha: f32,
+    pub matched_pairs: usize,
+    pub target_bytes: u64,
+    pub last_apply_ms: f64,
+    pub cached_scale: Option<f32>,
+}
+
+impl LoraStatus {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            adapter_path: None,
+            scale: 0.0,
+            effective_scale: 0.0,
+            rank: 0,
+            lora_alpha: 0.0,
+            matched_pairs: 0,
+            target_bytes: 0,
+            last_apply_ms: 0.0,
+            cached_scale: None,
+        }
+    }
+}
+
+/// Request payload accepted by `POST /v1/lora/scale`.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct LoraScaleRequest {
+    pub scale: f32,
+}
+
+/// Response payload returned by `POST /v1/lora/scale`.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct LoraScaleResponse {
+    #[serde(flatten)]
+    pub status: LoraStatus,
+    pub apply_ms: f64,
+    pub cache_hit: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use flare_selene::{CacheGeometry, Plane, geometry::CodecField};

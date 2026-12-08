@@ -29,6 +29,8 @@ mod format;
 pub use format::{CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION, kernel_cluster_size_from_bytes};
 pub mod host;
 mod limits;
+pub mod lora_patch;
+pub use lora_patch::{LoraPatcher, LoraScaleRequest, LoraScaleResponse, LoraStatus};
 mod metadata;
 #[cfg(test)]
 mod node_priority_tests;
@@ -2045,6 +2047,28 @@ impl NativeResources {
     /// peer-access graphs (`peer_access_graphs`) rather than only `Node::Copy(Memory::Peer)`.
     pub(super) fn set_gate_peer_access(&mut self, gate: bool) {
         self.gate_peer_access = gate;
+    }
+
+    pub(super) fn driver_arc(&self) -> Arc<Driver> {
+        self.driver.clone()
+    }
+
+    pub(super) fn context_handle(&self) -> Handle {
+        self.context
+    }
+
+    pub(super) fn allocation_span(&self, name: &str) -> Result<(u64, usize)> {
+        let storage = self
+            .allocations
+            .get(name)
+            .ok_or_else(|| invalid(format!("missing runtime allocation {name:?} for LoRA patch")))?;
+        if storage.address == 0 || storage.nbytes == 0 {
+            return Err(invalid(format!(
+                "allocation {name:?} is unmapped or empty (addr={:#x}, nbytes={})",
+                storage.address, storage.nbytes
+            )));
+        }
+        Ok((storage.address, storage.nbytes))
     }
 
     /// True when prepared graph `index` must acquire `CopyEngineGate` during serving.

@@ -93,6 +93,10 @@ pub(super) enum KvControlCommand {
         core_parameters: crate::model::CoreParameters,
         reply: oneshot::Sender<Result<crate::kvlink::KvRegisterKvb3Response>>,
     },
+    LoraScale {
+        scale: f32,
+        reply: oneshot::Sender<Result<crate::kvlink::LoraScaleResponse>>,
+    },
 }
 
 /// Consolidated KVLink runtime state held behind a single field on `Worker<'a>`.
@@ -106,6 +110,9 @@ pub(super) struct KvLinkWorkerState {
     pub tbw: crate::kvlink::RollingTbwTracker,
     /// Opt-in NVMe offload directory under `/mnt/weights` (`None` = SSD OFF by default).
     pub nvme_offload_dir: Option<PathBuf>,
+    /// Optional post-load in-place VRAM LoRA patcher (mutated only while GPU worker is idle).
+    #[cfg(feature = "runtime-core")]
+    pub lora_patcher: Option<Arc<Mutex<crate::runtime_core::LoraPatcher>>>,
     /// Monotonically non-decreasing GDSF eviction clock for Host RAM bricks.
     pub ram_gdsf_clock: f64,
     /// Refcounted ephemeral inline-mounted view checkpoints (auto-culled at `refcount == 0`).
@@ -537,9 +544,38 @@ impl ModelRuntime {
             )
         })?
     }
+
+    pub fn lora_status(&self) -> crate::kvlink::LoraStatus {
+        #[cfg(feature = "runtime-core")]
+        if let Some(patcher) = &self.lora_patcher {
+            return patcher.lock().unwrap_or_else(|e| e.into_inner()).status();
+        }
+        crate::kvlink::LoraStatus::disabled()
+    }
+
+    pub async fn lora_set_scale(&self, scale: f32) -> Result<crate::kvlink::LoraScaleResponse> {
+        if !scale.is_finite() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "scale must be a finite float",
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::LoraScale {
+            scale,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing lora/scale",
+            )
+        })?
+    }
 }
 
 impl<'a> Worker<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn attach_kvlink(
         &mut self,
         kv_receiver: mpsc::Receiver<KvControlCommand>,
@@ -547,9 +583,15 @@ impl<'a> Worker<'a> {
         context: usize,
         device: i32,
         nvme_offload_dir: Option<PathBuf>,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: Option<Arc<Mutex<crate::runtime_core::LoraPatcher>>>,
     ) {
         self.kvlink.receiver = Some(kv_receiver);
         self.kvlink.nvme_offload_dir = nvme_offload_dir;
+        #[cfg(feature = "runtime-core")]
+        {
+            self.kvlink.lora_patcher = lora_patcher;
+        }
         self.kvlink.state_layout = geometry
             .as_ref()
             .map(|g| {
@@ -694,9 +736,54 @@ impl<'a> Worker<'a> {
                     let result = self.handle_kv_register_kvb3(request, core_parameters);
                     let _ = reply.send(result);
                 }
+                KvControlCommand::LoraScale { scale, reply } => {
+                    let result = self.handle_lora_scale(scale);
+                    let _ = reply.send(result);
+                }
             }
         }
         Ok(true)
+    }
+
+    fn handle_lora_scale(&mut self, scale: f32) -> Result<crate::kvlink::LoraScaleResponse> {
+        if !scale.is_finite() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "scale must be a finite float",
+            ));
+        }
+        #[cfg(feature = "runtime-core")]
+        {
+            let Some(patcher) = self.kvlink.lora_patcher.as_ref() else {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "no LoRA adapter loaded; restart flare with --lora-peft <PATH>",
+                ));
+            };
+            // Quiescence gate: NEVER mutate VRAM weights while any request or CUDA graph is active.
+            if self.scheduler.stats().active_requests > 0
+                || !self.pending.is_empty()
+                || !self.parked.is_empty()
+                || self.scheduler.assert_idle().is_err()
+            {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "cannot change LoRA scale while requests or GPU steps are active",
+                ));
+            }
+            patcher
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_scale(scale)
+        }
+        #[cfg(not(feature = "runtime-core"))]
+        {
+            let _ = scale;
+            Err(Error::admission(
+                AdmissionError::Invalid,
+                "LoRA patching requires the runtime-core feature",
+            ))
+        }
     }
 
     /// Resolves `incoming.prompt.kvlink_checkpoint_id` during `Worker::admit`, splicing the
