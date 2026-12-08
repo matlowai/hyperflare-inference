@@ -101,6 +101,9 @@ impl Checkpoint {
     pub fn id(&self) -> CheckpointId {
         self.id
     }
+    pub fn direct_pins(&self) -> u64 {
+        self.direct_pins
+    }
     pub fn parent(&self) -> Option<CheckpointId> {
         self.parent
     }

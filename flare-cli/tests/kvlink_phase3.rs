@@ -1892,7 +1892,9 @@ fn phase3b_inline_view_mount_options_and_ephemeral_raii_tracker() {
     // 4. `EphemeralViewTracker` pins on register/acquire and returns CheckpointId for auto-cull strictly when refcount == 0.
     let mut tracker = EphemeralViewTracker::new();
     let cp = flare_helios::cache::CheckpointId::new(99);
-    tracker.register("kvl_ephem_1".to_owned(), cp);
+    assert!(tracker.register("kvl_ephem_1".to_owned(), cp));
+    assert!(!tracker.register("kvl_ephem_1".to_owned(), cp));
+    assert_eq!(tracker.release("kvl_ephem_1"), None);
     assert!(tracker.acquire("kvl_ephem_1"));
     assert!(!tracker.acquire("nonexistent"));
     assert_eq!(tracker.len(), 1);
@@ -2347,4 +2349,217 @@ fn r1_phase1_early_warning_telemetry_2k_4k_and_governor_counters() {
     assert!(v["phase1_h20_4k"].is_f64());
     assert_eq!(v["wait_governor_applied"], 1);
     assert_eq!(v["wait_governor_spared_high_conf"], 1);
+}
+
+#[test]
+fn p0_1_fast_path_ephemeral_pin_symmetry_zero_leak() {
+    let mut scheduler = make_test_scheduler([41u8; 32], 64, 8);
+    let free_before = scheduler.free_page_count();
+    let snaps_before = scheduler.free_snapshot_count();
+
+    // 1. Publish a single-brick synthetic checkpoint (`orig_pos_offset == 0` fast-path target)
+    //    and pin it once as the brick's own BrickRegistry pin.
+    let (pages, snaps) = scheduler.allocate_kvlink_storage(4, 1).unwrap();
+    let (cp_id, handle) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &pages,
+            StateSnapshot {
+                id: snaps[0],
+                consumed_tokens: 256,
+            },
+            [0u8; 16],
+        )
+        .unwrap();
+    assert_eq!(scheduler.cache().checkpoint(cp_id).unwrap().direct_pins(), 0);
+    scheduler.pin_checkpoint(cp_id).unwrap();
+    assert_eq!(scheduler.cache().checkpoint(cp_id).unwrap().direct_pins(), 1);
+
+    // 2. Simulate N = 4 overlapping `kv_mount_ephemeral` calls hitting the exact same single
+    //    brick fast path: `register()` returns `true` ONLY for the first handle (0 -> 1), so
+    //    `pin_checkpoint` is called ONCE (direct_pins: 1 -> 2), never N times!
+    let mut tracker = EphemeralViewTracker::new();
+    for i in 0..4usize {
+        let inserted = tracker.register(handle.clone(), cp_id);
+        assert_eq!(inserted, i == 0, "register must return true only on 0->1 (i={i})");
+        if inserted {
+            scheduler.pin_checkpoint(cp_id).unwrap();
+        }
+        assert_eq!(
+            scheduler.cache().checkpoint(cp_id).unwrap().direct_pins(),
+            2,
+            "overlapping ephemeral mounts must NOT leak extra direct_pins (i={i})"
+        );
+    }
+
+    // 3. Simulate all N = 4 overlapping `kv_release_view` drops: only the final release (1 -> 0)
+    //    returns `Some(cp_id)` and calls `unpin_checkpoint`, restoring `direct_pins == 1` (the
+    //    brick's own pin) — zero leaked pins!
+    for i in 0..4usize {
+        let released = tracker.release(&handle);
+        if i < 3 {
+            assert_eq!(released, None);
+            assert_eq!(scheduler.cache().checkpoint(cp_id).unwrap().direct_pins(), 2);
+        } else {
+            assert_eq!(released, Some(cp_id));
+            scheduler.unpin_checkpoint(cp_id).unwrap();
+            assert_eq!(scheduler.cache().checkpoint(cp_id).unwrap().direct_pins(), 1);
+            // Brick itself is still pinned, so reclamation must not evict it yet.
+            assert_eq!(
+                scheduler.try_reclaim_unpinned_checkpoint(cp_id).unwrap(),
+                (0, false)
+            );
+        }
+    }
+
+    // 4. Evict/unpin the brick itself -> `direct_pins == 0` and 100% of VRAM is reclaimed!
+    scheduler.unpin_checkpoint(cp_id).unwrap();
+    assert_eq!(scheduler.cache().checkpoint(cp_id).unwrap().direct_pins(), 0);
+    let (reclaimed_pages, evicted) = scheduler.try_reclaim_unpinned_checkpoint(cp_id).unwrap();
+    assert!(evicted);
+    assert_eq!(reclaimed_pages, 4);
+    assert_eq!(scheduler.free_page_count(), free_before);
+    assert_eq!(scheduler.free_snapshot_count(), snaps_before);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+
+    // 5. Also verify N = 4 overlapping ephemeral mounts on a purely ephemeral (unpinned) View
+    //    reaches `direct_pins == 0` directly on the 4th release with immediate VRAM reclamation.
+    let (v_pages, v_snaps) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    let (v_cp, v_handle) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &v_pages,
+            StateSnapshot {
+                id: v_snaps[0],
+                consumed_tokens: 128,
+            },
+            [1u8; 16],
+        )
+        .unwrap();
+    for _ in 0..4 {
+        if tracker.register(v_handle.clone(), v_cp) {
+            scheduler.pin_checkpoint(v_cp).unwrap();
+        }
+    }
+    assert_eq!(scheduler.cache().checkpoint(v_cp).unwrap().direct_pins(), 1);
+    for _ in 0..3 {
+        assert_eq!(tracker.release(&v_handle), None);
+    }
+    assert_eq!(tracker.release(&v_handle), Some(v_cp));
+    scheduler.unpin_checkpoint(v_cp).unwrap();
+    assert_eq!(scheduler.cache().checkpoint(v_cp).unwrap().direct_pins(), 0);
+    let (reclaimed, evicted) = scheduler.try_reclaim_unpinned_checkpoint(v_cp).unwrap();
+    assert!(evicted);
+    assert_eq!(reclaimed, 2);
+    assert_eq!(scheduler.free_page_count(), free_before);
+    assert_eq!(scheduler.free_snapshot_count(), snaps_before);
+}
+
+#[test]
+fn p0_2_gdsf_stamped_h_true_aging_evicts_stale_high_freq_brick() {
+    let params = flare_helios::model::CoreParameters::new();
+    let make_stamped_ram_brick = |id: &str, freq: u64, build_ms: f64, ram_bytes: u64, clock: f64| {
+        let mut r = BrickRecord::new(
+            id,
+            Vec::new(),
+            flare_selene::StateSlotId(0),
+            None,
+            0,
+            64,
+            vec![1u32; 64],
+            params.clone(),
+        )
+        .with_build_ms(build_ms);
+        r.tier = BrickTier::Ram;
+        r.freq = freq;
+        r.ram_bytes = ram_bytes;
+        r.stamp_gdsf_h(clock);
+        r
+    };
+
+    // Stale high-frequency brick stamped early at `clock = 0.0`:
+    //   H = 0.0 + 10 * 10.0 / 10_000_000 = 1.0e-5.
+    let old_hot = make_stamped_ram_brick("old_high_freq", 10, 10.0, 10_000_000, 0.0);
+    assert!((old_hot.gdsf_h - 1.0e-5).abs() < 1e-12);
+
+    // Later eviction wave advances `gdsf_clock` to `5.0e-5` (e.g., after evicting a brick with H = 5.0e-5).
+    let filler = make_stamped_ram_brick("mid_wave", 5, 100.0, 10_000_000, 0.0);
+    assert!((filler.gdsf_h - 5.0e-5).abs() < 1e-12);
+    let (wave1_victims, clock_after_wave1) =
+        select_gdsf_victims(&[&filler], 0.0, 10_000_000);
+    assert_eq!(wave1_victims, vec!["mid_wave".to_owned()]);
+    assert!((clock_after_wave1 - 5.0e-5).abs() < 1e-12);
+
+    // Newer low-frequency brick arrives and is stamped at `clock_after_wave1 = 5.0e-5`:
+    //   H = 5.0e-5 + 1 * 10.0 / 10_000_000 = 5.1e-5 > old_hot.gdsf_h (1.0e-5)!
+    let fresh_cool = make_stamped_ram_brick(
+        "fresh_low_freq",
+        1,
+        10.0,
+        10_000_000,
+        clock_after_wave1,
+    );
+    assert!(
+        fresh_cool.gdsf_h > old_hot.gdsf_h,
+        "stamped GDSF clock must outrank stale high-freq brick: fresh={} vs old={}",
+        fresh_cool.gdsf_h,
+        old_hot.gdsf_h
+    );
+
+    // Next eviction MUST evict `old_high_freq` first while sparing `fresh_low_freq`!
+    let (wave2_victims, _) =
+        select_gdsf_victims(&[&fresh_cool, &old_hot], clock_after_wave1, 10_000_000);
+    assert_eq!(wave2_victims, vec!["old_high_freq".to_owned()]);
+    assert!(!wave2_victims.contains(&"fresh_low_freq".to_owned()));
+}
+
+#[test]
+fn p0_2_stripped_reload_allocates_zero_snapshot_slots_and_reclaims_pages() {
+    let mut scheduler = make_test_scheduler([42u8; 32], 64, 8);
+    let free_pages_before = scheduler.free_page_count();
+    let free_snaps_before = scheduler.free_snapshot_count();
+
+    // Simulate reloading a `BrickState::Stripped` brick (`payload.state_stripped == true`):
+    // `needed_snaps = usize::from(!payload.state_stripped) == 0` -> ZERO snapshot slots reserved!
+    let stripped_payload = OffloadedBrickPayload {
+        pages_blob: vec![0xBB; 512],
+        state_row_blob: Vec::new(),
+        plane_unit_bytes: vec![64, 64],
+        row_unit_bytes: 0,
+        state_stripped: true,
+    };
+    let needed_snaps = usize::from(!stripped_payload.state_stripped);
+    assert_eq!(needed_snaps, 0);
+
+    let (dst_pages, dst_snaps) = scheduler.allocate_kvlink_storage(4, needed_snaps).unwrap();
+    assert_eq!(dst_pages.len(), 4);
+    assert!(dst_snaps.is_empty(), "stripped reload must allocate 0 STATE_ROWS snapshot slots");
+    assert_eq!(scheduler.free_snapshot_count(), free_snaps_before);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+    assert_eq!(scheduler.free_page_count(), free_pages_before - 4);
+
+    // Verify the brick registers cleanly in `BrickRegistry` with `checkpoint_id = None` and
+    // `BrickState::Stripped` (allowing prefix composition without holding a snapshot slot).
+    let params = flare_helios::model::CoreParameters::new();
+    let mut reloaded = BrickRecord::new(
+        "lib_stripped_0",
+        dst_pages.clone(),
+        flare_selene::StateSlotId(0),
+        None,
+        0,
+        256,
+        vec![7u32; 256],
+        params,
+    )
+    .with_state(BrickState::Stripped)
+    .with_vram_bytes(512);
+    reloaded.stamp_gdsf_h(0.0);
+    assert!(reloaded.state_stripped());
+    assert!(reloaded.checkpoint_id.is_none());
+
+    // Symmetric page release on evict/offload returns all 4 KV pages with 0 snapshot churn!
+    scheduler.release_kvlink_storage(reloaded.page_ids, Vec::new());
+    assert_eq!(scheduler.free_page_count(), free_pages_before);
+    assert_eq!(scheduler.free_snapshot_count(), free_snaps_before);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
 }

@@ -628,8 +628,12 @@ pub fn gdsf_priority(clock: f64, freq: u64, build_ms: f64, bytes: u64) -> f64 {
     clock + (f * penalty) / size
 }
 
-/// Tier-aware GDSF Host RAM eviction policy: selects lowest-priority RAM bricks until
+/// Tier-aware GDSF Host RAM eviction policy: selects lowest stamped-`H` RAM bricks until
 /// at least `bytes_needed` are freed, returning `(victim_ids, new_clock)`.
+///
+/// Each brick's `gdsf_h` is stamped at insert/access/hit time (`clock + freq * build_ms / bytes`)
+/// so the aging `clock` persists across evictions rather than canceling out of the sort.
+/// Unstamped bricks (`gdsf_h <= 0.0`) fall back to `gdsf_priority(0.0, freq, build_ms, ram_bytes)`.
 pub fn select_gdsf_victims(
     ram_bricks: &[&BrickRecord],
     clock: f64,
@@ -641,7 +645,14 @@ pub fn select_gdsf_victims(
     let mut ranked: Vec<(&BrickRecord, f64)> = ram_bricks
         .iter()
         .filter(|b| b.tier == BrickTier::Ram && b.ram_bytes > 0)
-        .map(|&b| (b, gdsf_priority(clock, b.freq, b.build_ms, b.ram_bytes)))
+        .map(|&b| {
+            let h = if b.gdsf_h.is_finite() && b.gdsf_h > 0.0 {
+                b.gdsf_h
+            } else {
+                gdsf_priority(0.0, b.freq, b.build_ms, b.ram_bytes)
+            };
+            (b, h)
+        })
         .collect();
     ranked.sort_by(|(ba, ha), (bb, hb)| {
         ha.total_cmp(hb)
@@ -677,12 +688,19 @@ impl EphemeralViewTracker {
         Self::default()
     }
 
-    /// Registers a newly pinned ephemeral view checkpoint with initial `refcount = 1`.
-    pub fn register(&mut self, handle: String, cp_id: CheckpointId) {
-        self.views
-            .entry(handle)
-            .and_modify(|(_, refs)| *refs += 1)
-            .or_insert((cp_id, 1));
+    /// Registers an ephemeral view checkpoint reference.
+    ///
+    /// Returns `true` **only** when inserting a new handle (`refcount: 0 -> 1`) so the caller
+    /// calls `pin_checkpoint(cp_id)` exactly once per live handle, symmetric with the single
+    /// `unpin_checkpoint(cp_id)` when `release()` drops `refcount` back to `0`.
+    pub fn register(&mut self, handle: String, cp_id: CheckpointId) -> bool {
+        if let Some((_, refs)) = self.views.get_mut(&handle) {
+            *refs += 1;
+            false
+        } else {
+            self.views.insert(handle, (cp_id, 1));
+            true
+        }
     }
 
     /// Increments the refcount of an existing ephemeral view (returns `false` if unknown).
@@ -1080,6 +1098,9 @@ pub struct BrickRecord {
     pub immutable: bool,
     pub freq: u64,
     pub build_ms: f64,
+    /// Stamped Greedy-Dual-Size-Frequency priority `H = clock + freq * build_ms / bytes`,
+    /// updated on every insert/access/hit so the GDSF aging clock persists across evictions.
+    pub gdsf_h: f64,
     pub created_at_ms: u64,
     pub last_used_ms: u64,
     pub tokens: Vec<u32>,
@@ -1131,6 +1152,7 @@ impl BrickRecord {
             immutable: false,
             freq: 1,
             build_ms: 1.0,
+            gdsf_h: 0.0,
             created_at_ms: now_ms,
             last_used_ms: now_ms,
             tokens,
@@ -1160,6 +1182,18 @@ impl BrickRecord {
         } else {
             1.0
         };
+        self
+    }
+
+    /// Stamps GDSF priority `H = clock + freq * build_ms / bytes` onto this brick at
+    /// insert/access/hit time so aging persists across subsequent evictions.
+    pub fn stamp_gdsf_h(&mut self, clock: f64) {
+        let size = self.ram_bytes.max(self.vram_bytes).max(1);
+        self.gdsf_h = gdsf_priority(clock, self.freq, self.build_ms, size);
+    }
+
+    pub fn with_gdsf_h(mut self, gdsf_h: f64) -> Self {
+        self.gdsf_h = gdsf_h;
         self
     }
 

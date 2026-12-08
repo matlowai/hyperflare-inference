@@ -745,13 +745,19 @@ impl<'a> Worker<'a> {
         {
             let handle = existing_handle.clone();
             if ephemeral {
-                self.scheduler.pin_checkpoint(cp_id)?;
-                self.kvlink.ephemeral_views.register(handle.clone(), cp_id);
+                if self.kvlink.ephemeral_views.register(handle.clone(), cp_id) {
+                    if let Err(error) = self.scheduler.pin_checkpoint(cp_id) {
+                        let _ = self.kvlink.ephemeral_views.release(&handle);
+                        return Err(error);
+                    }
+                }
             }
             let now_ms = crate::kvlink::unix_now_ms();
+            let gdsf_clock = self.kvlink.ram_gdsf_clock;
             if let Some(rec) = self.kvlink.bricks.get_mut(&bricks[0].brick_id) {
                 rec.freq = rec.freq.saturating_add(1);
                 rec.last_used_ms = now_ms;
+                rec.stamp_gdsf_h(gdsf_clock);
             }
             self.kvlink
                 .synthetic_tokens
@@ -804,19 +810,23 @@ impl<'a> Worker<'a> {
             }
         };
         if ephemeral {
-            if let Err(error) = self.scheduler.pin_checkpoint(cp_id) {
-                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
-                return Err(error);
+            if self.kvlink.ephemeral_views.register(handle.clone(), cp_id) {
+                if let Err(error) = self.scheduler.pin_checkpoint(cp_id) {
+                    let _ = self.kvlink.ephemeral_views.release(&handle);
+                    let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+                    return Err(error);
+                }
             }
-            self.kvlink.ephemeral_views.register(handle.clone(), cp_id);
         }
         let now_ms = crate::kvlink::unix_now_ms();
+        let gdsf_clock = self.kvlink.ram_gdsf_clock;
         let mut combined_tokens = Vec::with_capacity(total_tokens as usize);
         for brick in &bricks {
             combined_tokens.extend_from_slice(&brick.tokens);
             if let Some(rec) = self.kvlink.bricks.get_mut(&brick.brick_id) {
                 rec.freq = rec.freq.saturating_add(1);
                 rec.last_used_ms = now_ms;
+                rec.stamp_gdsf_h(gdsf_clock);
             }
         }
         self.kvlink.synthetic_tokens.insert(handle.clone(), combined_tokens);
@@ -1003,6 +1013,9 @@ impl<'a> Worker<'a> {
             if let Some(cp_id) = brick.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
                 let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+            } else if brick.tier == crate::kvlink::BrickTier::Vram && !brick.page_ids.is_empty() {
+                self.scheduler
+                    .release_kvlink_storage(brick.page_ids, Vec::new());
             }
             if request.delete_files
                 && let Some(path) = brick.nvme_path
@@ -1264,6 +1277,7 @@ impl<'a> Worker<'a> {
             if target == crate::kvlink::BrickTier::Ram {
                 updated.ram_bytes = payload_bytes;
                 updated.disk_bytes = 0;
+                updated.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
                 self.kvlink.bricks.set_ram_payload(brick_id.clone(), payload);
             } else {
                 let dir = nvme_dir.as_ref().unwrap();
@@ -1278,6 +1292,9 @@ impl<'a> Worker<'a> {
             if let Some(cp_id) = snapshot.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
                 let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+            } else if !snapshot.page_ids.is_empty() {
+                self.scheduler
+                    .release_kvlink_storage(snapshot.page_ids, Vec::new());
             }
             self.kvlink.bricks.register(updated)?;
 
@@ -1323,9 +1340,11 @@ impl<'a> Worker<'a> {
                 ));
             };
             if snapshot.tier == crate::kvlink::BrickTier::Vram {
+                let gdsf_clock = self.kvlink.ram_gdsf_clock;
                 if let Some(rec) = self.kvlink.bricks.get_mut(brick_id) {
                     rec.freq = rec.freq.saturating_add(1);
                     rec.last_used_ms = crate::kvlink::unix_now_ms();
+                    rec.stamp_gdsf_h(gdsf_clock);
                 }
                 continue;
             }
@@ -1364,11 +1383,15 @@ impl<'a> Worker<'a> {
                 crate::kvlink::BrickTier::Vram => unreachable!(),
             };
 
-            let (dst_pages, dst_snaps) =
-                self.scheduler.allocate_kvlink_storage(snapshot.n_pages, 1)?;
-            let dst_snap = dst_snaps[0];
-            let dst_slot = self.scheduler.snapshot_slot(dst_snap);
-            let reload_slot = (!payload.state_stripped).then_some(dst_slot);
+            let needed_snaps = usize::from(!payload.state_stripped);
+            let (dst_pages, dst_snaps) = self
+                .scheduler
+                .allocate_kvlink_storage(snapshot.n_pages, needed_snaps)?;
+            let dst_snap = dst_snaps.first().copied();
+            let dst_slot = dst_snap
+                .map(|snap| self.scheduler.snapshot_slot(snap))
+                .unwrap_or(flare_selene::StateSlotId(0));
+            let reload_slot = dst_snap.map(|_| dst_slot);
             if let (Some(geometry), Some(composer)) =
                 (&self.kvlink.geometry, &mut self.kvlink.composer)
             {
@@ -1376,32 +1399,40 @@ impl<'a> Worker<'a> {
                     composer.reload_brick_gpu(geometry, &payload, &dst_pages, reload_slot)
                 } {
                     self.scheduler
-                        .release_kvlink_storage(dst_pages, vec![dst_snap]);
+                        .release_kvlink_storage(dst_pages, dst_snaps);
                     return Err(err);
                 }
             }
 
             let consumed_tokens = snapshot.n_tokens;
-            let (cp_id, cp_handle) = match self.scheduler.publish_synthetic_checkpoint(
-                None,
-                &dst_pages,
-                crate::cache::StateSnapshot {
-                    id: dst_snap,
-                    consumed_tokens,
-                },
-                snapshot.core_parameters_digest,
-            ) {
-                Ok(published) => published,
-                Err(err) => {
-                    self.scheduler
-                        .release_kvlink_storage(dst_pages, vec![dst_snap]);
+            let (cp_id, cp_handle) = if let Some(snap) = dst_snap {
+                let (id, handle) = match self.scheduler.publish_synthetic_checkpoint(
+                    None,
+                    &dst_pages,
+                    crate::cache::StateSnapshot {
+                        id: snap,
+                        consumed_tokens,
+                    },
+                    snapshot.core_parameters_digest,
+                ) {
+                    Ok(published) => published,
+                    Err(err) => {
+                        self.scheduler
+                            .release_kvlink_storage(dst_pages, vec![snap]);
+                        return Err(err);
+                    }
+                };
+                if let Err(err) = self.scheduler.pin_checkpoint(id) {
+                    let _ = self.scheduler.try_reclaim_unpinned_checkpoint(id);
                     return Err(err);
                 }
+                (Some(id), Some(handle))
+            } else {
+                // `BrickState::Stripped`: 0 STATE_ROWS snapshot slots reserved (~62 MiB saved);
+                // `dst_pages` are owned directly by `BrickRecord` and released symmetrically on
+                // evict/offload/overwrite.
+                (None, None)
             };
-            if let Err(err) = self.scheduler.pin_checkpoint(cp_id) {
-                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
-                return Err(err);
-            }
 
             let vram_bytes = if let Some(geometry) = &self.kvlink.geometry {
                 let (pb, rb) = crate::kvlink::brick_geometry_bytes(geometry, snapshot.n_pages);
@@ -1416,22 +1447,28 @@ impl<'a> Worker<'a> {
 
             let mut updated = snapshot.clone();
             updated.tier = crate::kvlink::BrickTier::Vram;
-            updated.page_ids = dst_pages;
+            updated.page_ids = dst_pages.clone();
             updated.state_slot_id = dst_slot;
             updated.state = if payload.state_stripped {
                 crate::kvlink::BrickState::Stripped
             } else {
                 crate::kvlink::BrickState::Present(dst_slot)
             };
-            updated.checkpoint_id = Some(cp_id);
-            updated.checkpoint_handle = Some(cp_handle);
+            updated.checkpoint_id = cp_id;
+            updated.checkpoint_handle = cp_handle;
             updated.vram_bytes = vram_bytes;
             updated.ram_bytes = 0;
             updated.freq = updated.freq.saturating_add(1);
             updated.last_used_ms = crate::kvlink::unix_now_ms();
+            updated.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
             if let Err(err) = self.kvlink.bricks.register(updated) {
-                let _ = self.scheduler.unpin_checkpoint(cp_id);
-                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+                if let Some(id) = cp_id {
+                    let _ = self.scheduler.unpin_checkpoint(id);
+                    let _ = self.scheduler.try_reclaim_unpinned_checkpoint(id);
+                } else {
+                    self.scheduler
+                        .release_kvlink_storage(dst_pages, Vec::new());
+                }
                 return Err(err);
             }
 
@@ -1502,11 +1539,16 @@ impl<'a> Worker<'a> {
         let brick_pages = lookup.pages[primer_pages..primer_pages + body_pages].to_vec();
         let n_tokens = body_tokens.len() as u64;
         let n_pages = brick_pages.len();
-        let replaced_cp = self
-            .kvlink
-            .bricks
-            .get(&brick_id)
-            .and_then(|existing| existing.checkpoint_id);
+        let (replaced_cp, replaced_raw_pages) = match self.kvlink.bricks.get(&brick_id) {
+            Some(existing) if existing.checkpoint_id.is_some() => (existing.checkpoint_id, Vec::new()),
+            Some(existing)
+                if existing.tier == crate::kvlink::BrickTier::Vram
+                    && !existing.page_ids.is_empty() =>
+            {
+                (None, existing.page_ids.clone())
+            }
+            _ => (None, Vec::new()),
+        };
         let state_slot = self.scheduler.snapshot_slot(snapshot);
         let vram_bytes = self
             .kvlink
@@ -1518,7 +1560,7 @@ impl<'a> Worker<'a> {
             })
             .unwrap_or(0);
         let extract_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let record = crate::kvlink::BrickRecord::new(
+        let mut record = crate::kvlink::BrickRecord::new(
             brick_id.clone(),
             brick_pages,
             state_slot,
@@ -1531,6 +1573,7 @@ impl<'a> Worker<'a> {
         .with_vram_bytes(vram_bytes)
         .with_immutable(immutable)
         .with_build_ms(extract_ms);
+        record.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
         self.scheduler.mark_skip_host_offload(cp_id);
         self.scheduler.pin_checkpoint(cp_id)?;
         if let Err(err) = self.kvlink.bricks.register(record) {
@@ -1542,6 +1585,9 @@ impl<'a> Worker<'a> {
         {
             let _ = self.scheduler.unpin_checkpoint(old_cp);
             let _ = self.scheduler.try_reclaim_unpinned_checkpoint(old_cp);
+        } else if !replaced_raw_pages.is_empty() {
+            self.scheduler
+                .release_kvlink_storage(replaced_raw_pages, Vec::new());
         }
         Ok(crate::kvlink::KvExtractResponse {
             brick_id,
