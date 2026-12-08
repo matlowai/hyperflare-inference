@@ -23,15 +23,19 @@ use flare_helios::{
         BpeValidPagePadder, BrickRecord, BrickRegistry, BrickState, BrickTier,
         CODEC_ENCODING_BFLOAT16, CODEC_ENCODING_BYTES, CODEC_ENCODING_FLOAT32_MATRIX_128,
         ComposeMode, DEFAULT_DECAY_BLEND_GAMMA, DEFAULT_NVME_OFFLOAD_DIR,
-        DEFAULT_NVME_TBW_24H_CAP_BYTES, EphemeralViewTracker, KVB2_FP8_MROPE_SHIFT_CUBIN,
+        DEFAULT_NVME_TBW_24H_CAP_BYTES, ENCODING_FLARE_KVB2_FP8, ENCODING_LLAMA_CPP_GGML,
+        EphemeralViewTracker, IdxKRange, KVB2_FP8_MROPE_SHIFT_CUBIN, KVB3_ALIGN,
         KvArenaStats, KvBrickInfo, KvBricksInventoryResponse, KvEvictRequest, KvEvictResponse,
         KvExtractRequest, KvOffloadBrickResult, KvOffloadRequest, KvOffloadResponse,
-        KvReloadRequest, KvReloadResponse, MIN_RAM_AVAILABLE_BYTES, OffloadedBrickPayload,
+        KvRegisterKvb3Request, KvReloadRequest, KvReloadResponse, Kvb3Identity, Kvb3SectionSpec,
+        Kvb3Superblock, KvbSectionKind, MIN_RAM_AVAILABLE_BYTES, OffloadedBrickPayload,
         RollingTbwTracker, StateRowKvLinkLayout, check_ram_offload_headroom,
-        compose_gdn_state_host, compose_state_row_bytes_host, decay_blend_batch_weights,
-        encode_kvb2_offload_file, gdsf_priority, hex_digest16, pad_to_page_alignment_bpe_valid,
-        parse_proc_mem_available_bytes, read_kvb2_offload_file, select_gdsf_victims,
-        validate_cubin_elf, validate_mount_states, validate_nvme_offload_dir,
+        compose_gdn_state_host, compose_state_row_bytes_host, compute_token_primer_hash, crc32c,
+        decay_blend_batch_weights, encode_flare_kvb3, encode_kvb2_offload_file, encode_kvb3_bytes,
+        find_contiguous_idx_k_range, gdsf_priority, hash_identity_tag, hex_digest16,
+        order_sections_idx_k_first, pad_to_page_alignment_bpe_valid, parse_kvb3_bytes,
+        parse_proc_mem_available_bytes, read_kvb2_offload_file, register_kvb3_into_registry,
+        select_gdsf_victims, validate_cubin_elf, validate_mount_states, validate_nvme_offload_dir,
         write_kvb2_offload_atomic,
     },
     model::VisionCapabilities,
@@ -2562,4 +2566,467 @@ fn p0_2_stripped_reload_allocates_zero_snapshot_slots_and_reclaims_pages() {
     assert_eq!(scheduler.free_page_count(), free_pages_before);
     assert_eq!(scheduler.free_snapshot_count(), free_snaps_before);
     assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+}
+
+#[test]
+fn p0_3_kvb3_cross_language_wire_parity_with_python_reference() {
+    // 1. Standard Castagnoli CRC32C check value (bit-exact with kvb_format.py::crc32c).
+    assert_eq!(crc32c(b"123456789", 0), 0xE306_9283);
+
+    // 2. Identity hashes bit-exact with Python `/mnt/work/AI/KVLink/kvlink/kvb_format.py`.
+    let arch = hash_identity_tag(b"qwen4-35b-a3b-duo-gb202");
+    let primer = compute_token_primer_hash(
+        "canon:code_py:v1",
+        "toksha123",
+        &[1, 2, 3],
+        &[151_644, 8948],
+        64,
+    );
+    let params = hash_identity_tag(b"core_params_default");
+    let content = hash_identity_tag(b"lib_django_v1");
+    assert_eq!(hex_digest16(&arch), "db9848536fe466c1898ea4e5cfe70d51");
+    assert_eq!(hex_digest16(&primer), "0830e1ff15389086c1f460497f92e877");
+    assert_eq!(hex_digest16(&params), "a80bfb529cf9707f6e6ec1ff67bb333f");
+    assert_eq!(hex_digest16(&content), "618cb22d84a03c413440ed7e1c4c115a");
+
+    // 3. Build identical 4-section IDX_K-first container and compare every wire byte/CRC/hash!
+    let mut tok_bytes = Vec::with_capacity(64 * 4);
+    for _ in 0..16 {
+        for tok in [101u32, 202, 303, 404] {
+            tok_bytes.extend_from_slice(&tok.to_le_bytes());
+        }
+    }
+    let idx0: Vec<u8> = (0..128usize).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect();
+    let idx1: Vec<u8> = (0..128usize).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+    let kv0: Vec<u8> = (0..256usize).map(|i| ((i * 41 + 11) & 0xFF) as u8).collect();
+
+    let mut secs = order_sections_idx_k_first(vec![
+        Kvb3SectionSpec {
+            kind: KvbSectionKind::AttnKvGroup as u16,
+            layer: 2,
+            dtype: 2,
+            flags: 0,
+            row_bytes: 128,
+            row_tokens: 64,
+            rows: 2,
+            offset: 0,
+            crc32c_val: 0,
+            payload: kv0,
+        },
+        Kvb3SectionSpec {
+            kind: KvbSectionKind::IdxK as u16,
+            layer: 1,
+            dtype: 2,
+            flags: 0,
+            row_bytes: 64,
+            row_tokens: 64,
+            rows: 2,
+            offset: 0,
+            crc32c_val: 0,
+            payload: idx1,
+        },
+        Kvb3SectionSpec {
+            kind: KvbSectionKind::Tokens as u16,
+            layer: 0xFFFF,
+            dtype: 0,
+            flags: 0,
+            row_bytes: 4,
+            row_tokens: 1,
+            rows: 64,
+            offset: 0,
+            crc32c_val: 0,
+            payload: tok_bytes,
+        },
+        Kvb3SectionSpec {
+            kind: KvbSectionKind::IdxK as u16,
+            layer: 0,
+            dtype: 2,
+            flags: 0,
+            row_bytes: 64,
+            row_tokens: 64,
+            rows: 2,
+            offset: 0,
+            crc32c_val: 0,
+            payload: idx0,
+        },
+    ]);
+
+    let sb_tpl = Kvb3Superblock {
+        encoding_id: ENCODING_FLARE_KVB2_FP8,
+        n_tokens: 64,
+        align_tokens: 64,
+        orig_pos_offset: 128,
+        flags: 0,
+        model_arch_id: arch,
+        primer_hash: primer,
+        params_hash: params,
+        content_hash: content,
+        ..Default::default()
+    };
+    let wire = encode_kvb3_bytes(&mut secs, &sb_tpl).unwrap();
+    assert_eq!(wire.len(), 24_576);
+
+    let id = Kvb3Identity {
+        model_arch_id: Some(arch),
+        primer_hash: Some(primer),
+        params_hash: Some(params),
+        encoding_id: Some(ENCODING_FLARE_KVB2_FP8),
+    };
+    let parsed = parse_kvb3_bytes(&wire, Some(&id), true, true).unwrap();
+    assert_eq!(parsed.superblock.file_bytes, 24_576);
+    assert_eq!(parsed.superblock.header_crc32c, 0x8FFA_CB2D);
+    assert_eq!(
+        hex_digest16(&parsed.superblock.payload_hash),
+        "81a67f0dd1d3939d83018b88be6108e3"
+    );
+    let summary: Vec<(u16, u16, u64, usize, u32)> = parsed
+        .sections
+        .iter()
+        .map(|s| (s.kind, s.layer, s.offset, s.payload.len(), s.crc32c_val))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (1, 0xFFFF, 8192, 256, 0xB592_1526),
+            (5, 0, 12288, 128, 0xB4F5_889E),
+            (5, 1, 16384, 128, 0xF5D4_8593),
+            (4, 2, 20480, 256, 0x6DD5_9063),
+        ]
+    );
+    assert_eq!(
+        find_contiguous_idx_k_range(&parsed),
+        Some(IdxKRange {
+            start_offset: 12_288,
+            aligned_bytes: 8_192,
+            layers: vec![0, 1],
+        })
+    );
+
+    // 4. Non-contiguous IDX_K sections (interleaved with ATTN_KV_GROUP) must return `None`.
+    let mut non_contig = parsed.sections.clone();
+    non_contig.swap(2, 3);
+    let wire_nc = encode_kvb3_bytes(&mut non_contig, &sb_tpl).unwrap();
+    let parsed_nc = parse_kvb3_bytes(&wire_nc, Some(&id), true, true).unwrap();
+    assert_eq!(find_contiguous_idx_k_range(&parsed_nc), None);
+}
+
+#[test]
+fn p0_3_kvb3_fail_closed_negative_corruption_and_409_identity_checks() {
+    let arch = hash_identity_tag(b"arch-a");
+    let primer = hash_identity_tag(b"primer-a");
+    let params = hash_identity_tag(b"params-a");
+    let mut secs = vec![Kvb3SectionSpec {
+        kind: KvbSectionKind::IdxK as u16,
+        layer: 0,
+        dtype: 2,
+        flags: 0,
+        row_bytes: 64,
+        row_tokens: 64,
+        rows: 1,
+        offset: 0,
+        crc32c_val: 0,
+        payload: vec![0x5Au8; 64],
+    }];
+    let sb_tpl = Kvb3Superblock {
+        encoding_id: ENCODING_FLARE_KVB2_FP8,
+        n_tokens: 64,
+        align_tokens: 64,
+        model_arch_id: arch,
+        primer_hash: primer,
+        params_hash: params,
+        ..Default::default()
+    };
+    let good = encode_kvb3_bytes(&mut secs, &sb_tpl).unwrap();
+
+    // 1. Corrupt superblock byte -> HTTP 400 (AdmissionError::Invalid).
+    let mut bad_hdr = good.clone();
+    bad_hdr[44] ^= 0x01;
+    assert!(matches!(
+        parse_kvb3_bytes(&bad_hdr, None, true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Invalid(_))
+    ));
+
+    // 2. Corrupt section payload byte -> HTTP 400 (AdmissionError::Invalid).
+    let mut bad_sec = good.clone();
+    bad_sec[2 * KVB3_ALIGN + 5] ^= 0xFF;
+    assert!(matches!(
+        parse_kvb3_bytes(&bad_sec, None, true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Invalid(_))
+    ));
+
+    // 3. Truncated file (non-4KiB and 4KiB-short) -> HTTP 400.
+    assert!(matches!(
+        parse_kvb3_bytes(&good[..good.len() - 1], None, true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Invalid(_))
+    ));
+    assert!(matches!(
+        parse_kvb3_bytes(&good[..good.len() - KVB3_ALIGN], None, true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Invalid(_))
+    ));
+
+    // 4. Wrong magic -> HTTP 400.
+    let mut bad_magic = good.clone();
+    bad_magic[0..4].copy_from_slice(b"KVB1");
+    assert!(matches!(
+        parse_kvb3_bytes(&bad_magic, None, true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Invalid(_))
+    ));
+
+    // 5. Wrong version_major -> HTTP 400.
+    let mut bad_ver = good.clone();
+    bad_ver[8..10].copy_from_slice(&4u16.to_le_bytes());
+    assert!(matches!(
+        parse_kvb3_bytes(&bad_ver, None, true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Invalid(_))
+    ));
+
+    // 6. Identity tuple mismatches -> HTTP 409 Conflict (`AdmissionError::Conflict`).
+    let wrong_primer = Kvb3Identity {
+        primer_hash: Some(hash_identity_tag(b"primer-wrong")),
+        ..Default::default()
+    };
+    assert!(matches!(
+        parse_kvb3_bytes(&good, Some(&wrong_primer), true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Conflict(_))
+    ));
+    let wrong_arch = Kvb3Identity {
+        model_arch_id: Some(hash_identity_tag(b"arch-wrong")),
+        ..Default::default()
+    };
+    assert!(matches!(
+        parse_kvb3_bytes(&good, Some(&wrong_arch), true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Conflict(_))
+    ));
+    let wrong_params = Kvb3Identity {
+        params_hash: Some(hash_identity_tag(b"params-wrong")),
+        ..Default::default()
+    };
+    assert!(matches!(
+        parse_kvb3_bytes(&good, Some(&wrong_params), true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Conflict(_))
+    ));
+    let wrong_enc = Kvb3Identity {
+        encoding_id: Some(ENCODING_LLAMA_CPP_GGML),
+        ..Default::default()
+    };
+    assert!(matches!(
+        parse_kvb3_bytes(&good, Some(&wrong_enc), true, false).unwrap_err(),
+        Error::Admission(AdmissionError::Conflict(_))
+    ));
+}
+
+#[test]
+fn p0_3_register_kvb3_round_trip_stripped_host_ram_zero_snap_and_evict() {
+    let params = flare_helios::model::CoreParameters::new();
+    let tokens: Vec<u32> = (1000..1128).collect(); // 128 tokens = 2 pages
+    let plane0: Vec<u8> = (0..128u32).map(|i| (i * 7 + 1) as u8).collect(); // 64 B/page * 2 (IDX_K)
+    let plane1: Vec<u8> = (0..256u32).map(|i| (i * 11 + 3) as u8).collect(); // 128 B/page * 2 (ATTN)
+    let plane2: Vec<u8> = (0..128u32).map(|i| (i * 19 + 5) as u8).collect(); // 64 B/page * 2 (IDX_K)
+    let mut pages_blob = Vec::new();
+    pages_blob.extend_from_slice(&plane0);
+    pages_blob.extend_from_slice(&plane1);
+    pages_blob.extend_from_slice(&plane2);
+
+    let orig_payload = OffloadedBrickPayload {
+        pages_blob: pages_blob.clone(),
+        state_row_blob: Vec::new(),
+        plane_unit_bytes: vec![64, 128, 64],
+        row_unit_bytes: 0,
+        state_stripped: true,
+    };
+    let src_brick = BrickRecord::new(
+        "lib_django_b0",
+        vec![flare_selene::PageId(0), flare_selene::PageId(1)],
+        flare_selene::StateSlotId(0),
+        None,
+        64,
+        128,
+        tokens.clone(),
+        params.clone(),
+    )
+    .with_state(BrickState::Stripped);
+
+    let arch = hash_identity_tag(b"qwen4-35b-a3b-duo-gb202");
+    let primer = compute_token_primer_hash("canon:code_py:v1", "sha", &[1, 2], &[10], 64);
+    let content = hash_identity_tag(b"django-orm-brick");
+    let kvb3_bytes = encode_flare_kvb3(
+        &src_brick,
+        &orig_payload,
+        &[0, 2], // Planes 0 and 2 are IDX_K -> placed contiguously first on disk!
+        arch,
+        primer,
+        content,
+    )
+    .unwrap();
+
+    let tmp_dir = std::env::temp_dir().join(format!("helios_kvb3_reg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let kvb3_path = tmp_dir.join("lib_django_b0.kvb3");
+    std::fs::write(&kvb3_path, &kvb3_bytes).unwrap();
+
+    // Exact Studio `HeliosAdapter.register_kvb3` JSON contract!
+    let req: KvRegisterKvb3Request = serde_json::from_value(json!({
+        "brick_id": "lib_django_b0",
+        "path": kvb3_path.to_str().unwrap(),
+        "primer_hash_hex": hex_digest16(&primer),
+        "state_stripped": true,
+        "snapshot_slots": 0
+    }))
+    .unwrap();
+
+    let mut registry = BrickRegistry::new();
+    let mut gdsf_clock = 0.0f64;
+    let fake_mem_avail = MIN_RAM_AVAILABLE_BYTES + 16 * 1024 * 1024 * 1024;
+    let (resp, prev_vram) = register_kvb3_into_registry(
+        &mut registry,
+        &mut gdsf_clock,
+        None,
+        &req,
+        params.clone(),
+        fake_mem_avail,
+    )
+    .unwrap();
+    assert!(prev_vram.is_none());
+    assert!(resp.ok);
+    assert_eq!(resp.brick_id, "lib_django_b0");
+    assert_eq!(resp.n_tokens, 128);
+    assert_eq!(resp.n_pages, 2);
+    assert_eq!(resp.state, "stripped");
+    assert_eq!(resp.snapshot_slots, 0);
+    assert_eq!(resp.encoding_id, ENCODING_FLARE_KVB2_FP8);
+    assert_eq!(resp.primer_hash_hex, hex_digest16(&primer));
+    assert_eq!(resp.model_arch_id_hex, hex_digest16(&arch));
+    assert_eq!(resp.content_hash_hex, hex_digest16(&content));
+    assert!(resp.idx_k_contiguous);
+    assert_eq!(resp.idx_k_layers, vec![0, 2]);
+    assert_eq!(resp.ram_bytes, pages_blob.len() as u64);
+
+    // Verify Host RAM BrickRecord & byte-exact reassembly in original plane order [0, 1, 2]!
+    let rec = registry.get("lib_django_b0").unwrap();
+    assert_eq!(rec.tier, BrickTier::Ram);
+    assert!(rec.state_stripped());
+    assert!(rec.immutable);
+    assert!(rec.gdsf_h > 0.0);
+    assert_eq!(rec.tokens, tokens);
+    let loaded_payload = registry.get_ram_payload("lib_django_b0").unwrap();
+    assert_eq!(loaded_payload, &orig_payload);
+
+    // Simulate 0-snapshot-slot reload onto a real RequestScheduler + evict -> 0 leaked pages/snaps!
+    let mut scheduler = make_test_scheduler([43u8; 32], 64, 8);
+    let pages_before = scheduler.free_page_count();
+    let snaps_before = scheduler.free_snapshot_count();
+    let (dst_pages, dst_snaps) = scheduler
+        .allocate_kvlink_storage(rec.n_pages, usize::from(!loaded_payload.state_stripped))
+        .unwrap();
+    assert!(dst_snaps.is_empty());
+    assert_eq!(scheduler.free_snapshot_count(), snaps_before);
+    assert_eq!(scheduler.free_page_count(), pages_before - 2);
+    let evicted = registry.evict(&["lib_django_b0".to_owned()], None, false);
+    assert_eq!(evicted.len(), 1);
+    scheduler.release_kvlink_storage(dst_pages, Vec::new());
+    assert_eq!(scheduler.free_page_count(), pages_before);
+    assert_eq!(scheduler.free_snapshot_count(), snaps_before);
+
+    // Fail-closed 409 on wrong `primer_hash_hex` and on non-Flare `encoding_id = 1` (GGML).
+    let bad_primer_req = KvRegisterKvb3Request {
+        primer_hash_hex: Some(hex_digest16(&hash_identity_tag(b"wrong-primer"))),
+        ..req.clone()
+    };
+    assert!(matches!(
+        register_kvb3_into_registry(
+            &mut registry,
+            &mut gdsf_clock,
+            None,
+            &bad_primer_req,
+            params.clone(),
+            fake_mem_avail,
+        )
+        .unwrap_err(),
+        Error::Admission(AdmissionError::Conflict(_))
+    ));
+
+    let ggml_path = tmp_dir.join("ggml.kvb3");
+    let mut ggml_secs = vec![Kvb3SectionSpec {
+        kind: KvbSectionKind::IdxK as u16,
+        layer: 0,
+        dtype: 0,
+        flags: 0,
+        row_bytes: 64,
+        row_tokens: 64,
+        rows: 1,
+        offset: 0,
+        crc32c_val: 0,
+        payload: vec![1u8; 64],
+    }];
+    let ggml_sb = Kvb3Superblock {
+        encoding_id: ENCODING_LLAMA_CPP_GGML,
+        n_tokens: 64,
+        align_tokens: 64,
+        ..Default::default()
+    };
+    std::fs::write(&ggml_path, encode_kvb3_bytes(&mut ggml_secs, &ggml_sb).unwrap()).unwrap();
+    let ggml_req = KvRegisterKvb3Request {
+        brick_id: "ggml_b0".to_owned(),
+        path: ggml_path.to_str().unwrap().to_owned(),
+        primer_hash_hex: Some(String::new()),
+        ..req.clone()
+    };
+    let ggml_err = register_kvb3_into_registry(
+        &mut registry,
+        &mut gdsf_clock,
+        None,
+        &ggml_req,
+        params.clone(),
+        fake_mem_avail,
+    )
+    .unwrap_err();
+    assert!(matches!(ggml_err, Error::Admission(AdmissionError::Conflict(_))));
+    assert!(ggml_err.to_string().contains("incompatible encoding_id"));
+
+    // Fail-closed 507 when MemAvailable < 14 GiB and no GDSF victims exist.
+    let low_mem_err = register_kvb3_into_registry(
+        &mut registry,
+        &mut gdsf_clock,
+        None,
+        &req,
+        params,
+        MIN_RAM_AVAILABLE_BYTES - 1024,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        low_mem_err,
+        Error::Admission(AdmissionError::InsufficientStorage(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn p0_3_audit129_hygiene_patch_gdsf_stamp() {
+    let params = flare_helios::model::CoreParameters::new();
+    let mut rec = BrickRecord::new(
+        "patched_b0",
+        vec![flare_selene::PageId(0)],
+        flare_selene::StateSlotId(0),
+        None,
+        0,
+        64,
+        vec![1u32; 64],
+        params,
+    )
+    .with_vram_bytes(10_000_000)
+    .with_build_ms(10.0);
+    rec.stamp_gdsf_h(0.0);
+    let h_initial = rec.gdsf_h;
+    assert!((h_initial - 1.0e-6).abs() < 1e-12);
+
+    // Simulate `handle_kv_patch` bumping freq + stamping `gdsf_h` at advanced clock `2.0e-5`.
+    rec.freq = rec.freq.saturating_add(1);
+    rec.stamp_gdsf_h(2.0e-5);
+    assert!(
+        rec.gdsf_h > 2.0e-5 + h_initial,
+        "patched brick must refresh stamped gdsf_h (got {})",
+        rec.gdsf_h
+    );
 }

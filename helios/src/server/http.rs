@@ -985,6 +985,32 @@ pub(super) async fn kv_evict(
     }
 }
 
+/// `POST /v1/kv/register_kvb3`: Read-only fail-closed KVB3 v3.0 import into Host RAM
+/// (`BrickState::Stripped`, `snapshot_slots = 0` when stripped, 0 B SSD writes).
+pub(super) async fn kv_register_kvb3(
+    State(state): State<Arc<HttpState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let body = match read_kv_body(&state, request).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let req: crate::kvlink::KvRegisterKvb3Request = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return error(
+                Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                format!("invalid /v1/kv/register_kvb3 payload: {err}"),
+            );
+        }
+    };
+    match state.model.kv_register_kvb3(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

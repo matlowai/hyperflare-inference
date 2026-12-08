@@ -88,6 +88,11 @@ pub(super) enum KvControlCommand {
         started: std::time::Instant,
         reply: oneshot::Sender<Result<crate::kvlink::KvReloadResponse>>,
     },
+    RegisterKvb3 {
+        request: crate::kvlink::KvRegisterKvb3Request,
+        core_parameters: crate::model::CoreParameters,
+        reply: oneshot::Sender<Result<crate::kvlink::KvRegisterKvb3Response>>,
+    },
 }
 
 /// Consolidated KVLink runtime state held behind a single field on `Worker<'a>`.
@@ -496,6 +501,41 @@ impl ModelRuntime {
             )
         })?
     }
+
+    pub async fn kv_register_kvb3(
+        &self,
+        request: crate::kvlink::KvRegisterKvb3Request,
+    ) -> Result<crate::kvlink::KvRegisterKvb3Response> {
+        if request.brick_id.trim().is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "brick_id must be nonempty",
+            ));
+        }
+        if request.path.trim().is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "path must be nonempty",
+            ));
+        }
+        let core_parameters = self
+            .config
+            .contract
+            .resolve_core_parameters(&request.core_parameters)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::RegisterKvb3 {
+            request,
+            core_parameters,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/register_kvb3",
+            )
+        })?
+    }
 }
 
 impl<'a> Worker<'a> {
@@ -643,6 +683,14 @@ impl<'a> Worker<'a> {
                     reply,
                 } => {
                     let result = self.handle_kv_reload(request, started);
+                    let _ = reply.send(result);
+                }
+                KvControlCommand::RegisterKvb3 {
+                    request,
+                    core_parameters,
+                    reply,
+                } => {
+                    let result = self.handle_kv_register_kvb3(request, core_parameters);
                     let _ = reply.send(result);
                 }
             }
@@ -898,9 +946,11 @@ impl<'a> Worker<'a> {
                 .resolve_for_mount(std::slice::from_ref(brick_id), &core_parameters)?;
             let brick = resolved.remove(0);
             let toks = brick.tokens.clone();
+            let gdsf_clock = self.kvlink.ram_gdsf_clock;
             if let Some(rec) = self.kvlink.bricks.get_mut(brick_id) {
                 rec.freq = rec.freq.saturating_add(1);
                 rec.last_used_ms = crate::kvlink::unix_now_ms();
+                rec.stamp_gdsf_h(gdsf_clock);
             }
             (Some(brick), toks)
         } else if let Some(toks) = replacement_tokens {
@@ -1274,6 +1324,7 @@ impl<'a> Worker<'a> {
             updated.checkpoint_id = None;
             updated.checkpoint_handle = None;
 
+            let mut new_nvme_path: Option<std::path::PathBuf> = None;
             if target == crate::kvlink::BrickTier::Ram {
                 updated.ram_bytes = payload_bytes;
                 updated.disk_bytes = 0;
@@ -1286,7 +1337,19 @@ impl<'a> Worker<'a> {
                 self.kvlink.tbw.record(bytes_written);
                 updated.ram_bytes = 0;
                 updated.disk_bytes = bytes_written;
+                new_nvme_path = Some(path.clone());
                 updated.nvme_path = Some(path);
+            }
+
+            // Register the updated metadata BEFORE releasing VRAM storage so a registry error
+            // can never leave freed pages/checkpoints dangling.
+            if let Err(err) = self.kvlink.bricks.register(updated) {
+                if target == crate::kvlink::BrickTier::Ram {
+                    let _ = self.kvlink.bricks.take_ram_payload(brick_id);
+                } else if let Some(path) = new_nvme_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err);
             }
 
             if let Some(cp_id) = snapshot.checkpoint_id {
@@ -1296,7 +1359,6 @@ impl<'a> Worker<'a> {
                 self.scheduler
                     .release_kvlink_storage(snapshot.page_ids, Vec::new());
             }
-            self.kvlink.bricks.register(updated)?;
 
             reclaimed_vram_bytes =
                 reclaimed_vram_bytes.saturating_add(snapshot.vram_bytes.max(payload_bytes));
@@ -1483,6 +1545,32 @@ impl<'a> Worker<'a> {
             restored_pages,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    fn handle_kv_register_kvb3(
+        &mut self,
+        request: crate::kvlink::KvRegisterKvb3Request,
+        core_parameters: crate::model::CoreParameters,
+    ) -> Result<crate::kvlink::KvRegisterKvb3Response> {
+        let mem_avail = crate::kvlink::read_proc_mem_available_bytes()?;
+        let (resp, replaced_vram) = crate::kvlink::register_kvb3_into_registry(
+            &mut self.kvlink.bricks,
+            &mut self.kvlink.ram_gdsf_clock,
+            self.kvlink.geometry.as_ref(),
+            &request,
+            core_parameters,
+            mem_avail,
+        )?;
+        if let Some(old_vram) = replaced_vram {
+            if let Some(cp_id) = old_vram.checkpoint_id {
+                let _ = self.scheduler.unpin_checkpoint(cp_id);
+                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+            } else if !old_vram.page_ids.is_empty() {
+                self.scheduler
+                    .release_kvlink_storage(old_vram.page_ids, Vec::new());
+            }
+        }
+        Ok(resp)
     }
 
     #[allow(clippy::too_many_arguments)]

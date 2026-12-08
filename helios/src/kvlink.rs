@@ -24,6 +24,9 @@ use crate::{
     model::{CoreParameters, contract::PreparedContract},
 };
 
+pub mod kvb3;
+pub use kvb3::*;
+
 /// Pre-compiled 0-spill SM120 (`sm_120a`) CUDA cubin implementing:
 /// - `kvb2_mount_k_mrope_fp8`
 /// - `kvb2_shift_compressed_k_mrope`
