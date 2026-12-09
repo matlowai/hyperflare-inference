@@ -852,7 +852,7 @@ pub fn encode_flare_kvb3(
             dtype: 2, // FP8/BF16 Flare plane payload
             flags: 0,
             row_bytes: u32::try_from(unit_bytes).map_err(|_| "plane unit_bytes exceeds u32")?,
-            row_tokens: KVLINK_PAGE_TOKENS as u32,
+            row_tokens: brick.page_tokens.max(1) as u32,
             rows: n_pages as u64,
             offset: 0,
             crc32c_val: 0,
@@ -882,7 +882,7 @@ pub fn encode_flare_kvb3(
     let sb = Kvb3Superblock {
         encoding_id: ENCODING_FLARE_KVB2_FP8,
         n_tokens: u32::try_from(brick.n_tokens).map_err(|_| "n_tokens exceeds u32")?,
-        align_tokens: KVLINK_PAGE_TOKENS as u32,
+        align_tokens: brick.page_tokens.max(1) as u32,
         orig_pos_offset: u32::try_from(brick.orig_pos_offset)
             .map_err(|_| "orig_pos_offset exceeds u32")?,
         flags: 0,
@@ -1213,6 +1213,7 @@ pub fn register_kvb3_into_registry(
         tokens,
         core_parameters,
     )
+    .with_page_tokens(kvb3.superblock.align_tokens.max(1) as usize)
     .with_immutable(true)
     .with_build_ms(read_ms.max(1.0))
     .with_state(if effective_stripped {

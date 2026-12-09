@@ -29,6 +29,9 @@
 //                                               `kv-*-selector` planes x all pages.
 //   8. `kvb2_batch_compose_gdn_state`         : Batched 1-launch weighted FP32 linear combination
 //                                               across all GDN `recurrent` spans x all bricks.
+//   9. `kvb2_batch_stitch_local_rings`        : Batched 1-launch uint4 local sliding-window ring
+//                                               stitch/roll (`pos mod ring_pages`) across all
+//                                               local K/V rings in `STATE_ROWS` (Inkling 2).
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -736,3 +739,57 @@ extern "C" __global__ void kvb2_batch_compose_gdn_state(
         dst[i] = acc;
     }
 }
+
+// ============================================================================
+// Kernel 9: kvb2_batch_stitch_local_rings
+// ============================================================================
+//
+// Fused 1-launch vectorized uint4 stitch/roll of local sliding-window K/V rings inside
+// `STATE_ROWS` (e.g. Inkling 2 Mini: 40 local visits x {K, V} = 80 rings of 9 x 128 KiB pages,
+// where logical page `p` lives at ring slot `p mod 9`).
+//
+// Each copy entry `c in [0, n_ring_copies)` copies one full ring page (`ring_page_bytes`,
+// 16-byte aligned) from `(src_row_ptrs[c] + ring_offsets[r] + src_ring_slots[c] * ring_page_bytes)`
+// to `(dst_row_ptr + ring_offsets[r] + dst_ring_slots[c] * ring_page_bytes)` across all
+// `n_rings` rings in parallel.
+//
+// Grid  : dim3(n_ring_copies, n_rings)
+// Block : dim3(256)
+//
+extern "C" __global__ void kvb2_batch_stitch_local_rings(
+    uint64_t dst_row_ptr,
+    const uint64_t* __restrict__ ring_offsets,
+    const uint64_t* __restrict__ src_row_ptrs,
+    const uint32_t* __restrict__ src_ring_slots,
+    const uint32_t* __restrict__ dst_ring_slots,
+    int32_t n_rings,
+    int32_t n_ring_copies,
+    uint64_t ring_page_bytes
+) {
+    const int32_t ring_idx = static_cast<int32_t>(blockIdx.y);
+    const int32_t copy_idx = static_cast<int32_t>(blockIdx.x);
+    if (ring_idx >= n_rings || copy_idx >= n_ring_copies) {
+        return;
+    }
+
+    const uint64_t ring_off = ring_offsets[ring_idx];
+    const uint64_t src_addr = src_row_ptrs[copy_idx]
+        + ring_off
+        + static_cast<uint64_t>(src_ring_slots[copy_idx]) * ring_page_bytes;
+    const uint64_t dst_addr = dst_row_ptr
+        + ring_off
+        + static_cast<uint64_t>(dst_ring_slots[copy_idx]) * ring_page_bytes;
+    if (src_addr == dst_addr) {
+        return;
+    }
+
+    const uint64_t n_vecs = ring_page_bytes >> 4;
+    const uint4* src_v = reinterpret_cast<const uint4*>(src_addr);
+    uint4* dst_v = reinterpret_cast<uint4*>(dst_addr);
+    for (uint64_t v = static_cast<uint64_t>(threadIdx.x);
+         v < n_vecs;
+         v += static_cast<uint64_t>(blockDim.x)) {
+        dst_v[v] = src_v[v];
+    }
+}
+

@@ -36,6 +36,7 @@ pub use kvb3::*;
 /// - `kvb2_batch_copy_pages_u128`
 /// - `kvb2_batch_copy_shift_selector_bf16`
 /// - `kvb2_batch_compose_gdn_state`
+/// - `kvb2_batch_stitch_local_rings`
 pub const KVB2_FP8_MROPE_SHIFT_CUBIN: &[u8] = include_bytes!("kvlink/kvb2_fp8_mrope_shift.cubin");
 
 /// Default reusable GPU descriptor staging buffer size (1 MiB, allocated lazily once).
@@ -317,7 +318,33 @@ impl BpeValidPagePadder {
             align - r
         };
 
-        let pad_tokens = Self::build_pad_tokens(frontend, tokens, rem)?;
+        let pad_tokens = Self::build_pad_tokens_with_next(frontend, tokens, rem, None)?;
+        let mut out = Vec::with_capacity(tokens.len() + pad_tokens.len());
+        out.extend_from_slice(tokens);
+        out.extend_from_slice(&pad_tokens);
+        Ok(out)
+    }
+
+    /// Pads `tokens` to an exact multiple of `page_tokens` while also guarding the right seam
+    /// against an OOD `[nl, nl]` pair when `next_tok` is the model's single-newline token.
+    pub fn pad_with_next_token(
+        frontend: &crate::frontend::Frontend,
+        tokens: &[u32],
+        page_tokens: usize,
+        next_tok: Option<u32>,
+    ) -> Result<Vec<u32>> {
+        let align = page_tokens.max(1);
+        let rem = if tokens.is_empty() {
+            align
+        } else {
+            let r = tokens.len() % align;
+            if r == 0 {
+                return Ok(tokens.to_vec());
+            }
+            align - r
+        };
+
+        let pad_tokens = Self::build_pad_tokens_with_next(frontend, tokens, rem, next_tok)?;
         let mut out = Vec::with_capacity(tokens.len() + pad_tokens.len());
         out.extend_from_slice(tokens);
         out.extend_from_slice(&pad_tokens);
@@ -329,6 +356,17 @@ impl BpeValidPagePadder {
         frontend: &crate::frontend::Frontend,
         tokens: &[u32],
         rem: usize,
+    ) -> Result<Vec<u32>> {
+        Self::build_pad_tokens_with_next(frontend, tokens, rem, None)
+    }
+
+    /// Computes an exact `rem`-token BPE-valid pad suffix for `tokens`, avoiding an OOD
+    /// trailing-newline collision with `next_tok` (e.g. primer -> body seam inside `sconv W=4`).
+    pub fn build_pad_tokens_with_next(
+        frontend: &crate::frontend::Frontend,
+        tokens: &[u32],
+        rem: usize,
+        next_tok: Option<u32>,
     ) -> Result<Vec<u32>> {
         if rem == 0 {
             return Ok(Vec::new());
@@ -357,9 +395,12 @@ impl BpeValidPagePadder {
             if pad.len() != rem {
                 return None;
             }
-            // Invariant 1: ZERO consecutive single-newline tokens inside pad or across seam.
+            // Invariant 1: ZERO consecutive single-newline tokens inside pad or across left/right seams.
             if let Some(nl) = nl_tok {
                 if prev_tok == Some(nl) && pad.first().copied() == Some(nl) {
+                    return None;
+                }
+                if enforce_seam && next_tok == Some(nl) && pad.last().copied() == Some(nl) {
                     return None;
                 }
                 if pad.windows(2).any(|w| w[0] == nl && w[1] == nl) {
@@ -1240,6 +1281,8 @@ pub struct BrickRecord {
     pub core_parameters: CoreParameters,
     pub core_parameters_digest: [u8; 16],
     pub aligned_64: bool,
+    /// Page alignment of the model core that produced this brick (e.g. `64` on Qwen4, `128` on Inkling 2).
+    pub page_tokens: usize,
 }
 
 /// Current Unix epoch timestamp in milliseconds.
@@ -1263,7 +1306,8 @@ impl BrickRecord {
         core_parameters: CoreParameters,
     ) -> Self {
         let digest = core_parameters_digest(&core_parameters);
-        let aligned_64 = n_tokens > 0 && n_tokens.is_multiple_of(KVLINK_PAGE_TOKENS as u64);
+        let page_tokens = KVLINK_PAGE_TOKENS;
+        let aligned_64 = n_tokens > 0 && n_tokens.is_multiple_of(page_tokens as u64);
         let n_pages = page_ids.len();
         let checkpoint_handle = checkpoint_id.map(|cp| format!("cp-{}", cp.value()));
         let now_ms = unix_now_ms();
@@ -1294,7 +1338,15 @@ impl BrickRecord {
             core_parameters,
             core_parameters_digest: digest,
             aligned_64,
+            page_tokens,
         }
+    }
+
+    pub fn with_page_tokens(mut self, page_tokens: usize) -> Self {
+        let align = page_tokens.max(1);
+        self.page_tokens = align;
+        self.aligned_64 = self.n_tokens > 0 && self.n_tokens.is_multiple_of(align as u64);
+        self
     }
 
     pub fn state_stripped(&self) -> bool {
@@ -1343,10 +1395,21 @@ impl BrickRecord {
 
 /// Multi-tier registry of extracted `.kvb` bricks with strict `core_parameters` isolation
 /// and RAM offload payload ownership.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BrickRegistry {
     bricks: HashMap<String, BrickRecord>,
     ram_payloads: HashMap<String, OffloadedBrickPayload>,
+    page_tokens: usize,
+}
+
+impl Default for BrickRegistry {
+    fn default() -> Self {
+        Self {
+            bricks: HashMap::new(),
+            ram_payloads: HashMap::new(),
+            page_tokens: KVLINK_PAGE_TOKENS,
+        }
+    }
 }
 
 impl BrickRegistry {
@@ -1354,21 +1417,40 @@ impl BrickRegistry {
         Self::default()
     }
 
-    pub fn register(&mut self, record: BrickRecord) -> Result<()> {
+    pub fn set_page_tokens(&mut self, page_tokens: usize) {
+        self.page_tokens = page_tokens.max(1);
+    }
+
+    pub fn page_tokens(&self) -> usize {
+        self.page_tokens.max(1)
+    }
+
+    pub fn register(&mut self, mut record: BrickRecord) -> Result<()> {
         if record.brick_id.trim().is_empty() {
             return Err("brick_id must be nonempty".into());
         }
         if record.n_tokens == 0 {
             return Err("extracted brick must contain at least one token".into());
         }
-        if !record.aligned_64 || !record.n_tokens.is_multiple_of(KVLINK_PAGE_TOKENS as u64) {
+        let align = self.page_tokens.max(1) as u64;
+        if record.page_tokens == 0 {
+            record.page_tokens = align as usize;
+        }
+        if record.page_tokens as u64 != align {
             return Err(format!(
-                "brick {:?} length {} must be 64-token page aligned (kpool=4)",
+                "brick {:?} page_tokens {} does not match registry page_tokens {align}",
+                record.brick_id, record.page_tokens
+            )
+            .into());
+        }
+        if !record.aligned_64 || !record.n_tokens.is_multiple_of(align) {
+            return Err(format!(
+                "brick {:?} length {} must be {align}-token page aligned",
                 record.brick_id, record.n_tokens
             )
             .into());
         }
-        let expected_pages = (record.n_tokens / KVLINK_PAGE_TOKENS as u64) as usize;
+        let expected_pages = (record.n_tokens / align) as usize;
         if record.n_pages != expected_pages
             || (record.tier == BrickTier::Vram && record.page_ids.len() != expected_pages)
         {
@@ -1511,16 +1593,52 @@ impl BrickRegistry {
     }
 }
 
+/// Detected architecture profile controlling KV page positional relocation,
+/// QSA raw-ring invalidation, and local sliding-window ring stitching.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvArchProfile {
+    /// Qwen4 / Qwen3.8-Flash / Qwen3.8-27B Dense: FP8 partial MRoPE keys +
+    /// optional BF16 QSA selector + FP32 GDN recurrent state.
+    #[default]
+    QwenMrRope,
+    /// Inkling 2 Mini / Small: learned relative-position bias (0 K-rotation),
+    /// global FP8 paged K/V + `STATE_ROWS` local sliding-window circular rings
+    /// (`pos mod ring_tokens`), 0 GDN recurrent state.
+    Inkling2RelPos {
+        local_ring_pages: u32,
+        local_ring_page_bytes: u64,
+    },
+    /// Position-invariant / NoPE architecture (0 K-rotation, no QSA invalidation).
+    PositionInvariant,
+}
+
+/// Parses `"layer{L}.key"` or `"cache.layer{L}.key"` into `Some(L)`.
+fn parse_layer_dot_key_index(plane_name: &str) -> Option<usize> {
+    let base = plane_name
+        .strip_prefix("cache.")
+        .unwrap_or(plane_name);
+    let rest = base.strip_prefix("layer")?;
+    let digits = rest.strip_suffix(".key")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
 /// Exact byte-layout map of a model's `STATE_ROWS` allocation for safe KVLink composition.
 ///
 /// In hybrid GDN+QSA models (e.g. `qwen38` / `WARMIND v2`), each continuation row packs
 /// FP32 `gdn.{L}.recurrent` matrices interleaved with BF16 `gdn.{L}.convolution`,
 /// `ple_convolution`, `last_hidden`, `consumed_tokens` (`i64`, validated by Helios's
 /// `RESTORE` graph!), `ple_history`, `rope_delta`, QSA boundary buffers, and DFlash2 context.
-/// Composing strictly over `recurrent_spans` and stamping `consumed_tokens_offset` ensures
-/// non-recurrent metadata is never corrupted.
+/// In bounded-local relative-position models (e.g. `Inkling 2 Mini`), each continuation row
+/// begins with `2 * n_local_layers` circular FP8 local K/V rings (`pos mod ring_tokens`)
+/// followed by short-conv histories, partial global pages, optional draft rings, `last_hidden`,
+/// and `consumed_tokens`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateRowKvLinkLayout {
+    /// Detected KVLink architecture profile for plane classification and state composition.
+    pub arch_profile: KvArchProfile,
     /// Sorted `(byte_offset, byte_length)` spans inside `STATE_ROWS` belonging exclusively
     /// to FP32 `gdn.{L}.recurrent` matrices (`CodecField.encoding == 1`).
     pub recurrent_spans: Vec<(u64, u64)>,
@@ -1533,12 +1651,19 @@ pub struct StateRowKvLinkLayout {
     /// Exact byte offsets of `qsa.{L}.raw_anchor` (`[1] i64`) across all QSA layers, stamped to
     /// `(total_tokens - 1).max(0)` on synthetic checkpoints.
     pub qsa_raw_anchor_offsets: Vec<u64>,
+    /// Byte offsets inside `STATE_ROWS` of every local sliding-window K/V ring
+    /// (e.g. Inkling 2 Mini: 80 rings = 40 local visits × `{key, value}`, starting at offset `0`).
+    pub local_ring_offsets: Vec<u64>,
+    /// Number of `page_tokens`-sized pages in each local ring (e.g. `9` for `window=1024, page_tokens=128`).
+    pub local_ring_pages: u32,
+    /// Byte size of one page inside each local ring (e.g. `131_072 B` = `128 * 8 * 128 * FP8`).
+    pub local_ring_page_bytes: u64,
 }
 
 impl StateRowKvLinkLayout {
-    /// Derives the exact `STATE_ROWS` recurrent spans, `consumed_tokens` offset, and QSA
-    /// raw selector ring invalidation/anchor offsets from a rank's [`CacheGeometry`] and
-    /// optional [`PreparedContract`] (`draft_cursor.state.offset`).
+    /// Derives the exact `STATE_ROWS` architecture profile, recurrent spans, local ring offsets,
+    /// `consumed_tokens` offset, and QSA raw selector ring invalidation/anchor offsets from a
+    /// rank's [`CacheGeometry`] and optional [`PreparedContract`] (`draft_cursor.state.offset`).
     pub fn from_geometry_and_contract(
         geometry: &CacheGeometry,
         contract: Option<&PreparedContract>,
@@ -1601,58 +1726,255 @@ impl StateRowKvLinkLayout {
                 .min();
         }
 
-        // 3. Auto-detect all QSA layers' `(raw_keys, raw_positions, raw_rope, raw_anchor)`
-        //    quadruples emitted after `consumed_tokens`:
+        // 3. Detect Inkling 2 bounded-local relative-position architecture (`Arch #3`):
+        //    - Global planes named `[cache.]layer{L}.key` / `.value`, zero selector planes,
+        //      zero FP32 GDN recurrent spans, TMLv0 assistant marker or 128-tok non-MRoPE layout.
+        //    - First `2 * n_local_layers` regions in `STATE_ROWS` starting at offset `0` are
+        //      contiguous FP8 local K/V rings of `ring_pages = (1024 / page_tokens) + 1` pages
+        //      (Inkling 2 Mini: 8 global visits {5,11,17,23,29,35,41,47} => 40 local visits =>
+        //      80 rings × 9 × 131,072 B = 94,371,840 B <= consumed_tokens_offset).
+        let mut global_layer_keys: Vec<(usize, u64)> = Vec::new();
+        let mut has_selector_plane = false;
+        for plane in &geometry.planes {
+            let lower = plane.name.to_ascii_lowercase();
+            if lower.contains("selector") || lower.contains("compressed_k") {
+                has_selector_plane = true;
+            }
+            if !lower.contains("draft")
+                && let Some(layer_idx) = parse_layer_dot_key_index(&plane.name)
+            {
+                global_layer_keys.push((layer_idx, plane.unit_bytes));
+            }
+        }
+        let has_tml_marker = contract
+            .is_some_and(|c| c.frontend.assistant_marker.contains("message_model"));
+        let zero_pos_dims = contract.is_none_or(|c| c.frontend.position_dimensions == 0);
+
+        let mut arch_profile = KvArchProfile::QwenMrRope;
+        let mut local_ring_offsets = Vec::new();
+        let mut local_ring_pages = 0u32;
+        let mut local_ring_page_bytes = 0u64;
+
+        if !global_layer_keys.is_empty()
+            && !has_selector_plane
+            && recurrent_spans.is_empty()
+            && zero_pos_dims
+            && (has_tml_marker || geometry.page_tokens == 128)
+        {
+            let max_layer = global_layer_keys.iter().map(|&(l, _)| l).max().unwrap_or(0);
+            let total_visits = max_layer + 1;
+            let n_local_layers = total_visits.saturating_sub(global_layer_keys.len());
+            let page_bytes = global_layer_keys[0].1;
+            let uniform_global = global_layer_keys.iter().all(|&(_, ub)| ub == page_bytes);
+            let pt = geometry.page_tokens.max(1);
+            let ring_pages = ((1024u64 / pt).saturating_add(1)) as u32;
+            let ring_bytes = u64::from(ring_pages).saturating_mul(page_bytes);
+            let n_rings = n_local_layers.saturating_mul(2);
+            let total_rings_bytes = (n_rings as u64).saturating_mul(ring_bytes);
+            let upper_bound = consumed_tokens_offset.unwrap_or(row_bytes).min(row_bytes);
+
+            if uniform_global
+                && n_rings > 0
+                && page_bytes > 0
+                && page_bytes.is_multiple_of(16)
+                && total_rings_bytes > 0
+                && total_rings_bytes <= upper_bound
+            {
+                arch_profile = KvArchProfile::Inkling2RelPos {
+                    local_ring_pages: ring_pages,
+                    local_ring_page_bytes: page_bytes,
+                };
+                local_ring_pages = ring_pages;
+                local_ring_page_bytes = page_bytes;
+                local_ring_offsets = (0..n_rings as u64).map(|i| i * ring_bytes).collect();
+                // Fallback when `--mtp-draft-tokens 0` strips draft graphs (removing `draft_cursor`)
+                // on cores without `codec_fields`: verify exact `inkling2/pool.py:76-107` byte sum
+                // against `row_bytes` (fail-closed!).
+                if consumed_tokens_offset.is_none() {
+                    let kv_row_bytes = page_bytes / pt;
+                    let has_dspark_draft = geometry
+                        .planes
+                        .iter()
+                        .any(|p| p.name.to_ascii_lowercase().contains("draft"));
+                    let partials_bytes: u64 = geometry.planes.iter().map(|p| p.unit_bytes).sum();
+                    let align = page_bytes.max(256);
+                    for hidden_elems in [2304u64, 4608u64] {
+                        let hidden_bytes = hidden_elems * 2;
+                        let conv_bytes = (total_visits as u64)
+                            .saturating_mul(6 * kv_row_bytes * 2 + 6 * hidden_bytes);
+                        let draft_extra = if has_dspark_draft {
+                            (2u64 * 2048 * kv_row_bytes * 2).saturating_add(hidden_bytes)
+                        } else {
+                            0
+                        };
+                        let cand = total_rings_bytes
+                            .saturating_add(conv_bytes)
+                            .saturating_add(partials_bytes)
+                            .saturating_add(draft_extra)
+                            .saturating_add(hidden_bytes);
+                        let expected_row = cand.saturating_add(8).div_ceil(align) * align;
+                        if expected_row == row_bytes && cand + 8 <= row_bytes {
+                            consumed_tokens_offset = Some(cand);
+                            break;
+                        }
+                    }
+                }
+            } else if has_tml_marker {
+                arch_profile = KvArchProfile::PositionInvariant;
+            }
+        }
+
+        // 4. Auto-detect all QSA layers' `(raw_keys, raw_positions, raw_rope, raw_anchor)`
+        //    quadruples emitted after `consumed_tokens` ONLY for Qwen4/QSA profiles:
         //      - f[i]   = raw_keys      : BF16 (`encoding == 2`) or Bytes (`0`), len == 32 * raw_pos_len
         //      - f[i+1] = raw_positions : Bytes (`0`), len = raw_pos_len (>= 8, multiple of 8)
         //      - f[i+2] = raw_rope      : Bytes (`0`), len == 3 * raw_pos_len
         //      - f[i+3] = raw_anchor    : Bytes (`0`), len == 8
         let mut qsa_raw_invalidate_spans = Vec::new();
         let mut qsa_raw_anchor_offsets = Vec::new();
-        let min_qsa_offset = consumed_tokens_offset.unwrap_or(0);
-        let mut idx = 0usize;
-        while idx + 3 < row_fields.len() {
-            let f_keys = row_fields[idx];
-            let f_pos = row_fields[idx + 1];
-            let f_rope = row_fields[idx + 2];
-            let f_anchor = row_fields[idx + 3];
-            let raw_pos_len = f_pos.length;
-            let keys_ok = matches!(f_keys.encoding, CODEC_ENCODING_BFLOAT16 | CODEC_ENCODING_BYTES)
-                && f_keys.length == raw_pos_len.saturating_mul(32);
-            let pos_ok = f_pos.encoding == CODEC_ENCODING_BYTES
-                && raw_pos_len >= 8
-                && raw_pos_len.is_multiple_of(8);
-            let rope_ok = f_rope.encoding == CODEC_ENCODING_BYTES
-                && f_rope.length == raw_pos_len.saturating_mul(3);
-            let anchor_ok = f_anchor.encoding == CODEC_ENCODING_BYTES && f_anchor.length == 8;
-            if f_keys.offset >= min_qsa_offset && keys_ok && pos_ok && rope_ok && anchor_ok {
-                qsa_raw_invalidate_spans.push((f_pos.offset, f_pos.length));
-                qsa_raw_invalidate_spans.push((f_rope.offset, f_rope.length));
-                qsa_raw_anchor_offsets.push(f_anchor.offset);
-                idx += 4;
-            } else {
-                idx += 1;
+        if matches!(arch_profile, KvArchProfile::QwenMrRope) {
+            let min_qsa_offset = consumed_tokens_offset.unwrap_or(0);
+            let mut idx = 0usize;
+            while idx + 3 < row_fields.len() {
+                let f_keys = row_fields[idx];
+                let f_pos = row_fields[idx + 1];
+                let f_rope = row_fields[idx + 2];
+                let f_anchor = row_fields[idx + 3];
+                let raw_pos_len = f_pos.length;
+                let keys_ok =
+                    matches!(f_keys.encoding, CODEC_ENCODING_BFLOAT16 | CODEC_ENCODING_BYTES)
+                        && f_keys.length == raw_pos_len.saturating_mul(32);
+                let pos_ok = f_pos.encoding == CODEC_ENCODING_BYTES
+                    && raw_pos_len >= 8
+                    && raw_pos_len.is_multiple_of(8);
+                let rope_ok = f_rope.encoding == CODEC_ENCODING_BYTES
+                    && f_rope.length == raw_pos_len.saturating_mul(3);
+                let anchor_ok = f_anchor.encoding == CODEC_ENCODING_BYTES && f_anchor.length == 8;
+                if f_keys.offset >= min_qsa_offset && keys_ok && pos_ok && rope_ok && anchor_ok {
+                    qsa_raw_invalidate_spans.push((f_pos.offset, f_pos.length));
+                    qsa_raw_invalidate_spans.push((f_rope.offset, f_rope.length));
+                    qsa_raw_anchor_offsets.push(f_anchor.offset);
+                    idx += 4;
+                } else {
+                    idx += 1;
+                }
             }
         }
 
         Self {
+            arch_profile,
             recurrent_spans,
             consumed_tokens_offset,
             qsa_raw_invalidate_spans,
             qsa_raw_anchor_offsets,
+            local_ring_offsets,
+            local_ring_pages,
+            local_ring_page_bytes,
         }
     }
 }
 
-/// Classification of a `KV_PAGES` plane for MRoPE position shifting during brick composition.
+/// Classification of a `KV_PAGES` plane for positional relocation during brick composition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvPlaneKind {
     /// Main FP8 E4M3FN K cache (`kv-{L}-key`, `main_k_cache`) — shifted in-place on rotary dims `[0..63]`.
     MainKeyFp8,
     /// Compressed BF16 selector K cache (`kv-{L}-selector`, `compressed_k_cache`) — shifted in-place on `[0..63]`.
     SelectorKeyBf16,
-    /// Position-invariant plane (`kv-{L}-value`, `draft-*`, etc.) — verbatim GPU DtoD copy only.
+    /// Position-invariant plane (`kv-{L}-value`, `draft-*`, Inkling 2 RelPos keys, NoPE keys) — verbatim GPU DtoD copy only.
     PositionInvariant,
+}
+
+/// Architecture-aware plane classification: routes all planes on RelPos / NoPE architectures
+/// (`Inkling2RelPos`, `PositionInvariant`) straight to zero-rotation `PositionInvariant` copy!
+pub fn classify_kv_plane_for_arch(name: &str, arch: KvArchProfile) -> KvPlaneKind {
+    match arch {
+        KvArchProfile::Inkling2RelPos { .. } | KvArchProfile::PositionInvariant => {
+            KvPlaneKind::PositionInvariant
+        }
+        KvArchProfile::QwenMrRope => classify_kv_plane(name),
+    }
+}
+
+/// Plans per-page local sliding-window ring copies `(brick_idx, src_ring_slot, dst_ring_slot)`
+/// covering the trailing `min(total_pages, ring_pages)` destination pages of a composed bus.
+///
+/// Each brick `b` retains its trailing `<= ring_pages` pages in its `STATE_ROWS` local rings at
+/// slot `src_page % ring_pages`. Any earlier brick that has `strip_state = true` (or whose page
+/// was overwritten during a `> ring_pages` extraction) is safely skipped.
+pub fn plan_local_ring_page_copies(
+    bricks: &[BrickRecord],
+    page_tokens: usize,
+    ring_pages: usize,
+) -> Vec<(usize, u32, u32)> {
+    if bricks.is_empty() || page_tokens == 0 || ring_pages == 0 {
+        return Vec::new();
+    }
+    let total_pages: usize = bricks.iter().map(|b| b.page_ids.len()).sum();
+    if total_pages == 0 {
+        return Vec::new();
+    }
+    let window_start = total_pages.saturating_sub(ring_pages);
+    let mut plan = Vec::with_capacity(total_pages - window_start);
+    let mut dst_brick_start = 0usize;
+    for (brick_idx, brick) in bricks.iter().enumerate() {
+        let brick_pages = brick.page_ids.len();
+        let dst_brick_end = dst_brick_start + brick_pages;
+        let overlap_start = dst_brick_start.max(window_start);
+        let overlap_end = dst_brick_end.min(total_pages);
+        if overlap_start < overlap_end && !brick.state_stripped() {
+            let orig_start_page = (brick.orig_pos_offset as usize) / page_tokens;
+            let orig_end_page = orig_start_page + brick_pages;
+            for dst_p in overlap_start..overlap_end {
+                let offset_in_brick = dst_p - dst_brick_start;
+                let src_p = orig_start_page + offset_in_brick;
+                // Confirm `src_p` was not overwritten by later pages within `brick`'s own extraction ring.
+                if src_p + ring_pages > orig_end_page {
+                    plan.push((
+                        brick_idx,
+                        (src_p % ring_pages) as u32,
+                        (dst_p % ring_pages) as u32,
+                    ));
+                }
+            }
+        }
+        dst_brick_start = dst_brick_end;
+    }
+    plan
+}
+
+/// Pure host reference implementation of local sliding-window ring stitching across all
+/// `layout.local_ring_offsets` (matching SM120 kernel `kvb2_batch_stitch_local_rings`).
+pub fn stitch_local_rings_host(
+    dst_row: &mut [u8],
+    brick_rows: &[&[u8]],
+    layout: &StateRowKvLinkLayout,
+    copies: &[(usize, u32, u32)],
+) -> Result<()> {
+    if layout.local_ring_offsets.is_empty() || copies.is_empty() {
+        return Ok(());
+    }
+    let page_bytes = usize::try_from(layout.local_ring_page_bytes)
+        .map_err(|_| "local_ring_page_bytes exceeds usize")?;
+    let ring_pages = layout.local_ring_pages;
+    for &(brick_idx, src_slot, dst_slot) in copies {
+        let src_row = brick_rows
+            .get(brick_idx)
+            .ok_or("local ring copy brick_idx out of range")?;
+        if src_slot >= ring_pages || dst_slot >= ring_pages {
+            return Err("local ring copy slot out of range".into());
+        }
+        for &ring_off in &layout.local_ring_offsets {
+            let src_start = (ring_off + u64::from(src_slot) * layout.local_ring_page_bytes) as usize;
+            let dst_start = (ring_off + u64::from(dst_slot) * layout.local_ring_page_bytes) as usize;
+            if src_start + page_bytes > src_row.len() || dst_start + page_bytes > dst_row.len() {
+                return Err("local ring span exceeds STATE_ROWS length".into());
+            }
+            dst_row[dst_start..dst_start + page_bytes]
+                .copy_from_slice(&src_row[src_start..src_start + page_bytes]);
+        }
+    }
+    Ok(())
 }
 
 /// Classifies a `CacheGeometry` KV plane name (`WARMIND v2`: `kv-{L}-key`, `kv-{L}-value`,
@@ -1890,6 +2212,7 @@ struct LoadedKvLinkKernels {
     fn_batch_copy_pages_u128: usize,
     fn_batch_copy_shift_selector_bf16: usize,
     fn_batch_compose_gdn_state: usize,
+    fn_batch_stitch_local_rings: usize,
     stream: Stream,
     sync_event: Event,
     d_page_table: Option<DeviceBuffer>,
@@ -1965,6 +2288,9 @@ impl KvLinkGpuComposer {
             let fn_batch_compose_gdn_state = module.function(
                 CStr::from_bytes_with_nul(b"kvb2_batch_compose_gdn_state\0").unwrap(),
             )?;
+            let fn_batch_stitch_local_rings = module.function(
+                CStr::from_bytes_with_nul(b"kvb2_batch_stitch_local_rings\0").unwrap(),
+            )?;
             self.loaded = Some(LoadedKvLinkKernels {
                 _module: module,
                 fn_mount_k_mrope_fp8,
@@ -1975,6 +2301,7 @@ impl KvLinkGpuComposer {
                 fn_batch_copy_pages_u128,
                 fn_batch_copy_shift_selector_bf16,
                 fn_batch_compose_gdn_state,
+                fn_batch_stitch_local_rings,
                 stream,
                 sync_event,
                 d_page_table: None,
@@ -2260,6 +2587,7 @@ impl KvLinkGpuComposer {
         gdn_src_row_ptrs: &[u64],
         gdn_weights: &[f32],
         run_gdn_kernel: bool,
+        local_ring_copies: &[(u64, u32, u32)],
         consumed_tokens: i64,
     ) -> Result<()> {
         let n_pages = src_pages.len();
@@ -2272,13 +2600,14 @@ impl KvLinkGpuComposer {
         let row_bytes_usize =
             usize::try_from(row_bytes).map_err(|_| "STATE_ROWS unit_bytes exceeds usize")?;
 
-        // Group planes by (KvPlaneKind, unit_bytes) — on WARMIND v2 this produces exactly
-        // 3 groups (10 MainKeyFp8 @ 32768B, 10 PositionInvariant @ 32768B, 10 SelectorKeyBf16 @ 4096B).
+        // Group planes by (KvPlaneKind, unit_bytes) using architecture-aware classification:
+        // - WARMIND v2 / Qwen4: 10 MainKeyFp8 + 10 PositionInvariant + 10 SelectorKeyBf16
+        // - Inkling 2 Mini (RelPos): ALL 18 planes -> PositionInvariant (0 RoPE launches!)
         let mut main_k_groups: Vec<(u64, Vec<u64>)> = Vec::new();
         let mut selector_groups: Vec<(u64, Vec<u64>)> = Vec::new();
         let mut copy_groups: Vec<(u64, Vec<u64>)> = Vec::new();
         for plane in &geometry.planes {
-            let target = match classify_kv_plane(&plane.name) {
+            let target = match classify_kv_plane_for_arch(&plane.name, state_layout.arch_profile) {
                 KvPlaneKind::MainKeyFp8 => &mut main_k_groups,
                 KvPlaneKind::SelectorKeyBf16 => &mut selector_groups,
                 KvPlaneKind::PositionInvariant => &mut copy_groups,
@@ -2304,6 +2633,10 @@ impl KvLinkGpuComposer {
             .collect();
         let max_span_n_fp32 = span_n_fp32.iter().copied().max().unwrap_or(0);
 
+        let ring_src_rows: Vec<u64> = local_ring_copies.iter().map(|&(r, _, _)| r).collect();
+        let ring_src_slots: Vec<u32> = local_ring_copies.iter().map(|&(_, s, _)| s).collect();
+        let ring_dst_slots: Vec<u32> = local_ring_copies.iter().map(|&(_, _, d)| d).collect();
+
         let loaded = self.ensure_loaded()?;
         loaded.staging_host.clear();
 
@@ -2328,6 +2661,11 @@ impl KvLinkGpuComposer {
         let gdn_w_off = pack_staged_bytes(&mut loaded.staging_host, gdn_weights);
         let span_off_off = pack_staged_bytes(&mut loaded.staging_host, &span_offsets);
         let span_n_off = pack_staged_bytes(&mut loaded.staging_host, &span_n_fp32);
+        let ring_offs_off =
+            pack_staged_bytes(&mut loaded.staging_host, &state_layout.local_ring_offsets);
+        let ring_src_rows_off = pack_staged_bytes(&mut loaded.staging_host, &ring_src_rows);
+        let ring_src_slots_off = pack_staged_bytes(&mut loaded.staging_host, &ring_src_slots);
+        let ring_dst_slots_off = pack_staged_bytes(&mut loaded.staging_host, &ring_dst_slots);
         let consumed_stage_off =
             pack_staged_bytes(&mut loaded.staging_host, std::slice::from_ref(&consumed_tokens));
         let anchor_val = consumed_tokens.saturating_sub(1).max(0);
@@ -2500,12 +2838,53 @@ impl KvLinkGpuComposer {
         }
 
         // Copy full `last_row` / `base_row` metadata once into `dst_row` (preserving
-        // `conv1d`, `ple_*`, `rope_delta`, QSA boundary buffers, and DFlash2 context!).
+        // `conv1d`, `ple_*`, `rope_delta`, QSA boundary buffers, short-convs, and draft context).
         if dst_row_addr != base_or_last_row_addr {
             unsafe {
                 loaded
                     .stream
                     .copy_dtod_async(dst_row_addr, base_or_last_row_addr, row_bytes_usize)?;
+            }
+        }
+
+        // Launch 3b (Inkling 2): Batched 1-launch stitch/roll of all local sliding-window rings
+        // (`pos mod ring_pages`) inside `STATE_ROWS` from each brick's original state slot.
+        if !state_layout.local_ring_offsets.is_empty()
+            && !local_ring_copies.is_empty()
+            && state_layout.local_ring_page_bytes > 0
+        {
+            let grid_x = u32::try_from(local_ring_copies.len())
+                .map_err(|_| "kvb2_batch_stitch_local_rings grid_x exceeds u32")?;
+            let grid_y = u32::try_from(state_layout.local_ring_offsets.len())
+                .map_err(|_| "kvb2_batch_stitch_local_rings grid_y exceeds u32")?;
+            let mut dst_ptr = dst_row_addr;
+            let mut d_ring_offs = d_base + ring_offs_off;
+            let mut d_src_rows = d_base + ring_src_rows_off;
+            let mut d_src_slots = d_base + ring_src_slots_off;
+            let mut d_dst_slots = d_base + ring_dst_slots_off;
+            let mut n_rings_i32 = state_layout.local_ring_offsets.len() as i32;
+            let mut n_copies_i32 = local_ring_copies.len() as i32;
+            let mut ring_pb = state_layout.local_ring_page_bytes;
+            let mut params: [*mut c_void; 8] = [
+                (&mut dst_ptr as *mut u64).cast(),
+                (&mut d_ring_offs as *mut u64).cast(),
+                (&mut d_src_rows as *mut u64).cast(),
+                (&mut d_src_slots as *mut u64).cast(),
+                (&mut d_dst_slots as *mut u64).cast(),
+                (&mut n_rings_i32 as *mut i32).cast(),
+                (&mut n_copies_i32 as *mut i32).cast(),
+                (&mut ring_pb as *mut u64).cast(),
+            ];
+            unsafe {
+                loaded.stream.launch_2d(
+                    loaded.fn_batch_stitch_local_rings,
+                    grid_x,
+                    grid_y,
+                    256,
+                    0,
+                    &mut params,
+                    "kvb2_batch_stitch_local_rings",
+                )?;
             }
         }
 
@@ -2700,6 +3079,26 @@ impl KvLinkGpuComposer {
             }
         };
 
+        let mut local_ring_copies: Vec<(u64, u32, u32)> = Vec::new();
+        if !state_layout.local_ring_offsets.is_empty() && state_layout.local_ring_pages > 0 {
+            let plan = plan_local_ring_page_copies(
+                bricks,
+                geometry.page_tokens.max(1) as usize,
+                state_layout.local_ring_pages as usize,
+            );
+            local_ring_copies.reserve(plan.len());
+            for (brick_idx, src_slot, dst_slot) in plan {
+                if let BrickState::Present(slot) = bricks[brick_idx].state {
+                    let src_row_addr = geometry
+                        .row
+                        .address
+                        .checked_add(u64::from(slot.0) * row_bytes)
+                        .ok_or("brick local ring source state row address overflow")?;
+                    local_ring_copies.push((src_row_addr, src_slot, dst_slot));
+                }
+            }
+        }
+
         unsafe {
             self.dispatch_batched_compose(
                 geometry,
@@ -2712,6 +3111,7 @@ impl KvLinkGpuComposer {
                 &gdn_src_ptrs,
                 &gdn_weights,
                 run_gdn_kernel,
+                &local_ring_copies,
                 pos_target,
             )
         }
@@ -2771,6 +3171,40 @@ impl KvLinkGpuComposer {
             .checked_add(u64::from(cow_slot.0) * row_bytes)
             .ok_or("cow state row address overflow")?;
 
+        let mut local_ring_copies: Vec<(u64, u32, u32)> = Vec::new();
+        if let Some(brick) = repl_brick
+            && !state_layout.local_ring_offsets.is_empty()
+            && state_layout.local_ring_pages > 0
+            && let BrickState::Present(repl_slot) = brick.state
+        {
+            let pt = geometry.page_tokens.max(1) as usize;
+            let ring_pages = state_layout.local_ring_pages as usize;
+            let total_pages = (new_total_tokens as usize) / pt;
+            let window_start = total_pages.saturating_sub(ring_pages);
+            let dst_start_page = (target_pos_offset.max(0) as usize) / pt;
+            let orig_start_page = (brick.orig_pos_offset as usize) / pt;
+            let orig_end_page = orig_start_page + brick.page_ids.len();
+            let repl_row_addr = geometry
+                .row
+                .address
+                .checked_add(u64::from(repl_slot.0) * row_bytes)
+                .ok_or("replacement brick state row address overflow")?;
+            for i in 0..brick.page_ids.len() {
+                let dst_p = dst_start_page + i;
+                let src_p = orig_start_page + i;
+                if dst_p >= window_start
+                    && dst_p < total_pages
+                    && src_p + ring_pages > orig_end_page
+                {
+                    local_ring_copies.push((
+                        repl_row_addr,
+                        (src_p % ring_pages) as u32,
+                        (dst_p % ring_pages) as u32,
+                    ));
+                }
+            }
+        }
+
         unsafe {
             self.dispatch_batched_compose(
                 geometry,
@@ -2783,6 +3217,7 @@ impl KvLinkGpuComposer {
                 &[],
                 &[],
                 false,
+                &local_ring_copies,
                 new_total_tokens as i64,
             )
         }
@@ -3465,5 +3900,176 @@ mod tests {
                 33_855
             );
         }
+    }
+
+    #[test]
+    fn inkling2_mini_arch_profile_and_zero_rotation_classification() {
+        let mut planes = Vec::new();
+        for layer in [5usize, 11, 17, 23, 29, 35, 41, 47] {
+            for kind in ["key", "value"] {
+                planes.push(Plane {
+                    name: format!("layer{layer}.{kind}"),
+                    address: 0x2000_0000 + (planes.len() as u64) * 0x100_0000,
+                    unit_bytes: 131_072,
+                });
+            }
+        }
+        planes.push(Plane {
+            name: "draft1.key".into(),
+            address: 0x3000_0000,
+            unit_bytes: 262_144,
+        });
+        planes.push(Plane {
+            name: "draft1.value".into(),
+            address: 0x3100_0000,
+            unit_bytes: 262_144,
+        });
+
+        let geometry = CacheGeometry {
+            page_tokens: 128,
+            page_capacity: 256,
+            row_capacity: 32,
+            row: Plane {
+                name: "continuations".into(),
+                address: 0x1000_0000,
+                unit_bytes: 107_347_968,
+            },
+            planes,
+            placement: Default::default(),
+            codec_fields: Vec::new(),
+            snapshot_pages: Vec::new(),
+        };
+
+        let layout = StateRowKvLinkLayout::from_geometry_and_contract(&geometry, None);
+        assert_eq!(
+            layout.arch_profile,
+            KvArchProfile::Inkling2RelPos {
+                local_ring_pages: 9,
+                local_ring_page_bytes: 131_072,
+            }
+        );
+        assert_eq!(layout.local_ring_offsets.len(), 80);
+        assert_eq!(layout.local_ring_offsets[0], 0);
+        assert_eq!(layout.local_ring_offsets[79], 79 * 9 * 131_072);
+        assert_eq!(layout.consumed_tokens_offset, Some(107_308_032));
+        assert!(layout.recurrent_spans.is_empty());
+        assert!(layout.qsa_raw_invalidate_spans.is_empty());
+        assert!(layout.qsa_raw_anchor_offsets.is_empty());
+
+        for plane in &geometry.planes {
+            assert_eq!(
+                classify_kv_plane_for_arch(&plane.name, layout.arch_profile),
+                KvPlaneKind::PositionInvariant,
+                "Inkling 2 plane {} must never be routed to MRoPE K-rotation",
+                plane.name
+            );
+        }
+    }
+
+    #[test]
+    fn inkling2_local_ring_multi_brick_stitch_and_page_tokens_128_registry() {
+        let mut reg = BrickRegistry::new();
+        reg.set_page_tokens(128);
+        assert_eq!(reg.page_tokens(), 128);
+
+        let make_brick = |id: &str, orig_pos: u64, n_pages: usize, slot: u32, stripped: bool| {
+            let pages: Vec<PageId> = (0..n_pages as u32).map(PageId).collect();
+            let mut rec = BrickRecord::new(
+                id,
+                pages,
+                StateSlotId(slot),
+                None,
+                orig_pos,
+                (n_pages * 128) as u64,
+                vec![42u32; n_pages * 128],
+                CoreParameters::default(),
+            )
+            .with_page_tokens(128);
+            if stripped {
+                rec = rec.with_state(BrickState::Stripped);
+            }
+            rec
+        };
+
+        // 1. Registry accepts 128-token bricks and rejects 64-token bricks.
+        let bad64 = BrickRecord::new(
+            "bad64",
+            vec![PageId(0)],
+            StateSlotId(0),
+            None,
+            0,
+            64,
+            vec![1u32; 64],
+            CoreParameters::default(),
+        )
+        .with_page_tokens(128);
+        assert!(reg.register(bad64).is_err());
+
+        let t0 = make_brick("t0", 0, 1, 0, false);
+        let a = make_brick("a", 128, 2, 1, false);
+        let b = make_brick("b", 128, 2, 2, false);
+        reg.register(t0.clone()).unwrap();
+        reg.register(a.clone()).unwrap();
+        reg.register(b.clone()).unwrap();
+
+        // 2. Multi-brick plan `[t0 (1p @0), a (2p @128), b (2p @128)]` -> dst pages 0..5.
+        let plan = plan_local_ring_page_copies(&[t0, a, b], 128, 9);
+        assert_eq!(
+            plan,
+            vec![
+                (0, 0, 0), // t0: orig p=0 -> dst p=0
+                (1, 1, 1), // a:  orig p=1 -> dst p=1
+                (1, 2, 2), // a:  orig p=2 -> dst p=2
+                (2, 1, 3), // b:  orig p=1 -> dst p=3
+                (2, 2, 4), // b:  orig p=2 -> dst p=4
+            ]
+        );
+
+        // Verify host stitching moves exact ring-slot bytes across 2 synthetic rings (page_bytes=16).
+        let layout = StateRowKvLinkLayout {
+            arch_profile: KvArchProfile::Inkling2RelPos {
+                local_ring_pages: 9,
+                local_ring_page_bytes: 16,
+            },
+            local_ring_offsets: vec![0, 9 * 16],
+            local_ring_pages: 9,
+            local_ring_page_bytes: 16,
+            ..Default::default()
+        };
+        let row_len = 2 * 9 * 16;
+        let mut row_t0 = vec![0u8; row_len];
+        let mut row_a = vec![0u8; row_len];
+        let mut row_b = vec![0u8; row_len];
+        for ring in 0..2 {
+            let base = ring * 9 * 16;
+            row_t0[base..base + 16].fill(0x10 + ring as u8);
+            row_a[base + 16..base + 32].fill(0x21 + ring as u8);
+            row_a[base + 32..base + 48].fill(0x22 + ring as u8);
+            row_b[base + 16..base + 32].fill(0x31 + ring as u8);
+            row_b[base + 32..base + 48].fill(0x32 + ring as u8);
+        }
+        let mut dst = vec![0xEEu8; row_len];
+        stitch_local_rings_host(&mut dst, &[&row_t0, &row_a, &row_b], &layout, &plan).unwrap();
+        for ring in 0..2 {
+            let base = ring * 9 * 16;
+            assert_eq!(&dst[base..base + 16], &[0x10 + ring as u8; 16]);
+            assert_eq!(&dst[base + 16..base + 32], &[0x21 + ring as u8; 16]);
+            assert_eq!(&dst[base + 32..base + 48], &[0x22 + ring as u8; 16]);
+            assert_eq!(&dst[base + 48..base + 64], &[0x31 + ring as u8; 16]);
+            assert_eq!(&dst[base + 64..base + 80], &[0x32 + ring as u8; 16]);
+        }
+
+        // 3. Wrap-around past 9 ring pages (12 pages = 1536t) with early stripped brick skipped cleanly.
+        let early = make_brick("early", 0, 3, 0, true);
+        let mid = make_brick("mid", 128, 5, 1, false);
+        let tail = make_brick("tail", 128, 4, 2, false);
+        let wrap_plan = plan_local_ring_page_copies(&[early, mid, tail], 128, 9);
+        assert_eq!(wrap_plan.len(), 9);
+        // dst_p = 3..8 come from mid (orig 1..6), dst_p = 8..12 come from tail (orig 1..5 -> dst slots 8, 0, 1, 2)
+        assert_eq!(wrap_plan[0], (1, 1, 3));
+        assert_eq!(wrap_plan[5], (2, 1, 8));
+        assert_eq!(wrap_plan[6], (2, 2, 0));
+        assert_eq!(wrap_plan[7], (2, 3, 1));
+        assert_eq!(wrap_plan[8], (2, 4, 2));
     }
 }

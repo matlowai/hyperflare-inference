@@ -199,8 +199,13 @@ impl ModelRuntime {
         let primer = if primer_raw.is_empty() {
             Vec::new()
         } else {
-            crate::kvlink::BpeValidPagePadder::pad(frontend, &primer_raw, page_tokens)
-                .map_err(|e| e.admission_context(AdmissionError::Invalid))?
+            crate::kvlink::BpeValidPagePadder::pad_with_next_token(
+                frontend,
+                &primer_raw,
+                page_tokens,
+                body_raw.first().copied(),
+            )
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?
         };
         let body = crate::kvlink::BpeValidPagePadder::pad(frontend, &body_raw, page_tokens)
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
@@ -233,8 +238,16 @@ impl ModelRuntime {
         }
         message_boundaries.push(endpoint_len);
         let data = crate::model::PromptData {
-            positions: (0..tokens.len()).map(|i| [i as i64; 3]).collect(),
-            vision_token_indices: vec![-1; tokens.len()],
+            positions: if self.config.contract.frontend.position_dimensions > 0 {
+                (0..tokens.len()).map(|i| [i as i64; 3]).collect()
+            } else {
+                Vec::new()
+            },
+            vision_token_indices: if self.config.contract.vision.enabled() {
+                vec![-1; tokens.len()]
+            } else {
+                Vec::new()
+            },
             spans: Vec::new(),
         };
         let prompt = Prompt {
@@ -592,6 +605,9 @@ impl<'a> Worker<'a> {
         {
             self.kvlink.lora_patcher = lora_patcher;
         }
+        self.kvlink
+            .bricks
+            .set_page_tokens(self.config.contract.cache.page_tokens.max(1));
         self.kvlink.state_layout = geometry
             .as_ref()
             .map(|g| {
@@ -601,6 +617,14 @@ impl<'a> Worker<'a> {
                 )
             })
             .unwrap_or_default();
+        eprintln!(
+            "[kvlink] attached arch={:?} page_tokens={} local_rings={} recurrent_spans={} consumed_tokens_offset={:?}",
+            self.kvlink.state_layout.arch_profile,
+            self.kvlink.bricks.page_tokens(),
+            self.kvlink.state_layout.local_ring_offsets.len(),
+            self.kvlink.state_layout.recurrent_spans.len(),
+            self.kvlink.state_layout.consumed_tokens_offset,
+        );
         self.kvlink.geometry = geometry;
         if context != 0 {
             self.kvlink.composer = Some(crate::kvlink::KvLinkGpuComposer::new(context, device));
@@ -1744,6 +1768,7 @@ impl<'a> Worker<'a> {
             body_tokens,
             core_parameters,
         )
+        .with_page_tokens(page_tokens)
         .with_vram_bytes(vram_bytes)
         .with_immutable(immutable)
         .with_build_ms(extract_ms);
