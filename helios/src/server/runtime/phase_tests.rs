@@ -222,6 +222,8 @@ impl Fixture {
             include_loop_telemetry: false,
             loop_telemetry_output: None,
             kvlink_checkpoint_id: None,
+            kvlink_tail_only: false,
+            explicit_output_limit: false,
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,
@@ -266,6 +268,8 @@ impl Fixture {
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
+                pending_extract: None,
+                parked_synthetic_handle: None,
             },
             Generation {
                 events: receiver,

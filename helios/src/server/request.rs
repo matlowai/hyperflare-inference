@@ -588,6 +588,9 @@ pub(super) fn prepare_validated_inference(
             include_loop_telemetry: opts.include_loop_telemetry,
             loop_telemetry_output,
             kvlink_checkpoint_id: opts.kvlink_checkpoint_id.clone(),
+            kvlink_tail_only: opts.kvlink_tail_only
+                && (opts.kvlink_checkpoint_id.is_some() || opts.kvlink_brick_ids.is_some()),
+            explicit_output_limit: opts.output_limit.is_some(),
         },
         output,
         rendered_prompt: rendered.text,
@@ -1007,6 +1010,76 @@ fn output_limit(
         ));
     }
     Ok(max_new_tokens)
+}
+
+/// Accounts for `mounted_prefix_tokens` against `max_sequence_tokens` when `prompt` was
+/// prepared with `kvlink_tail_only: true` (so initial `output_limit` saw only the suffix length).
+///
+/// - Rejects with [`AdmissionError::Context`] if `mounted_prefix_tokens + prompt.tokens.len()`
+///   exceeds `max_sequence_tokens` (or leaves zero room for output on non-prompt-logprob requests).
+/// - If `prompt.explicit_output_limit` is `true` and `combined + total_output_limit > max_sequence_tokens`,
+///   fails closed with [`AdmissionError::Context`].
+/// - Otherwise clamps the defaulted `max_new_tokens` (and `reasoning_cut.after`, if present)
+///   to `max_sequence_tokens - combined` so `RequestScheduler::plan_admission` stays bounded.
+pub fn adjust_tail_only_output_limit(
+    prompt: &mut Prompt,
+    mounted_prefix_tokens: usize,
+    max_sequence_tokens: usize,
+) -> Result<()> {
+    let combined = prompt
+        .tokens
+        .len()
+        .checked_add(mounted_prefix_tokens)
+        .ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Context,
+                "mounted kvlink prefix plus prompt tail exceeds integer bounds",
+            )
+        })?;
+    if combined > max_sequence_tokens {
+        return Err(Error::admission(
+            AdmissionError::Context,
+            format!(
+                "prompt of {combined} tokens (including {mounted_prefix_tokens} mounted kvlink prefix tokens) exceeds this server's context of {max_sequence_tokens} tokens"
+            ),
+        ));
+    }
+    if prompt.max_new_tokens == 0 && prompt.prompt_logprobs {
+        return Ok(());
+    }
+    let remaining = max_sequence_tokens - combined;
+    if remaining == 0 {
+        return Err(Error::admission(
+            AdmissionError::Context,
+            format!(
+                "prompt of {combined} tokens (including {mounted_prefix_tokens} mounted kvlink prefix tokens) leaves no room for output within this server's context of {max_sequence_tokens} tokens"
+            ),
+        ));
+    }
+    let total_out = (prompt.max_new_tokens as usize)
+        .saturating_add(prompt.reasoning_cut.as_ref().map_or(0, |cut| cut.after as usize));
+    if total_out > remaining {
+        if prompt.explicit_output_limit {
+            return Err(Error::admission(
+                AdmissionError::Context,
+                format!(
+                    "prompt of {combined} tokens plus an output limit of {total_out} tokens exceeds this server's context of {max_sequence_tokens} tokens"
+                ),
+            ));
+        }
+        let remaining_u32 = remaining.min(i32::MAX as usize) as u32;
+        if let Some(cut) = prompt.reasoning_cut.as_mut() {
+            if prompt.max_new_tokens < remaining_u32 {
+                cut.after = remaining_u32 - prompt.max_new_tokens;
+            } else {
+                prompt.max_new_tokens = remaining_u32;
+                prompt.reasoning_cut = None;
+            }
+        } else {
+            prompt.max_new_tokens = remaining_u32;
+        }
+    }
+    Ok(())
 }
 
 fn requests_continuation(value: Option<&Value>) -> bool {

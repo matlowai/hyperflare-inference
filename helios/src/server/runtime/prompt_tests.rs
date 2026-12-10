@@ -57,6 +57,8 @@ fn prompt_prefill_gpu_and_native_costs() {
                         skip_host_prefix_offload: false, include_loop_telemetry: false,
                         loop_telemetry_output: None,
                         kvlink_checkpoint_id: None,
+                        kvlink_tail_only: false,
+                        explicit_output_limit: false,
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);
                     let started = Instant::now();

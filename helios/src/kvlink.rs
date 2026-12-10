@@ -1813,6 +1813,39 @@ pub fn decay_blend_batch_weights(n_bricks: usize, mode: ComposeMode) -> Vec<f32>
     }
 }
 
+/// Primer-aware GDN composition weights for a concrete brick sequence `bricks`.
+///
+/// When `mode` is [`ComposeMode::DecayBlend`] and at least one file brick beyond Slot-0
+/// (`bricks[1..]`) is primer-conditioned (`orig_pos_offset > 0`), Slot-0 (`bricks[0]`, the
+/// standalone system/user primer `b0`) is ALREADY folded into every primer-conditioned file
+/// brick's `STATE_ROWS`. Blending `b0`'s standalone GDN state back on top double-counts the
+/// primer and washes out `bricks[1..]` (e.g., `N = 2` `[b0, f1]` would get `[0.6, 0.4]`
+/// instead of `[0.0, 1.0]`). In that case, Slot-0 receives weight `0.0` and normalized
+/// `decay_blend(gamma)` weights are computed strictly over `bricks[1..]`.
+///
+/// For legacy unprimed brick lists (`bricks[1..].iter().all(|b| b.orig_pos_offset == 0)`),
+/// single-brick mounts (`bricks.len() <= 1`), and non-`DecayBlend` modes, this returns the
+/// exact same weights as [`decay_blend_batch_weights`].
+pub fn decay_blend_batch_weights_for_bricks(
+    bricks: &[BrickRecord],
+    mode: ComposeMode,
+) -> Vec<f32> {
+    if bricks.is_empty() {
+        return Vec::new();
+    }
+    if matches!(mode, ComposeMode::DecayBlend { .. })
+        && bricks.len() >= 2
+        && bricks[1..].iter().any(|b| b.orig_pos_offset > 0)
+    {
+        let tail = decay_blend_batch_weights(bricks.len() - 1, mode);
+        let mut weights = Vec::with_capacity(bricks.len());
+        weights.push(0.0);
+        weights.extend(tail);
+        return weights;
+    }
+    decay_blend_batch_weights(bricks.len(), mode)
+}
+
 /// Kernel arguments for `kvb2_mount_k_mrope_fp8`.
 #[derive(Clone, Copy, Debug)]
 pub struct MountKMropeArgs {
@@ -2658,7 +2691,7 @@ impl KvLinkGpuComposer {
                     "no brick retains STATE_ROWS for mount",
                 )
             })?;
-        let last_row_addr = geometry
+        let mut copy_row_addr = geometry
             .row
             .address
             .checked_add(u64::from(last_present_slot.0) * row_bytes)
@@ -2668,10 +2701,14 @@ impl KvLinkGpuComposer {
             ComposeMode::NaiveZero => (Vec::new(), Vec::new(), true),
             ComposeMode::NaiveLast => (Vec::new(), Vec::new(), false),
             ComposeMode::DecayBlend { .. } => {
-                let raw_weights = decay_blend_batch_weights(bricks.len(), mode);
+                let raw_weights = decay_blend_batch_weights_for_bricks(bricks, mode);
                 let mut ptrs = Vec::with_capacity(bricks.len());
                 let mut weights = Vec::with_capacity(bricks.len());
+                let mut stripped_positive = false;
                 for (brick, &w) in bricks.iter().zip(raw_weights.iter()) {
+                    if w <= 0.0 {
+                        continue;
+                    }
                     if let BrickState::Present(slot) = brick.state {
                         let addr = geometry
                             .row
@@ -2680,14 +2717,19 @@ impl KvLinkGpuComposer {
                             .ok_or("brick state row address overflow")?;
                         ptrs.push(addr);
                         weights.push(w);
+                    } else {
+                        stripped_positive = true;
                     }
                 }
-                if ptrs.len() <= 1 {
+                if ptrs.is_empty() {
+                    (Vec::new(), Vec::new(), false)
+                } else if ptrs.len() == 1 {
+                    copy_row_addr = ptrs[0];
                     (Vec::new(), Vec::new(), false)
                 } else {
-                    // Only renormalize if any brick was stripped; when all bricks are Present,
-                    // weights remain bit-identical to `decay_blend_batch_weights`.
-                    if ptrs.len() < bricks.len() {
+                    // Only renormalize if any positive-weight brick was stripped; otherwise
+                    // weights remain bit-identical to `decay_blend_batch_weights_for_bricks`.
+                    if stripped_positive {
                         let sum: f32 = weights.iter().sum();
                         if sum > 0.0 {
                             for w in &mut weights {
@@ -2707,7 +2749,7 @@ impl KvLinkGpuComposer {
                 &src_pages_flat,
                 &dst_pages_flat,
                 &delta_pos_flat,
-                last_row_addr,
+                copy_row_addr,
                 dst_row_addr,
                 &gdn_src_ptrs,
                 &gdn_weights,

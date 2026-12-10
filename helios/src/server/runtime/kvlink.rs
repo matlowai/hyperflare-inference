@@ -268,6 +268,8 @@ impl ModelRuntime {
             include_loop_telemetry: false,
             loop_telemetry_output: None,
             kvlink_checkpoint_id: None,
+            kvlink_tail_only: false,
+            explicit_output_limit: false,
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_kv_command(KvControlCommand::Extract {
@@ -670,6 +672,7 @@ impl<'a> Worker<'a> {
                         pool_plan: None,
                         restore_wait: RestoreWait::default(),
                         grammar_reasoning_mode: None,
+                        parked_synthetic_handle: None,
                         pending_extract: Some(PendingKvExtract {
                             brick_id,
                             primer_len,
@@ -786,12 +789,21 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Resolves `incoming.prompt.kvlink_checkpoint_id` during `Worker::admit`, splicing the
-    /// synthetic checkpoint's prefix tokens when `kvlink_tail_only` supplied only the suffix.
+    /// Resolves `incoming.prompt.kvlink_checkpoint_id` (or an active `parked_synthetic_handle`
+    /// from a checkpoint-preserving park) during `Worker::admit`, splicing the synthetic
+    /// checkpoint's prefix tokens explicitly whenever `prompt.kvlink_tail_only && !readmitted`.
     pub(super) fn resolve_kvlink_synthetic_attach(
         &self,
         incoming: &mut Incoming,
     ) -> std::result::Result<Option<crate::cache::CheckpointId>, Error> {
+        if let Some(parked_handle) = incoming.parked_synthetic_handle.as_deref() {
+            if let Some(lookup) = self.scheduler.lookup_synthetic_checkpoint(parked_handle)?
+                && incoming.prompt.tokens.len() >= lookup.consumed_tokens as usize
+            {
+                incoming.host_lookup = false;
+                return Ok(lookup.checkpoint);
+            }
+        }
         let Some(handle) = incoming.prompt.kvlink_checkpoint_id.clone() else {
             return Ok(None);
         };
@@ -816,21 +828,19 @@ impl<'a> Worker<'a> {
             ));
         }
         let consumed = lookup.consumed_tokens as usize;
-        if incoming.prompt.tokens.len() < consumed {
-            let prefix_tokens = self
-                .kvlink
-                .synthetic_tokens
-                .get(&handle)
-                .filter(|toks| toks.len() == consumed)
-                .cloned()
-                .unwrap_or_else(|| vec![0; consumed]);
-            let mut combined = Vec::with_capacity(consumed + incoming.prompt.tokens.len());
-            combined.extend_from_slice(&prefix_tokens);
-            combined.extend_from_slice(&incoming.prompt.tokens);
-            crate::model::prompt_metadata(&mut incoming.prompt.data)
-                .resize_text(combined.len())?;
-            incoming.prompt.tokens = combined;
-        }
+        let prefix_tokens = self
+            .kvlink
+            .synthetic_tokens
+            .get(&handle)
+            .filter(|toks| toks.len() == consumed)
+            .cloned()
+            .unwrap_or_else(|| vec![0; consumed]);
+        splice_kvlink_synthetic_prompt(
+            &mut incoming.prompt,
+            incoming.readmitted,
+            &prefix_tokens,
+            self.config.limits.max_sequence_tokens,
+        )?;
         incoming.host_lookup = false;
         Ok(lookup.checkpoint)
     }
@@ -2094,6 +2104,7 @@ impl<'a> Worker<'a> {
         &mut self,
         slot: usize,
         park: &WaitForkPark,
+        publish_terminal: bool,
     ) -> Result<()> {
         let Some(request) = self.active[slot].as_ref() else {
             return Ok(());
@@ -2121,14 +2132,67 @@ impl<'a> Worker<'a> {
                 termination: crate::output::Termination::OutputLimit,
                 stop_sequence: None,
             });
-            self.scheduler.cancel(handle)?;
+            if publish_terminal {
+                self.scheduler.finish(handle)?;
+            } else {
+                self.scheduler.cancel(handle)?;
+            }
             self.clear_active_slot(slot);
             return Ok(());
         }
         let mut tokens = live.tokens()[..park.exact_len].to_vec();
         tokens.push(park.replacement);
-        self.park_with_tokens(slot, tokens, park.emitted, park.remaining, false, None, false)
+        self.park_with_tokens(
+            slot,
+            tokens,
+            park.emitted,
+            park.remaining,
+            publish_terminal,
+            None,
+            false,
+        )
     }
+}
+
+/// Explicitly splices a mounted KVLink synthetic checkpoint's `prefix_tokens` onto `prompt`
+/// when `prompt.kvlink_tail_only && !readmitted`, and fails closed when `!prompt.kvlink_tail_only`
+/// and `prompt.tokens.len() < prefix_tokens.len()`.
+///
+/// Clearing `prompt.kvlink_tail_only = false` immediately after splicing guarantees that any
+/// subsequent re-admission (preemption, reasoning cut, loop break, or `WaitForkGovernor` park)
+/// never double-prepends `prefix_tokens`.
+pub fn splice_kvlink_synthetic_prompt(
+    prompt: &mut Prompt,
+    readmitted: bool,
+    prefix_tokens: &[u32],
+    max_sequence_tokens: usize,
+) -> Result<()> {
+    let consumed = prefix_tokens.len();
+    if prompt.kvlink_tail_only && !readmitted {
+        super::super::request::adjust_tail_only_output_limit(
+            prompt,
+            consumed,
+            max_sequence_tokens,
+        )?;
+        let mut combined = Vec::with_capacity(consumed + prompt.tokens.len());
+        combined.extend_from_slice(prefix_tokens);
+        combined.extend_from_slice(&prompt.tokens);
+        for boundary in &mut prompt.message_boundaries {
+            *boundary += consumed;
+        }
+        crate::model::prompt_metadata(&mut prompt.data).resize_text(combined.len())?;
+        prompt.tokens = combined;
+        prompt.kvlink_tail_only = false;
+    } else if !prompt.kvlink_tail_only && prompt.tokens.len() < consumed {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!(
+                "prompt length ({}) is shorter than mounted kvlink checkpoint ({consumed} tokens); pass kvlink_tail_only: true to supply only the suffix",
+                prompt.tokens.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Deferred rollback/replacement state when [`super::super::loop_policy::WaitForkGovernor`]

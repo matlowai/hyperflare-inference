@@ -25,6 +25,10 @@ mod rounds;
 #[cfg(test)]
 mod valuation;
 
+/// Prefix for transient synthetic child checkpoints published during `finish_for_park`
+/// (e.g. `WaitForkGovernor` or `LoopBreaker` rollback/resume) on `synthetic_attached` requests.
+pub const SYNTHETIC_PARK_HANDLE_PREFIX: &str = "kvlink-park-";
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
@@ -1653,7 +1657,7 @@ impl RequestScheduler {
             } else if request.pending == 0 {
                 // No other request's pages would let it continue: finish it at this length.
                 let handle = request.handle;
-                self.finish_early(handle, false)?;
+                self.finish_early(handle, false, false)?;
             }
         }
         if starved {
@@ -1683,13 +1687,18 @@ impl RequestScheduler {
             return Ok(());
         };
         self.stats.preemptions += 1;
-        self.finish_early(handle, true)
+        self.finish_early(handle, true, false)
     }
 
     /// Ends a decoding request before its output limit. As a finished request does, it
     /// returns its unused reservation and retains its state in a terminal checkpoint when
     /// KV backing allows; a preempted request is readmitted by the runtime.
-    fn finish_early(&mut self, handle: RequestHandle, preempted: bool) -> Result<()> {
+    fn finish_early(
+        &mut self,
+        handle: RequestHandle,
+        preempted: bool,
+        allow_synthetic: bool,
+    ) -> Result<()> {
         let now_ns = self.now_ns;
         let request = self.request_mut(handle)?;
         request.preempted = preempted;
@@ -1697,7 +1706,7 @@ impl RequestScheduler {
         if request.consumed_tokens <= request.prefix_tokens
             || request.error_code.is_some()
             || request.deferred_prefill
-            || request.synthetic_attached
+            || (request.synthetic_attached && !allow_synthetic)
         {
             return Ok(());
         }
@@ -2715,6 +2724,56 @@ impl RequestScheduler {
         self.cache.lookup_synthetic(handle)
     }
 
+    /// Returns the registered synthetic handle for `id`, if any.
+    pub fn synthetic_checkpoint_handle(&self, id: CheckpointId) -> Option<&str> {
+        self.cache.synthetic_checkpoint_handle(id)
+    }
+
+    /// Reclaims any unpinned leaf chain of transient `kvlink-park-*` synthetic child checkpoints
+    /// rooted at `handle`, stopping before any non-transient mounted view checkpoint.
+    pub fn reclaim_transient_synthetic_park_by_handle(&mut self, handle: &str) -> Result<usize> {
+        let Some(id) = self.cache.synthetic_checkpoint_id(handle) else {
+            return Ok(0);
+        };
+        let evicted = self.reclaim_transient_synthetic_park_chain(id)?;
+        let update = self.cache.advance_completed(self.completed)?;
+        let reclaimed = update.reusable.pages.len();
+        self.apply_completion(update);
+        Ok(reclaimed.max(evicted))
+    }
+
+    fn reclaim_transient_synthetic_park_chain(&mut self, mut id: CheckpointId) -> Result<usize> {
+        let mut evicted_pages = 0usize;
+        while let Some(handle) = self.cache.synthetic_checkpoint_handle(id) {
+            if !handle.starts_with(SYNTHETIC_PARK_HANDLE_PREFIX) {
+                break;
+            }
+            let Ok(node) = self.cache.checkpoint(id) else {
+                self.skip_host_offload_checkpoints.remove(&id);
+                break;
+            };
+            if !node.ready() || node.pin_count() != 0 || node.child_count() != 0 {
+                break;
+            }
+            let parent = node.parent();
+            let retired = self.cache.evict_checkpoint(id)?;
+            evicted_pages += retired.pages.len();
+            let report = EvictionReport {
+                pages_scheduled: retired.pages.len(),
+                snapshots_scheduled: 1,
+                retired: vec![retired],
+            };
+            self.record_evictions(&report);
+            self.stats.snapshot_evictions += 1;
+            self.skip_host_offload_checkpoints.remove(&id);
+            match parent {
+                Some(pid) => id = pid,
+                None => break,
+            }
+        }
+        Ok(evicted_pages)
+    }
+
     /// Associates a synthetic `kvlink_checkpoint_id` handle with an existing checkpoint in cache.
     pub fn register_synthetic_handle(
         &mut self,
@@ -2892,14 +2951,35 @@ impl RequestScheduler {
             return Ok((0, false));
         }
         let mut total_reclaimed_pages = 0usize;
-        if node.child_count() == 1
-            && let Some(child_id) = node.only_child()
-            && let Ok(child) = self.cache.checkpoint(child_id)
-            && child.ready()
-            && child.pin_count() == 0
-            && child.child_count() == 0
-        {
-            let retired_child = self.cache.evict_checkpoint(child_id)?;
+        // Unwind any linear chain of unpinned ready single-child descendants (e.g., `/v1/kv/extract`
+        // sentinel leaves or multi-step `kvlink-park-*` transient children) bottom-up before
+        // reclaiming `id` itself.
+        loop {
+            let mut leaf = id;
+            let mut descended = false;
+            while let Ok(cur) = self.cache.checkpoint(leaf) {
+                if cur.child_count() == 1
+                    && let Some(child_id) = cur.only_child()
+                    && let Ok(child) = self.cache.checkpoint(child_id)
+                    && child.ready()
+                    && child.pin_count() == 0
+                {
+                    leaf = child_id;
+                    descended = true;
+                } else {
+                    break;
+                }
+            }
+            if !descended {
+                break;
+            }
+            let Ok(leaf_node) = self.cache.checkpoint(leaf) else {
+                break;
+            };
+            if !leaf_node.ready() || leaf_node.pin_count() != 0 || leaf_node.child_count() != 0 {
+                break;
+            }
+            let retired_child = self.cache.evict_checkpoint(leaf)?;
             let report = EvictionReport {
                 pages_scheduled: retired_child.pages.len(),
                 snapshots_scheduled: 1,
@@ -2907,6 +2987,7 @@ impl RequestScheduler {
             };
             self.record_evictions(&report);
             self.stats.snapshot_evictions += 1;
+            self.skip_host_offload_checkpoints.remove(&leaf);
             let update = self.cache.advance_completed(self.completed)?;
             total_reclaimed_pages += update.reusable.pages.len();
             self.apply_completion(update);
@@ -3797,7 +3878,7 @@ impl RequestScheduler {
                 Ok(())
             }
             RequestPhase::Snapshot if has_terminal => Ok(()),
-            _ => self.finish_early(handle, false),
+            _ => self.finish_early(handle, false, true),
         }
     }
 
@@ -3869,8 +3950,26 @@ impl RequestScheduler {
             && (publish || request.consumed_tokens > request.admission_reused_tokens
                 || request.generated_tokens > 0);
         let skip_host_offload = request.skip_host_prefix_offload;
+        let synthetic_attached = request.synthetic_attached;
         let prefix = request.prefix;
         let result = match &publication {
+            Some(proposal) if synthetic_attached => {
+                let digest = crate::kvlink::core_parameters_digest(&request.core_parameters);
+                let demand_epoch = request.checkpoints.demand_epoch;
+                let (id, _handle) = self.cache.publish_synthetic_child_checkpoint(
+                    proposal.parent,
+                    &proposal.tail_pages,
+                    proposal.snapshot,
+                    digest,
+                    proposal.ready_after,
+                    RetentionRole::Endpoint,
+                    demand_epoch,
+                    SYNTHETIC_PARK_HANDLE_PREFIX,
+                )?;
+                self.mark_skip_host_offload(id);
+                let ready = proposal.ready_after <= self.completed;
+                Some(PublishResult::Created { id, ready })
+            }
             Some(proposal) => {
                 let history = request.history.clone();
                 let published = self.cache.publish_with_retention(&history, proposal, RetentionRole::Endpoint, request.checkpoints.demand_epoch)?;
@@ -3919,6 +4018,9 @@ impl RequestScheduler {
                 self.record_publication(prefix);
             }
             self.cache.unpin(prefix)?;
+            if result.is_none() {
+                self.reclaim_transient_synthetic_park_chain(prefix)?;
+            }
         }
         if request.preempted
             && !skip_host_offload

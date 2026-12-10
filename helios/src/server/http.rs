@@ -338,7 +338,7 @@ pub(super) async fn generate(
     if count {
         return Json(json!({"input_tokens":prepared[0].prompt.tokens.len()})).into_response();
     }
-    let prompt_usage = prepared
+    let mut prompt_usage: Vec<PromptUsage> = prepared
         .iter()
         .step_by(decoded.request.choices)
         .map(|p| PromptUsage {
@@ -347,6 +347,7 @@ pub(super) async fn generate(
                 .map(|input| input.geometry.tokens).sum(),
         })
         .collect();
+    let base_tail_tokens: Vec<usize> = prompt_usage.iter().map(|u| u.tokens).collect();
     let observation = decoded.observation;
     let continuous_usage = decoded.stream && observation.continuous_usage
         && matches!(protocol, Protocol::Chat | Protocol::Completions);
@@ -403,14 +404,29 @@ pub(super) async fn generate(
                 Ok(resp) => resp,
                 Err(e) => return rejection(&state, protocol, &id, "admission", e),
             };
+            let mounted_tokens = mounted.total_tokens as usize;
+            let max_seq = state.model.config().limits.max_sequence_tokens;
+            let guard = EphemeralViewGuard {
+                model: state.model.clone(),
+                checkpoint_id: Some(mounted.checkpoint_id.clone()),
+            };
+            if decoded.request.options.kvlink_tail_only {
+                for prompt in &mut prompts {
+                    if let Err(e) =
+                        request::adjust_tail_only_output_limit(prompt, mounted_tokens, max_seq)
+                    {
+                        return rejection(&state, protocol, &id, "admission", e);
+                    }
+                }
+                for usage in &mut prompt_usage {
+                    usage.tokens = usage.tokens.saturating_add(mounted_tokens);
+                }
+            }
             for prompt in &mut prompts {
                 prompt.kvlink_checkpoint_id = Some(mounted.checkpoint_id.clone());
                 prompt.skip_host_prefix_offload = true;
             }
-            Some(EphemeralViewGuard {
-                model: state.model.clone(),
-                checkpoint_id: Some(mounted.checkpoint_id),
-            })
+            Some(guard)
         } else {
             None
         }
@@ -471,6 +487,8 @@ pub(super) async fn generate(
     let streaming = decoded.stream;
     let stream_state = state.clone();
     let stream_id = id.clone();
+    let has_inline_ephemeral_mount = ephemeral_view.is_some();
+    let kvlink_tail_only = decoded.request.options.kvlink_tail_only;
     let delivery = async_stream::stream! {
         let id = stream_id;
         let state = stream_state;
@@ -506,6 +524,14 @@ pub(super) async fn generate(
             if let Some(generation) = generations[0].as_mut() {
                 match generation.wait_for_first_token().await {
                     Ok(reused_prompt_tokens) => {
+                        if kvlink_tail_only && !has_inline_ephemeral_mount {
+                            if let Some(&tail_len) = base_tail_tokens.first() {
+                                encoder.report_prompt_tokens(
+                                    0,
+                                    tail_len.saturating_add(reused_prompt_tokens as usize),
+                                );
+                            }
+                        }
                         encoder.report_cached_tokens(0, reused_prompt_tokens);
                         pending_cached.clear();
                     }
@@ -618,6 +644,16 @@ pub(super) async fn generate(
                                 };
                                 match generation.take_reused_prompt_tokens() {
                                     Some(reused) => {
+                                        if kvlink_tail_only && !has_inline_ephemeral_mount {
+                                            let prompt_idx = i / decoded.request.choices.max(1);
+                                            if let Some(&tail_len) = base_tail_tokens.get(prompt_idx)
+                                            {
+                                                encoder.report_prompt_tokens(
+                                                    i,
+                                                    tail_len.saturating_add(reused as usize),
+                                                );
+                                            }
+                                        }
                                         encoder.report_cached_tokens(i, reused);
                                         false
                                     }
@@ -671,6 +707,7 @@ pub(super) async fn generate(
                     Ok(vec![])
                 }
                 GenerationEvent::Finished {
+                    prompt_tokens,
                     generated_tokens,
                     reused_prompt_tokens,
                     termination,
@@ -678,6 +715,9 @@ pub(super) async fn generate(
                     ..
                 } => {
                     reused_total += reused_prompt_tokens;
+                    if kvlink_tail_only {
+                        encoder.report_prompt_tokens(index, prompt_tokens);
+                    }
                     let result = decoders[index]
                         .finish(if encoder.tool_limit_reached { crate::output::Termination::Cancelled } else { termination })
                         .and_then(|events| encoder.apply(index, events))

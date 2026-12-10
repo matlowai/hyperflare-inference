@@ -4231,3 +4231,591 @@ fn lora_patcher_real_peft_v4_nomoe_matches_warmind_catalog_312_of_312_exact_byte
         plan.total_target_bytes
     );
 }
+
+fn make_test_prompt(
+    tokens: Vec<u32>,
+    max_new_tokens: u32,
+    kvlink_tail_only: bool,
+    explicit_output_limit: bool,
+) -> flare_helios::server::Prompt {
+    let n = tokens.len();
+    flare_helios::server::Prompt {
+        tokens,
+        message_boundaries: Vec::new(),
+        data: flare_helios::model::PromptData {
+            positions: (0..n).map(|i| [i as i64; 3]).collect(),
+            vision_token_indices: vec![-1; n],
+            spans: Vec::new(),
+        },
+        conditioned_inputs: Vec::new(),
+        conditioning: Vec::new(),
+        sampling: flare_helios::model::SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens,
+        reasoning_cut: None,
+        loop_breaker: None,
+        loop_breaker_profile: Default::default(),
+        wait_fork_governor: None,
+        stop_sequences: Vec::new(),
+        stop_strings: Vec::new(),
+        grammar: None,
+        grammar_reasoning: None,
+        ignore_eos: false,
+        logprobs: false,
+        internal_logprobs: false,
+        logprob_token_ids: Vec::new(),
+        prompt_logprobs: false,
+        preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: true,
+        include_loop_telemetry: false,
+        loop_telemetry_output: None,
+        kvlink_checkpoint_id: Some("kvlink-cp-1".to_owned()),
+        kvlink_tail_only,
+        explicit_output_limit,
+    }
+}
+
+#[test]
+fn fix1_kvlink_tail_only_explicit_splice_never_truncates_and_never_double_prepends() {
+    use flare_helios::server::{
+        ReasoningCut, adjust_tail_only_output_limit, splice_kvlink_synthetic_prompt,
+    };
+
+    let prefix: Vec<u32> = (1000..1128).collect(); // consumed = 128 tokens
+
+    // 1. `kvlink_tail_only = true` with `tail < consumed`, `tail == consumed`, AND `tail > consumed`
+    //    MUST unconditionally prepend `prefix` (never silently drop/truncate the tail!).
+    for tail_len in [40usize, 128usize, 300usize] {
+        let tail: Vec<u32> = (2000..(2000 + tail_len as u32)).collect();
+        let mut prompt = make_test_prompt(tail.clone(), 512, true, false);
+        prompt.message_boundaries = vec![16, tail_len];
+
+        splice_kvlink_synthetic_prompt(&mut prompt, false, &prefix, 4096).unwrap();
+
+        let expected_len = prefix.len() + tail_len;
+        assert_eq!(
+            prompt.tokens.len(),
+            expected_len,
+            "tail_len={tail_len}: full prefix+tail must be preserved"
+        );
+        assert_eq!(&prompt.tokens[..prefix.len()], prefix.as_slice());
+        assert_eq!(&prompt.tokens[prefix.len()..], tail.as_slice());
+        assert_eq!(prompt.data.positions.len(), expected_len);
+        assert_eq!(prompt.data.vision_token_indices.len(), expected_len);
+        assert_eq!(
+            prompt.message_boundaries,
+            vec![16 + prefix.len(), tail_len + prefix.len()]
+        );
+        assert!(
+            !prompt.kvlink_tail_only,
+            "kvlink_tail_only must be cleared after splicing"
+        );
+
+        // Re-admission after splice (both `readmitted = true` and `kvlink_tail_only = false`)
+        // must NEVER double-prepend `prefix`.
+        let snapshot_tokens = prompt.tokens.clone();
+        splice_kvlink_synthetic_prompt(&mut prompt, true, &prefix, 4096).unwrap();
+        assert_eq!(prompt.tokens, snapshot_tokens);
+        // Even if a capacity retry re-enters with `readmitted = false`, `kvlink_tail_only == false`
+        // prevents double-prepending.
+        splice_kvlink_synthetic_prompt(&mut prompt, false, &prefix, 4096).unwrap();
+        assert_eq!(prompt.tokens, snapshot_tokens);
+    }
+
+    // 2. Even if `kvlink_tail_only` were somehow left true on a `readmitted = true` request,
+    //    `!readmitted` still prevents double-prepending.
+    let mut readmit_guard = make_test_prompt(vec![9u32; 200], 256, true, false);
+    splice_kvlink_synthetic_prompt(&mut readmit_guard, true, &prefix, 4096).unwrap();
+    assert_eq!(readmit_guard.tokens.len(), 200);
+
+    // 3. `kvlink_tail_only = false` with `tokens.len() < consumed` MUST fail closed with
+    //    `AdmissionError::Invalid` (never silently guess-prepend).
+    let mut short_full = make_test_prompt(vec![7u32; 64], 256, false, false);
+    let err = splice_kvlink_synthetic_prompt(&mut short_full, false, &prefix, 4096).unwrap_err();
+    assert!(
+        matches!(err, flare_helios::Error::Admission(flare_helios::AdmissionError::Invalid(_))),
+        "expected AdmissionError::Invalid, got {err:?}"
+    );
+    assert_eq!(short_full.tokens.len(), 64);
+
+    // 4. `adjust_tail_only_output_limit` accounts for mounted brick tokens against `max_sequence_tokens`:
+    //    - Default output limit (`explicit_output_limit = false`) clamps cleanly (including reasoning_cut).
+    let mut defaulted = make_test_prompt(vec![5u32; 300], 800, true, false);
+    defaulted.reasoning_cut = Some(ReasoningCut {
+        close: vec![1],
+        after: 400,
+        output: None,
+    });
+    // combined = 128 + 300 = 428, max_seq = 1024 -> remaining = 596 (< 800 -> drops reasoning_cut and clamps max_new_tokens).
+    adjust_tail_only_output_limit(&mut defaulted, 128, 1024).unwrap();
+    assert_eq!(defaulted.max_new_tokens, 596);
+    assert!(defaulted.reasoning_cut.is_none());
+
+    //    - Default output limit with reasoning_cut where max_new_tokens < remaining shrinks `cut.after`.
+    let mut defaulted_cut = make_test_prompt(vec![5u32; 300], 400, true, false);
+    defaulted_cut.reasoning_cut = Some(ReasoningCut {
+        close: vec![1],
+        after: 400,
+        output: None,
+    });
+    adjust_tail_only_output_limit(&mut defaulted_cut, 128, 1024).unwrap();
+    assert_eq!(defaulted_cut.max_new_tokens, 400);
+    assert_eq!(defaulted_cut.reasoning_cut.as_ref().unwrap().after, 196);
+
+    //    - Explicit `max_tokens` (`explicit_output_limit = true`) overflowing `max_sequence_tokens`
+    //      fails closed with `AdmissionError::Context`.
+    let mut explicit_overflow = make_test_prompt(vec![5u32; 300], 600, true, true);
+    let err = adjust_tail_only_output_limit(&mut explicit_overflow, 128, 1024).unwrap_err();
+    assert!(
+        matches!(err, flare_helios::Error::Admission(flare_helios::AdmissionError::Context(_))),
+        "expected AdmissionError::Context, got {err:?}"
+    );
+
+    //    - Combined prompt exceeding `max_sequence_tokens` fails closed with `AdmissionError::Context`.
+    let mut ctx_overflow = make_test_prompt(vec![5u32; 900], 64, true, false);
+    let err = splice_kvlink_synthetic_prompt(&mut ctx_overflow, false, &prefix, 1000).unwrap_err();
+    assert!(
+        matches!(err, flare_helios::Error::Admission(flare_helios::AdmissionError::Context(_))),
+        "expected AdmissionError::Context, got {err:?}"
+    );
+}
+
+#[test]
+fn fix2_primer_aware_decay_blend_excludes_slot0_for_primed_bricks_and_preserves_legacy() {
+    use flare_helios::kvlink::{
+        ComposeMode, decay_blend_batch_weights, decay_blend_batch_weights_for_bricks,
+    };
+
+    let params = flare_helios::model::CoreParameters::new();
+    let make_brick = |id: &str, orig_pos_offset: u64| {
+        BrickRecord::new(
+            id,
+            vec![flare_helios::cache::PageId(0)],
+            flare_selene::StateSlotId(1),
+            None,
+            orig_pos_offset,
+            64,
+            vec![1u32; 64],
+            params.clone(),
+        )
+    };
+
+    let mode_06 = ComposeMode::DecayBlend { gamma: 0.6 };
+    let mode_05 = ComposeMode::DecayBlend { gamma: 0.5 };
+
+    // 1. N == 2 `[b0, f1]` where `f1` is primer-conditioned (`orig_pos_offset > 0`):
+    //    Slot-0 `b0` gets weight 0.0 and `f1` gets 1.0 (zero double-counting of `b0`!).
+    let primed_2 = vec![make_brick("b0", 0), make_brick("f1", 256)];
+    let w2 = decay_blend_batch_weights_for_bricks(&primed_2, mode_06);
+    assert_eq!(w2.len(), 2);
+    assert_eq!(w2[0], 0.0);
+    assert!((w2[1] - 1.0).abs() < 1e-6);
+
+    // 2. N == 3 `[b0, f1, f2]` with `gamma = 0.6`:
+    //    `[0.0, 0.6, 0.4]` strictly summing to 1.0 over `f1, f2`.
+    let primed_3 = vec![
+        make_brick("b0", 0),
+        make_brick("f1", 256),
+        make_brick("f2", 256),
+    ];
+    let w3 = decay_blend_batch_weights_for_bricks(&primed_3, mode_06);
+    assert_eq!(w3.len(), 3);
+    assert_eq!(w3[0], 0.0);
+    assert!((w3[1] - 0.6).abs() < 1e-6);
+    assert!((w3[2] - 0.4).abs() < 1e-6);
+    assert!((w3.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+
+    // 3. N == 4 `[b0, f1, f2, f3]` with `gamma = 0.5`:
+    //    `[0.0, 0.25, 0.25, 0.5]` strictly summing to 1.0.
+    let primed_4 = vec![
+        make_brick("b0", 0),
+        make_brick("f1", 256),
+        make_brick("f2", 256),
+        make_brick("f3", 256),
+    ];
+    let w4 = decay_blend_batch_weights_for_bricks(&primed_4, mode_05);
+    assert_eq!(w4.len(), 4);
+    assert_eq!(w4[0], 0.0);
+    assert!((w4[1] - 0.25).abs() < 1e-6);
+    assert!((w4[2] - 0.25).abs() < 1e-6);
+    assert!((w4[3] - 0.5).abs() < 1e-6);
+    assert!((w4.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+
+    // 4. Legacy unprimed bricks (`bricks[1..]` all have `orig_pos_offset == 0`):
+    //    MUST remain 100% bit-identical to `decay_blend_batch_weights`.
+    let legacy_2 = vec![make_brick("b0", 0), make_brick("f1", 0)];
+    assert_eq!(
+        decay_blend_batch_weights_for_bricks(&legacy_2, mode_06),
+        decay_blend_batch_weights(2, mode_06)
+    );
+    let legacy_3 = vec![
+        make_brick("b0", 0),
+        make_brick("f1", 0),
+        make_brick("f2", 0),
+    ];
+    assert_eq!(
+        decay_blend_batch_weights_for_bricks(&legacy_3, mode_06),
+        decay_blend_batch_weights(3, mode_06)
+    );
+
+    // 5. Single primed brick `N == 1` keeps weight `[1.0]`.
+    let single = vec![make_brick("f1", 256)];
+    assert_eq!(
+        decay_blend_batch_weights_for_bricks(&single, mode_06),
+        vec![1.0]
+    );
+}
+
+#[test]
+fn fix3_synthetic_attached_finish_for_park_preserves_kv_prefix_and_leaks_zero_pages() {
+    use flare_helios::scheduler::SYNTHETIC_PARK_HANDLE_PREFIX;
+
+    let mut scheduler = make_test_scheduler([77u8; 32], 64, 8);
+    let free_pages_initial = scheduler.free_page_count();
+    let free_snaps_initial = scheduler.free_snapshot_count();
+
+    // 1. Publish a mounted synthetic view checkpoint (`orig_cp`) at 128 tokens (2 complete pages)
+    //    and pin it as an active ephemeral view (`direct_pins = 1`).
+    let (orig_pages, orig_snaps) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    let (orig_cp, orig_handle) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &orig_pages,
+            StateSnapshot {
+                id: orig_snaps[0],
+                consumed_tokens: 128,
+            },
+            [0u8; 16],
+        )
+        .unwrap();
+    scheduler.pin_checkpoint(orig_cp).unwrap();
+    let free_pages_after_mount = scheduler.free_page_count();
+    let free_snaps_after_mount = scheduler.free_snapshot_count();
+
+    let mut fence = 1u64;
+    let step_once = |scheduler: &mut RequestScheduler,
+                     handle: flare_helios::scheduler::RequestHandle,
+                     fence: &mut u64| {
+        let plan = scheduler.plan().expect("scheduler must have a plan");
+        let f = Fence(*fence);
+        *fence += 1;
+        let mut records = vec![
+            CompletionRecord {
+                generation: 0,
+                submission_sequence: 0,
+                consumed_tokens: 0,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 0,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+            4
+        ];
+        for lane in &plan.lanes {
+            let live = scheduler.request(lane.request).unwrap();
+            let (consumed, generated, tok) = match plan.kind {
+                GraphKind::Prefill => {
+                    let end = lane.start_position as usize + lane.tokens;
+                    let emit = end == live.prompt_tokens;
+                    (
+                        end as i64,
+                        live.generated_tokens as i64 + i64::from(emit),
+                        if emit { 42 } else { -1 },
+                    )
+                }
+                GraphKind::Decode => (
+                    live.consumed_tokens as i64 + 1,
+                    live.generated_tokens as i64 + 1,
+                    42,
+                ),
+                _ => (live.consumed_tokens as i64, live.generated_tokens as i64, -1),
+            };
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: f.0 as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                token_id: tok,
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+        }
+        scheduler.commit(&plan, f).unwrap();
+        scheduler
+            .complete(f, &records, ExecutionTiming::default())
+            .unwrap();
+        let _ = handle;
+        plan.kind
+    };
+
+    // 2. Admit initial `synthetic_attached` request (128 brick tokens + 72 tail = 200 prompt tokens).
+    let spec1 = RequestSpec {
+        prompt: (0..200u32).collect(),
+        max_new_tokens: 256,
+        synthetic_checkpoint: Some(orig_cp),
+        skip_host_prefix_offload: true,
+        ..RequestSpec::default()
+    };
+    let h1 = scheduler.admit(spec1).unwrap();
+    assert_eq!(scheduler.request(h1).unwrap().reused_prompt_tokens(), 128);
+
+    // Restore + prefill 72 tail tokens + decode until consumed == 270 (2 new complete pages + 14 partial tokens).
+    while scheduler.request(h1).unwrap().consumed_tokens < 270 {
+        step_once(&mut scheduler, h1, &mut fence);
+    }
+    assert_eq!(scheduler.request(h1).unwrap().consumed_tokens, 270);
+
+    // 3. Park #1 via `finish_for_park` (simulating WaitForkGovernor firing at t = 270):
+    //    MUST enter `RequestPhase::Snapshot` even under `synthetic_attached == true`!
+    scheduler.finish_for_park(h1).unwrap();
+    assert_eq!(
+        scheduler.request(h1).unwrap().phase,
+        RequestPhase::Snapshot,
+        "finish_for_park on synthetic_attached must capture a transient STATE_ROWS snapshot"
+    );
+    let snap_kind = step_once(&mut scheduler, h1, &mut fence);
+    assert_eq!(snap_kind, GraphKind::Snapshot);
+    assert_eq!(scheduler.request(h1).unwrap().phase, RequestPhase::Finishing);
+
+    let park_cp_1 = scheduler
+        .finish(h1)
+        .unwrap()
+        .expect("finish_for_park must publish a transient synthetic child checkpoint");
+    assert_ne!(park_cp_1, orig_cp);
+    assert!(
+        scheduler.take_publications().is_empty(),
+        "transient synthetic park checkpoint must NEVER be offered to host prefix cache"
+    );
+    let park_handle_1 = scheduler
+        .synthetic_checkpoint_handle(park_cp_1)
+        .expect("park child must have a synthetic handle")
+        .to_owned();
+    assert!(
+        park_handle_1.starts_with(SYNTHETIC_PARK_HANDLE_PREFIX),
+        "unexpected park handle: {park_handle_1}"
+    );
+    // Verify zero token-0 prefix-cache pollution: a normal (non-synthetic) request with the
+    // exact same token prefix MUST NOT hit `park_cp_1` via standard PrefixHistory lookup!
+    let normal_probe = scheduler
+        .plan_admission(&RequestSpec {
+            prompt: (0..271u32).collect(),
+            max_new_tokens: 16,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    assert_eq!(normal_probe.resident_tokens(), 0);
+
+    // 4. Re-admit request #2 attached to `park_cp_1` with 271 tokens (270 + replacement token):
+    //    MUST reuse all 270 tokens (ONLY 1 token to prefill — zero `<think>` re-prefill!).
+    let mut tokens_2: Vec<u32> = (0..270u32).collect();
+    tokens_2.push(999);
+    let spec2 = RequestSpec {
+        prompt: tokens_2,
+        max_new_tokens: 200,
+        synthetic_checkpoint: Some(park_cp_1),
+        skip_host_prefix_offload: true,
+        ..RequestSpec::default()
+    };
+    let h2 = scheduler.admit(spec2).unwrap();
+    assert_eq!(
+        scheduler.request(h2).unwrap().reused_prompt_tokens(),
+        270,
+        "re-admission after WaitForkPark must reuse all 270 tokens and prefill only 1 token"
+    );
+
+    // Advance to consumed == 340 and trigger a SECOND consecutive `finish_for_park`
+    // (forming a 2-deep chain `orig_cp -> park_cp_1 -> park_cp_2`).
+    while scheduler.request(h2).unwrap().consumed_tokens < 340 {
+        step_once(&mut scheduler, h2, &mut fence);
+    }
+    scheduler.finish_for_park(h2).unwrap();
+    assert_eq!(scheduler.request(h2).unwrap().phase, RequestPhase::Snapshot);
+    step_once(&mut scheduler, h2, &mut fence);
+    let park_cp_2 = scheduler.finish(h2).unwrap().unwrap();
+    assert_ne!(park_cp_2, park_cp_1);
+    assert!(scheduler.take_publications().is_empty());
+    let park_handle_2 = scheduler
+        .synthetic_checkpoint_handle(park_cp_2)
+        .unwrap()
+        .to_owned();
+    assert!(park_handle_2.starts_with(SYNTHETIC_PARK_HANDLE_PREFIX));
+
+    // 5. Re-admit request #3 attached to `park_cp_2` with 341 tokens -> reuse 340, finish normally!
+    let mut tokens_3: Vec<u32> = (0..340u32).collect();
+    tokens_3.push(888);
+    let spec3 = RequestSpec {
+        prompt: tokens_3,
+        max_new_tokens: 4,
+        synthetic_checkpoint: Some(park_cp_2),
+        skip_host_prefix_offload: true,
+        ..RequestSpec::default()
+    };
+    let h3 = scheduler.admit(spec3).unwrap();
+    assert_eq!(scheduler.request(h3).unwrap().reused_prompt_tokens(), 340);
+    drive_request_to_finishing(&mut scheduler, h3, &mut fence);
+    scheduler.finish(h3).unwrap();
+
+    // 6. Both transient `park_cp_2` AND `park_cp_1` MUST be eagerly reclaimed on normal finish,
+    //    restoring exact post-mount free_pages / free_snapshots while leaving `orig_cp` intact!
+    assert!(scheduler.lookup_synthetic_checkpoint(&park_handle_2).unwrap().is_none());
+    assert!(scheduler.lookup_synthetic_checkpoint(&park_handle_1).unwrap().is_none());
+    assert!(scheduler.lookup_synthetic_checkpoint(&orig_handle).unwrap().is_some());
+    assert_eq!(scheduler.cache().checkpoint(orig_cp).unwrap().child_count(), 0);
+    assert_eq!(scheduler.cache().checkpoint(orig_cp).unwrap().direct_pins(), 1);
+    assert_eq!(
+        scheduler.free_page_count(),
+        free_pages_after_mount,
+        "0 pages may leak from transient synthetic park chain"
+    );
+    assert_eq!(
+        scheduler.free_snapshot_count(),
+        free_snaps_after_mount,
+        "0 snapshots may leak from transient synthetic park chain"
+    );
+
+    // 7. Unpin & reclaim `orig_cp` (simulating `EphemeralViewGuard` drop) -> 100% arena returned!
+    scheduler.unpin_checkpoint(orig_cp).unwrap();
+    let (reclaimed, evicted) = scheduler.try_reclaim_unpinned_checkpoint(orig_cp).unwrap();
+    assert!(evicted);
+    assert_eq!(reclaimed, 2);
+    assert_eq!(scheduler.free_page_count(), free_pages_initial);
+    assert_eq!(scheduler.free_snapshot_count(), free_snaps_initial);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+}
+
+#[test]
+fn fix3_synthetic_park_cancelled_mid_park_reclaims_all_pages_and_snapshots() {
+    let mut scheduler = make_test_scheduler([88u8; 32], 64, 8);
+    let free_pages_initial = scheduler.free_page_count();
+    let free_snaps_initial = scheduler.free_snapshot_count();
+
+    let (orig_pages, orig_snaps) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    let (orig_cp, _) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &orig_pages,
+            StateSnapshot {
+                id: orig_snaps[0],
+                consumed_tokens: 128,
+            },
+            [0u8; 16],
+        )
+        .unwrap();
+    scheduler.pin_checkpoint(orig_cp).unwrap();
+
+    let spec = RequestSpec {
+        prompt: (0..200u32).collect(),
+        max_new_tokens: 64,
+        synthetic_checkpoint: Some(orig_cp),
+        skip_host_prefix_offload: true,
+        ..RequestSpec::default()
+    };
+    let h = scheduler.admit(spec).unwrap();
+    let mut fence = 1u64;
+    while scheduler.request(h).unwrap().consumed_tokens < 200 {
+        let plan = scheduler.plan().unwrap();
+        let f = Fence(fence);
+        fence += 1;
+        let mut records = vec![
+            CompletionRecord {
+                generation: 0,
+                submission_sequence: 0,
+                consumed_tokens: 0,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 0,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+            4
+        ];
+        for lane in &plan.lanes {
+            let live = scheduler.request(lane.request).unwrap();
+            let (consumed, generated, tok) = match plan.kind {
+                GraphKind::Prefill => {
+                    let end = lane.start_position as usize + lane.tokens;
+                    let emit = end == live.prompt_tokens;
+                    (
+                        end as i64,
+                        live.generated_tokens as i64 + i64::from(emit),
+                        if emit { 42 } else { -1 },
+                    )
+                }
+                _ => (live.consumed_tokens as i64, live.generated_tokens as i64, -1),
+            };
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: f.0 as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                token_id: tok,
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+        }
+        scheduler.commit(&plan, f).unwrap();
+        scheduler
+            .complete(f, &records, ExecutionTiming::default())
+            .unwrap();
+    }
+    scheduler.finish_for_park(h).unwrap();
+    let plan = scheduler.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Snapshot);
+    let f = Fence(fence);
+    let mut records = vec![
+        CompletionRecord {
+            generation: 0,
+            submission_sequence: 0,
+            consumed_tokens: 0,
+            generated_tokens: 0,
+            token_id: -1,
+            status: 0,
+            error_code: 0,
+            reserved: 0,
+            vector: None,
+        };
+        4
+    ];
+    let live = scheduler.request(h).unwrap();
+    records[h.slot as usize] = CompletionRecord {
+        generation: h.generation as i64,
+        submission_sequence: f.0 as i64,
+        consumed_tokens: live.consumed_tokens as i64,
+        generated_tokens: live.generated_tokens as i64,
+        token_id: -1,
+        status: 1,
+        error_code: 0,
+        reserved: 0,
+        vector: None,
+    };
+    scheduler.commit(&plan, f).unwrap();
+    scheduler
+        .complete(f, &records, ExecutionTiming::default())
+        .unwrap();
+    let park_cp = scheduler.finish(h).unwrap().unwrap();
+    let park_handle = scheduler
+        .synthetic_checkpoint_handle(park_cp)
+        .unwrap()
+        .to_owned();
+
+    // Simulate client disconnect while parked: Worker::admit reclaims `park_handle` directly,
+    // followed by EphemeralViewGuard dropping `orig_cp`.
+    scheduler
+        .reclaim_transient_synthetic_park_by_handle(&park_handle)
+        .unwrap();
+    assert!(scheduler.lookup_synthetic_checkpoint(&park_handle).unwrap().is_none());
+    scheduler.unpin_checkpoint(orig_cp).unwrap();
+    let (_, evicted) = scheduler.try_reclaim_unpinned_checkpoint(orig_cp).unwrap();
+    assert!(evicted);
+    assert_eq!(scheduler.free_page_count(), free_pages_initial);
+    assert_eq!(scheduler.free_snapshot_count(), free_snaps_initial);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+}
