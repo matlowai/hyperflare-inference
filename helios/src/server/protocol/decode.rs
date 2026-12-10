@@ -799,6 +799,13 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
     if present(body, "kvlink_tail_only") {
         options.kvlink_tail_only = flag(body, "kvlink_tail_only", false)?;
     }
+    if present(body, "kvlink_agent_id") {
+        let agent_id = field(body, "kvlink_agent_id")?;
+        if agent_id.trim().is_empty() {
+            return Err("kvlink_agent_id must be a nonempty string".into());
+        }
+        options.kvlink_agent_id = Some(agent_id.to_owned());
+    }
     if present(body, "chat_template_kwargs") {
         options.template.extend(
             body["chat_template_kwargs"]

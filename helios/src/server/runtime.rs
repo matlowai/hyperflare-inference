@@ -29,7 +29,7 @@ use crate::{
 mod kvlink;
 mod loop_detector;
 pub use loop_detector::*;
-use kvlink::{KvControlCommand, KvLinkWorkerState, PendingKvExtract};
+use kvlink::{HotSwapPark, KvControlCommand, KvLinkWorkerState, PendingKvExtract};
 
 pub struct Prompt {
     pub tokens: Vec<u32>,
@@ -80,6 +80,9 @@ pub struct Prompt {
     /// Optional synthetic KVLink checkpoint handle (`POST /v1/kv/mount` or `/v1/kv/patch`)
     /// to attach directly at admission, bypassing contiguous token-0 prefix hashing.
     pub kvlink_checkpoint_id: Option<String>,
+    /// Optional stable logical agent identifier for live `GET /v1/kv/active` and
+    /// `POST /v1/kv/hotswap` orchestration.
+    pub kvlink_agent_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -396,6 +399,16 @@ struct Incoming {
     grammar_reasoning_mode: Option<bool>,
     /// Present when this internal prefill request was launched by `POST /v1/kv/extract`.
     pending_extract: Option<PendingKvExtract>,
+    /// Initial synthetic KVLink checkpoint handle attached on first admission (preserved across
+    /// hot-swaps so `"rewind_to_prompt"` excision always targets the clean pre-`<think>` repo).
+    initial_kvlink_checkpoint_id: Option<String>,
+    /// Initial prompt token count on first admission (after synthetic prefix splicing).
+    initial_prompt_len: Option<usize>,
+    /// Intermediate synthetic checkpoints created by live `POST /v1/kv/hotswap` cycles,
+    /// released automatically when the request terminates or cancels.
+    ephemeral_hotswap_handles: Vec<String>,
+    /// Number of completed live hot-swap / excision cycles applied to this request.
+    hotswap_count: u32,
 }
 
 /// Capacity waiting is charged once per admission episode. Expiry wakes a blocked request
@@ -816,6 +829,7 @@ struct Active<'a> {
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
     pending_grammar_park: Option<GrammarPark>,
     pending_loop_break: Option<LoopBreakPark>,
+    pending_hotswap: Option<HotSwapPark>,
     loop_detector: ThinkLoopDetector,
     entropy: EntropyTracker,
 }
@@ -1526,6 +1540,10 @@ impl ModelRuntime {
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
                 pending_extract: None,
+                initial_kvlink_checkpoint_id: None,
+                initial_prompt_len: None,
+                ephemeral_hotswap_handles: Vec::new(),
+                hotswap_count: 0,
             };
             let enqueue_ns = observation
                 .filter(|timestamps| *timestamps)
@@ -2183,6 +2201,12 @@ impl<'a> Worker<'a> {
                 .as_ref()
                 .and_then(|parked| parked.carried.prompt_tokens)
                 .unwrap_or(incoming.prompt.tokens.len());
+            if incoming.initial_kvlink_checkpoint_id.is_none() {
+                incoming.initial_kvlink_checkpoint_id = incoming.prompt.kvlink_checkpoint_id.clone();
+            }
+            if incoming.initial_prompt_len.is_none() {
+                incoming.initial_prompt_len = Some(initial_prompt_tokens);
+            }
             let request_admission = match crate::model::Admission::from_continuation(
                 self.config,
                 handle,
@@ -2327,6 +2351,7 @@ impl<'a> Worker<'a> {
                 reasoning: parked.reasoning,
                 pending_grammar_park: None,
                 pending_loop_break: None,
+                pending_hotswap: None,
                 loop_detector: parked.loop_detector,
                 entropy: parked.entropy,
             });
@@ -3003,7 +3028,10 @@ impl<'a> Worker<'a> {
                             stream_chunk: true,
                         });
                     }
-                    if triggered_now && !wait_fork_replaced {
+                    if triggered_now
+                        && !wait_fork_replaced
+                        && request.pending_hotswap.is_none()
+                    {
                         eprintln!(
                             "[kvlink] loop_breaker fired: profile={} source={} reasoning_tokens={} prob={:.4}",
                             request.loop_detector.profile().as_str(),
@@ -3103,6 +3131,12 @@ impl<'a> Worker<'a> {
                         .unwrap();
                     loop_breaks.push((slot, lane.request, park));
                 }
+            } else if active.pending_hotswap.is_some() {
+                let live = self.scheduler.request(lane.request)?;
+                if !live.paused_for_park() || live.pending() != 0 {
+                    continue;
+                }
+                self.advance_paused_hotswap(slot, lane.request)?;
             }
         }
         for (slot, handle, park, pause_for_drain) in checkpoint_parks {
@@ -3132,6 +3166,7 @@ impl<'a> Worker<'a> {
                 a.request == handle
                     && a.pending_grammar_park.is_none()
                     && a.pending_loop_break.is_none()
+                    && a.pending_hotswap.is_none()
             }) {
                 self.execute_wait_fork_replace(slot, &park)?;
             }
@@ -3207,6 +3242,19 @@ impl<'a> Worker<'a> {
                     }
                     progress = true;
                     continue;
+                }
+            }
+            if let Some(request) = &mut self.active[slot] {
+                let live = self.scheduler.request(request.request)?;
+                if live.phase == RequestPhase::Finishing
+                    && live.last_use() <= self.scheduler.completed()
+                    && !live.paused_for_park()
+                    && request.pending_hotswap.is_some()
+                {
+                    if self.finalize_pending_hotswap(slot)? {
+                        progress = true;
+                        continue;
+                    }
                 }
             }
             if self.park_if_preempted(slot)? {
@@ -3405,7 +3453,9 @@ impl<'a> Worker<'a> {
                         if user_stop {
                             let handle = request.request;
                             self.scheduler.cancel(handle)?;
-                            self.clear_active_slot(slot);
+                            if let Some(removed) = self.clear_active_slot(slot) {
+                                self.cleanup_terminated_hotswap_state(removed);
+                            }
                             progress = true;
                             continue;
                         }
@@ -3442,7 +3492,9 @@ impl<'a> Worker<'a> {
                     } else {
                         self.scheduler.finish(handle)?;
                     }
-                    self.clear_active_slot(slot);
+                    if let Some(removed) = self.clear_active_slot(slot) {
+                        self.cleanup_terminated_hotswap_state(removed);
+                    }
                     progress = true;
                 }
             }
@@ -3457,7 +3509,10 @@ impl<'a> Worker<'a> {
         let Some(active) = self.active[slot].as_ref() else {
             return Ok(false);
         };
-        if active.pending_grammar_park.is_some() || active.pending_loop_break.is_some() {
+        if active.pending_grammar_park.is_some()
+            || active.pending_loop_break.is_some()
+            || active.pending_hotswap.is_some()
+        {
             return Ok(false);
         }
         let handle = active.request;
@@ -3607,13 +3662,20 @@ impl<'a> Worker<'a> {
     }
 
     fn retire(&mut self, stopped: &[RequestHandle]) -> Result<()> {
-        cancel_stopped(
-            stopped,
-            &mut self.scheduler,
-            &mut self.active,
-            &mut self.admissions,
-            &mut self.preparing_image,
-        )
+        let mut removed_all = Vec::new();
+        for (index, &handle) in stopped.iter().enumerate() {
+            if stopped[..index].contains(&handle) {
+                continue;
+            }
+            self.scheduler.cancel(handle)?;
+            if let Some(removed) = self.clear_active_slot(handle.slot as usize) {
+                removed_all.push(removed);
+            }
+        }
+        for removed in removed_all {
+            self.cleanup_terminated_hotswap_state(removed);
+        }
+        Ok(())
     }
 
     fn plan(&mut self) -> Result<(Option<ScheduledPlan>, bool)> {
@@ -4597,6 +4659,7 @@ fn clear_active_entry<'a>(
     Some(removed)
 }
 
+#[cfg(test)]
 fn cancel_stopped(
     stopped: &[RequestHandle],
     scheduler: &mut RequestScheduler,
@@ -4949,6 +5012,7 @@ mod tests {
                 include_loop_telemetry: false,
                 loop_telemetry_output: None,
                 kvlink_checkpoint_id: None,
+                kvlink_agent_id: None,
             },
             events,
             admission: Mutex::new(Some(admission)),
@@ -4971,6 +5035,10 @@ mod tests {
             restore_wait: RestoreWait::default(),
             grammar_reasoning_mode: None,
             pending_extract: None,
+            initial_kvlink_checkpoint_id: None,
+            initial_prompt_len: None,
+            ephemeral_hotswap_handles: Vec::new(),
+            hotswap_count: 0,
         };
         (
             incoming,
@@ -5261,6 +5329,7 @@ mod tests {
             reasoning: None,
             pending_grammar_park: None,
             pending_loop_break: None,
+            pending_hotswap: None,
             loop_detector: ThinkLoopDetector::new(),
             entropy: EntropyTracker::default(),
         };
@@ -5460,6 +5529,7 @@ mod tests {
             reasoning: None,
             pending_grammar_park: None,
             pending_loop_break: None,
+            pending_hotswap: None,
             loop_detector: ThinkLoopDetector::new(),
             entropy: EntropyTracker::default(),
         };

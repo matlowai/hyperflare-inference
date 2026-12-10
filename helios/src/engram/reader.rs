@@ -613,8 +613,9 @@ impl Drop for Aligned {
 #[cfg(unix)]
 struct UnixLane {
     // Drop the ring before releasing the registered staging allocation.
-    ring: IoUring,
+    ring: Option<IoUring>,
     staging: Aligned,
+    pread_fds: Vec<std::os::fd::RawFd>,
     free_slots: Vec<u16>,
     slot_read: Vec<usize>,
     in_flight: usize,
@@ -655,37 +656,79 @@ impl Drop for UnixLane {
         // Synchronously release registered fixed-buffer memlock accounting before
         // closing the ring fd so teardown does not queue locked pages behind
         // deferred io_uring exit work under RLIMIT_MEMLOCK.
-        let _ = self.ring.submitter().unregister_buffers();
+        if let Some(ring) = &self.ring {
+            let _ = ring.submitter().unregister_buffers();
+        }
     }
 }
 
 #[cfg(unix)]
 impl UnixLane {
     fn new(depth: usize, files: &[Arc<File>]) -> Result<Self> {
-        let staging = Aligned::new(depth * CHUNK)?;
-        let ring = IoUring::new(depth as u32).map_err(|e| format!("Engram io_uring: {e}"))?;
-        let buffers: Vec<_> = (0..depth)
-            .map(|i| libc::iovec {
-                iov_base: staging.at(i).cast(),
-                iov_len: CHUNK,
-            })
-            .collect();
-        // SAFETY: Each descriptor addresses `CHUNK` bytes inside `staging`, which
-        // is declared after `ring` so the kernel releases registered buffers first.
-        unsafe { ring.submitter().register_buffers(&buffers) }
-            .map_err(|e| format!("register Engram staging: {e}"))?;
         let raw_fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
-        ring.submitter()
-            .register_files(&raw_fds)
-            .map_err(|e| format!("register Engram files: {e}"))?;
-        Ok(Self {
-            ring,
-            staging,
-            free_slots: (0..depth as u16).rev().collect(),
-            slot_read: vec![0; depth],
-            in_flight: 0,
-            broken: None,
-        })
+        let can_fallback = |e: &std::io::Error| {
+            matches!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS | libc::ENOMEM | libc::EPERM)
+            )
+        };
+        match IoUring::new(depth as u32) {
+            Ok(ring) => {
+                let staging = Aligned::new(depth * CHUNK)?;
+                let buffers: Vec<_> = (0..depth)
+                    .map(|i| libc::iovec {
+                        iov_base: staging.at(i).cast(),
+                        iov_len: CHUNK,
+                    })
+                    .collect();
+                // SAFETY: Each descriptor addresses `CHUNK` bytes inside `staging`, which
+                // is declared after `ring` so the kernel releases registered buffers first.
+                match unsafe { ring.submitter().register_buffers(&buffers) } {
+                    Ok(()) => {
+                        ring.submitter()
+                            .register_files(&raw_fds)
+                            .map_err(|e| format!("register Engram files: {e}"))?;
+                        Ok(Self {
+                            ring: Some(ring),
+                            staging,
+                            pread_fds: raw_fds,
+                            free_slots: (0..depth as u16).rev().collect(),
+                            slot_read: vec![0; depth],
+                            in_flight: 0,
+                            broken: None,
+                        })
+                    }
+                    Err(e) if can_fallback(&e) => {
+                        drop(ring);
+                        drop(staging);
+                        let staging = Aligned::new(CHUNK)?;
+                        Ok(Self {
+                            ring: None,
+                            staging,
+                            pread_fds: raw_fds,
+                            free_slots: (0..depth as u16).rev().collect(),
+                            slot_read: vec![0; depth],
+                            in_flight: 0,
+                            broken: None,
+                        })
+                    }
+                    Err(e) => Err(format!("register Engram staging: {e}").into()),
+                }
+            }
+            Err(e) if can_fallback(&e) => {
+                let staging = Aligned::new(CHUNK)?;
+                Ok(Self {
+                    ring: None,
+                    staging,
+                    pread_fds: raw_fds,
+                    free_slots: (0..depth as u16).rev().collect(),
+                    slot_read: vec![0; depth],
+                    in_flight: 0,
+                    broken: None,
+                })
+            }
+            Err(e) => Err(format!("Engram io_uring: {e}").into()),
+        }
     }
 
     fn gather(
@@ -712,11 +755,14 @@ impl UnixLane {
     /// Wait for every completion already consumed by the kernel without
     /// resubmitting entries still sitting in the submission queue.
     fn drain_held(&mut self) {
-        let unconsumed = self.ring.submission().len();
+        let Some(ring) = &mut self.ring else {
+            return;
+        };
+        let unconsumed = ring.submission().len();
         let mut held = self.in_flight.saturating_sub(unconsumed);
         while held > 0 {
             let mut completed = 0usize;
-            for entry in self.ring.completion() {
+            for entry in ring.completion() {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 self.free_slots.push(entry.user_data() as u16);
                 completed += 1;
@@ -727,7 +773,7 @@ impl UnixLane {
             }
             // SAFETY: Submits nothing and passes no pointer; waits for one CQE.
             let waited = unsafe {
-                self.ring.submitter().enter::<libc::sigset_t>(
+                ring.submitter().enter::<libc::sigset_t>(
                     0,
                     1,
                     EnterFlags::GETEVENTS.bits(),
@@ -747,6 +793,76 @@ impl UnixLane {
         }
     }
 
+    fn read_pread(
+        &mut self,
+        reads: &[Read],
+        fragments: &[Fragment],
+        output: UnixOutput,
+        stats: &Stats,
+    ) -> Result<()> {
+        let mut timing = DiskTimings {
+            stats,
+            plan: 0,
+            submit: 0,
+            wait: 0,
+            complete: 0,
+        };
+        let mut queued_reads = 0u64;
+        let mut queued_bytes = 0u64;
+        for read in reads {
+            let fd = self.pread_fds[read.file];
+            let now = Instant::now();
+            let count = loop {
+                // SAFETY: `self.staging` is 4096-aligned and `read.nbytes <= CHUNK`.
+                let n = unsafe {
+                    libc::pread(
+                        fd,
+                        self.staging.at(0).cast(),
+                        read.nbytes,
+                        read.offset as libc::off_t,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
+                    stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+                    return Err(format!("Engram pread at {}: {err}", read.offset).into());
+                }
+                break n as usize;
+            };
+            let after_wait = Instant::now();
+            timing.wait += after_wait.duration_since(now).as_nanos() as u64;
+            queued_reads += 1;
+            queued_bytes += read.nbytes as u64;
+            if count < read.required {
+                stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
+                stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+                return Err(format!(
+                    "Engram pread at {} returned {count}, requires {} bytes",
+                    read.offset, read.required
+                )
+                .into());
+            }
+            for fragment in &fragments[read.fragments.clone()] {
+                unsafe {
+                    output.copy(
+                        fragment,
+                        self.staging
+                            .at(0)
+                            .add((fragment.source - read.offset) as usize),
+                    );
+                }
+            }
+            timing.complete += after_wait.elapsed().as_nanos() as u64;
+        }
+        stats.disk_reads.fetch_add(queued_reads, Ordering::Relaxed);
+        stats.disk_bytes.fetch_add(queued_bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn read(
         &mut self,
         reads: &[Read],
@@ -757,6 +873,10 @@ impl UnixLane {
         if let Some(reason) = &self.broken {
             return Err(format!("Engram io_uring lane failed earlier: {reason}").into());
         }
+        if self.ring.is_none() {
+            return self.read_pread(reads, fragments, output, stats);
+        }
+        let ring = self.ring.as_mut().unwrap();
         let mut timing = DiskTimings {
             stats,
             plan: 0,
@@ -773,7 +893,7 @@ impl UnixLane {
             let mut now = Instant::now();
             if failure.is_none() && next_read < reads.len() && !self.free_slots.is_empty() {
                 {
-                    let mut sq = self.ring.submission();
+                    let mut sq = ring.submission();
                     while next_read < reads.len() && !sq.is_full() {
                         let Some(slot) = self.free_slots.pop() else {
                             break;
@@ -809,7 +929,7 @@ impl UnixLane {
             if self.in_flight == 0 {
                 break;
             }
-            let result = self.ring.submit_and_wait(1);
+            let result = ring.submit_and_wait(1);
             let after_wait = Instant::now();
             timing.wait += after_wait.duration_since(now).as_nanos() as u64;
             match result {
@@ -831,7 +951,7 @@ impl UnixLane {
                     return Err(reason.into());
                 }
             }
-            for entry in self.ring.completion() {
+            for entry in ring.completion() {
                 self.in_flight -= 1;
                 let slot = entry.user_data() as usize;
                 let read = &reads[self.slot_read[slot]];

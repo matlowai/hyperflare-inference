@@ -201,6 +201,7 @@ pub struct Options {
     pub kvlink_compose_mode: Option<String>,
     pub kvlink_gamma: Option<f32>,
     pub kvlink_tail_only: bool,
+    pub kvlink_agent_id: Option<String>,
     pub stops: Vec<String>,
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,

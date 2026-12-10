@@ -940,6 +940,41 @@ pub(super) async fn kv_bricks(State(state): State<Arc<HttpState>>) -> Response {
     }
 }
 
+/// `GET /v1/kv/active`: Returns currently active requests (slot, agent_id, consumed/generated
+/// tokens, thinking_open, shared/private page counts) for live KV hot-swap orchestration.
+pub(super) async fn kv_active(State(state): State<Arc<HttpState>>) -> Response {
+    match state.model.kv_active().await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
+/// `POST /v1/kv/hotswap`: Live mid-decode shared-brick hot-swap, `<kv_update>` interrupt
+/// injection, and optional `<think>` history excision across one or more active agents.
+pub(super) async fn kv_hotswap(
+    State(state): State<Arc<HttpState>>,
+    request: axum::extract::Request,
+) -> Response {
+    let body = match read_kv_body(&state, request).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let req: crate::kvlink::KvHotSwapRequest = match serde_json::from_value(body) {
+        Ok(req) => req,
+        Err(err) => {
+            return error(
+                Protocol::Chat,
+                StatusCode::BAD_REQUEST,
+                format!("invalid /v1/kv/hotswap payload: {err}"),
+            );
+        }
+    };
+    match state.model.kv_hotswap(req, &state.frontend).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) => failure_response(&state, Protocol::Chat, err),
+    }
+}
+
 /// `POST /v1/kv/offload`: Offloads VRAM-resident bricks to host RAM (`MemAvailable >= 14 GiB`
 /// guard) or immutable atomic `.kvb2` files on `/mnt/weights` (rolling 24h TBW guard).
 pub(super) async fn kv_offload(

@@ -351,6 +351,33 @@ impl BpeValidPagePadder {
         Ok(out)
     }
 
+    /// Pads `tokens` to an exact `target_tokens` length (used for fixed-capacity padded buckets
+    /// so `v1 -> v2` live hot-swaps keep `delta_L == 0` with BPE-valid comment slack).
+    pub fn pad_to_exact_tokens(
+        frontend: &crate::frontend::Frontend,
+        tokens: &[u32],
+        target_tokens: usize,
+        next_tok: Option<u32>,
+    ) -> Result<Vec<u32>> {
+        if target_tokens < tokens.len() {
+            return Err(format!(
+                "padded bucket overflow: brick has {} tokens, exceeds target bucket of {} tokens",
+                tokens.len(),
+                target_tokens
+            )
+            .into());
+        }
+        let rem = target_tokens - tokens.len();
+        if rem == 0 {
+            return Ok(tokens.to_vec());
+        }
+        let pad_tokens = Self::build_pad_tokens_with_next(frontend, tokens, rem, next_tok)?;
+        let mut out = Vec::with_capacity(target_tokens);
+        out.extend_from_slice(tokens);
+        out.extend_from_slice(&pad_tokens);
+        Ok(out)
+    }
+
     /// Computes an exact `rem`-token BPE-valid pad suffix for `tokens`.
     pub fn build_pad_tokens(
         frontend: &crate::frontend::Frontend,
@@ -2589,6 +2616,7 @@ impl KvLinkGpuComposer {
         run_gdn_kernel: bool,
         local_ring_copies: &[(u64, u32, u32)],
         consumed_tokens: i64,
+        preserve_live_state: bool,
     ) -> Result<()> {
         let n_pages = src_pages.len();
         if n_pages != dst_pages.len() || n_pages != delta_pos.len() {
@@ -2925,43 +2953,45 @@ impl KvLinkGpuComposer {
             }
         }
 
-        // Stamp `consumed_tokens` (`i64`) via DtoD from the already-uploaded staging buffer.
-        if let Some(consumed_offset) = state_layout.consumed_tokens_offset {
-            let consumed_addr = dst_row_addr
-                .checked_add(consumed_offset)
-                .ok_or("consumed_tokens address overflow")?;
-            unsafe {
-                loaded.stream.copy_dtod_async(
-                    consumed_addr,
-                    d_base + consumed_stage_off,
-                    size_of::<i64>(),
-                )?;
+        if !preserve_live_state {
+            // Stamp `consumed_tokens` (`i64`) via DtoD from the already-uploaded staging buffer.
+            if let Some(consumed_offset) = state_layout.consumed_tokens_offset {
+                let consumed_addr = dst_row_addr
+                    .checked_add(consumed_offset)
+                    .ok_or("consumed_tokens address overflow")?;
+                unsafe {
+                    loaded.stream.copy_dtod_async(
+                        consumed_addr,
+                        d_base + consumed_stage_off,
+                        size_of::<i64>(),
+                    )?;
+                }
             }
-        }
 
-        // Invalidate QSA raw selector ring positions & rope (`-1i64` == `0xFF` bytes) and stamp
-        // `raw_anchor = (consumed_tokens - 1).max(0)` across all QSA layers so `RESTORE` never
-        // carries stale brick-extraction positions into the resumed sequence.
-        for &(inv_off, inv_len) in &state_layout.qsa_raw_invalidate_spans {
-            let inv_addr = dst_row_addr
-                .checked_add(inv_off)
-                .ok_or("qsa raw invalidate span address overflow")?;
-            let inv_usize =
-                usize::try_from(inv_len).map_err(|_| "qsa raw invalidate span exceeds usize")?;
-            unsafe {
-                loaded.stream.memset_d8_async(inv_addr, 0xFF, inv_usize)?;
+            // Invalidate QSA raw selector ring positions & rope (`-1i64` == `0xFF` bytes) and stamp
+            // `raw_anchor = (consumed_tokens - 1).max(0)` across all QSA layers so `RESTORE` never
+            // carries stale brick-extraction positions into the resumed sequence.
+            for &(inv_off, inv_len) in &state_layout.qsa_raw_invalidate_spans {
+                let inv_addr = dst_row_addr
+                    .checked_add(inv_off)
+                    .ok_or("qsa raw invalidate span address overflow")?;
+                let inv_usize =
+                    usize::try_from(inv_len).map_err(|_| "qsa raw invalidate span exceeds usize")?;
+                unsafe {
+                    loaded.stream.memset_d8_async(inv_addr, 0xFF, inv_usize)?;
+                }
             }
-        }
-        for &anchor_off in &state_layout.qsa_raw_anchor_offsets {
-            let anchor_addr = dst_row_addr
-                .checked_add(anchor_off)
-                .ok_or("qsa raw anchor address overflow")?;
-            unsafe {
-                loaded.stream.copy_dtod_async(
-                    anchor_addr,
-                    d_base + anchor_stage_off,
-                    size_of::<i64>(),
-                )?;
+            for &anchor_off in &state_layout.qsa_raw_anchor_offsets {
+                let anchor_addr = dst_row_addr
+                    .checked_add(anchor_off)
+                    .ok_or("qsa raw anchor address overflow")?;
+                unsafe {
+                    loaded.stream.copy_dtod_async(
+                        anchor_addr,
+                        d_base + anchor_stage_off,
+                        size_of::<i64>(),
+                    )?;
+                }
             }
         }
 
@@ -3113,6 +3143,196 @@ impl KvLinkGpuComposer {
                 run_gdn_kernel,
                 &local_ring_copies,
                 pos_target,
+                false,
+            )
+        }
+    }
+
+    /// Selective zero-copy variant of [`Self::compose_bricks_gpu`]: copies/MRoPE-shifts ONLY
+    /// the explicit `(src_page, dst_page, delta_pos)` entries that require fresh pages while
+    /// leaving zero-copy shared pages untouched, then composes `STATE_ROWS` into `dst_slot`.
+    ///
+    /// # Safety
+    /// All pages and state slot IDs must be valid live GPU allocations in `geometry`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn compose_bricks_gpu_selective(
+        &mut self,
+        geometry: &CacheGeometry,
+        state_layout: &StateRowKvLinkLayout,
+        bricks: &[BrickRecord],
+        copy_ops: &[(PageId, PageId, i64)],
+        dst_slot: StateSlotId,
+        mode: ComposeMode,
+    ) -> Result<()> {
+        if bricks.is_empty() {
+            return Err("compose_bricks_gpu_selective requires at least one brick".into());
+        }
+        validate_mount_states(bricks, mode)?;
+
+        let mut src_pages_flat = Vec::with_capacity(copy_ops.len());
+        let mut dst_pages_flat = Vec::with_capacity(copy_ops.len());
+        let mut delta_pos_flat = Vec::with_capacity(copy_ops.len());
+        for &(src_p, dst_p, delta) in copy_ops {
+            src_pages_flat.push(src_p.0);
+            dst_pages_flat.push(dst_p.0);
+            delta_pos_flat.push(delta);
+        }
+        let pos_target: i64 = bricks.iter().map(|b| b.n_tokens as i64).sum();
+
+        let row_bytes = geometry.row.unit_bytes;
+        let dst_row_addr = geometry
+            .row
+            .address
+            .checked_add(u64::from(dst_slot.0) * row_bytes)
+            .ok_or("destination state row address overflow")?;
+        let last_present_slot = bricks
+            .iter()
+            .rev()
+            .find_map(|b| b.state.slot())
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Conflict,
+                    "no brick retains STATE_ROWS for mount",
+                )
+            })?;
+        let last_row_addr = geometry
+            .row
+            .address
+            .checked_add(u64::from(last_present_slot.0) * row_bytes)
+            .ok_or("last brick state row address overflow")?;
+
+        let (gdn_src_ptrs, gdn_weights, run_gdn_kernel) = match mode {
+            ComposeMode::NaiveZero => (Vec::new(), Vec::new(), true),
+            ComposeMode::NaiveLast => (Vec::new(), Vec::new(), false),
+            ComposeMode::DecayBlend { .. } => {
+                let raw_weights = decay_blend_batch_weights(bricks.len(), mode);
+                let mut ptrs = Vec::with_capacity(bricks.len());
+                let mut weights = Vec::with_capacity(bricks.len());
+                for (brick, &w) in bricks.iter().zip(raw_weights.iter()) {
+                    if let BrickState::Present(slot) = brick.state {
+                        let addr = geometry
+                            .row
+                            .address
+                            .checked_add(u64::from(slot.0) * row_bytes)
+                            .ok_or("brick state row address overflow")?;
+                        ptrs.push(addr);
+                        weights.push(w);
+                    }
+                }
+                if ptrs.len() <= 1 {
+                    (Vec::new(), Vec::new(), false)
+                } else {
+                    if ptrs.len() < bricks.len() {
+                        let sum: f32 = weights.iter().sum();
+                        if sum > 0.0 {
+                            for w in &mut weights {
+                                *w /= sum;
+                            }
+                        }
+                    }
+                    (ptrs, weights, true)
+                }
+            }
+        };
+
+        let mut local_ring_copies: Vec<(u64, u32, u32)> = Vec::new();
+        if !state_layout.local_ring_offsets.is_empty() && state_layout.local_ring_pages > 0 {
+            let plan = plan_local_ring_page_copies(
+                bricks,
+                geometry.page_tokens.max(1) as usize,
+                state_layout.local_ring_pages as usize,
+            );
+            local_ring_copies.reserve(plan.len());
+            for (brick_idx, src_slot, dst_slot_ring) in plan {
+                if let BrickState::Present(slot) = bricks[brick_idx].state {
+                    let src_row_addr = geometry
+                        .row
+                        .address
+                        .checked_add(u64::from(slot.0) * row_bytes)
+                        .ok_or("brick local ring source state row address overflow")?;
+                    local_ring_copies.push((src_row_addr, src_slot, dst_slot_ring));
+                }
+            }
+        }
+
+        unsafe {
+            self.dispatch_batched_compose(
+                geometry,
+                state_layout,
+                &src_pages_flat,
+                &dst_pages_flat,
+                &delta_pos_flat,
+                last_row_addr,
+                dst_row_addr,
+                &gdn_src_ptrs,
+                &gdn_weights,
+                run_gdn_kernel,
+                &local_ring_copies,
+                pos_target,
+                false,
+            )
+        }
+    }
+
+    /// Executes batched page copies/MRoPE shifts for live mid-decode hot-swap (`ΔL == 0`) or
+    /// middle-span `<think>` excision (`splice_pages`), optionally preserving the exact live
+    /// `STATE_ROWS` at arbitrary non-page-aligned `t` (`preserve_live_state == true`).
+    ///
+    /// # Safety
+    /// All pages and state slot IDs must be valid live GPU allocations in `geometry`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hotswap_pages_gpu(
+        &mut self,
+        geometry: &CacheGeometry,
+        state_layout: &StateRowKvLinkLayout,
+        base_slot: StateSlotId,
+        dst_slot: StateSlotId,
+        copy_ops: &[(PageId, PageId, i64)],
+        local_ring_copies: &[(u64, u32, u32)],
+        new_consumed_tokens: u64,
+        preserve_live_state: bool,
+    ) -> Result<()> {
+        if copy_ops.is_empty()
+            && local_ring_copies.is_empty()
+            && base_slot == dst_slot
+            && preserve_live_state
+        {
+            return Ok(());
+        }
+        let mut src_pages_flat = Vec::with_capacity(copy_ops.len());
+        let mut dst_pages_flat = Vec::with_capacity(copy_ops.len());
+        let mut delta_pos_flat = Vec::with_capacity(copy_ops.len());
+        for &(src_p, dst_p, delta) in copy_ops {
+            src_pages_flat.push(src_p.0);
+            dst_pages_flat.push(dst_p.0);
+            delta_pos_flat.push(delta);
+        }
+        let row_bytes = geometry.row.unit_bytes;
+        let base_row_addr = geometry
+            .row
+            .address
+            .checked_add(u64::from(base_slot.0) * row_bytes)
+            .ok_or("hotswap base state row address overflow")?;
+        let dst_row_addr = geometry
+            .row
+            .address
+            .checked_add(u64::from(dst_slot.0) * row_bytes)
+            .ok_or("hotswap dst state row address overflow")?;
+        unsafe {
+            self.dispatch_batched_compose(
+                geometry,
+                state_layout,
+                &src_pages_flat,
+                &dst_pages_flat,
+                &delta_pos_flat,
+                base_row_addr,
+                dst_row_addr,
+                &[],
+                &[],
+                false,
+                local_ring_copies,
+                new_consumed_tokens as i64,
+                preserve_live_state,
             )
         }
     }
@@ -3219,6 +3439,7 @@ impl KvLinkGpuComposer {
                 false,
                 &local_ring_copies,
                 new_total_tokens as i64,
+                false,
             )
         }
     }
@@ -3438,6 +3659,10 @@ pub struct KvExtractRequest {
     pub chat_prefix_system: Option<String>,
     #[serde(default)]
     pub immutable: bool,
+    /// Optional fixed bucket size in pages (`target_tokens = pad_to_pages * page_tokens`),
+    /// padded with BPE-valid comment slack so `v1 -> v2` hot-swaps keep `delta_L == 0`.
+    #[serde(default)]
+    pub pad_to_pages: Option<usize>,
     #[serde(default)]
     pub core_parameters: CoreParameters,
 }
@@ -3479,6 +3704,102 @@ pub struct KvMountResponse {
     pub total_tokens: u64,
     pub n_pages: usize,
     pub compose_ms: f64,
+    #[serde(default)]
+    pub shared_pages_reused: usize,
+    #[serde(default)]
+    pub allocated_pages: usize,
+    #[serde(default)]
+    pub view_cache_hit: bool,
+}
+
+/// Active decoding/prefilling request entry returned by `GET /v1/kv/active`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct KvActiveRequestInfo {
+    pub agent_id: String,
+    pub slot: usize,
+    pub phase: String,
+    pub prompt_tokens: usize,
+    pub consumed_tokens: u64,
+    pub generated_tokens: u32,
+    pub thinking_open: bool,
+    pub checkpoint_id: Option<String>,
+    pub shared_pages_count: usize,
+    pub private_pages_count: usize,
+    pub hotswap_count: u32,
+}
+
+/// Response payload for `GET /v1/kv/active`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct KvActiveResponse {
+    pub active: Vec<KvActiveRequestInfo>,
+}
+
+/// Request payload for `POST /v1/kv/hotswap`: live mid-decode shared-brick hot-swap,
+/// `<kv_update>` interrupt injection, and optional `<think>` history excision.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct KvHotSwapRequest {
+    /// Target active `kvlink_agent_id`s to hot-swap (ignored when `all == true`).
+    #[serde(default)]
+    pub agent_ids: Vec<String>,
+    /// Target every active decoding request currently running in the worker.
+    #[serde(default)]
+    pub all: bool,
+    /// Optional brick replacement range `[page_start..page_end)` (must satisfy `ΔL == 0`
+    /// against `replacement_brick_id.n_pages` when `replacement_brick_id` is provided).
+    #[serde(default)]
+    pub page_start: usize,
+    #[serde(default)]
+    pub page_end: usize,
+    #[serde(default)]
+    pub replacement_brick_id: Option<String>,
+    /// Short interrupt text (e.g. `<kv_update ...>...</kv_update>`) prefilled right at
+    /// each target agent's decode cursor immediately after swapping pages.
+    #[serde(default)]
+    pub inject_text: Option<String>,
+    /// Optional `<think>` excision mode:
+    /// - `None` / `"none"`: preserve all `<think>` KV in place at token `t` (zero `<think>` re-prefill).
+    /// - `"rewind_to_prompt"`: drop wasted `<think>` pages back to the initial checkpoint, apply the
+    ///   patched brick, and resume cleanly with `inject_text` capsule.
+    /// - `"splice_pages"`: physically excise `[excise_page_start..excise_page_end)` from the live
+    ///   snapshot and backward-MRoPE-shift trailing pages `[excise_page_end..t_aligned)`.
+    #[serde(default)]
+    pub excise_think_mode: Option<String>,
+    #[serde(default)]
+    pub excise_page_start: Option<usize>,
+    #[serde(default)]
+    pub excise_page_end: Option<usize>,
+    #[serde(default)]
+    pub core_parameters: CoreParameters,
+}
+
+/// Per-agent receipt returned by `POST /v1/kv/hotswap`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct KvHotSwapAgentResult {
+    pub agent_id: String,
+    pub status: String,
+    pub paused_at_consumed_tokens: u64,
+    pub paused_at_generated_tokens: u32,
+    pub new_checkpoint_id: Option<String>,
+    pub new_consumed_tokens: u64,
+    pub injected_tokens: usize,
+    pub excised_pages: usize,
+    pub shared_pages_reused: usize,
+    pub allocated_pages: usize,
+    pub hotswap_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Response payload for `POST /v1/kv/hotswap`.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct KvHotSwapResponse {
+    pub results: Vec<KvHotSwapAgentResult>,
+    pub total_ms: f64,
 }
 
 /// Request payload for `POST /v1/kv/patch`.

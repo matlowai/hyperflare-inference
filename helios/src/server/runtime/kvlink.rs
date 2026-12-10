@@ -12,7 +12,7 @@
 //!   `finalize_kv_extract`, synthetic attach resolution, mid-decode rebase/rewind, and loop break).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -24,14 +24,63 @@ use std::{
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 
 use super::{
-    GenerationEvent, Incoming, LoopBreakPark, ModelRuntime, Prompt, RebasedTokens, RequestOutcome,
-    RestoreWait, RewoundTokens, Worker, format_ruled_out_marker, rebase_message_boundaries,
-    splice_rebased_prefix_tokens, splice_rewind_dead_branch_tokens, trim_incomplete_utf8_tail,
+    Active, Carried, GenerationEvent, Incoming, LoopBreakPark, ModelRuntime, Parked, Prompt,
+    RebasedTokens, RequestOutcome, RestoreWait, RewoundTokens, Worker, continuation_seed,
+    format_ruled_out_marker, rebase_message_boundaries, splice_rebased_prefix_tokens,
+    splice_rewind_dead_branch_tokens, trim_incomplete_utf8_tail,
 };
 use crate::{
     AdmissionError, Error, ExecutionError, Failure, Result,
     model::SamplingParameters,
+    scheduler::{RequestHandle, RequestPhase},
 };
+
+#[derive(Clone, Debug)]
+pub(super) enum HotSwapExciseMode {
+    None,
+    RewindToPrompt,
+    SplicePages { start_page: usize, end_page: usize },
+}
+
+pub(super) struct HotSwapPark {
+    pub batch_id: u64,
+    pub agent_id: String,
+    pub page_start: usize,
+    pub page_end: usize,
+    pub replacement_brick_id: Option<String>,
+    pub inject_tokens: Vec<u32>,
+    pub excise_mode: HotSwapExciseMode,
+    pub core_parameters: crate::model::CoreParameters,
+    pub started: std::time::Instant,
+}
+
+pub(super) struct PendingHotSwapBatch {
+    pub started: std::time::Instant,
+    pub remaining: usize,
+    pub results: Vec<crate::kvlink::KvHotSwapAgentResult>,
+    /// Shared rotated v2 physical pages created once by the first agent in a broadcast batch
+    /// when `delta != 0` on MRoPE models so every sibling agent points to the exact same 1x VRAM.
+    pub shared_shifted_v2: Option<(Vec<crate::cache::PageId>, String)>,
+    pub reply: Option<oneshot::Sender<Result<crate::kvlink::KvHotSwapResponse>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct MountViewKey {
+    pub brick_ids: Vec<String>,
+    pub mode_id: i32,
+    pub gamma_bits: u32,
+    pub params_digest: [u8; 16],
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MountedViewCacheEntry {
+    pub checkpoint_id: crate::cache::CheckpointId,
+    pub handle: String,
+    pub brick_ids: Vec<String>,
+    pub total_tokens: u64,
+    pub n_pages: usize,
+    pub persistent: bool,
+}
 
 pub(super) struct PendingKvExtract {
     pub brick_id: String,
@@ -97,6 +146,16 @@ pub(super) enum KvControlCommand {
         scale: f32,
         reply: oneshot::Sender<Result<crate::kvlink::LoraScaleResponse>>,
     },
+    Active {
+        reply: oneshot::Sender<Result<crate::kvlink::KvActiveResponse>>,
+    },
+    HotSwap {
+        request: crate::kvlink::KvHotSwapRequest,
+        core_parameters: crate::model::CoreParameters,
+        inject_tokens: Vec<u32>,
+        started: std::time::Instant,
+        reply: oneshot::Sender<Result<crate::kvlink::KvHotSwapResponse>>,
+    },
 }
 
 /// Consolidated KVLink runtime state held behind a single field on `Worker<'a>`.
@@ -117,6 +176,12 @@ pub(super) struct KvLinkWorkerState {
     pub ram_gdsf_clock: f64,
     /// Refcounted ephemeral inline-mounted view checkpoints (auto-culled at `refcount == 0`).
     pub ephemeral_views: crate::kvlink::EphemeralViewTracker,
+    /// Level-1 canonical view dedup cache: concurrent agents mounting identical brick lists
+    /// share a single `CheckpointId` and 1x physical VRAM pages (0 copies, 0 extra state slots).
+    pub mounted_views: HashMap<MountViewKey, MountedViewCacheEntry>,
+    /// In-flight multi-agent live hot-swap broadcast batches awaiting GPU snapshot drain.
+    pub hotswap_batches: HashMap<u64, PendingHotSwapBatch>,
+    pub next_hotswap_batch_id: u64,
     pub synthetic_tokens: HashMap<String, Vec<u32>>,
     pub synthetic_params: HashMap<String, [u8; 16]>,
 }
@@ -207,8 +272,27 @@ impl ModelRuntime {
             )
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?
         };
-        let body = crate::kvlink::BpeValidPagePadder::pad(frontend, &body_raw, page_tokens)
-            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let body = if let Some(pad_pages) = request.pad_to_pages {
+            if pad_pages == 0 {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "pad_to_pages must be positive",
+                ));
+            }
+            let target_tokens = pad_pages
+                .checked_mul(page_tokens)
+                .ok_or_else(|| Error::admission(AdmissionError::Invalid, "pad_to_pages overflow"))?;
+            crate::kvlink::BpeValidPagePadder::pad_to_exact_tokens(
+                frontend,
+                &body_raw,
+                target_tokens,
+                None,
+            )
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?
+        } else {
+            crate::kvlink::BpeValidPagePadder::pad(frontend, &body_raw, page_tokens)
+                .map_err(|e| e.admission_context(AdmissionError::Invalid))?
+        };
         let primer_len = primer.len();
         let endpoint_len = primer_len + body.len();
         let sentinel =
@@ -281,6 +365,7 @@ impl ModelRuntime {
             include_loop_telemetry: false,
             loop_telemetry_output: None,
             kvlink_checkpoint_id: None,
+            kvlink_agent_id: None,
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_kv_command(KvControlCommand::Extract {
@@ -585,6 +670,56 @@ impl ModelRuntime {
             )
         })?
     }
+
+    pub async fn kv_active(&self) -> Result<crate::kvlink::KvActiveResponse> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::Active { reply: reply_tx })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/active",
+            )
+        })?
+    }
+
+    pub async fn kv_hotswap(
+        &self,
+        request: crate::kvlink::KvHotSwapRequest,
+        frontend: &crate::frontend::Frontend,
+    ) -> Result<crate::kvlink::KvHotSwapResponse> {
+        let started = std::time::Instant::now();
+        if !request.all && request.agent_ids.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "kv/hotswap requires agent_ids or all=true",
+            ));
+        }
+        let core_parameters = self
+            .config
+            .contract
+            .resolve_core_parameters(&request.core_parameters)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let inject_tokens = match request.inject_text.as_deref() {
+            Some(text) if !text.is_empty() => frontend
+                .encode_ordinary(text)
+                .map_err(|e| e.admission_context(AdmissionError::Invalid))?,
+            _ => Vec::new(),
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_kv_command(KvControlCommand::HotSwap {
+            request,
+            core_parameters,
+            inject_tokens,
+            started,
+            reply: reply_tx,
+        })?;
+        reply_rx.await.map_err(|_| {
+            Error::execution(
+                ExecutionError::Worker,
+                "model worker closed before completing kv/hotswap",
+            )
+        })?
+    }
 }
 
 impl<'a> Worker<'a> {
@@ -704,6 +839,10 @@ impl<'a> Worker<'a> {
                             _events_rx: events_rx,
                             reply,
                         }),
+                        initial_kvlink_checkpoint_id: None,
+                        initial_prompt_len: None,
+                        ephemeral_hotswap_handles: Vec::new(),
+                        hotswap_count: 0,
                     };
                     self.pending.push_back(incoming);
                 }
@@ -763,6 +902,25 @@ impl<'a> Worker<'a> {
                 KvControlCommand::LoraScale { scale, reply } => {
                     let result = self.handle_lora_scale(scale);
                     let _ = reply.send(result);
+                }
+                KvControlCommand::Active { reply } => {
+                    let result = self.handle_kv_active();
+                    let _ = reply.send(result);
+                }
+                KvControlCommand::HotSwap {
+                    request,
+                    core_parameters,
+                    inject_tokens,
+                    started,
+                    reply,
+                } => {
+                    self.handle_kv_hotswap_start(
+                        request,
+                        core_parameters,
+                        inject_tokens,
+                        started,
+                        reply,
+                    );
                 }
             }
         }
@@ -859,6 +1017,12 @@ impl<'a> Worker<'a> {
         Ok(lookup.checkpoint)
     }
 
+    fn invalidate_mounted_views_for_brick(&mut self, brick_id: &str) {
+        self.kvlink
+            .mounted_views
+            .retain(|_, entry| !entry.brick_ids.iter().any(|id| id == brick_id));
+    }
+
     fn handle_kv_mount_inner(
         &mut self,
         request: crate::kvlink::KvMountRequest,
@@ -885,6 +1049,59 @@ impl<'a> Worker<'a> {
             ));
         }
         let digest = crate::kvlink::core_parameters_digest(&core_parameters);
+        let view_key = MountViewKey {
+            brick_ids: request.brick_ids.clone(),
+            mode_id: mode.mode_id(),
+            gamma_bits: mode.gamma().to_bits(),
+            params_digest: digest,
+        };
+
+        // Level-1 Canonical View Dedup: concurrent agents mounting identical brick lists share
+        // ONE `CheckpointId` and 1x physical VRAM pages (0 copies, 0 extra STATE_ROWS slots).
+        if let Some(entry) = self.kvlink.mounted_views.get_mut(&view_key) {
+            let handle = entry.handle.clone();
+            let cp_id = entry.checkpoint_id;
+            let cached_tokens = entry.total_tokens;
+            let cached_pages = entry.n_pages;
+            let still_live = self
+                .scheduler
+                .lookup_synthetic_checkpoint(&handle)
+                .ok()
+                .flatten()
+                .is_some();
+            if still_live {
+                if ephemeral {
+                    if self.kvlink.ephemeral_views.register(handle.clone(), cp_id) {
+                        if let Err(error) = self.scheduler.pin_checkpoint(cp_id) {
+                            let _ = self.kvlink.ephemeral_views.release(&handle);
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    entry.persistent = true;
+                }
+                let now_ms = crate::kvlink::unix_now_ms();
+                let gdsf_clock = self.kvlink.ram_gdsf_clock;
+                for brick in &bricks {
+                    if let Some(rec) = self.kvlink.bricks.get_mut(&brick.brick_id) {
+                        rec.freq = rec.freq.saturating_add(1);
+                        rec.last_used_ms = now_ms;
+                        rec.stamp_gdsf_h(gdsf_clock);
+                    }
+                }
+                return Ok(crate::kvlink::KvMountResponse {
+                    checkpoint_id: handle,
+                    total_tokens: cached_tokens,
+                    n_pages: cached_pages,
+                    compose_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    shared_pages_reused: cached_pages,
+                    allocated_pages: 0,
+                    view_cache_hit: true,
+                });
+            } else {
+                self.kvlink.mounted_views.remove(&view_key);
+            }
+        }
 
         // Zero-copy tail-borrowing fast path for single-brick `orig_pos_offset == 0` under
         // `naive_last` when the brick already owns a ready synthetic checkpoint handle.
@@ -929,33 +1146,83 @@ impl<'a> Worker<'a> {
                 total_tokens,
                 n_pages: total_pages,
                 compose_ms: started.elapsed().as_secs_f64() * 1000.0,
+                shared_pages_reused: total_pages,
+                allocated_pages: 0,
+                view_cache_hit: false,
             });
         }
 
-        let (dst_pages, dst_snaps) = self.scheduler.allocate_kvlink_storage(total_pages, 1)?;
+        // Zero-copy per-brick physical `PageId` sharing:
+        // Reuse source brick pages directly whenever `delta == 0` (same offset on Qwen4) OR
+        // on position-invariant / RelPos architectures (Inkling 2 Mini — even across different
+        // offsets!), allocating fresh pages ONLY for bricks that require MRoPE rotation or
+        // duplicate page occurrences within the same mount.
+        let arch = self.kvlink.state_layout.arch_profile;
+        let mut seen_pages: HashSet<crate::cache::PageId> = HashSet::with_capacity(total_pages);
+        let mut brick_plan: Vec<(bool, i64)> = Vec::with_capacity(bricks.len());
+        let mut copy_needed_pages = 0usize;
+        let mut shared_pages_reused = 0usize;
+        let mut pos_target = 0i64;
+        for brick in &bricks {
+            let delta = pos_target - brick.orig_pos_offset as i64;
+            let zero_copy_arch =
+                delta == 0 || arch != crate::kvlink::KvArchProfile::QwenMrRope;
+            let all_unique_and_owned = brick.checkpoint_id.is_some()
+                && brick.page_ids.iter().all(|p| !seen_pages.contains(p));
+            let can_share = zero_copy_arch && all_unique_and_owned;
+            if can_share {
+                for &p in &brick.page_ids {
+                    seen_pages.insert(p);
+                }
+                shared_pages_reused += brick.page_ids.len();
+            } else {
+                copy_needed_pages += brick.page_ids.len();
+            }
+            brick_plan.push((can_share, delta));
+            pos_target += brick.n_tokens as i64;
+        }
+
+        let (fresh_pages, dst_snaps) =
+            self.scheduler.allocate_kvlink_storage(copy_needed_pages, 1)?;
         let dst_snap = dst_snaps[0];
         let dst_slot = self.scheduler.snapshot_slot(dst_snap);
+        let mut final_pages = Vec::with_capacity(total_pages);
+        let mut copy_ops: Vec<(crate::cache::PageId, crate::cache::PageId, i64)> =
+            Vec::with_capacity(copy_needed_pages);
+        let mut fresh_cursor = 0usize;
+        for (brick, &(can_share, delta)) in bricks.iter().zip(brick_plan.iter()) {
+            if can_share {
+                final_pages.extend_from_slice(&brick.page_ids);
+            } else {
+                for &src_p in &brick.page_ids {
+                    let dst_p = fresh_pages[fresh_cursor];
+                    fresh_cursor += 1;
+                    final_pages.push(dst_p);
+                    copy_ops.push((src_p, dst_p, delta));
+                }
+            }
+        }
         if let (Some(geometry), Some(composer)) =
             (&self.kvlink.geometry, &mut self.kvlink.composer)
         {
             if let Err(error) = unsafe {
-                composer.compose_bricks_gpu(
+                composer.compose_bricks_gpu_selective(
                     geometry,
                     &self.kvlink.state_layout,
                     &bricks,
-                    &dst_pages,
+                    &copy_ops,
                     dst_slot,
                     mode,
                 )
             } {
                 self.scheduler
-                    .release_kvlink_storage(dst_pages, vec![dst_snap]);
+                    .release_kvlink_storage(fresh_pages, vec![dst_snap]);
                 return Err(error);
             }
         }
         let (cp_id, handle) = match self.scheduler.publish_synthetic_checkpoint(
             None,
-            &dst_pages,
+            &final_pages,
             crate::cache::StateSnapshot {
                 id: dst_snap,
                 consumed_tokens: total_tokens,
@@ -965,7 +1232,7 @@ impl<'a> Worker<'a> {
             Ok(published) => published,
             Err(error) => {
                 self.scheduler
-                    .release_kvlink_storage(dst_pages, vec![dst_snap]);
+                    .release_kvlink_storage(fresh_pages, vec![dst_snap]);
                 return Err(error);
             }
         };
@@ -978,6 +1245,17 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        self.kvlink.mounted_views.insert(
+            view_key,
+            MountedViewCacheEntry {
+                checkpoint_id: cp_id,
+                handle: handle.clone(),
+                brick_ids: request.brick_ids.clone(),
+                total_tokens,
+                n_pages: total_pages,
+                persistent: !ephemeral,
+            },
+        );
         let now_ms = crate::kvlink::unix_now_ms();
         let gdsf_clock = self.kvlink.ram_gdsf_clock;
         let mut combined_tokens = Vec::with_capacity(total_tokens as usize);
@@ -996,19 +1274,32 @@ impl<'a> Worker<'a> {
             total_tokens,
             n_pages: total_pages,
             compose_ms: started.elapsed().as_secs_f64() * 1000.0,
+            shared_pages_reused,
+            allocated_pages: copy_needed_pages,
+            view_cache_hit: false,
         })
     }
 
     fn handle_kv_release_view(&mut self, checkpoint_handle: &str) {
         if let Some(cp_id) = self.kvlink.ephemeral_views.release(checkpoint_handle) {
             let _ = self.scheduler.unpin_checkpoint(cp_id);
-            let (_, reclaimed) = self
-                .scheduler
-                .try_reclaim_unpinned_checkpoint(cp_id)
-                .unwrap_or((0, false));
-            if reclaimed {
-                self.kvlink.synthetic_tokens.remove(checkpoint_handle);
-                self.kvlink.synthetic_params.remove(checkpoint_handle);
+            let is_persistent = self
+                .kvlink
+                .mounted_views
+                .values()
+                .any(|entry| entry.handle == checkpoint_handle && entry.persistent);
+            if !is_persistent {
+                let (_, reclaimed) = self
+                    .scheduler
+                    .try_reclaim_unpinned_checkpoint(cp_id)
+                    .unwrap_or((0, false));
+                if reclaimed {
+                    self.kvlink
+                        .mounted_views
+                        .retain(|_, entry| entry.handle != checkpoint_handle);
+                    self.kvlink.synthetic_tokens.remove(checkpoint_handle);
+                    self.kvlink.synthetic_params.remove(checkpoint_handle);
+                }
             }
         }
     }
@@ -1174,6 +1465,7 @@ impl<'a> Worker<'a> {
         );
         let evicted = removed.len();
         for brick in removed {
+            self.invalidate_mounted_views_for_brick(&brick.brick_id);
             if let Some(cp_id) = brick.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
                 let (_, reclaimed) = self
@@ -1432,6 +1724,7 @@ impl<'a> Worker<'a> {
             let payload_bytes = payload.byte_len();
 
             let mut updated = snapshot.clone();
+            self.invalidate_mounted_views_for_brick(brick_id);
             updated.tier = target;
             updated.immutable |= request.immutable || target == crate::kvlink::BrickTier::Nvme;
             if strip_state {
@@ -1789,6 +2082,7 @@ impl<'a> Worker<'a> {
             return Err(err);
         }
         let registered_handle = record.checkpoint_handle.clone();
+        let brick_id_for_inval = record.brick_id.clone();
         if let Err(err) = self.kvlink.bricks.register(record) {
             let _ = self.scheduler.unpin_checkpoint(cp_id);
             if let Some(h) = registered_handle {
@@ -1797,6 +2091,7 @@ impl<'a> Worker<'a> {
             }
             return Err(err);
         }
+        self.invalidate_mounted_views_for_brick(&brick_id_for_inval);
         if let Some(old_cp) = replaced_cp
             && old_cp != cp_id
         {
@@ -2153,6 +2448,1030 @@ impl<'a> Worker<'a> {
         let mut tokens = live.tokens()[..park.exact_len].to_vec();
         tokens.push(park.replacement);
         self.park_with_tokens(slot, tokens, park.emitted, park.remaining, false, None, false)
+    }
+
+    fn handle_kv_active(&self) -> Result<crate::kvlink::KvActiveResponse> {
+        let mut active_list = Vec::new();
+        for (slot, entry) in self.active.iter().enumerate() {
+            let Some(active) = entry.as_ref() else {
+                continue;
+            };
+            if active.incoming.pending_extract.is_some() {
+                continue;
+            }
+            let Ok(live) = self.scheduler.request(active.request) else {
+                continue;
+            };
+            let agent_id = active
+                .incoming
+                .prompt
+                .kvlink_agent_id
+                .clone()
+                .unwrap_or_else(|| format!("slot-{slot}"));
+            let thinking_open = active
+                .reasoning
+                .as_ref()
+                .is_some_and(|reasoning| reasoning.reasoning_open());
+            active_list.push(crate::kvlink::KvActiveRequestInfo {
+                agent_id,
+                slot,
+                phase: format!("{:?}", live.phase),
+                prompt_tokens: live.prompt_tokens,
+                consumed_tokens: live.consumed_tokens,
+                generated_tokens: active.carried.generated_tokens + live.generated_tokens,
+                thinking_open,
+                checkpoint_id: active.incoming.prompt.kvlink_checkpoint_id.clone(),
+                shared_pages_count: live.shared_pages_count(),
+                private_pages_count: live.private_pages_count(),
+                hotswap_count: active.incoming.hotswap_count,
+            });
+        }
+        Ok(crate::kvlink::KvActiveResponse {
+            active: active_list,
+        })
+    }
+
+    fn handle_kv_hotswap_start(
+        &mut self,
+        request: crate::kvlink::KvHotSwapRequest,
+        core_parameters: crate::model::CoreParameters,
+        inject_tokens: Vec<u32>,
+        started: std::time::Instant,
+        reply: oneshot::Sender<Result<crate::kvlink::KvHotSwapResponse>>,
+    ) {
+        let excise_mode = match request.excise_think_mode.as_deref() {
+            None | Some("") | Some("none") => HotSwapExciseMode::None,
+            Some("rewind_to_prompt") => HotSwapExciseMode::RewindToPrompt,
+            Some("splice_pages") => match (request.excise_page_start, request.excise_page_end) {
+                (Some(s), Some(e)) if s < e => HotSwapExciseMode::SplicePages {
+                    start_page: s,
+                    end_page: e,
+                },
+                _ => {
+                    let _ = reply.send(Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "excise_think_mode=\"splice_pages\" requires excise_page_start < excise_page_end",
+                    )));
+                    return;
+                }
+            },
+            Some(other) => {
+                let _ = reply.send(Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!(
+                        "unsupported excise_think_mode {other:?} (expected \"none\", \"rewind_to_prompt\", or \"splice_pages\")"
+                    ),
+                )));
+                return;
+            }
+        };
+
+        if let Some(brick_id) = request.replacement_brick_id.as_deref() {
+            let resolved = match self
+                .kvlink
+                .bricks
+                .resolve_for_mount(std::slice::from_ref(&brick_id.to_owned()), &core_parameters)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                    return;
+                }
+            };
+            let repl = &resolved[0];
+            if request.page_start > request.page_end {
+                let _ = reply.send(Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "kv/hotswap requires page_start <= page_end",
+                )));
+                return;
+            }
+            let expected_pages = request.page_end - request.page_start;
+            if repl.page_ids.len() != expected_pages {
+                let _ = reply.send(Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!(
+                        "live kv/hotswap requires padded-bucket delta_L == 0: replacement brick {brick_id:?} has {} pages, but [{}..{}) expects {expected_pages} pages",
+                        repl.page_ids.len(),
+                        request.page_start,
+                        request.page_end
+                    ),
+                )));
+                return;
+            }
+        }
+
+        let mut target_slots: Vec<(usize, String, RequestHandle)> = Vec::new();
+        for (slot, entry) in self.active.iter().enumerate() {
+            let Some(active) = entry.as_ref() else {
+                continue;
+            };
+            if active.incoming.pending_extract.is_some() {
+                continue;
+            }
+            let agent_id = active
+                .incoming
+                .prompt
+                .kvlink_agent_id
+                .clone()
+                .unwrap_or_else(|| format!("slot-{slot}"));
+            let matched = request.all || request.agent_ids.iter().any(|id| id == &agent_id);
+            if !matched {
+                continue;
+            }
+            if active.pending_grammar_park.is_some()
+                || active.pending_loop_break.is_some()
+                || active.pending_hotswap.is_some()
+            {
+                continue;
+            }
+            target_slots.push((slot, agent_id, active.request));
+        }
+
+        if target_slots.is_empty() {
+            let _ = reply.send(Ok(crate::kvlink::KvHotSwapResponse {
+                results: Vec::new(),
+                total_ms: started.elapsed().as_secs_f64() * 1000.0,
+            }));
+            return;
+        }
+
+        let batch_id = self.kvlink.next_hotswap_batch_id;
+        self.kvlink.next_hotswap_batch_id = self.kvlink.next_hotswap_batch_id.wrapping_add(1);
+        let mut scheduled_count = 0usize;
+        let mut immediate_results = Vec::new();
+
+        for (slot, agent_id, handle) in target_slots {
+            let live_state = match self.scheduler.request(handle) {
+                Ok(live) => (live.pending(), live.phase, live.consumed_tokens, live.generated_tokens),
+                Err(_) => continue,
+            };
+            let (pending, phase, consumed, generated) = live_state;
+            if matches!(phase, RequestPhase::Inbound) {
+                immediate_results.push(crate::kvlink::KvHotSwapAgentResult {
+                    agent_id,
+                    status: "skipped_inbound".to_owned(),
+                    paused_at_consumed_tokens: consumed,
+                    paused_at_generated_tokens: generated,
+                    new_checkpoint_id: None,
+                    new_consumed_tokens: consumed,
+                    injected_tokens: 0,
+                    excised_pages: 0,
+                    shared_pages_reused: 0,
+                    allocated_pages: 0,
+                    hotswap_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    error: Some("request still in Inbound host restore".to_owned()),
+                });
+                continue;
+            }
+            let transition_res = if pending > 0 {
+                self.scheduler.pause_for_park(handle)
+            } else if matches!(excise_mode, HotSwapExciseMode::RewindToPrompt) {
+                self.scheduler.finish_for_park(handle)
+            } else {
+                self.scheduler.finish_for_hotswap(handle)
+            };
+            if let Err(err) = transition_res {
+                immediate_results.push(crate::kvlink::KvHotSwapAgentResult {
+                    agent_id,
+                    status: "error".to_owned(),
+                    paused_at_consumed_tokens: consumed,
+                    paused_at_generated_tokens: generated,
+                    new_checkpoint_id: None,
+                    new_consumed_tokens: consumed,
+                    injected_tokens: 0,
+                    excised_pages: 0,
+                    shared_pages_reused: 0,
+                    allocated_pages: 0,
+                    hotswap_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    error: Some(err.to_string()),
+                });
+                continue;
+            }
+            if let Some(active) = self.active[slot].as_mut() {
+                active.pending_hotswap = Some(HotSwapPark {
+                    batch_id,
+                    agent_id,
+                    page_start: request.page_start,
+                    page_end: request.page_end,
+                    replacement_brick_id: request.replacement_brick_id.clone(),
+                    inject_tokens: inject_tokens.clone(),
+                    excise_mode: excise_mode.clone(),
+                    core_parameters: core_parameters.clone(),
+                    started,
+                });
+                scheduled_count += 1;
+            }
+        }
+
+        if scheduled_count == 0 {
+            let _ = reply.send(Ok(crate::kvlink::KvHotSwapResponse {
+                results: immediate_results,
+                total_ms: started.elapsed().as_secs_f64() * 1000.0,
+            }));
+            return;
+        }
+
+        self.kvlink.hotswap_batches.insert(
+            batch_id,
+            PendingHotSwapBatch {
+                started,
+                remaining: scheduled_count,
+                results: immediate_results,
+                shared_shifted_v2: None,
+                reply: Some(reply),
+            },
+        );
+    }
+
+    pub(super) fn advance_paused_hotswap(
+        &mut self,
+        slot: usize,
+        handle: RequestHandle,
+    ) -> Result<()> {
+        let Some(active) = self.active[slot].as_ref() else {
+            return Ok(());
+        };
+        let Some(park) = active.pending_hotswap.as_ref() else {
+            return Ok(());
+        };
+        let live = self.scheduler.request(handle)?;
+        if live.error_code.is_some()
+            || matches!(park.excise_mode, HotSwapExciseMode::RewindToPrompt)
+        {
+            self.scheduler.finish_for_park(handle)
+        } else {
+            self.scheduler.finish_for_hotswap(handle)
+        }
+    }
+
+    fn record_hotswap_result(
+        &mut self,
+        batch_id: u64,
+        result: crate::kvlink::KvHotSwapAgentResult,
+    ) {
+        let finish_batch = if let Some(batch) = self.kvlink.hotswap_batches.get_mut(&batch_id) {
+            batch.results.push(result);
+            batch.remaining = batch.remaining.saturating_sub(1);
+            batch.remaining == 0
+        } else {
+            false
+        };
+        if finish_batch && let Some(mut batch) = self.kvlink.hotswap_batches.remove(&batch_id) {
+            if let Some((_, shared_handle)) = batch.shared_shifted_v2.take() {
+                self.handle_kv_release_view(&shared_handle);
+            }
+            if let Some(reply) = batch.reply.take() {
+                let _ = reply.send(Ok(crate::kvlink::KvHotSwapResponse {
+                    results: batch.results,
+                    total_ms: batch.started.elapsed().as_secs_f64() * 1000.0,
+                }));
+            }
+        }
+    }
+
+    pub(super) fn cleanup_terminated_hotswap_state(&mut self, mut active: Active<'a>) {
+        if let Some(park) = active.pending_hotswap.take() {
+            self.record_hotswap_result(
+                park.batch_id,
+                crate::kvlink::KvHotSwapAgentResult {
+                    agent_id: park.agent_id,
+                    status: "completed_before_hotswap".to_owned(),
+                    paused_at_consumed_tokens: 0,
+                    paused_at_generated_tokens: active.carried.generated_tokens,
+                    new_checkpoint_id: None,
+                    new_consumed_tokens: 0,
+                    injected_tokens: 0,
+                    excised_pages: 0,
+                    shared_pages_reused: 0,
+                    allocated_pages: 0,
+                    hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                    error: None,
+                },
+            );
+        }
+        let handles = std::mem::take(&mut active.incoming.ephemeral_hotswap_handles);
+        for handle in handles {
+            self.handle_kv_release_view(&handle);
+        }
+    }
+
+    /// Executes a pending hot-swap / `<think>` excision once the paused request has completed
+    /// its GPU drain (and `GraphKind::Snapshot` for in-place/splice modes). Returns `Ok(true)`
+    /// when the request was re-parked on the hot-swapped checkpoint, or `Ok(false)` to let
+    /// normal terminal completion proceed (e.g. if the request hit EOS or a device error first).
+    pub(super) fn finalize_pending_hotswap(&mut self, slot: usize) -> Result<bool> {
+        let Some(active_ref) = self.active[slot].as_mut() else {
+            return Ok(false);
+        };
+        let Some(park) = active_ref.pending_hotswap.take() else {
+            return Ok(false);
+        };
+        let handle = active_ref.request;
+        let carried_generated = active_ref.carried.generated_tokens;
+        let cancelled = active_ref.incoming.cancelled.load(Ordering::Acquire);
+        let live = self.scheduler.request(handle)?;
+        let paused_consumed = live.consumed_tokens;
+        let paused_generated = carried_generated + live.generated_tokens;
+        if cancelled || live.error_code.is_some() {
+            self.record_hotswap_result(
+                park.batch_id,
+                crate::kvlink::KvHotSwapAgentResult {
+                    agent_id: park.agent_id,
+                    status: "aborted_error_or_cancelled".to_owned(),
+                    paused_at_consumed_tokens: paused_consumed,
+                    paused_at_generated_tokens: paused_generated,
+                    new_checkpoint_id: None,
+                    new_consumed_tokens: paused_consumed,
+                    injected_tokens: 0,
+                    excised_pages: 0,
+                    shared_pages_reused: 0,
+                    allocated_pages: 0,
+                    hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                    error: live.error_code.map(|c| format!("device error {c}")),
+                },
+            );
+            return Ok(false);
+        }
+
+        let page_tokens = self.config.contract.cache.page_tokens.max(1);
+        let digest = crate::kvlink::core_parameters_digest(&park.core_parameters);
+        let arch = self.kvlink.state_layout.arch_profile;
+
+        let repl_brick = if let Some(brick_id) = &park.replacement_brick_id {
+            match self
+                .kvlink
+                .bricks
+                .resolve_for_mount(std::slice::from_ref(brick_id), &park.core_parameters)
+            {
+                Ok(mut list) => Some(list.remove(0)),
+                Err(err) => {
+                    self.record_hotswap_result(
+                        park.batch_id,
+                        crate::kvlink::KvHotSwapAgentResult {
+                            agent_id: park.agent_id,
+                            status: "error".to_owned(),
+                            paused_at_consumed_tokens: paused_consumed,
+                            paused_at_generated_tokens: paused_generated,
+                            new_checkpoint_id: None,
+                            new_consumed_tokens: paused_consumed,
+                            injected_tokens: 0,
+                            excised_pages: 0,
+                            shared_pages_reused: 0,
+                            allocated_pages: 0,
+                            hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                            error: Some(err.to_string()),
+                        },
+                    );
+                    return Ok(false);
+                }
+            }
+        } else {
+            None
+        };
+
+        // Branch 1: `rewind_to_prompt` — drop ALL wasted `<think>` pages, CoW-patch the clean
+        // pre-`<think>` checkpoint with `v2` (0 new KV pages when delta==0), and restart with
+        // the compact `<kv_update>` / capsule!
+        if matches!(park.excise_mode, HotSwapExciseMode::RewindToPrompt) {
+            let live = self.scheduler.request(handle)?;
+            let generated = live.generated_tokens;
+            let prompt_tokens = live.prompt_tokens;
+            let reused = live.reused_prompt_tokens();
+            let checkpoint_accounting = live.checkpoint_accounting();
+            let live_last_output_ns = live.accounting().last_output_ns;
+            let initial_len = self.active[slot]
+                .as_ref()
+                .and_then(|a| a.incoming.initial_prompt_len)
+                .unwrap_or(prompt_tokens);
+            let mut init_tokens = live.tokens()[..initial_len.min(live.tokens().len())].to_vec();
+            let initial_handle = self.active[slot]
+                .as_ref()
+                .and_then(|a| a.incoming.initial_kvlink_checkpoint_id.clone());
+
+            let Some(base_handle) = initial_handle else {
+                self.record_hotswap_result(
+                    park.batch_id,
+                    crate::kvlink::KvHotSwapAgentResult {
+                        agent_id: park.agent_id,
+                        status: "error".to_owned(),
+                        paused_at_consumed_tokens: paused_consumed,
+                        paused_at_generated_tokens: paused_generated,
+                        new_checkpoint_id: None,
+                        new_consumed_tokens: paused_consumed,
+                        injected_tokens: 0,
+                        excised_pages: 0,
+                        shared_pages_reused: 0,
+                        allocated_pages: 0,
+                        hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                        error: Some(
+                            "rewind_to_prompt requires a request admitted on a synthetic kvlink checkpoint"
+                                .to_owned(),
+                        ),
+                    },
+                );
+                return Ok(false);
+            };
+            let Some(base_id) = self.scheduler.cache().synthetic_checkpoint_id(&base_handle) else {
+                self.record_hotswap_result(
+                    park.batch_id,
+                    crate::kvlink::KvHotSwapAgentResult {
+                        agent_id: park.agent_id,
+                        status: "error".to_owned(),
+                        paused_at_consumed_tokens: paused_consumed,
+                        paused_at_generated_tokens: paused_generated,
+                        new_checkpoint_id: None,
+                        new_consumed_tokens: paused_consumed,
+                        injected_tokens: 0,
+                        excised_pages: 0,
+                        shared_pages_reused: 0,
+                        allocated_pages: 0,
+                        hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                        error: Some(format!("initial checkpoint {base_handle:?} no longer resident")),
+                    },
+                );
+                return Ok(false);
+            };
+
+            let excised_pages = live.private_pages_count();
+            let base_chain = self.scheduler.cache().page_chain(base_id)?;
+            let base_consumed = self.scheduler.cache().checkpoint(base_id)?.prefix().consumed_tokens;
+            let base_snap = self.scheduler.cache().checkpoint(base_id)?.snapshot();
+            let base_slot = self.scheduler.snapshot_slot(base_snap);
+
+            let mut patched_pages = base_chain.clone();
+            let mut copy_ops = Vec::new();
+            let mut fresh_pages = Vec::new();
+            let mut allocated_pages = 0usize;
+            let mut shared_reused = base_chain.len();
+            let mut created_shared_v2: Option<Vec<crate::cache::PageId>> = None;
+
+            if let Some(brick) = &repl_brick {
+                if park.page_end > patched_pages.len() {
+                    self.record_hotswap_result(
+                        park.batch_id,
+                        crate::kvlink::KvHotSwapAgentResult {
+                            agent_id: park.agent_id,
+                            status: "error".to_owned(),
+                            paused_at_consumed_tokens: paused_consumed,
+                            paused_at_generated_tokens: paused_generated,
+                            new_checkpoint_id: None,
+                            new_consumed_tokens: paused_consumed,
+                            injected_tokens: 0,
+                            excised_pages: 0,
+                            shared_pages_reused: 0,
+                            allocated_pages: 0,
+                            hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                            error: Some("page_end exceeds initial checkpoint pages".to_owned()),
+                        },
+                    );
+                    return Ok(false);
+                }
+                let delta = (park.page_start * page_tokens) as i64 - brick.orig_pos_offset as i64;
+                let batch_cached_v2 = self
+                    .kvlink
+                    .hotswap_batches
+                    .get(&park.batch_id)
+                    .and_then(|b| b.shared_shifted_v2.as_ref().map(|(ps, _)| ps.clone()));
+                if (delta == 0 || arch != crate::kvlink::KvArchProfile::QwenMrRope)
+                    && brick.checkpoint_id.is_some()
+                {
+                    patched_pages[park.page_start..park.page_end]
+                        .copy_from_slice(&brick.page_ids);
+                } else if let Some(cached_pages) = batch_cached_v2 {
+                    patched_pages[park.page_start..park.page_end]
+                        .copy_from_slice(&cached_pages);
+                } else {
+                    let (fp, _) = self
+                        .scheduler
+                        .allocate_kvlink_storage(brick.page_ids.len(), 0)?;
+                    for (&src_p, &dst_p) in brick.page_ids.iter().zip(fp.iter()) {
+                        copy_ops.push((src_p, dst_p, delta));
+                    }
+                    patched_pages[park.page_start..park.page_end].copy_from_slice(&fp);
+                    allocated_pages = fp.len();
+                    shared_reused = patched_pages.len().saturating_sub(allocated_pages);
+                    created_shared_v2 = Some(fp.clone());
+                    fresh_pages = fp;
+                }
+                let start_tok = (park.page_start * page_tokens).min(init_tokens.len());
+                let end_tok = (park.page_end * page_tokens).min(init_tokens.len());
+                if end_tok - start_tok == brick.tokens.len() {
+                    init_tokens[start_tok..end_tok].copy_from_slice(&brick.tokens);
+                }
+            }
+
+            let (_, cow_snaps) = match self.scheduler.allocate_kvlink_storage(0, 1) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.scheduler.release_kvlink_storage(fresh_pages, Vec::new());
+                    return Err(err);
+                }
+            };
+            let cow_snap = cow_snaps[0];
+            let cow_slot = self.scheduler.snapshot_slot(cow_snap);
+
+            if let (Some(geometry), Some(composer)) =
+                (&self.kvlink.geometry, &mut self.kvlink.composer)
+            {
+                if let Err(err) = unsafe {
+                    composer.hotswap_pages_gpu(
+                        geometry,
+                        &self.kvlink.state_layout,
+                        base_slot,
+                        cow_slot,
+                        &copy_ops,
+                        &[],
+                        base_consumed,
+                        false,
+                    )
+                } {
+                    self.scheduler
+                        .release_kvlink_storage(fresh_pages, vec![cow_snap]);
+                    return Err(err);
+                }
+            }
+
+            let (new_cp_id, new_handle) = match self.scheduler.publish_synthetic_checkpoint(
+                None,
+                &patched_pages,
+                crate::cache::StateSnapshot {
+                    id: cow_snap,
+                    consumed_tokens: base_consumed,
+                },
+                digest,
+            ) {
+                Ok(pub_cp) => pub_cp,
+                Err(err) => {
+                    self.scheduler
+                        .release_kvlink_storage(fresh_pages, vec![cow_snap]);
+                    return Err(err);
+                }
+            };
+
+            if self
+                .kvlink
+                .ephemeral_views
+                .register(new_handle.clone(), new_cp_id)
+            {
+                self.scheduler.pin_checkpoint(new_cp_id)?;
+            }
+            if let Some(v2_pages) = created_shared_v2
+                && let Some(batch) = self.kvlink.hotswap_batches.get_mut(&park.batch_id)
+                && batch.shared_shifted_v2.is_none()
+            {
+                self.kvlink.ephemeral_views.acquire(&new_handle);
+                batch.shared_shifted_v2 = Some((v2_pages, new_handle.clone()));
+            }
+            self.kvlink.synthetic_params.insert(new_handle.clone(), digest);
+
+            init_tokens.extend_from_slice(&park.inject_tokens);
+
+            // Cancel the old active slot (reclaiming ALL wasted `<think>` private pages!) and
+            // re-park on the clean patched initial repo checkpoint.
+            self.scheduler.cancel(handle)?;
+            let active = self.clear_active_slot(slot).unwrap();
+            let last_output_ns = live_last_output_ns
+                .into_iter()
+                .chain(active.carried.last_output_ns)
+                .max();
+            let remaining = active
+                .incoming
+                .prompt
+                .max_new_tokens
+                .saturating_sub(generated);
+            let mut incoming = active.incoming;
+            crate::model::prompt_metadata(&mut incoming.prompt.data)
+                .resize_text(init_tokens.len())?;
+            incoming.prompt.tokens = init_tokens;
+            incoming.prompt.kvlink_checkpoint_id = Some(new_handle.clone());
+            incoming.prompt.max_new_tokens = remaining;
+            incoming.ephemeral_hotswap_handles.push(new_handle.clone());
+            incoming.hotswap_count = incoming.hotswap_count.saturating_add(1);
+            incoming.readmitted = true;
+            incoming.host_lookup = false;
+            incoming.blocked = None;
+            incoming.clear_pool_lookup();
+            incoming.restore_wait = RestoreWait::default();
+            let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
+            let total_generated = active.carried.generated_tokens + generated;
+            incoming.prompt.sampling.seed = continuation_seed(seed, total_generated);
+            let parked = Parked {
+                checkpoint_accounting,
+                last_token: active.last_token,
+                stops: active.stops,
+                text_stops: active.text_stops,
+                held_logprobs: active.held_logprobs,
+                reasoning: active.reasoning,
+                loop_detector: active.loop_detector,
+                entropy: active.entropy,
+                carried: Carried {
+                    prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
+                    reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
+                    generated_tokens: total_generated,
+                    seed: Some(seed),
+                    last_output_ns,
+                },
+            };
+            self.parked.push_back((incoming, parked));
+            self.record_hotswap_result(
+                park.batch_id,
+                crate::kvlink::KvHotSwapAgentResult {
+                    agent_id: park.agent_id,
+                    status: "rewound_and_patched".to_owned(),
+                    paused_at_consumed_tokens: paused_consumed,
+                    paused_at_generated_tokens: total_generated,
+                    new_checkpoint_id: Some(new_handle),
+                    new_consumed_tokens: base_consumed,
+                    injected_tokens: park.inject_tokens.len(),
+                    excised_pages,
+                    shared_pages_reused: shared_reused,
+                    allocated_pages,
+                    hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                    error: None,
+                },
+            );
+            return Ok(true);
+        }
+
+        // Branch 2 & 3: Live in-place snapshot hot-swap (`None`) or middle-span `<think>`
+        // excision (`SplicePages`), preserving `<think>` KV in VRAM with ZERO 48k re-prefill!
+        let info = match self.scheduler.hotswap_snapshot_info(handle) {
+            Ok(info) => info,
+            Err(err) => {
+                self.record_hotswap_result(
+                    park.batch_id,
+                    crate::kvlink::KvHotSwapAgentResult {
+                        agent_id: park.agent_id,
+                        status: "completed_before_snapshot".to_owned(),
+                        paused_at_consumed_tokens: paused_consumed,
+                        paused_at_generated_tokens: paused_generated,
+                        new_checkpoint_id: None,
+                        new_consumed_tokens: paused_consumed,
+                        injected_tokens: 0,
+                        excised_pages: 0,
+                        shared_pages_reused: 0,
+                        allocated_pages: 0,
+                        hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                        error: Some(err.to_string()),
+                    },
+                );
+                return Ok(false);
+            }
+        };
+
+        let mut full_pages =
+            Vec::with_capacity(info.shared_pages.len() + info.complete_private_pages.len());
+        full_pages.extend_from_slice(&info.shared_pages);
+        full_pages.extend_from_slice(&info.complete_private_pages);
+
+        let live = self.scheduler.request(handle)?;
+        let mut live_tokens = live.tokens().to_vec();
+        let generated = live.generated_tokens;
+        let prompt_tokens = live.prompt_tokens;
+        let reused = live.reused_prompt_tokens();
+        let checkpoint_accounting = live.checkpoint_accounting();
+        let live_last_output_ns = live.accounting().last_output_ns;
+
+        let mut copy_ops: Vec<(crate::cache::PageId, crate::cache::PageId, i64)> = Vec::new();
+        let mut allocated_fresh: Vec<crate::cache::PageId> = Vec::new();
+        let mut created_shared_v2: Option<Vec<crate::cache::PageId>> = None;
+
+        // Step 1: Apply optional padded-bucket `v1 -> v2` brick hot-swap at `[page_start..page_end)`.
+        if let Some(brick) = &repl_brick {
+            if park.page_end > full_pages.len() {
+                self.record_hotswap_result(
+                    park.batch_id,
+                    crate::kvlink::KvHotSwapAgentResult {
+                        agent_id: park.agent_id,
+                        status: "error".to_owned(),
+                        paused_at_consumed_tokens: paused_consumed,
+                        paused_at_generated_tokens: paused_generated,
+                        new_checkpoint_id: None,
+                        new_consumed_tokens: paused_consumed,
+                        injected_tokens: 0,
+                        excised_pages: 0,
+                        shared_pages_reused: 0,
+                        allocated_pages: 0,
+                        hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                        error: Some(format!(
+                            "page_end {} exceeds live snapshot complete page count {}",
+                            park.page_end,
+                            full_pages.len()
+                        )),
+                    },
+                );
+                return Ok(false);
+            }
+            let delta = (park.page_start * page_tokens) as i64 - brick.orig_pos_offset as i64;
+            let batch_cached_v2 = self
+                .kvlink
+                .hotswap_batches
+                .get(&park.batch_id)
+                .and_then(|b| b.shared_shifted_v2.as_ref().map(|(ps, _)| ps.clone()));
+            if (delta == 0 || arch != crate::kvlink::KvArchProfile::QwenMrRope)
+                && brick.checkpoint_id.is_some()
+            {
+                full_pages[park.page_start..park.page_end].copy_from_slice(&brick.page_ids);
+            } else if let Some(cached_pages) = batch_cached_v2 {
+                full_pages[park.page_start..park.page_end].copy_from_slice(&cached_pages);
+            } else {
+                let (fp, _) = self
+                    .scheduler
+                    .allocate_kvlink_storage(brick.page_ids.len(), 0)?;
+                for (&src_p, &dst_p) in brick.page_ids.iter().zip(fp.iter()) {
+                    copy_ops.push((src_p, dst_p, delta));
+                }
+                full_pages[park.page_start..park.page_end].copy_from_slice(&fp);
+                created_shared_v2 = Some(fp.clone());
+                allocated_fresh.extend_from_slice(&fp);
+            }
+            let start_tok = (park.page_start * page_tokens).min(live_tokens.len());
+            let end_tok = (park.page_end * page_tokens).min(live_tokens.len());
+            if end_tok - start_tok == brick.tokens.len() {
+                live_tokens[start_tok..end_tok].copy_from_slice(&brick.tokens);
+            }
+        }
+
+        // Step 2: Apply optional middle-span `<think>` excision (`SplicePages`).
+        let mut excised_pages = 0usize;
+        let mut splice_bounds: Option<(usize, usize, usize)> = None;
+        let (final_pages, final_consumed_tokens, preserve_live_state, final_tokens) =
+            match park.excise_mode {
+                HotSwapExciseMode::SplicePages {
+                    start_page,
+                    end_page,
+                } => {
+                    let old_total_pages = full_pages.len();
+                    let s_p = start_page.min(old_total_pages);
+                    let e_p = end_page.min(old_total_pages);
+                    if s_p >= e_p {
+                        self.scheduler
+                            .release_kvlink_storage(allocated_fresh, Vec::new());
+                        self.record_hotswap_result(
+                            park.batch_id,
+                            crate::kvlink::KvHotSwapAgentResult {
+                                agent_id: park.agent_id,
+                                status: "error".to_owned(),
+                                paused_at_consumed_tokens: paused_consumed,
+                                paused_at_generated_tokens: paused_generated,
+                                new_checkpoint_id: None,
+                                new_consumed_tokens: paused_consumed,
+                                injected_tokens: 0,
+                                excised_pages: 0,
+                                shared_pages_reused: 0,
+                                allocated_pages: 0,
+                                hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                                error: Some(format!(
+                                    "excise range [{start_page}..{end_page}) empty against {} complete pages",
+                                    full_pages.len()
+                                )),
+                            },
+                        );
+                        return Ok(false);
+                    }
+                    excised_pages = e_p - s_p;
+                    splice_bounds = Some((old_total_pages, s_p, e_p));
+                    let excised_tokens = excised_pages * page_tokens;
+                    let tail_src = &full_pages[e_p..];
+                    let mut spliced_pages = Vec::with_capacity(s_p + tail_src.len());
+                    spliced_pages.extend_from_slice(&full_pages[..s_p]);
+                    if tail_src.is_empty() || arch != crate::kvlink::KvArchProfile::QwenMrRope {
+                        spliced_pages.extend_from_slice(tail_src);
+                    } else {
+                        let (tail_dst, _) = match self
+                            .scheduler
+                            .allocate_kvlink_storage(tail_src.len(), 0)
+                        {
+                            Ok(s) => s,
+                            Err(err) => {
+                                self.scheduler
+                                    .release_kvlink_storage(allocated_fresh, Vec::new());
+                                return Err(err);
+                            }
+                        };
+                        let neg_delta = -(excised_tokens as i64);
+                        for (&src_p, &dst_p) in tail_src.iter().zip(tail_dst.iter()) {
+                            copy_ops.push((src_p, dst_p, neg_delta));
+                        }
+                        spliced_pages.extend_from_slice(&tail_dst);
+                        allocated_fresh.extend_from_slice(&tail_dst);
+                    }
+                    let new_consumed = (spliced_pages.len() * page_tokens) as u64;
+                    let s_tok = (s_p * page_tokens).min(live_tokens.len());
+                    let e_tok = (e_p * page_tokens).min(live_tokens.len());
+                    let mut new_toks = Vec::with_capacity(
+                        live_tokens.len().saturating_sub(e_tok - s_tok) + park.inject_tokens.len(),
+                    );
+                    new_toks.extend_from_slice(&live_tokens[..s_tok]);
+                    new_toks.extend_from_slice(&live_tokens[e_tok..]);
+                    new_toks.extend_from_slice(&park.inject_tokens);
+                    (spliced_pages, new_consumed, false, new_toks)
+                }
+                _ => {
+                    live_tokens.extend_from_slice(&park.inject_tokens);
+                    (full_pages, info.consumed_tokens, true, live_tokens)
+                }
+            };
+
+        let allocated_pages = allocated_fresh.len();
+        let shared_reused = final_pages.len().saturating_sub(allocated_pages);
+
+        // Execute batched SM120 GPU copy/MRoPE shift (0 launches when `copy_ops` is empty and
+        // `preserve_live_state == true`!). When `SplicePages` changes `consumed_tokens` on
+        // `Inkling2RelPos`, also roll all `local_ring_offsets` (`page % ring_pages`) via a
+        // scratch `STATE_ROWS` slot so the 40 local sliding-window layers stay 100% aligned.
+        if let (Some(geometry), Some(composer)) =
+            (&self.kvlink.geometry, &mut self.kvlink.composer)
+        {
+            let ring_pages = self.kvlink.state_layout.local_ring_pages as usize;
+            let need_ring_roll = !self.kvlink.state_layout.local_ring_offsets.is_empty()
+                && ring_pages > 0
+                && excised_pages > 0
+                && splice_bounds.is_some();
+            if need_ring_roll {
+                let (old_total_pages, s_p, _e_p) = splice_bounds.unwrap();
+                let new_total_pages = final_pages.len();
+                let row_bytes = geometry.row.unit_bytes;
+                let src_row_addr = geometry
+                    .row
+                    .address
+                    .checked_add(u64::from(info.snapshot_slot.0) * row_bytes)
+                    .ok_or("splice local ring source row overflow")?;
+                let mut local_ring_copies: Vec<(u64, u32, u32)> = Vec::new();
+                let old_win_start = old_total_pages.saturating_sub(ring_pages);
+                let new_win_start = new_total_pages.saturating_sub(ring_pages);
+                for new_p in new_win_start..new_total_pages {
+                    let old_p = if new_p < s_p {
+                        new_p
+                    } else {
+                        new_p + excised_pages
+                    };
+                    if old_p >= old_win_start && old_p < old_total_pages {
+                        local_ring_copies.push((
+                            src_row_addr,
+                            (old_p % ring_pages) as u32,
+                            (new_p % ring_pages) as u32,
+                        ));
+                    }
+                }
+                let (_, scratch_snaps) = match self.scheduler.allocate_kvlink_storage(0, 1) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.scheduler
+                            .release_kvlink_storage(allocated_fresh, Vec::new());
+                        return Err(err);
+                    }
+                };
+                let scratch_snap = scratch_snaps[0];
+                let scratch_slot = self.scheduler.snapshot_slot(scratch_snap);
+                let gpu_res = unsafe {
+                    composer
+                        .hotswap_pages_gpu(
+                            geometry,
+                            &self.kvlink.state_layout,
+                            info.snapshot_slot,
+                            scratch_slot,
+                            &copy_ops,
+                            &local_ring_copies,
+                            final_consumed_tokens,
+                            false,
+                        )
+                        .and_then(|_| {
+                            composer.hotswap_pages_gpu(
+                                geometry,
+                                &self.kvlink.state_layout,
+                                scratch_slot,
+                                info.snapshot_slot,
+                                &[],
+                                &[],
+                                final_consumed_tokens,
+                                true,
+                            )
+                        })
+                };
+                self.scheduler
+                    .release_kvlink_storage(Vec::new(), vec![scratch_snap]);
+                if let Err(err) = gpu_res {
+                    self.scheduler
+                        .release_kvlink_storage(allocated_fresh, Vec::new());
+                    return Err(err);
+                }
+            } else if let Err(err) = unsafe {
+                composer.hotswap_pages_gpu(
+                    geometry,
+                    &self.kvlink.state_layout,
+                    info.snapshot_slot,
+                    info.snapshot_slot,
+                    &copy_ops,
+                    &[],
+                    final_consumed_tokens,
+                    preserve_live_state,
+                )
+            } {
+                self.scheduler
+                    .release_kvlink_storage(allocated_fresh, Vec::new());
+                return Err(err);
+            }
+        }
+
+        let (new_cp_id, new_handle) = match self.scheduler.finish_as_synthetic_hotswap(
+            handle,
+            &final_pages,
+            final_consumed_tokens,
+            digest,
+        ) {
+            Ok(published) => published,
+            Err(err) => {
+                self.scheduler
+                    .release_kvlink_storage(allocated_fresh, Vec::new());
+                return Err(err);
+            }
+        };
+
+        if self
+            .kvlink
+            .ephemeral_views
+            .register(new_handle.clone(), new_cp_id)
+        {
+            self.scheduler.pin_checkpoint(new_cp_id)?;
+        }
+        if let Some(v2_pages) = created_shared_v2
+            && let Some(batch) = self.kvlink.hotswap_batches.get_mut(&park.batch_id)
+            && batch.shared_shifted_v2.is_none()
+        {
+            self.kvlink.ephemeral_views.acquire(&new_handle);
+            batch.shared_shifted_v2 = Some((v2_pages, new_handle.clone()));
+        }
+        self.kvlink.synthetic_params.insert(new_handle.clone(), digest);
+
+        let active = self.clear_active_slot(slot).unwrap();
+        let last_output_ns = live_last_output_ns
+            .into_iter()
+            .chain(active.carried.last_output_ns)
+            .max();
+        let remaining = active
+            .incoming
+            .prompt
+            .max_new_tokens
+            .saturating_sub(generated);
+        let mut incoming = active.incoming;
+        crate::model::prompt_metadata(&mut incoming.prompt.data)
+            .resize_text(final_tokens.len())?;
+        incoming.prompt.tokens = final_tokens;
+        incoming.prompt.kvlink_checkpoint_id = Some(new_handle.clone());
+        incoming.prompt.max_new_tokens = remaining;
+        incoming.ephemeral_hotswap_handles.push(new_handle.clone());
+        incoming.hotswap_count = incoming.hotswap_count.saturating_add(1);
+        incoming.readmitted = true;
+        incoming.host_lookup = false;
+        incoming.blocked = None;
+        incoming.clear_pool_lookup();
+        incoming.restore_wait = RestoreWait::default();
+        let seed = active.carried.seed.unwrap_or(incoming.prompt.sampling.seed);
+        let total_generated = active.carried.generated_tokens + generated;
+        incoming.prompt.sampling.seed = continuation_seed(seed, total_generated);
+        let parked = Parked {
+            checkpoint_accounting,
+            last_token: active.last_token,
+            stops: active.stops,
+            text_stops: active.text_stops,
+            held_logprobs: active.held_logprobs,
+            reasoning: active.reasoning,
+            loop_detector: active.loop_detector,
+            entropy: active.entropy,
+            carried: Carried {
+                prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(prompt_tokens)),
+                reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(reused)),
+                generated_tokens: total_generated,
+                seed: Some(seed),
+                last_output_ns,
+            },
+        };
+        self.parked.push_back((incoming, parked));
+        let status = if excised_pages > 0 {
+            "hotswapped_and_excised"
+        } else {
+            "hotswapped"
+        };
+        self.record_hotswap_result(
+            park.batch_id,
+            crate::kvlink::KvHotSwapAgentResult {
+                agent_id: park.agent_id,
+                status: status.to_owned(),
+                paused_at_consumed_tokens: paused_consumed,
+                paused_at_generated_tokens: total_generated,
+                new_checkpoint_id: Some(new_handle),
+                new_consumed_tokens: final_consumed_tokens,
+                injected_tokens: park.inject_tokens.len(),
+                excised_pages,
+                shared_pages_reused: shared_reused,
+                allocated_pages,
+                hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+                error: None,
+            },
+        );
+        Ok(true)
     }
 }
 

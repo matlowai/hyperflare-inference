@@ -222,6 +222,7 @@ impl Fixture {
             include_loop_telemetry: false,
             loop_telemetry_output: None,
             kvlink_checkpoint_id: None,
+            kvlink_agent_id: None,
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,

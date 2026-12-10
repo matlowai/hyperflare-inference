@@ -588,6 +588,7 @@ pub(super) fn prepare_validated_inference(
             include_loop_telemetry: opts.include_loop_telemetry,
             loop_telemetry_output,
             kvlink_checkpoint_id: opts.kvlink_checkpoint_id.clone(),
+            kvlink_agent_id: opts.kvlink_agent_id.clone(),
         },
         output,
         rendered_prompt: rendered.text,

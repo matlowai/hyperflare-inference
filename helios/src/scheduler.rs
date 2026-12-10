@@ -238,6 +238,18 @@ struct ConditionedWindow {
     patches: VecDeque<usize>,
 }
 
+/// Snapshot metadata captured for a paused live request prior to KVLink hot-swap publication.
+#[derive(Clone, Debug)]
+pub struct HotswapSnapshotInfo {
+    pub shared_pages: Vec<PageId>,
+    pub complete_private_pages: Vec<PageId>,
+    pub snapshot_id: SnapshotId,
+    pub snapshot_slot: StateSlotId,
+    pub consumed_tokens: u64,
+    pub prefix_tokens: u64,
+    pub last_use: Fence,
+}
+
 pub struct LiveRequest {
     pub image_slot: Option<usize>,
     conditioned_features: Option<Vec<std::ops::Range<usize>>>,
@@ -429,6 +441,12 @@ impl LiveRequest {
     }
     pub fn pages(&self) -> impl Iterator<Item = PageId> + '_ {
         self.shared_pages.iter().chain(&self.private_pages).copied()
+    }
+    pub fn shared_pages_count(&self) -> usize {
+        self.shared_pages.len()
+    }
+    pub fn private_pages_count(&self) -> usize {
+        self.private_pages.len()
     }
 }
 
@@ -1690,14 +1708,24 @@ impl RequestScheduler {
     /// returns its unused reservation and retains its state in a terminal checkpoint when
     /// KV backing allows; a preempted request is readmitted by the runtime.
     fn finish_early(&mut self, handle: RequestHandle, preempted: bool) -> Result<()> {
+        self.finish_early_inner(handle, preempted, false)
+    }
+
+    fn finish_early_inner(
+        &mut self,
+        handle: RequestHandle,
+        preempted: bool,
+        allow_synthetic_snapshot: bool,
+    ) -> Result<()> {
         let now_ns = self.now_ns;
         let request = self.request_mut(handle)?;
         request.preempted = preempted;
         request.phase = RequestPhase::Finishing;
-        if request.consumed_tokens <= request.prefix_tokens
+        if (request.consumed_tokens <= request.prefix_tokens && !allow_synthetic_snapshot)
+            || request.consumed_tokens == 0
             || request.error_code.is_some()
             || request.deferred_prefill
-            || request.synthetic_attached
+            || (request.synthetic_attached && !allow_synthetic_snapshot)
         {
             return Ok(());
         }
@@ -1706,10 +1734,22 @@ impl RequestScheduler {
             role: RetentionRole::Endpoint,
             consumed_tokens: request.consumed_tokens,
         };
-        let gain_tokens = request.consumed_tokens.saturating_sub(request.prefix_tokens);
+        let gain_tokens = request
+            .consumed_tokens
+            .saturating_sub(request.prefix_tokens)
+            .max(1);
         let unused = std::mem::take(&mut request.reserved_pages);
         self.free_pages.extend(unused);
-        if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_tokens))? {
+        let acquired = if let Some(snapshot) = self.retain_snapshot(rank, Some(gain_tokens))? {
+            Some(snapshot)
+        } else if allow_synthetic_snapshot {
+            // Unrestricted unpinned fallback for live hot-swap snapshot capture.
+            let _ = self.ensure_resources(0, 1);
+            self.reserve_snapshot(0)
+        } else {
+            None
+        };
+        if let Some(snapshot) = acquired {
             let request = self.request_mut(handle)?;
             request.terminal_snapshot = Some(snapshot);
             request.phase = RequestPhase::Snapshot;
@@ -3799,6 +3839,154 @@ impl RequestScheduler {
             RequestPhase::Snapshot if has_terminal => Ok(()),
             _ => self.finish_early(handle, false),
         }
+    }
+
+    /// Transitions a live request with no pending GPU work to terminal snapshot capture for
+    /// live mid-decode KV hot-swap, even when `request.synthetic_attached == true`.
+    pub fn finish_for_hotswap(&mut self, handle: RequestHandle) -> Result<()> {
+        let request = self.request(handle)?;
+        if request.pending != 0 || request.phase == RequestPhase::Inbound {
+            return Err(
+                "finishing for hotswap requires a live request with no pending GPU work".into(),
+            );
+        }
+        if let Some(capture) = request.boundary_capture
+            && matches!(capture.kind, BoundaryKind::ConditionedWindow)
+        {
+            return Err("cannot hotswap during a conditioned-window boundary capture".into());
+        }
+        let now_ns = self.now_ns;
+        let phase = request.phase;
+        let has_boundary = request.boundary_capture.is_some();
+        let has_terminal = request.terminal_snapshot.is_some();
+        self.request_mut(handle)?.paused_for_park = false;
+        match phase {
+            RequestPhase::Finishing => Ok(()),
+            RequestPhase::Snapshot if has_boundary => {
+                let request = self.request_mut(handle)?;
+                request.boundary_capture.as_mut().unwrap().resume = RequestPhase::Finishing;
+                request.accounting.terminal_since_ns.get_or_insert(now_ns);
+                Ok(())
+            }
+            RequestPhase::Snapshot if has_terminal => Ok(()),
+            _ => self.finish_early_inner(handle, false, true),
+        }
+    }
+
+    /// Inspects a paused/snapshotted finishing request right before publishing a hot-swapped
+    /// synthetic checkpoint from its live KV pages + `STATE_ROWS` snapshot.
+    pub fn hotswap_snapshot_info(&self, handle: RequestHandle) -> Result<HotswapSnapshotInfo> {
+        let request = self.request(handle)?;
+        if request.phase != RequestPhase::Finishing
+            || request.last_use > self.completed
+            || !request.terminal_snapshot_ready
+        {
+            return Err(
+                "hotswap snapshot info requires a finished request with ready terminal snapshot"
+                    .into(),
+            );
+        }
+        let snapshot_id = request
+            .terminal_snapshot
+            .ok_or("hotswap snapshot info missing terminal_snapshot")?;
+        let page_tokens = self.capabilities.page_tokens.max(1);
+        let complete_total = (request.consumed_tokens as usize) / page_tokens;
+        let shared_len = request.shared_pages.len();
+        let complete_private = complete_total.saturating_sub(shared_len);
+        if complete_private > request.private_pages.len() {
+            return Err(format!(
+                "hotswap snapshot expected {complete_private} complete private pages, found {}",
+                request.private_pages.len()
+            )
+            .into());
+        }
+        Ok(HotswapSnapshotInfo {
+            shared_pages: request.shared_pages.clone(),
+            complete_private_pages: request.private_pages[..complete_private].to_vec(),
+            snapshot_id,
+            snapshot_slot: self.snapshot_slot(snapshot_id),
+            consumed_tokens: request.consumed_tokens,
+            prefix_tokens: request.prefix_tokens,
+            last_use: request.last_use,
+        })
+    }
+
+    /// Publishes an immutable synthetic checkpoint from a finished hot-swap request's
+    /// `terminal_snapshot` + caller-constructed `final_pages` (mixing zero-copy shared pages,
+    /// retained private pages, and optional CoW replacement/shifted pages), then retires the
+    /// live slot cleanly without double-freeing transferred pages or leaking excised pages.
+    pub fn finish_as_synthetic_hotswap(
+        &mut self,
+        handle: RequestHandle,
+        final_pages: &[PageId],
+        final_consumed_tokens: u64,
+        core_parameters_digest: [u8; 16],
+    ) -> Result<(CheckpointId, String)> {
+        let request = self.request(handle)?;
+        if request.phase != RequestPhase::Finishing
+            || request.last_use > self.completed
+            || !request.terminal_snapshot_ready
+        {
+            return Err(
+                "synthetic hotswap publication requires a finished request with ready terminal snapshot"
+                    .into(),
+            );
+        }
+        let snap_id = request
+            .terminal_snapshot
+            .ok_or("synthetic hotswap missing terminal_snapshot")?;
+        let last_use = request.last_use;
+        let epoch = self.cache.new_use_epoch()?;
+        // Publish BEFORE unpinning `request.prefix` so every retained shared page has its
+        // `shared_pages.refs` incremented while still pinned.
+        let (cp_id, cp_handle) = self.cache.publish_synthetic_checkpoint(
+            None,
+            final_pages,
+            StateSnapshot {
+                id: snap_id,
+                consumed_tokens: final_consumed_tokens,
+            },
+            core_parameters_digest,
+            last_use,
+            RetentionRole::Endpoint,
+            epoch,
+        )?;
+        self.mark_skip_host_offload(cp_id);
+        self.stats.snapshot_publications += 1;
+
+        if self.snapshot_discovery == Some(handle) {
+            self.snapshot_discovery = None;
+        }
+        let mut request = self.slots[handle.slot as usize].request.take().unwrap();
+        if let Some(guard) = request.anchor_guard.take() {
+            self.release_snapshot(guard);
+        }
+        // Any private page transferred into `final_pages` is now owned by `self.cache`;
+        // all other private pages (trailing partial page + excised pages) return to `free_pages`.
+        let transferred: std::collections::HashSet<PageId> =
+            final_pages.iter().copied().collect();
+        request.private_pages.retain(|p| !transferred.contains(p));
+        if let Some(prefix) = request.prefix {
+            self.cache.unpin(prefix)?;
+        }
+        self.slots[handle.slot as usize].retiring = true;
+        request.private_pages.extend(request.reserved_pages);
+        self.retired.push(RetiredRequest {
+            image_slot: request.image_slot,
+            pages: request.private_pages,
+            snapshots: [
+                None, // `snap_id` transferred to `cp_id`
+                request.message_snapshot,
+                request.prompt_snapshot,
+                request.window_snapshot,
+                request.checkpoint_capture.map(|capture| capture.snapshot),
+            ],
+            slot: handle.slot as usize,
+            through: last_use,
+        });
+        self.advance_retirement(self.completed)?;
+        self.refill_reservations()?;
+        Ok((cp_id, cp_handle))
     }
 
     /// Cancels scheduling immediately; resources remain reserved through last GPU use.
