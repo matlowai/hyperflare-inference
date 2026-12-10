@@ -352,7 +352,11 @@ impl BpeValidPagePadder {
     }
 
     /// Pads `tokens` to an exact `target_tokens` length (used for fixed-capacity padded buckets
-    /// so `v1 -> v2` live hot-swaps keep `delta_L == 0` with BPE-valid comment slack).
+    /// so `v1 -> v2` live hot-swaps keep `delta_L == 0` with BPE-valid non-repetitive comment slack).
+    ///
+    /// For wide slacks (`rem > 24`), emits uniquely numbered Python comment lines (`# kvlink_pad_0001`…)
+    /// instead of repeating `# - - -`, preventing autoregressive dash-loop attractors on hybrid-GDN models
+    /// like Qwen4 while maintaining exact BPE round-trip validity across the left seam.
     pub fn pad_to_exact_tokens(
         frontend: &crate::frontend::Frontend,
         tokens: &[u32],
@@ -371,10 +375,65 @@ impl BpeValidPagePadder {
         if rem == 0 {
             return Ok(tokens.to_vec());
         }
-        let pad_tokens = Self::build_pad_tokens_with_next(frontend, tokens, rem, next_tok)?;
         let mut out = Vec::with_capacity(target_tokens);
         out.extend_from_slice(tokens);
-        out.extend_from_slice(&pad_tokens);
+
+        // Build non-repetitive numbered comment lines when slack is wider than 24 tokens,
+        // leaving a small exact alignment remainder (<= 24 tokens) for `build_pad_tokens_with_next`.
+        let mut remaining = rem;
+        if remaining > 24 {
+            let seam_ctx = &out[out.len().saturating_sub(4)..];
+            let seam_text = frontend.decode(seam_ctx, false).ok();
+            let needs_leading_nl = seam_text
+                .as_deref()
+                .map(|t| !t.ends_with('\n'))
+                .unwrap_or(true);
+            let mut body_slack = String::new();
+            if needs_leading_nl {
+                body_slack.push('\n');
+            }
+            let mut accepted_ids: Vec<u32> = Vec::new();
+            let mut slot_no = 1usize;
+            while remaining > 24 && slot_no <= 2048 {
+                let line = format!("# kvlink_reserved_bucket_slot_{slot_no:04}\n");
+                let mut cand = body_slack.clone();
+                cand.push_str(&line);
+                let Ok(cand_ids) = frontend.encode_ordinary(&cand) else {
+                    break;
+                };
+                if cand_ids.len() + 12 > rem {
+                    break;
+                }
+                // Verify standalone + left-seam BPE non-merging on first accepted chunk.
+                let seam_ok = if let Some(ctx_t) = seam_text.as_deref() {
+                    let mut joined = String::with_capacity(ctx_t.len() + cand.len());
+                    joined.push_str(ctx_t);
+                    joined.push_str(&cand);
+                    frontend.encode_ordinary(&joined).is_ok_and(|j| {
+                        j.len() == seam_ctx.len() + cand_ids.len()
+                            && &j[..seam_ctx.len()] == seam_ctx
+                            && &j[seam_ctx.len()..] == cand_ids.as_slice()
+                    })
+                } else {
+                    true
+                };
+                if !seam_ok {
+                    break;
+                }
+                body_slack = cand;
+                accepted_ids = cand_ids;
+                remaining = rem - accepted_ids.len();
+                slot_no += 1;
+            }
+            if !accepted_ids.is_empty() {
+                out.extend_from_slice(&accepted_ids);
+            }
+        }
+
+        if remaining > 0 {
+            let pad_tokens = Self::build_pad_tokens_with_next(frontend, &out, remaining, next_tok)?;
+            out.extend_from_slice(&pad_tokens);
+        }
         Ok(out)
     }
 

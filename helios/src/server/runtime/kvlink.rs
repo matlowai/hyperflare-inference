@@ -2845,6 +2845,19 @@ impl<'a> Worker<'a> {
                 .and_then(|a| a.incoming.initial_prompt_len)
                 .unwrap_or(prompt_tokens);
             let mut init_tokens = live.tokens()[..initial_len.min(live.tokens().len())].to_vec();
+            // If the model emitted its reasoning-open delimiter right after `initial_len`
+            // (e.g., WARMIND/Gemma `<ctrl94>thought` as token #0 while the SSE client is already
+            // inside `reasoning_content`), preserve that opening delimiter so `inject_tokens` lands
+            // inside the open thought block and the model later emits the matching close delimiter.
+            if let Some(rp) = self.config.contract.frontend.reasoning.as_ref()
+                && !rp.open.is_empty()
+                && let Ok(open_toks) = self.frontend.encode(&rp.open, false)
+                && !open_toks.is_empty()
+                && live.tokens().len() >= initial_len + open_toks.len()
+                && live.tokens()[initial_len..initial_len + open_toks.len()] == open_toks[..]
+            {
+                init_tokens.extend_from_slice(&open_toks);
+            }
             let initial_handle = self.active[slot]
                 .as_ref()
                 .and_then(|a| a.incoming.initial_kvlink_checkpoint_id.clone());
@@ -2971,6 +2984,15 @@ impl<'a> Worker<'a> {
             let cow_snap = cow_snaps[0];
             let cow_slot = self.scheduler.snapshot_slot(cow_snap);
 
+            let effective_base_slot = if let Some(brick) = &repl_brick
+                && park.page_end == patched_pages.len()
+                && let Some(repl_slot) = brick.state.slot()
+            {
+                repl_slot
+            } else {
+                base_slot
+            };
+
             if let (Some(geometry), Some(composer)) =
                 (&self.kvlink.geometry, &mut self.kvlink.composer)
             {
@@ -2978,7 +3000,7 @@ impl<'a> Worker<'a> {
                     composer.hotswap_pages_gpu(
                         geometry,
                         &self.kvlink.state_layout,
-                        base_slot,
+                        effective_base_slot,
                         cow_slot,
                         &copy_ops,
                         &[],
@@ -3045,7 +3067,16 @@ impl<'a> Worker<'a> {
                 .resize_text(init_tokens.len())?;
             incoming.prompt.tokens = init_tokens;
             incoming.prompt.kvlink_checkpoint_id = Some(new_handle.clone());
+            // Advance clean base checkpoint so multi-hop rewinds never revert earlier swaps!
+            incoming.initial_kvlink_checkpoint_id = Some(new_handle.clone());
             incoming.prompt.max_new_tokens = remaining;
+            // Release superseded intermediate hotswap checkpoint handles to avoid SnapshotId pinning leaks.
+            let old_handles = std::mem::take(&mut incoming.ephemeral_hotswap_handles);
+            for old_h in old_handles {
+                if old_h != new_handle {
+                    self.handle_kv_release_view(&old_h);
+                }
+            }
             incoming.ephemeral_hotswap_handles.push(new_handle.clone());
             incoming.hotswap_count = incoming.hotswap_count.saturating_add(1);
             incoming.readmitted = true;
@@ -3421,6 +3452,14 @@ impl<'a> Worker<'a> {
         incoming.prompt.tokens = final_tokens;
         incoming.prompt.kvlink_checkpoint_id = Some(new_handle.clone());
         incoming.prompt.max_new_tokens = remaining;
+        // Release superseded intermediate hotswap checkpoint handles (keep initial base + new_handle).
+        let base_keep = incoming.initial_kvlink_checkpoint_id.clone();
+        let old_handles = std::mem::take(&mut incoming.ephemeral_hotswap_handles);
+        for old_h in old_handles {
+            if old_h != new_handle && base_keep.as_deref() != Some(old_h.as_str()) {
+                self.handle_kv_release_view(&old_h);
+            }
+        }
         incoming.ephemeral_hotswap_handles.push(new_handle.clone());
         incoming.hotswap_count = incoming.hotswap_count.saturating_add(1);
         incoming.readmitted = true;

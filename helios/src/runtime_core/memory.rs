@@ -1531,7 +1531,10 @@ impl NativeModel {
             })?;
             Some(layout)
         } else {
-            None
+            // Preserve codec_fields on runtime CacheGeometry even when lossless compression
+            // is off so KVLink always discovers GDN recurrent spans & QSA raw rings under
+            // default flags (offload/transfer.rs clears its own copy when profile.is_none()).
+            contract.cache.codec_layout.as_ref()
         };
         let mut geometry = if cfg.enabled() {
             let execution_rows = execution_row_count(active as u64, width)?;
