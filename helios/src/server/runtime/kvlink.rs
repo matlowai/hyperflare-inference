@@ -61,10 +61,14 @@ pub(super) enum KvControlCommand {
         request: crate::kvlink::KvMountRequest,
         core_parameters: crate::model::CoreParameters,
         ephemeral: bool,
+        cache_manifest: bool,
         started: std::time::Instant,
         reply: oneshot::Sender<Result<crate::kvlink::KvMountResponse>>,
     },
     ReleaseView {
+        checkpoint_handle: String,
+    },
+    ReleaseManifestView {
         checkpoint_handle: String,
     },
     Patch {
@@ -117,6 +121,9 @@ pub(super) struct KvLinkWorkerState {
     pub ram_gdsf_clock: f64,
     /// Refcounted ephemeral inline-mounted view checkpoints (auto-culled at `refcount == 0`).
     pub ephemeral_views: crate::kvlink::EphemeralViewTracker,
+    /// Bounded LRU cache of `H_bus` manifest root views backing `(H_bus, tail_token_ids)`
+    /// linear prefix caching behind `kvlink_brick_ids + kvlink_tail_only=true`.
+    pub manifest_views: crate::kvlink::ManifestViewCache,
     pub synthetic_tokens: HashMap<String, Vec<u32>>,
     pub synthetic_params: HashMap<String, [u8; 16]>,
 }
@@ -269,6 +276,7 @@ impl ModelRuntime {
             loop_telemetry_output: None,
             kvlink_checkpoint_id: None,
             kvlink_tail_only: false,
+            kvlink_tail_cache: false,
             explicit_output_limit: false,
         };
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -293,7 +301,7 @@ impl ModelRuntime {
         &self,
         request: crate::kvlink::KvMountRequest,
     ) -> Result<crate::kvlink::KvMountResponse> {
-        self.kv_mount_mode(request, false).await
+        self.kv_mount_mode(request, false, false).await
     }
 
     /// Atomically composes and pins an ephemeral inline View checkpoint (`refcount = 1`) for
@@ -302,13 +310,24 @@ impl ModelRuntime {
         &self,
         request: crate::kvlink::KvMountRequest,
     ) -> Result<crate::kvlink::KvMountResponse> {
-        self.kv_mount_mode(request, true).await
+        self.kv_mount_mode(request, true, false).await
+    }
+
+    /// Borrows a cached `H_bus` manifest root view (or composes + pins one into the bounded
+    /// `ManifestViewCache` LRU) for `/v1/chat/completions` with `kvlink_brick_ids` +
+    /// `kvlink_tail_only = true`, enabling `(H_bus, tail_token_ids)` linear prefix caching.
+    pub async fn kv_mount_cached_manifest(
+        &self,
+        request: crate::kvlink::KvMountRequest,
+    ) -> Result<crate::kvlink::KvMountResponse> {
+        self.kv_mount_mode(request, false, true).await
     }
 
     async fn kv_mount_mode(
         &self,
         request: crate::kvlink::KvMountRequest,
         ephemeral: bool,
+        cache_manifest: bool,
     ) -> Result<crate::kvlink::KvMountResponse> {
         let started = std::time::Instant::now();
         if request.brick_ids.is_empty() {
@@ -329,6 +348,7 @@ impl ModelRuntime {
             request,
             core_parameters,
             ephemeral,
+            cache_manifest,
             started,
             reply: reply_tx,
         })?;
@@ -344,6 +364,15 @@ impl ModelRuntime {
     pub fn kv_release_view(&self, checkpoint_handle: String) {
         if self.healthy() {
             let _ = self.kv_sender.send(KvControlCommand::ReleaseView {
+                checkpoint_handle,
+            });
+        }
+    }
+
+    /// Fire-and-forget release of a cached `H_bus` manifest root borrow (invoked from `Drop`).
+    pub fn kv_release_manifest_view(&self, checkpoint_handle: String) {
+        if self.healthy() {
+            let _ = self.kv_sender.send(KvControlCommand::ReleaseManifestView {
                 checkpoint_handle,
             });
         }
@@ -690,15 +719,24 @@ impl<'a> Worker<'a> {
                     request,
                     core_parameters,
                     ephemeral,
+                    cache_manifest,
                     started,
                     reply,
                 } => {
-                    let result =
-                        self.handle_kv_mount_inner(request, core_parameters, ephemeral, started);
+                    let result = self.handle_kv_mount_inner(
+                        request,
+                        core_parameters,
+                        ephemeral,
+                        cache_manifest,
+                        started,
+                    );
                     let _ = reply.send(result);
                 }
                 KvControlCommand::ReleaseView { checkpoint_handle } => {
                     self.handle_kv_release_view(&checkpoint_handle);
+                }
+                KvControlCommand::ReleaseManifestView { checkpoint_handle } => {
+                    self.handle_kv_release_manifest_view(&checkpoint_handle);
                 }
                 KvControlCommand::Patch {
                     request,
@@ -850,6 +888,7 @@ impl<'a> Worker<'a> {
         request: crate::kvlink::KvMountRequest,
         core_parameters: crate::model::CoreParameters,
         ephemeral: bool,
+        cache_manifest: bool,
         started: std::time::Instant,
     ) -> Result<crate::kvlink::KvMountResponse> {
         let mode = crate::kvlink::ComposeMode::parse(&request.compose_mode, request.gamma)
@@ -872,9 +911,46 @@ impl<'a> Worker<'a> {
         }
         let digest = crate::kvlink::core_parameters_digest(&core_parameters);
 
+        let h_bus = if cache_manifest {
+            let h_bus = crate::kvlink::compute_manifest_bus_hash(&bricks, mode, &core_parameters);
+            if let Some(hit) = self.kvlink.manifest_views.borrow_hit(&h_bus, &bricks) {
+                if self
+                    .scheduler
+                    .lookup_synthetic_checkpoint(&hit.checkpoint_handle)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let now_ms = crate::kvlink::unix_now_ms();
+                    let gdsf_clock = self.kvlink.ram_gdsf_clock;
+                    for brick in &bricks {
+                        if let Some(rec) = self.kvlink.bricks.get_mut(&brick.brick_id) {
+                            rec.freq = rec.freq.saturating_add(1);
+                            rec.last_used_ms = now_ms;
+                            rec.stamp_gdsf_h(gdsf_clock);
+                        }
+                    }
+                    return Ok(crate::kvlink::KvMountResponse {
+                        checkpoint_id: hit.checkpoint_handle,
+                        total_tokens: hit.total_tokens,
+                        n_pages: hit.n_pages,
+                        compose_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+                let _ = self
+                    .kvlink
+                    .manifest_views
+                    .remove_active_by_handle(&hit.checkpoint_handle);
+            }
+            Some(h_bus)
+        } else {
+            None
+        };
+
         // Zero-copy tail-borrowing fast path for single-brick `orig_pos_offset == 0` under
-        // `naive_last` when the brick already owns a ready synthetic checkpoint handle.
-        if mode == crate::kvlink::ComposeMode::NaiveLast
+        // `naive_last` when NOT building a domain-separated cached `H_bus` manifest root.
+        if !cache_manifest
+            && mode == crate::kvlink::ComposeMode::NaiveLast
             && bricks.len() == 1
             && bricks[0].orig_pos_offset == 0
             && !bricks[0].state_stripped()
@@ -955,7 +1031,21 @@ impl<'a> Worker<'a> {
                 return Err(error);
             }
         };
-        if ephemeral {
+        if let Some(h_bus) = h_bus {
+            if let Err(error) = self.scheduler.pin_checkpoint(cp_id) {
+                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+                return Err(error);
+            }
+            let evicted = self.kvlink.manifest_views.insert_and_borrow(
+                h_bus,
+                cp_id,
+                handle.clone(),
+                &bricks,
+                total_tokens,
+                total_pages,
+            );
+            self.reclaim_manifest_view_entries(evicted);
+        } else if ephemeral {
             if self.kvlink.ephemeral_views.register(handle.clone(), cp_id) {
                 if let Err(error) = self.scheduler.pin_checkpoint(cp_id) {
                     let _ = self.kvlink.ephemeral_views.release(&handle);
@@ -983,6 +1073,31 @@ impl<'a> Worker<'a> {
             n_pages: total_pages,
             compose_ms: started.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    fn reclaim_manifest_view_entries(&mut self, entries: Vec<crate::kvlink::ManifestViewEntry>) {
+        for entry in entries {
+            let _ = self.scheduler.unpin_checkpoint(entry.checkpoint_id);
+            let (_, reclaimed) = self
+                .scheduler
+                .try_reclaim_unpinned_checkpoint(entry.checkpoint_id)
+                .unwrap_or((0, false));
+            if reclaimed {
+                self.kvlink.synthetic_tokens.remove(&entry.checkpoint_handle);
+                self.kvlink.synthetic_params.remove(&entry.checkpoint_handle);
+            }
+        }
+    }
+
+    fn invalidate_manifest_views_for_bricks(&mut self, brick_ids: &[String]) {
+        let evicted = self.kvlink.manifest_views.invalidate_for_bricks(brick_ids);
+        self.reclaim_manifest_view_entries(evicted);
+    }
+
+    fn handle_kv_release_manifest_view(&mut self, checkpoint_handle: &str) {
+        if let Some(evicted) = self.kvlink.manifest_views.release(checkpoint_handle) {
+            self.reclaim_manifest_view_entries(vec![evicted]);
+        }
     }
 
     fn handle_kv_release_view(&mut self, checkpoint_handle: &str) {
@@ -1159,6 +1274,8 @@ impl<'a> Worker<'a> {
             request.delete_files,
         );
         let evicted = removed.len();
+        let evicted_ids: Vec<String> = removed.iter().map(|b| b.brick_id.clone()).collect();
+        self.invalidate_manifest_views_for_bricks(&evicted_ids);
         for brick in removed {
             if let Some(cp_id) = brick.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
@@ -1459,6 +1576,7 @@ impl<'a> Worker<'a> {
                 }
                 return Err(err);
             }
+            self.invalidate_manifest_views_for_bricks(std::slice::from_ref(brick_id));
 
             if let Some(cp_id) = snapshot.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
@@ -1653,6 +1771,7 @@ impl<'a> Worker<'a> {
             core_parameters,
             mem_avail,
         )?;
+        self.invalidate_manifest_views_for_bricks(std::slice::from_ref(&request.brick_id));
         if let Some(old_vram) = replaced_vram {
             if let Some(cp_id) = old_vram.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
@@ -1782,6 +1901,7 @@ impl<'a> Worker<'a> {
             }
             return Err(err);
         }
+        self.invalidate_manifest_views_for_bricks(std::slice::from_ref(&brick_id));
         if let Some(old_cp) = replaced_cp
             && old_cp != cp_id
         {

@@ -87,6 +87,9 @@ pub struct Prompt {
     /// whether `tokens.len() < consumed` or `tokens.len() >= consumed`. Cleared to `false` once
     /// spliced so subsequent re-admissions never double-prepend.
     pub kvlink_tail_only: bool,
+    /// True when attached to a cached `H_bus` inline manifest root view (`kvlink_brick_ids` +
+    /// `kvlink_tail_only = true`), enabling `(H_bus, tail_token_ids)` radix tail prefix caching.
+    pub kvlink_tail_cache: bool,
     /// True when the caller explicitly requested `max_tokens` / `max_completion_tokens`
     /// (so context overflows after splicing `kvlink_tail_only` prefix tokens fail closed with
     /// `AdmissionError::Context` rather than silently clamping the user's explicit cap).
@@ -575,6 +578,7 @@ impl Incoming {
             skip_host_prefix_offload: self.prompt.skip_host_prefix_offload
                 || self.prompt.kvlink_checkpoint_id.is_some(),
             synthetic_checkpoint: None,
+            synthetic_tail_cache: self.prompt.kvlink_tail_cache,
         }
     }
 
@@ -5074,6 +5078,7 @@ mod tests {
                 loop_telemetry_output: None,
                 kvlink_checkpoint_id: None,
                 kvlink_tail_only: false,
+                kvlink_tail_cache: false,
                 explicit_output_limit: false,
             },
             events,

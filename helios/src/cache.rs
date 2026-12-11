@@ -587,12 +587,25 @@ impl PrefixCheckpointCache {
     }
 
     pub fn lookup(&self, history: &PrefixHistory) -> Result<Lookup> {
+        self.lookup_up_to(history, u64::MAX)
+    }
+
+    /// Looks up the deepest GPU-ready checkpoint matching `history` whose `consumed_tokens`
+    /// is at most `max_consumed_tokens` (enabling strict-prefix exact-match backoff so at
+    /// least one tail token remains to prefill).
+    pub fn lookup_up_to(
+        &self,
+        history: &PrefixHistory,
+        max_consumed_tokens: u64,
+    ) -> Result<Lookup> {
         self.history_matches(history)?;
         let selected = self
             .nodes
             .values()
             .filter(|node| {
-                node.ready && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
+                node.ready
+                    && node.prefix.consumed_tokens <= max_consumed_tokens
+                    && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
             })
             .max_by_key(|node| node.prefix.consumed_tokens)
             .map(|node| node.id);
@@ -608,6 +621,28 @@ impl PrefixCheckpointCache {
                 })
             }
         }
+    }
+
+    /// Returns any GPU-ready, unpinned leaf checkpoint (`child_count == 0`, `pins == 0`)
+    /// strictly beneath `root` in the checkpoint tree so callers can reclaim an entire
+    /// branching unpinned subtree bottom-up cleanly.
+    pub fn unpinned_ready_leaf_descendant(&self, root: CheckpointId) -> Option<CheckpointId> {
+        if !self.nodes.contains_key(&root) {
+            return None;
+        }
+        for node in self.nodes.values() {
+            if node.id == root || !node.ready || node.pins != 0 || node.child_count != 0 {
+                continue;
+            }
+            let mut cur = node.parent;
+            while let Some(pid) = cur {
+                if pid == root {
+                    return Some(node.id);
+                }
+                cur = self.nodes.get(&pid).and_then(|parent| parent.parent);
+            }
+        }
+        None
     }
 
     pub fn page_chain(&self, id: CheckpointId) -> Result<Vec<PageId>> {

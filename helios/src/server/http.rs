@@ -12,12 +12,17 @@ use std::{io::Read, task::Poll};
 struct EphemeralViewGuard {
     model: Arc<ModelRuntime>,
     checkpoint_id: Option<String>,
+    cached_manifest: bool,
 }
 
 impl Drop for EphemeralViewGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.checkpoint_id.take() {
-            self.model.kv_release_view(handle);
+            if self.cached_manifest {
+                self.model.kv_release_manifest_view(handle);
+            } else {
+                self.model.kv_release_view(handle);
+            }
         }
     }
 }
@@ -400,7 +405,12 @@ pub(super) async fn generate(
                 gamma: decoded.request.options.kvlink_gamma,
                 core_parameters: decoded.request.options.core_parameters.clone(),
             };
-            let mounted = match state.model.kv_mount_ephemeral(mount_req).await {
+            let use_manifest_cache = decoded.request.options.kvlink_tail_only;
+            let mounted = match if use_manifest_cache {
+                state.model.kv_mount_cached_manifest(mount_req).await
+            } else {
+                state.model.kv_mount_ephemeral(mount_req).await
+            } {
                 Ok(resp) => resp,
                 Err(e) => return rejection(&state, protocol, &id, "admission", e),
             };
@@ -409,6 +419,7 @@ pub(super) async fn generate(
             let guard = EphemeralViewGuard {
                 model: state.model.clone(),
                 checkpoint_id: Some(mounted.checkpoint_id.clone()),
+                cached_manifest: use_manifest_cache,
             };
             if decoded.request.options.kvlink_tail_only {
                 for prompt in &mut prompts {
@@ -424,6 +435,7 @@ pub(super) async fn generate(
             }
             for prompt in &mut prompts {
                 prompt.kvlink_checkpoint_id = Some(mounted.checkpoint_id.clone());
+                prompt.kvlink_tail_cache = use_manifest_cache;
                 prompt.skip_host_prefix_offload = true;
             }
             Some(guard)

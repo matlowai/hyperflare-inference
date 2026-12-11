@@ -4272,6 +4272,7 @@ fn make_test_prompt(
         loop_telemetry_output: None,
         kvlink_checkpoint_id: Some("kvlink-cp-1".to_owned()),
         kvlink_tail_only,
+        kvlink_tail_cache: false,
         explicit_output_limit,
     }
 }
@@ -4818,4 +4819,614 @@ fn fix3_synthetic_park_cancelled_mid_park_reclaims_all_pages_and_snapshots() {
     assert_eq!(scheduler.free_page_count(), free_pages_initial);
     assert_eq!(scheduler.free_snapshot_count(), free_snaps_initial);
     assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+}
+
+#[test]
+fn hbus_tail_prefix_cache_unchanged_manifest_3_rounds_and_exact_duplicate_backoff() {
+    let mut scheduler = make_test_scheduler([91u8; 32], 128, 16);
+    let free_pages_initial = scheduler.free_page_count();
+    let free_snaps_initial = scheduler.free_snapshot_count();
+
+    // 1. Mount a synthetic `H_bus` root view (`root_cp`, 128 tokens = 2 pages, pinned by ManifestViewCache).
+    let (root_pages, root_snaps) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    let (root_cp, _root_handle) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &root_pages,
+            StateSnapshot {
+                id: root_snaps[0],
+                consumed_tokens: 128,
+            },
+            [0u8; 16],
+        )
+        .unwrap();
+    scheduler.pin_checkpoint(root_cp).unwrap();
+
+    let mut fence = 1u64;
+    let root_tokens: Vec<u32> = (1000..1128).collect();
+
+    // Round 1: root (128) + tail_1 (140) = 268 tokens, with message boundary at 260 (before `<think>`).
+    let mut prompt_r1 = root_tokens.clone();
+    prompt_r1.extend(2000..2140u32);
+    let h1 = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_r1.clone(),
+            message_boundaries: vec![260],
+            max_new_tokens: 8,
+            preserve_message_anchor: true,
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(root_cp),
+            synthetic_tail_cache: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    assert_eq!(scheduler.request(h1).unwrap().reused_prompt_tokens(), 128);
+    drive_request_to_finishing(&mut scheduler, h1, &mut fence);
+    scheduler.finish(h1).unwrap();
+    assert!(
+        scheduler.take_publications().is_empty(),
+        "H_bus tail checkpoints must never be offered to host prefix cache"
+    );
+
+    // Non-KVLink Stock request with identical tokens MUST NOT match any H_bus checkpoint!
+    let stock_probe = scheduler
+        .plan_admission(&RequestSpec {
+            prompt: prompt_r1.clone(),
+            max_new_tokens: 4,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    assert_eq!(
+        stock_probe.resident_tokens(),
+        0,
+        "non-kvlink Stock lookup must never collide with domain-separated H_bus tail cache"
+    );
+
+    // Round 2 (growing tail, simulating Qwen4 `<think>` stripped after boundary 260!):
+    // Matches Round 1 verbatim through 260, then diverges with assistant tool call + tool result (len 390).
+    let mut prompt_r2 = prompt_r1[..260].to_vec();
+    prompt_r2.extend(3000..3130u32); // total = 390 tokens, boundary at 382
+    let h2 = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_r2.clone(),
+            message_boundaries: vec![260, 382],
+            max_new_tokens: 8,
+            preserve_message_anchor: true,
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(root_cp),
+            synthetic_tail_cache: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    assert_eq!(
+        scheduler.request(h2).unwrap().reused_prompt_tokens(),
+        260,
+        "Round 2 must hit Round 1's Anchor checkpoint at root+t1 (260) even after <think> stripping"
+    );
+    drive_request_to_finishing(&mut scheduler, h2, &mut fence);
+    scheduler.finish(h2).unwrap();
+    assert!(scheduler.take_publications().is_empty());
+
+    // Round 3 (growing tail extending Round 2 verbatim through 382 + 100 delta = 482 tokens):
+    let mut prompt_r3 = prompt_r2[..382].to_vec();
+    prompt_r3.extend(4000..4100u32);
+    let h3 = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_r3.clone(),
+            message_boundaries: vec![260, 382, 474],
+            max_new_tokens: 8,
+            preserve_message_anchor: true,
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(root_cp),
+            synthetic_tail_cache: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    assert_eq!(
+        scheduler.request(h3).unwrap().reused_prompt_tokens(),
+        382,
+        "Round 3 must hit Round 2's Anchor checkpoint at root+t2 (382)"
+    );
+    drive_request_to_finishing(&mut scheduler, h3, &mut fence);
+    scheduler.finish(h3).unwrap();
+
+    // Round 4 (EXACT DUPLICATE of Round 3's prompt, len = 482):
+    // Exact-match backoff MUST leave >= 1 tail token to prefill (`reused < 482`), hitting 474!
+    let h4 = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_r3.clone(),
+            message_boundaries: vec![260, 382, 474],
+            max_new_tokens: 4,
+            preserve_message_anchor: true,
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(root_cp),
+            synthetic_tail_cache: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    let reused_dup = scheduler.request(h4).unwrap().reused_prompt_tokens();
+    assert!(
+        reused_dup < prompt_r3.len() as u64 && reused_dup >= 474,
+        "exact duplicate tail must back off to < prompt_len (got {reused_dup} vs {})",
+        prompt_r3.len()
+    );
+    drive_request_to_finishing(&mut scheduler, h4, &mut fence);
+    scheduler.finish(h4).unwrap();
+
+    // Unpin & reclaim `root_cp` -> entire tail subtree + root must reclaim with 0 leaks!
+    scheduler.unpin_checkpoint(root_cp).unwrap();
+    let (_, evicted) = scheduler.try_reclaim_unpinned_checkpoint(root_cp).unwrap();
+    assert!(evicted);
+    assert_eq!(scheduler.free_page_count(), free_pages_initial);
+    assert_eq!(scheduler.free_snapshot_count(), free_snaps_initial);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+}
+
+#[test]
+fn hbus_tail_prefix_cache_brick_swap_and_same_id_reextract_strict_miss() {
+    use flare_helios::kvlink::{ComposeMode, compute_manifest_bus_hash};
+
+    let params = flare_helios::model::CoreParameters::new();
+    let mut registry = BrickRegistry::new();
+
+    let make_brick = |id: &str, off: u64, fill: u32| {
+        BrickRecord::new(
+            id,
+            vec![flare_helios::cache::PageId(0)],
+            flare_selene::StateSlotId(1),
+            None,
+            off,
+            64,
+            vec![fill; 64],
+            params.clone(),
+        )
+    };
+    registry.register(make_brick("b0", 0, 10)).unwrap();
+    registry.register(make_brick("f1", 64, 20)).unwrap();
+    registry.register(make_brick("f1_v2", 64, 21)).unwrap();
+
+    let m_v1 = registry
+        .resolve_for_mount(&["b0".into(), "f1".into()], &params)
+        .unwrap();
+    let m_v2 = registry
+        .resolve_for_mount(&["b0".into(), "f1_v2".into()], &params)
+        .unwrap();
+
+    let mode = ComposeMode::DecayBlend { gamma: 0.6 };
+    let h_v1 = compute_manifest_bus_hash(&m_v1, mode, &params);
+    let h_v1_repeat = compute_manifest_bus_hash(&m_v1, mode, &params);
+    let h_v2 = compute_manifest_bus_hash(&m_v2, mode, &params);
+    let h_v1_gamma = compute_manifest_bus_hash(&m_v1, ComposeMode::DecayBlend { gamma: 0.4 }, &params);
+    let h_v1_naive = compute_manifest_bus_hash(&m_v1, ComposeMode::NaiveLast, &params);
+
+    assert_eq!(h_v1, h_v1_repeat);
+    assert_ne!(h_v1, h_v2, "swapping 1 brick must change H_bus");
+    assert_ne!(h_v1, h_v1_gamma, "changing gamma must change H_bus");
+    assert_ne!(h_v1, h_v1_naive, "changing compose_mode must change H_bus");
+
+    // Re-extracting the EXACT SAME `brick_id` ("f1") — even with identical tokens or edited
+    // tokens — bumps monotonic `revision` and MUST produce a strictly different `H_bus`!
+    registry.register(make_brick("f1", 64, 20)).unwrap();
+    let m_v1_reextracted = registry
+        .resolve_for_mount(&["b0".into(), "f1".into()], &params)
+        .unwrap();
+    assert_ne!(m_v1[1].revision, m_v1_reextracted[1].revision);
+    let h_v1_reextracted = compute_manifest_bus_hash(&m_v1_reextracted, mode, &params);
+    assert_ne!(
+        h_v1, h_v1_reextracted,
+        "re-extracting same brick_id must produce a distinct H_bus"
+    );
+
+    // Verify in `RequestScheduler` that two distinct synthetic roots (`root_v1` vs `root_v2`)
+    // carrying identical token IDs NEVER share tail checkpoints across manifests!
+    let mut scheduler = make_test_scheduler([92u8; 32], 128, 16);
+    let free_before = scheduler.free_page_count();
+    let snaps_before = scheduler.free_snapshot_count();
+
+    let (p1, s1) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    let (root_v1, _) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &p1,
+            StateSnapshot {
+                id: s1[0],
+                consumed_tokens: 128,
+            },
+            [0u8; 16],
+        )
+        .unwrap();
+    scheduler.pin_checkpoint(root_v1).unwrap();
+
+    let (p2, s2) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    let (root_v2, _) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &p2,
+            StateSnapshot {
+                id: s2[0],
+                consumed_tokens: 128,
+            },
+            [0u8; 16],
+        )
+        .unwrap();
+    scheduler.pin_checkpoint(root_v2).unwrap();
+
+    let mut fence = 1u64;
+    let prompt: Vec<u32> = (0..300u32).collect();
+    let h1 = scheduler
+        .admit(RequestSpec {
+            prompt: prompt.clone(),
+            message_boundaries: vec![280],
+            max_new_tokens: 4,
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(root_v1),
+            synthetic_tail_cache: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    drive_request_to_finishing(&mut scheduler, h1, &mut fence);
+    scheduler.finish(h1).unwrap();
+
+    // Same prompt under `root_v2` (edited brick manifest!) MUST miss `root_v1`'s tail!
+    let mut extended = prompt.clone();
+    extended.extend(500..550u32);
+    let h2 = scheduler
+        .admit(RequestSpec {
+            prompt: extended,
+            max_new_tokens: 4,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(root_v2),
+            synthetic_tail_cache: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    assert_eq!(
+        scheduler.request(h2).unwrap().reused_prompt_tokens(),
+        128,
+        "H_bus_v2 must strictly miss H_bus_v1's cached tail (zero cross-manifest leak)"
+    );
+    drive_request_to_finishing(&mut scheduler, h2, &mut fence);
+    scheduler.finish(h2).unwrap();
+
+    scheduler.unpin_checkpoint(root_v1).unwrap();
+    scheduler.unpin_checkpoint(root_v2).unwrap();
+    assert!(scheduler.try_reclaim_unpinned_checkpoint(root_v1).unwrap().1);
+    assert!(scheduler.try_reclaim_unpinned_checkpoint(root_v2).unwrap().1);
+    assert_eq!(scheduler.free_page_count(), free_before);
+    assert_eq!(scheduler.free_snapshot_count(), snaps_before);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+}
+
+#[test]
+fn hbus_tail_prefix_cache_wait_fork_park_on_cached_tail_zero_leaks() {
+    let mut scheduler = make_test_scheduler([93u8; 32], 128, 16);
+    let free_before = scheduler.free_page_count();
+    let snaps_before = scheduler.free_snapshot_count();
+
+    let (root_pages, root_snaps) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    let (root_cp, _) = scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &root_pages,
+            StateSnapshot {
+                id: root_snaps[0],
+                consumed_tokens: 128,
+            },
+            [0u8; 16],
+        )
+        .unwrap();
+    scheduler.pin_checkpoint(root_cp).unwrap();
+
+    let mut fence = 1u64;
+    let step_once = |scheduler: &mut RequestScheduler, fence: &mut u64| {
+        let plan = scheduler.plan().expect("scheduler must have a plan");
+        let f = Fence(*fence);
+        *fence += 1;
+        let mut records = vec![
+            CompletionRecord {
+                generation: 0,
+                submission_sequence: 0,
+                consumed_tokens: 0,
+                generated_tokens: 0,
+                token_id: -1,
+                status: 0,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+            4
+        ];
+        for lane in &plan.lanes {
+            let live = scheduler.request(lane.request).unwrap();
+            let (consumed, generated, tok) = match plan.kind {
+                GraphKind::Prefill => {
+                    let end = lane.start_position as usize + lane.tokens;
+                    let emit = end == live.prompt_tokens;
+                    (
+                        end as i64,
+                        live.generated_tokens as i64 + i64::from(emit),
+                        if emit { 42 } else { -1 },
+                    )
+                }
+                GraphKind::Decode => (
+                    live.consumed_tokens as i64 + 1,
+                    live.generated_tokens as i64 + 1,
+                    42,
+                ),
+                _ => (live.consumed_tokens as i64, live.generated_tokens as i64, -1),
+            };
+            records[lane.request.slot as usize] = CompletionRecord {
+                generation: lane.request.generation as i64,
+                submission_sequence: f.0 as i64,
+                consumed_tokens: consumed,
+                generated_tokens: generated,
+                token_id: tok,
+                status: 1,
+                error_code: 0,
+                reserved: 0,
+                vector: None,
+            };
+        }
+        scheduler.commit(&plan, f).unwrap();
+        scheduler
+            .complete(f, &records, ExecutionTiming::default())
+            .unwrap();
+        plan.kind
+    };
+
+    // Round 1: populate cached `(H_bus, tail_1)` at boundary 250.
+    let prompt_r1: Vec<u32> = (0..260u32).collect();
+    let h1 = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_r1.clone(),
+            message_boundaries: vec![250],
+            max_new_tokens: 4,
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(root_cp),
+            synthetic_tail_cache: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    drive_request_to_finishing(&mut scheduler, h1, &mut fence);
+    scheduler.finish(h1).unwrap();
+
+    // Round 2: attaches to cached `(H_bus, tail_1)` at 250, extends to 310, decodes `<think>` to 390,
+    // then triggers `WaitForkGovernor` `finish_for_park` at 390!
+    let mut prompt_r2 = prompt_r1[..250].to_vec();
+    prompt_r2.extend(500..560u32); // len = 310
+    let h2 = scheduler
+        .admit(RequestSpec {
+            prompt: prompt_r2.clone(),
+            message_boundaries: vec![250, 302],
+            max_new_tokens: 200,
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(root_cp),
+            synthetic_tail_cache: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    assert_eq!(scheduler.request(h2).unwrap().reused_prompt_tokens(), 250);
+    while scheduler.request(h2).unwrap().consumed_tokens < 390 {
+        step_once(&mut scheduler, &mut fence);
+    }
+    assert_eq!(scheduler.request(h2).unwrap().consumed_tokens, 390);
+    let mut parked_tokens = scheduler.request(h2).unwrap().tokens()[..390].to_vec();
+    parked_tokens.push(777); // WaitFork replacement token
+
+    scheduler.finish_for_park(h2).unwrap();
+    assert_eq!(scheduler.request(h2).unwrap().phase, RequestPhase::Snapshot);
+    assert_eq!(step_once(&mut scheduler, &mut fence), GraphKind::Snapshot);
+    scheduler.finish(h2).unwrap();
+
+    // Re-admit with `synthetic_checkpoint: Some(root_cp)` + `synthetic_tail_cache: true`:
+    // MUST hit the exact WaitFork checkpoint at 390 (prefilling ONLY 1 replacement token)!
+    let h2_resumed = scheduler
+        .admit(RequestSpec {
+            prompt: parked_tokens,
+            max_new_tokens: 4,
+            skip_host_prefix_offload: true,
+            synthetic_checkpoint: Some(root_cp),
+            synthetic_tail_cache: true,
+            ..RequestSpec::default()
+        })
+        .unwrap();
+    assert_eq!(
+        scheduler.request(h2_resumed).unwrap().reused_prompt_tokens(),
+        390,
+        "WaitFork re-admission on cached H_bus tail must reuse all 390 tokens and prefill only 1 token"
+    );
+    drive_request_to_finishing(&mut scheduler, h2_resumed, &mut fence);
+    scheduler.finish(h2_resumed).unwrap();
+    assert!(scheduler.take_publications().is_empty());
+
+    // Unpin & reclaim `root_cp` -> 0 leaked pages, 0 leaked snapshots!
+    scheduler.unpin_checkpoint(root_cp).unwrap();
+    assert!(scheduler.try_reclaim_unpinned_checkpoint(root_cp).unwrap().1);
+    assert_eq!(scheduler.free_page_count(), free_before);
+    assert_eq!(scheduler.free_snapshot_count(), snaps_before);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+}
+
+#[test]
+fn hbus_tail_prefix_cache_50_rounds_evict_and_lru_stress_zero_leaks() {
+    use flare_helios::kvlink::{ComposeMode, ManifestViewCache, compute_manifest_bus_hash};
+
+    let mut scheduler = make_test_scheduler([94u8; 32], 192, 24);
+    let free_before = scheduler.free_page_count();
+    let snaps_before = scheduler.free_snapshot_count();
+
+    let params = flare_helios::model::CoreParameters::new();
+    let mut registry = BrickRegistry::new();
+    let mut manifest_views = ManifestViewCache::with_capacity(4);
+    let mode = ComposeMode::DecayBlend { gamma: 0.6 };
+
+    let register_brick = |registry: &mut BrickRegistry, id: &str, off: u64, fill: u32| {
+        registry
+            .register(BrickRecord::new(
+                id,
+                vec![flare_helios::cache::PageId(0)],
+                flare_selene::StateSlotId(1),
+                None,
+                off,
+                64,
+                vec![fill; 64],
+                params.clone(),
+            ))
+            .unwrap();
+    };
+    register_brick(&mut registry, "b0", 0, 1);
+    for i in 0..8u32 {
+        register_brick(&mut registry, &format!("f{i}"), 64, 100 + i);
+    }
+
+    let mut fence = 1u64;
+    let reclaim_entries = |scheduler: &mut RequestScheduler,
+                           entries: Vec<flare_helios::kvlink::ManifestViewEntry>| {
+        for e in entries {
+            scheduler.unpin_checkpoint(e.checkpoint_id).unwrap();
+            let (_, evicted) = scheduler
+                .try_reclaim_unpinned_checkpoint(e.checkpoint_id)
+                .unwrap();
+            assert!(
+                evicted,
+                "invalidated/LRU-evicted manifest {:?} must reclaim cleanly",
+                e.checkpoint_handle
+            );
+        }
+    };
+
+    // Simulate 50 rounds across rotating manifests (triggering bounded LRU capacity=4 evictions,
+    // repeated hits on unchanged manifests, branching retries, and mid-run brick invalidations!).
+    let mut growing_tail: Vec<u32> = (500..560).collect();
+    for round in 0..50usize {
+        let file_idx = (round / 5) % 8; // 5 rounds per manifest -> 4 hits + 1 swap, cycling > capacity 4!
+        let brick_ids = vec!["b0".to_owned(), format!("f{file_idx}")];
+        let bricks = registry.resolve_for_mount(&brick_ids, &params).unwrap();
+        let h_bus = compute_manifest_bus_hash(&bricks, mode, &params);
+
+        let (root_cp, root_handle) = if let Some(hit) = manifest_views.borrow_hit(&h_bus, &bricks) {
+            (hit.checkpoint_id, hit.checkpoint_handle)
+        } else {
+            let (pages, snaps) = scheduler.allocate_kvlink_storage(2, 1).unwrap();
+            let (cp_id, handle) = scheduler
+                .publish_synthetic_checkpoint(
+                    None,
+                    &pages,
+                    StateSnapshot {
+                        id: snaps[0],
+                        consumed_tokens: 128,
+                    },
+                    [0u8; 16],
+                )
+                .unwrap();
+            scheduler.pin_checkpoint(cp_id).unwrap();
+            let lru_evicted = manifest_views.insert_and_borrow(
+                h_bus,
+                cp_id,
+                handle.clone(),
+                &bricks,
+                128,
+                2,
+            );
+            reclaim_entries(&mut scheduler, lru_evicted);
+            (cp_id, handle)
+        };
+        assert!(manifest_views.len() <= 4);
+
+        // Grow tail on rounds 1..4 of each manifest, reset on manifest switch; also branch on round % 5 == 3.
+        if round % 5 == 0 {
+            growing_tail = (500..570).collect();
+        } else if round % 5 == 3 {
+            // Branching retry off round 1's prefix to verify branching subtree reclamation!
+            growing_tail.truncate(90);
+            growing_tail.extend((9000 + round as u32 * 30)..(9030 + round as u32 * 30));
+        } else {
+            let base = 2000 + round as u32 * 40;
+            growing_tail.extend(base..(base + 32));
+        }
+        let mut prompt: Vec<u32> = (0..128).collect();
+        prompt.extend_from_slice(&growing_tail);
+        let boundary = prompt.len() - 4;
+        let h = scheduler
+            .admit(RequestSpec {
+                prompt,
+                message_boundaries: vec![boundary],
+                max_new_tokens: 2,
+                preserve_message_anchor: true,
+                force_boundary_snapshots: true,
+                skip_host_prefix_offload: true,
+                synthetic_checkpoint: Some(root_cp),
+                synthetic_tail_cache: true,
+                ..RequestSpec::default()
+            })
+            .unwrap();
+        let reused = scheduler.request(h).unwrap().reused_prompt_tokens();
+        if round == 26 {
+            assert_eq!(
+                reused, 128,
+                "round 26 immediately after round 25 invalidated f5 must cold-miss to root_len (128)"
+            );
+        } else if round % 5 == 1 || round % 5 == 2 {
+            assert!(
+                reused > 128,
+                "round {round} with unchanged H_bus must hit cached tail (reused={reused})"
+            );
+        }
+        drive_request_to_finishing(&mut scheduler, h, &mut fence);
+        scheduler.finish(h).unwrap();
+
+        // Test in-flight invalidation (draining borrow!) on round 25:
+        if round == 25 {
+            let invalidated = manifest_views.invalidate_for_bricks(&[format!("f{file_idx}")]);
+            assert!(
+                invalidated.is_empty(),
+                "active borrow must move to draining until guard drops"
+            );
+            assert_eq!(manifest_views.draining_len(), 1);
+            let drained = manifest_views
+                .release(&root_handle)
+                .expect("releasing final borrow on draining manifest must return entry for reclaim");
+            reclaim_entries(&mut scheduler, vec![drained]);
+            assert_eq!(manifest_views.draining_len(), 0);
+        } else {
+            assert!(manifest_views.release(&root_handle).is_none());
+        }
+    }
+
+    // Evict `b0` (referenced by ALL remaining cached manifests) -> 100% of manifests + tail trees
+    // must reclaim synchronously, restoring exact baseline arena counts!
+    let final_evicted = manifest_views.invalidate_for_bricks(&["b0".to_owned()]);
+    assert!(!final_evicted.is_empty());
+    reclaim_entries(&mut scheduler, final_evicted);
+    assert!(manifest_views.is_empty());
+    assert_eq!(manifest_views.draining_len(), 0);
+    assert_eq!(scheduler.free_page_count(), free_before);
+    assert_eq!(scheduler.free_snapshot_count(), snaps_before);
+    assert_eq!(scheduler.snapshot_backing_pages_count(), 0);
+}
+
+#[test]
+fn hbus_render_kvlink_chat_tail_emits_message_boundaries_before_think_suffix() {
+    let (_dir, frontend) = build_chatml_test_frontend();
+    let single = vec![json!({"role": "user", "content": "Fix the bug in auth.rs"})];
+    let r1 = render_kvlink_chat_tail(&frontend, &single, &Map::new()).unwrap();
+    assert_eq!(r1.message_boundaries, vec![5]);
+    assert!(r1.message_boundaries[0] < r1.token_ids.len());
+
+    let multi = vec![
+        json!({"role": "user", "content": "Fix the bug"}),
+        json!({"role": "assistant", "content": "You are helpful"}),
+        json!({"role": "user", "content": "in auth.rs"}),
+    ];
+    let r2 = render_kvlink_chat_tail(&frontend, &multi, &Map::new()).unwrap();
+    assert_eq!(r2.message_boundaries.len(), 3);
+    assert!(r2.message_boundaries.windows(2).all(|w| w[0] < w[1]));
+    assert!(*r2.message_boundaries.last().unwrap() < r2.token_ids.len());
 }

@@ -191,6 +191,10 @@ pub struct RequestSpec {
     /// Optional synthetic KVLink checkpoint to attach directly at admission, bypassing
     /// contiguous token-0 prefix hashing.
     pub synthetic_checkpoint: Option<CheckpointId>,
+    /// When `true` alongside `synthetic_checkpoint: Some(root_cp)`, roots `PrefixHistory`
+    /// at `root_cp.prefix()` (`H_bus`) so radix tail prefix lookup (`lookup_up_to(len - 1)`)
+    /// and GPU-only tail checkpoint publication stack natively behind the mounted brick bus.
+    pub synthetic_tail_cache: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -268,6 +272,9 @@ pub struct LiveRequest {
     /// True when admitted directly against a synthetic KVLink checkpoint rather than
     /// a contiguous token-0 prefix hash (skips automatic token-0 snapshot publication).
     pub synthetic_attached: bool,
+    /// True when `synthetic_attached` uses a domain-separated synthetic-root `PrefixHistory`
+    /// (`(H_bus, tail_token_ids)`) enabling native radix tail prefix caching in GPU VRAM.
+    pub synthetic_tail_cache: bool,
     /// Remaining decode steps clamped to proposal width 1 for DFlash2 ring refresh.
     pub dflash_refresh_steps: u8,
     pub error_code: Option<i64>,
@@ -1706,7 +1713,7 @@ impl RequestScheduler {
         if request.consumed_tokens <= request.prefix_tokens
             || request.error_code.is_some()
             || request.deferred_prefill
-            || (request.synthetic_attached && !allow_synthetic)
+            || (request.synthetic_attached && !request.synthetic_tail_cache && !allow_synthetic)
         {
             return Ok(());
         }
@@ -1802,21 +1809,11 @@ impl RequestScheduler {
             ));
         }
         self.free_slot()?;
-        let parameter_values = parameters.iter().map(|parameter| {
-            (
-                parameter.name.as_str(),
-                core_parameters[parameter.name.as_str()],
-            )
-        });
-        let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
-        history.append(&spec.prompt, &spec.conditioning)?;
         if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
             return Err(crate::Error::admission(crate::AdmissionError::Invalid,
                 "prompt logprobs are not available in this model core"));
         }
-        let lookup = if spec.prompt_logprobs {
-            Lookup::default()
-        } else if let Some(cp_id) = spec.synthetic_checkpoint {
+        let (history, lookup) = if let Some(cp_id) = spec.synthetic_checkpoint {
             let node = self.cache.checkpoint(cp_id)?;
             if !node.ready() {
                 return Err(crate::Error::admission(
@@ -1824,21 +1821,85 @@ impl RequestScheduler {
                     "synthetic kvlink checkpoint is not GPU-ready",
                 ));
             }
-            let consumed = node.prefix().consumed_tokens;
+            let root_key = node.prefix();
+            let consumed = root_key.consumed_tokens;
             if (spec.prompt.len() as u64) < consumed {
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Invalid,
                     "prompt length is shorter than synthetic kvlink checkpoint",
                 ));
             }
-            Lookup {
-                checkpoint: Some(cp_id),
-                consumed_tokens: consumed,
-                pages: self.cache.page_chain(cp_id)?,
-                snapshot: Some(node.snapshot()),
+            if spec.synthetic_tail_cache {
+                let root_len = consumed as usize;
+                let mut history = PrefixHistory::with_synthetic_root(
+                    self.identity,
+                    root_key,
+                    &spec.prompt[..root_len],
+                )?;
+                history.append(&spec.prompt[root_len..], &spec.conditioning)?;
+                let lookup = if spec.prompt_logprobs {
+                    Lookup::default()
+                } else if spec.prompt.len() > root_len {
+                    // Strict exact-match backoff: leave >= 1 tail token to prefill so logits
+                    // are produced cleanly on duplicate tails without 0-token prefill crashes.
+                    let max_consumed = (spec.prompt.len() - 1) as u64;
+                    let matched = self.cache.lookup_up_to(&history, max_consumed)?;
+                    if matched.checkpoint.is_some() && matched.consumed_tokens >= consumed {
+                        matched
+                    } else {
+                        Lookup {
+                            checkpoint: Some(cp_id),
+                            consumed_tokens: consumed,
+                            pages: self.cache.page_chain(cp_id)?,
+                            snapshot: Some(node.snapshot()),
+                        }
+                    }
+                } else {
+                    Lookup {
+                        checkpoint: Some(cp_id),
+                        consumed_tokens: consumed,
+                        pages: self.cache.page_chain(cp_id)?,
+                        snapshot: Some(node.snapshot()),
+                    }
+                };
+                (history, lookup)
+            } else {
+                let parameter_values = parameters.iter().map(|parameter| {
+                    (
+                        parameter.name.as_str(),
+                        core_parameters[parameter.name.as_str()],
+                    )
+                });
+                let mut history =
+                    PrefixHistory::with_core_parameters(self.identity, parameter_values);
+                history.append(&spec.prompt, &spec.conditioning)?;
+                let lookup = if spec.prompt_logprobs {
+                    Lookup::default()
+                } else {
+                    Lookup {
+                        checkpoint: Some(cp_id),
+                        consumed_tokens: consumed,
+                        pages: self.cache.page_chain(cp_id)?,
+                        snapshot: Some(node.snapshot()),
+                    }
+                };
+                (history, lookup)
             }
         } else {
-            self.cache.lookup(&history)?
+            let parameter_values = parameters.iter().map(|parameter| {
+                (
+                    parameter.name.as_str(),
+                    core_parameters[parameter.name.as_str()],
+                )
+            });
+            let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
+            history.append(&spec.prompt, &spec.conditioning)?;
+            let lookup = if spec.prompt_logprobs {
+                Lookup::default()
+            } else {
+                self.cache.lookup(&history)?
+            };
+            (history, lookup)
         };
         Ok(AdmissionPlan {
             history,
@@ -1966,6 +2027,7 @@ impl RequestScheduler {
                 // A short prefix can pin more shared KV storage than it saves.
                 // When no other work can release storage, try a cold reservation.
                 if inbound.is_none()
+                    && spec.synthetic_checkpoint.is_none()
                     && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
                     && !self.resources_in_flight()
                 {
@@ -2075,6 +2137,8 @@ impl RequestScheduler {
             skip_host_prefix_offload: spec.skip_host_prefix_offload
                 || spec.synthetic_checkpoint.is_some(),
             synthetic_attached: spec.synthetic_checkpoint.is_some(),
+            synthetic_tail_cache: spec.synthetic_checkpoint.is_some()
+                && spec.synthetic_tail_cache,
             dflash_refresh_steps: dflash_refresh_steps_for_attach(
                 spec.synthetic_checkpoint.is_some(),
                 spec.prompt.len().saturating_sub(consumed as usize),
@@ -2951,34 +3015,9 @@ impl RequestScheduler {
             return Ok((0, false));
         }
         let mut total_reclaimed_pages = 0usize;
-        // Unwind any linear chain of unpinned ready single-child descendants (e.g., `/v1/kv/extract`
-        // sentinel leaves or multi-step `kvlink-park-*` transient children) bottom-up before
-        // reclaiming `id` itself.
-        loop {
-            let mut leaf = id;
-            let mut descended = false;
-            while let Ok(cur) = self.cache.checkpoint(leaf) {
-                if cur.child_count() == 1
-                    && let Some(child_id) = cur.only_child()
-                    && let Ok(child) = self.cache.checkpoint(child_id)
-                    && child.ready()
-                    && child.pin_count() == 0
-                {
-                    leaf = child_id;
-                    descended = true;
-                } else {
-                    break;
-                }
-            }
-            if !descended {
-                break;
-            }
-            let Ok(leaf_node) = self.cache.checkpoint(leaf) else {
-                break;
-            };
-            if !leaf_node.ready() || leaf_node.pin_count() != 0 || leaf_node.child_count() != 0 {
-                break;
-            }
+        // Unwind the entire unpinned ready descendant subtree (linear chains and branching
+        // `(H_bus, tail_token_ids)` prefix trees) bottom-up before reclaiming `id` itself.
+        while let Some(leaf) = self.cache.unpinned_ready_leaf_descendant(id) {
             let retired_child = self.cache.evict_checkpoint(leaf)?;
             let report = EvictionReport {
                 pages_scheduled: retired_child.pages.len(),
@@ -3554,7 +3593,7 @@ impl RequestScheduler {
                 if request.consumed_tokens > request.prefix_tokens
                     && request.error_code.is_none()
                     && !request.deferred_prefill
-                    && !request.synthetic_attached
+                    && (!request.synthetic_attached || request.synthetic_tail_cache)
                 {
                     RequestPhase::Snapshot
                 } else {
@@ -3951,9 +3990,10 @@ impl RequestScheduler {
                 || request.generated_tokens > 0);
         let skip_host_offload = request.skip_host_prefix_offload;
         let synthetic_attached = request.synthetic_attached;
+        let synthetic_tail_cache = request.synthetic_tail_cache;
         let prefix = request.prefix;
         let result = match &publication {
-            Some(proposal) if synthetic_attached => {
+            Some(proposal) if synthetic_attached && !synthetic_tail_cache => {
                 let digest = crate::kvlink::core_parameters_digest(&request.core_parameters);
                 let demand_epoch = request.checkpoints.demand_epoch;
                 let (id, _handle) = self.cache.publish_synthetic_child_checkpoint(

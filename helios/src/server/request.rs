@@ -590,6 +590,7 @@ pub(super) fn prepare_validated_inference(
             kvlink_checkpoint_id: opts.kvlink_checkpoint_id.clone(),
             kvlink_tail_only: opts.kvlink_tail_only
                 && (opts.kvlink_checkpoint_id.is_some() || opts.kvlink_brick_ids.is_some()),
+            kvlink_tail_cache: false,
             explicit_output_limit: opts.output_limit.is_some(),
         },
         output,
@@ -711,13 +712,19 @@ pub fn render_kvlink_chat_tail(
         } else {
             frontend.encode_ordinary(&user_text)?
         };
+        let user_end = token_ids.len();
         if !suffix_text.is_empty() {
             token_ids.extend(frontend.encode(suffix_text, true)?);
         }
+        let message_boundaries = if user_end > 0 && user_end < token_ids.len() {
+            vec![user_end]
+        } else {
+            Vec::new()
+        };
         return Ok(crate::frontend::RenderedPrompt {
             text: format!("{user_text}{suffix_text}"),
             token_ids,
-            message_boundaries: Vec::new(),
+            message_boundaries,
             image_sources: Vec::new(),
             image_checkpoint_hints: Vec::new(),
             ordinary: Vec::new(),
@@ -792,6 +799,7 @@ pub fn render_kvlink_chat_tail(
 
     let mut rendered_text = String::new();
     let mut token_ids = Vec::new();
+    let mut message_boundaries = Vec::new();
     for (sentinel, payload, required) in &sentinels {
         let Some(rel) = probe.text[cursor..].find(sentinel) else {
             if *required {
@@ -816,6 +824,9 @@ pub fn render_kvlink_chat_tail(
             rendered_text.push_str(payload);
             token_ids.extend(frontend.encode_ordinary(payload)?);
         }
+        if !token_ids.is_empty() && message_boundaries.last() != Some(&token_ids.len()) {
+            message_boundaries.push(token_ids.len());
+        }
         cursor += rel + sentinel.len();
     }
 
@@ -824,11 +835,12 @@ pub fn render_kvlink_chat_tail(
         rendered_text.push_str(trailing_suffix);
         token_ids.extend(frontend.encode(trailing_suffix, true)?);
     }
+    message_boundaries.retain(|&b| b > 0 && b < token_ids.len());
 
     Ok(crate::frontend::RenderedPrompt {
         text: rendered_text,
         token_ids,
-        message_boundaries: Vec::new(),
+        message_boundaries,
         image_sources: Vec::new(),
         image_checkpoint_hints: Vec::new(),
         ordinary: Vec::new(),

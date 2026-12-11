@@ -58,6 +58,7 @@ fn prompt_prefill_gpu_and_native_costs() {
                         loop_telemetry_output: None,
                         kvlink_checkpoint_id: None,
                         kvlink_tail_only: false,
+                        kvlink_tail_cache: false,
                         explicit_output_limit: false,
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);

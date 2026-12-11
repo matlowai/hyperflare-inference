@@ -162,6 +162,7 @@ fn snag2_force_boundary_snapshots_bypasses_work_budget() {
             force_boundary_snapshots: false,
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
         })
         .unwrap();
     let normal_cuts = scheduler.planned_boundary_cuts(normal_handle).unwrap();
@@ -183,6 +184,7 @@ fn snag2_force_boundary_snapshots_bypasses_work_budget() {
             force_boundary_snapshots: true,
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
         })
         .unwrap();
     let forced_cuts = scheduler.planned_boundary_cuts(forced_handle).unwrap();
@@ -444,6 +446,7 @@ fn snag1_synthetic_checkpoint_publish_patch_and_scheduler_attach() {
             force_boundary_snapshots: false,
             skip_host_prefix_offload: true,
             synthetic_checkpoint: Some(patched_id),
+            synthetic_tail_cache: false,
         })
         .unwrap();
     let live = scheduler.request(req_handle).unwrap();
@@ -500,6 +503,7 @@ fn snag4_dflash2_short_tail_refresh_clamp_on_synthetic_attach() {
             force_boundary_snapshots: false,
             skip_host_prefix_offload: true,
             synthetic_checkpoint: Some(cp_id),
+            synthetic_tail_cache: false,
         })
         .unwrap();
     assert_eq!(
@@ -526,6 +530,7 @@ fn snag4_dflash2_short_tail_refresh_clamp_on_synthetic_attach() {
             force_boundary_snapshots: false,
             skip_host_prefix_offload: true,
             synthetic_checkpoint: Some(cp_id),
+            synthetic_tail_cache: false,
         })
         .unwrap();
     assert_eq!(
@@ -567,6 +572,7 @@ fn snag4_dflash2_short_tail_refresh_clamp_on_synthetic_attach() {
             force_boundary_snapshots: false,
             skip_host_prefix_offload: true,
             synthetic_checkpoint: Some(cp2),
+            synthetic_tail_cache: false,
         })
         .unwrap();
     assert_eq!(seq_scheduler.speculative_limit_for(h, 8).unwrap(), 1);

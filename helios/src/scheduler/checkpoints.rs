@@ -576,7 +576,9 @@ impl RequestScheduler {
     }
 
     pub(super) fn request_anchor_endpoint(&self, request: &LiveRequest) -> Option<usize> {
-        if self.limits.snapshots == 0 || request.synthetic_attached {
+        if self.limits.snapshots == 0
+            || (request.synthetic_attached && !request.synthetic_tail_cache)
+        {
             return None;
         }
         let raw_anchor = request.checkpoint_anchor();
@@ -691,7 +693,9 @@ impl RequestScheduler {
         }
         accounting.cuts.clear();
         accounting.reserved_ns = 0;
-        if self.limits.snapshots == 0 || request.synthetic_attached {
+        if self.limits.snapshots == 0
+            || (request.synthetic_attached && !request.synthetic_tail_cache)
+        {
             return (accounting, false, false);
         }
         let raw_anchor = request.checkpoint_anchor();
