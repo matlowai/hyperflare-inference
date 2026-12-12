@@ -549,7 +549,9 @@ pub(super) fn prepare_validated_inference(
         || wait_governor_enabled
         || opts.loop_breaker_mode != LoopBreakerMode::Off)
         && config.max_top_logprobs > 0;
-    let loop_telemetry_output = (opts.include_loop_telemetry || wait_governor_enabled)
+    let loop_telemetry_output = (opts.include_loop_telemetry
+        || wait_governor_enabled
+        || opts.kvlink_agent_id.is_some())
         .then(|| output.clone())
         .flatten();
     let preserve_message_anchor = output
