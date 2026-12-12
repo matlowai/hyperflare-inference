@@ -12628,3 +12628,217 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
         Some((3, "stop", crate::output::Termination::Eos, None))
     );
 }
+
+// Drive the real worker and scheduler with synthetic frame completions. The
+// pending sample belongs to the token tape, never to the consumed snapshot.
+fn check_live_swap_resume(extension: usize, cache_tail: bool, replace: bool) {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (commands, inbox) = mpsc::channel();
+    worker.kvlink.receiver = Some(inbox);
+    let initial_pages = worker.scheduler.free_page_count();
+    let initial_snapshots = worker.scheduler.free_snapshot_count();
+    let (pages, snapshots) = worker.scheduler.allocate_kvlink_storage(1, 1).unwrap();
+    let (mut incoming, mut output) = fixture.incoming(vec![1; extension - 1], 8);
+    let params = incoming.prompt.core_parameters.clone();
+    let (root, id) = worker
+        .scheduler
+        .publish_synthetic_checkpoint(
+            None,
+            &pages,
+            crate::cache::StateSnapshot {
+                id: snapshots[0],
+                consumed_tokens: 64,
+            },
+            crate::kvlink::core_parameters_digest(&params),
+        )
+        .unwrap();
+    worker.scheduler.pin_checkpoint(root).unwrap();
+    // A second resident page is owned independently of both the pinned
+    // original checkpoint and the live reader. Only a single token differs.
+    let replacement = replace.then(|| {
+        let (new_pages, snaps) = worker.scheduler.allocate_kvlink_storage(1, 1).unwrap();
+        let (cp, handle) = worker
+            .scheduler
+            .publish_synthetic_checkpoint(
+                None,
+                &new_pages,
+                crate::cache::StateSnapshot {
+                    id: snaps[0],
+                    consumed_tokens: 64,
+                },
+                crate::kvlink::core_parameters_digest(&params),
+            )
+            .unwrap();
+        worker.scheduler.pin_checkpoint(cp).unwrap();
+        let mut tokens = vec![0; 64];
+        tokens[13] = 4;
+        let mut brick = crate::kvlink::BrickRecord::new(
+            "updated",
+            new_pages.clone(),
+            worker.scheduler.snapshot_slot(snaps[0]),
+            Some(cp),
+            0,
+            64,
+            tokens,
+            params.clone(),
+        );
+        brick.checkpoint_handle = Some(handle);
+        worker.kvlink.bricks.register(brick).unwrap();
+        (cp, new_pages[0])
+    });
+    worker
+        .kvlink
+        .synthetic_tokens
+        .insert(id.clone(), vec![0; 64]);
+    incoming.prompt.kvlink_checkpoint_id = Some(id);
+    incoming.prompt.kvlink_tail_only = true;
+    incoming.prompt.kvlink_tail_cache = cache_tail;
+    incoming.prompt.kvlink_agent_id = Some("reader".into());
+    sender.send(vec![incoming]).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+
+    let endpoint = (64 + extension) as u64;
+    let mut seq = 0;
+    let mut samples = [2, 3].into_iter();
+    for _ in 0..12 {
+        let step = worker.plan().unwrap().0.unwrap();
+        seq += 1;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let lane = &step.lanes[0];
+        let live = worker.scheduler.request(lane.request).unwrap();
+        let generates = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+            || (step.kind == GraphKind::Prefill
+                && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
+        let sample = generates.then(|| samples.next().unwrap());
+        let frame = completion(&worker, &step, seq, sample);
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+        if sample == Some(3) {
+            break;
+        }
+    }
+    let active = worker.active.iter().flatten().next().unwrap();
+    let live = worker.scheduler.request(active.request).unwrap();
+    let mut expected = vec![0; 64];
+    expected.extend(vec![1; extension - 1]);
+    expected.extend([2, 3]);
+    assert_eq!(live.tokens(), expected);
+    assert_eq!(live.consumed_tokens, endpoint);
+
+    let (reply, mut response) = oneshot::channel();
+    commands
+        .send(KvControlCommand::HotSwap {
+            request: crate::kvlink::KvHotSwapRequest {
+                agent_ids: vec!["reader".into()],
+                page_end: usize::from(replace),
+                replacement_brick_id: replace.then(|| "updated".to_owned()),
+                ..Default::default()
+            },
+            core_parameters: params,
+            inject_tokens: vec![],
+            started: std::time::Instant::now(),
+            reply,
+        })
+        .unwrap();
+    assert!(worker.drain_kv_commands().unwrap());
+    for _ in 0..8 {
+        worker.publish().unwrap();
+        if !worker.parked.is_empty() {
+            break;
+        }
+        seq += 1;
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+    }
+    let receipt = response.try_recv().unwrap().unwrap();
+    let result = &receipt.results[0];
+    assert_eq!(result.status, "hotswapped");
+    assert_eq!(result.new_consumed_tokens, endpoint);
+    let swapped = result.new_checkpoint_id.as_ref().unwrap();
+    let _ = worker.admit().unwrap();
+    if worker.active.iter().all(Option::is_none) {
+        let _ = budget_events(&mut output);
+        panic!("acknowledged swap did not resume at {endpoint}, tail cache {cache_tail}");
+    }
+    let resumed = worker.active.iter().flatten().next().unwrap();
+    let live = worker.scheduler.request(resumed.request).unwrap();
+    assert_eq!(live.consumed_tokens, endpoint);
+    let new_pages = worker
+        .scheduler
+        .lookup_synthetic_checkpoint(swapped)
+        .unwrap()
+        .unwrap()
+        .pages;
+    assert_eq!(worker.scheduler.cache().page_chain(root).unwrap(), pages);
+    if let Some((_, page)) = replacement {
+        expected[13] = 4;
+        assert_ne!(page, pages[0]);
+        assert_eq!(new_pages[0], page);
+    } else {
+        assert_eq!(new_pages[0], pages[0]);
+    }
+    assert_eq!(live.tokens(), expected);
+    assert_eq!(resumed.carried.generated_tokens, 2);
+    assert_eq!(
+        live.synthetic_tail_cache,
+        cache_tail && extension.is_multiple_of(64)
+    );
+    budget_pass(&mut worker, &mut seq, &[4, fixture.config.eos_token_ids[0]]);
+    let (tokens, finished, _) = budget_events(&mut output);
+    assert_eq!(tokens, [2, 3, 4, fixture.config.eos_token_ids[0]]);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].1, 4);
+    assert!(
+        worker
+            .scheduler
+            .lookup_synthetic_checkpoint(swapped)
+            .unwrap()
+            .is_none()
+    );
+    assert!(worker.kvlink.ephemeral_views.is_empty());
+    assert!(!worker.kvlink.synthetic_params.contains_key(swapped));
+    assert!(worker.kvlink.hotswap_batches.is_empty());
+    if let Some((cp, _)) = replacement {
+        worker.kvlink.bricks.remove("updated").unwrap();
+        worker.scheduler.unpin_checkpoint(cp).unwrap();
+        worker
+            .scheduler
+            .try_reclaim_unpinned_checkpoint(cp)
+            .unwrap();
+    }
+    worker.scheduler.unpin_checkpoint(root).unwrap();
+    worker
+        .scheduler
+        .try_reclaim_unpinned_checkpoint(root)
+        .unwrap();
+    assert_eq!(worker.scheduler.free_page_count(), initial_pages);
+    assert_eq!(worker.scheduler.free_snapshot_count(), initial_snapshots);
+}
+
+#[test]
+fn live_swap_resume_explicit_handle() {
+    for extension in [63, 64, 65] {
+        check_live_swap_resume(extension, false, false);
+    }
+}
+
+#[test]
+fn live_swap_resume_aligned_manifest() {
+    check_live_swap_resume(64, true, false);
+}
+
+#[test]
+fn live_swap_resume_partial_manifest() {
+    for extension in [63, 65, 9, 40] {
+        check_live_swap_resume(extension, true, false);
+    }
+}
+
+#[test]
+fn live_swap_resume_replaces_only_the_selected_page() {
+    for extension in [63, 64, 65] {
+        check_live_swap_resume(extension, true, true);
+    }
+}

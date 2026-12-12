@@ -3600,6 +3600,10 @@ impl<'a> Worker<'a> {
         crate::model::prompt_metadata(&mut incoming.prompt.data)
             .resize_text(final_tokens.len())?;
         incoming.prompt.tokens = final_tokens;
+        // A live snapshot may end inside a hash block. Restore its exact cursor
+        // directly in that case, retaining the partial page and pending sample.
+        incoming.prompt.kvlink_tail_cache &=
+            final_consumed_tokens.is_multiple_of(crate::cache::HASH_BLOCK_TOKENS as u64);
         incoming.prompt.kvlink_checkpoint_id = Some(new_handle.clone());
         incoming.prompt.max_new_tokens = remaining;
         // Release superseded intermediate hotswap checkpoint handles (keep initial base + new_handle).
