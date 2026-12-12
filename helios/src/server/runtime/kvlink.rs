@@ -43,6 +43,7 @@ pub(super) enum HotSwapExciseMode {
 }
 
 pub(super) struct HotSwapPark {
+    pub terminal_seen: bool,
     pub batch_id: u64,
     pub agent_id: String,
     pub page_start: usize,
@@ -2800,6 +2801,7 @@ impl<'a> Worker<'a> {
             }
             if let Some(active) = self.active[slot].as_mut() {
                 active.pending_hotswap = Some(HotSwapPark {
+                    terminal_seen: false,
                     batch_id,
                     agent_id,
                     page_start: request.page_start,
@@ -2880,6 +2882,40 @@ impl<'a> Worker<'a> {
         }
     }
 
+    pub(super) fn release_incoming_views(&mut self, incoming: &mut Incoming) {
+        if let Some(handle) = incoming.parked_synthetic_handle.take() {
+            let _ = self.scheduler.reclaim_transient_synthetic_park_by_handle(&handle);
+        }
+        for handle in std::mem::take(&mut incoming.ephemeral_hotswap_handles) {
+            self.handle_kv_release_view(&handle);
+        }
+    }
+
+    // A grammar transition owns the continuation. Resolve the displaced
+    // command before moving its incoming request out of the active slot.
+    pub(super) fn yield_swap_to_grammar(&mut self, slot: usize) -> Result<()> {
+        let Some(active) = self.active[slot].as_mut() else { return Ok(()) };
+        let Some(park) = active.pending_hotswap.take() else { return Ok(()) };
+        let live = self.scheduler.request(active.request)?;
+        let consumed = live.consumed_tokens;
+        let generated = active.carried.generated_tokens + live.generated_tokens;
+        self.record_hotswap_result(park.batch_id, crate::kvlink::KvHotSwapAgentResult {
+            agent_id: park.agent_id,
+            status: "skipped_grammar_transition".to_owned(),
+            paused_at_consumed_tokens: consumed,
+            paused_at_generated_tokens: generated,
+            new_checkpoint_id: None,
+            new_consumed_tokens: consumed,
+            injected_tokens: 0,
+            excised_pages: 0,
+            shared_pages_reused: 0,
+            allocated_pages: 0,
+            hotswap_ms: park.started.elapsed().as_secs_f64() * 1000.0,
+            error: None,
+        });
+        Ok(())
+    }
+
     pub(super) fn cleanup_terminated_hotswap_state(&mut self, mut active: Active<'a>) {
         if let Some(park) = active.pending_hotswap.take() {
             self.record_hotswap_result(
@@ -2900,10 +2936,7 @@ impl<'a> Worker<'a> {
                 },
             );
         }
-        let handles = std::mem::take(&mut active.incoming.ephemeral_hotswap_handles);
-        for handle in handles {
-            self.handle_kv_release_view(&handle);
-        }
+        self.release_incoming_views(&mut active.incoming);
     }
 
     /// Executes a pending hot-swap / `<think>` excision once the paused request has completed
@@ -2923,12 +2956,17 @@ impl<'a> Worker<'a> {
         let live = self.scheduler.request(handle)?;
         let paused_consumed = live.consumed_tokens;
         let paused_generated = carried_generated + live.generated_tokens;
-        if cancelled || live.error_code.is_some() {
+        if cancelled || live.error_code.is_some() || park.terminal_seen {
+            let completed = park.terminal_seen && !cancelled && live.error_code.is_none();
             self.record_hotswap_result(
                 park.batch_id,
                 crate::kvlink::KvHotSwapAgentResult {
                     agent_id: park.agent_id,
-                    status: "aborted_error_or_cancelled".to_owned(),
+                    status: if completed {
+                        "completed_before_hotswap"
+                    } else {
+                        "aborted_error_or_cancelled"
+                    }.to_owned(),
                     paused_at_consumed_tokens: paused_consumed,
                     paused_at_generated_tokens: paused_generated,
                     new_checkpoint_id: None,

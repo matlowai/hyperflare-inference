@@ -2006,14 +2006,17 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        self.parked.retain(|(incoming, parked)| {
-            let cancelled = incoming.cancelled.load(Ordering::Acquire);
-            if cancelled {
+        let mut parked_index = 0;
+        while parked_index < self.parked.len() {
+            if self.parked[parked_index].0.cancelled.load(Ordering::Acquire) {
+                let (mut incoming, parked) = self.parked.remove(parked_index).unwrap();
                 incoming.finish_cancelled(parked.carried);
+                self.release_incoming_views(&mut incoming);
                 progress = true;
+            } else {
+                parked_index += 1;
             }
-            !cancelled
-        });
+        }
         for slot in 0..self.active.len() {
             if self.active[slot]
                 .as_ref()
@@ -2032,6 +2035,7 @@ impl<'a> Worker<'a> {
                     ..active.carried
                 });
                 self.scheduler.cancel(active.request)?;
+                self.cleanup_terminated_hotswap_state(active);
                 progress = true;
             }
         }
@@ -2074,11 +2078,7 @@ impl<'a> Worker<'a> {
                 }
             };
             if incoming.cancelled.load(Ordering::Acquire) {
-                if let Some(parked_handle) = incoming.parked_synthetic_handle.take() {
-                    let _ = self
-                        .scheduler
-                        .reclaim_transient_synthetic_park_by_handle(&parked_handle);
-                }
+                self.release_incoming_views(&mut incoming);
                 if let Some(parked) = &parked {
                     incoming.finish_cancelled(parked.carried);
                 } else {
@@ -2087,6 +2087,7 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if incoming.prompt.logprobs && self.config.max_top_logprobs == 0 {
+                self.release_incoming_views(&mut incoming);
                 incoming.reject_admission("logprobs are not available in this model core".into());
                 continue;
             }
@@ -2112,11 +2113,7 @@ impl<'a> Worker<'a> {
             let synthetic_checkpoint = match self.resolve_kvlink_synthetic_attach(&mut incoming) {
                 Ok(cp) => cp,
                 Err(error) => {
-                    if let Some(parked_handle) = incoming.parked_synthetic_handle.take() {
-                        let _ = self
-                            .scheduler
-                            .reclaim_transient_synthetic_park_by_handle(&parked_handle);
-                    }
+                    self.release_incoming_views(&mut incoming);
                     incoming.reject_admission(error);
                     continue;
                 }
@@ -2179,11 +2176,7 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 Err(error) => {
-                    if let Some(parked_handle) = incoming.parked_synthetic_handle.take() {
-                        let _ = self
-                            .scheduler
-                            .reclaim_transient_synthetic_park_by_handle(&parked_handle);
-                    }
+                    self.release_incoming_views(&mut incoming);
                     incoming.reject_admission(error);
                     continue;
                 }
@@ -2201,6 +2194,7 @@ impl<'a> Worker<'a> {
                 .set_prefill_spans(handle, &incoming.prompt.data.spans)
             {
                 self.scheduler.cancel(handle)?;
+                self.release_incoming_views(&mut incoming);
                 incoming.fail(error);
                 continue;
             }
@@ -2230,6 +2224,7 @@ impl<'a> Worker<'a> {
                         None => self.pending.insert(position, incoming),
                     }
                 } else {
+                    self.release_incoming_views(&mut incoming);
                     incoming.fail(error);
                 }
                 continue;
@@ -2256,6 +2251,7 @@ impl<'a> Worker<'a> {
                 Ok(admission) => admission,
                 Err(error) => {
                     self.scheduler.cancel(handle)?;
+                    self.release_incoming_views(&mut incoming);
                     incoming.fail(error);
                     progress = true;
                     continue;
@@ -2612,6 +2608,9 @@ impl<'a> Worker<'a> {
                 .as_mut()
                 .filter(|a| a.request == token.request)
             {
+                if token.finished && let Some(park) = request.pending_hotswap.as_mut() {
+                    park.terminal_seen = true;
+                }
                 // A live swap retains the in-flight frame in the scheduler's
                 // token history. Feed it to the grammar and output exactly once
                 // before parking, or the two cursors will disagree on resume.
@@ -3149,6 +3148,12 @@ impl<'a> Worker<'a> {
             }
         }
         self.retire(&stopped)?;
+        for &(slot, _, _) in &transitions {
+            self.yield_swap_to_grammar(slot)?;
+        }
+        for &(slot, _, _, _) in &checkpoint_parks {
+            self.yield_swap_to_grammar(slot)?;
+        }
         for lane in &measured_step.lanes {
             let slot = lane.request.slot as usize;
             let Some(active) = self.active[slot].as_ref() else {

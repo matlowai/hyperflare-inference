@@ -8129,6 +8129,15 @@ fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_ov
 
 #[test]
 fn speculative_grammar_reasoning_rolls_back_forbidden_token_including_premature_eos() {
+    check_rollback_during_swap(false);
+}
+
+#[test]
+fn live_swap_resume_rollback_takes_priority() {
+    check_rollback_during_swap(true);
+}
+
+fn check_rollback_during_swap(swap: bool) {
     for first_token_forbidden in [false, true] {
         let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
         let output_cfg =
@@ -8155,7 +8164,13 @@ fn speculative_grammar_reasoning_rolls_back_forbidden_token_including_premature_
             let step = planned(&mut worker, GraphKind::Prefill, 2);
             let mut frame = completion(&worker, &step, 2, Some(eos));
             frame.records[slot].status = 2;
+            let reply = swap.then(|| request_live_swap(&mut worker));
             worker.complete(GraphKind::Prefill, frame).unwrap();
+            if let Some(mut reply) = reply {
+                let receipt = reply.try_recv().expect("swap reply").unwrap();
+                assert_eq!(receipt.results[0].status, "skipped_grammar_transition");
+                assert!(worker.kvlink.hotswap_batches.is_empty());
+            }
             assert!(worker.active.iter().all(Option::is_none));
             assert_eq!(worker.parked.len(), 1);
             let (parked_in, parked_state) = worker.parked.front().unwrap();
@@ -8901,6 +8916,15 @@ fn speculative_grammar_reasoning_with_grammar_enabled_binding_toggles_in_place()
 
 #[test]
 fn speculative_grammar_reasoning_without_binding_publishes_terminal_checkpoint_for_zero_overshoot_and_pending_frame() {
+    check_checkpoint_during_swap(false);
+}
+
+#[test]
+fn live_swap_resume_checkpoint_takes_priority() {
+    check_checkpoint_during_swap(true);
+}
+
+fn check_checkpoint_during_swap(swap: bool) {
     // 1. Existing speculative core (no per-step GrammarEnabled binding) with skipped == 0, pending == 0:
     //    publishes a terminal checkpoint covering reasoning KV state so Restore reuses all reasoning tokens.
     {
@@ -8940,7 +8964,13 @@ fn speculative_grammar_reasoning_without_binding_publishes_terminal_checkpoint_f
             &[1, 1, think_end],
             false,
         );
+        let reply = swap.then(|| request_live_swap(&mut worker));
         worker.complete(GraphKind::Speculative, frame).unwrap();
+        if let Some(mut reply) = reply {
+            let receipt = reply.try_recv().expect("swap reply").unwrap();
+            assert_eq!(receipt.results[0].status, "skipped_grammar_transition");
+            assert!(worker.kvlink.hotswap_batches.is_empty());
+        }
         // Must arm terminal Snapshot rather than discarding reasoning KV via cancel.
         assert_eq!(
             worker.scheduler.request(handle).unwrap().phase,
@@ -12857,5 +12887,103 @@ fn live_swap_resume_publishes_frame_already_in_flight_once() {
         for extension in [63, 64, 65] {
             check_live_swap_resume(extension, true, replace, true);
         }
+    }
+}
+
+fn request_live_swap(
+    worker: &mut Worker<'_>,
+) -> oneshot::Receiver<Result<crate::kvlink::KvHotSwapResponse>> {
+    let (commands, inbox) = mpsc::channel();
+    worker.kvlink.receiver = Some(inbox);
+    let (reply, response) = oneshot::channel();
+    commands
+        .send(KvControlCommand::HotSwap {
+            request: crate::kvlink::KvHotSwapRequest {
+                all: true,
+                ..Default::default()
+            },
+            core_parameters: Default::default(),
+            inject_tokens: vec![],
+            started: std::time::Instant::now(),
+            reply,
+        })
+        .unwrap();
+    assert!(worker.drain_kv_commands().unwrap());
+    response
+}
+
+#[test]
+fn live_swap_resume_terminal_frame_finishes_once_without_readmission() {
+    for eos in [false, true] {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let (incoming, mut output) = fixture.incoming(vec![0, 1], if eos { 8 } else { 2 });
+        sender.send(vec![incoming]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        let step = planned(&mut worker, GraphKind::Decode, 4);
+        let last = if eos { fixture.config.eos_token_ids[0] } else { 2 };
+        let mut frame = completion(&worker, &step, 4, Some(last));
+        if eos {
+            frame.records[0].status = 2;
+        }
+        let mut reply = request_live_swap(&mut worker);
+        worker.complete(step.kind, frame).unwrap();
+        worker.publish().unwrap();
+        budget_pass(&mut worker, &mut 4, &[]);
+        let receipt = reply.try_recv().unwrap().unwrap();
+        assert_eq!(receipt.results[0].status, "completed_before_hotswap");
+        assert!(receipt.results[0].new_checkpoint_id.is_none());
+        assert!(worker.parked.is_empty());
+        assert!(worker.kvlink.hotswap_batches.is_empty());
+        let (tokens, finished, _) = budget_events(&mut output);
+        assert_eq!(tokens, [1, last]);
+        assert_eq!(finished, [(2, 2, if eos { "stop" } else { "length" })]);
+    }
+}
+
+#[test]
+fn live_swap_resume_cancel_and_rejected_restore_release_views() {
+    for outcome in ["cancel_pending", "cancel_parked", "reject", "cancel_active"] {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let (incoming, output) = fixture.incoming(vec![0; 64], 8);
+        sender.send(vec![incoming]).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        advance(&mut worker, GraphKind::Decode, 4, Some(2));
+        let mut reply = request_live_swap(&mut worker);
+        if outcome == "cancel_pending" {
+            output.cancel();
+            let _ = worker.admit().unwrap();
+            assert_eq!(reply.try_recv().unwrap().unwrap().results[0].status, "completed_before_hotswap");
+        } else {
+            advance(&mut worker, GraphKind::Snapshot, 5, None);
+            worker.publish().unwrap();
+            let receipt = reply.try_recv().unwrap().unwrap();
+            let id = receipt.results[0].new_checkpoint_id.as_ref().unwrap();
+            assert_eq!(worker.kvlink.ephemeral_views.len(), 1);
+            if outcome == "reject" {
+                worker.parked.front_mut().unwrap().0.prompt.max_new_tokens = 0;
+            } else {
+                if outcome == "cancel_active" {
+                    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+                    assert!(worker.active.iter().any(Option::is_some));
+                }
+                output.cancel();
+            }
+            let _ = worker.admit().unwrap();
+            assert!(worker.scheduler.lookup_synthetic_checkpoint(id).unwrap().is_none(), "{outcome}");
+        }
+        assert!(worker.kvlink.hotswap_batches.is_empty());
+        assert!(worker.kvlink.ephemeral_views.is_empty());
+        assert!(worker.parked.is_empty());
+        assert!(worker.active.iter().all(Option::is_none));
     }
 }
