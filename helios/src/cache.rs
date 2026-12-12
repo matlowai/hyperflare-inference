@@ -587,12 +587,25 @@ impl PrefixCheckpointCache {
     }
 
     pub fn lookup(&self, history: &PrefixHistory) -> Result<Lookup> {
+        self.lookup_up_to(history, u64::MAX)
+    }
+
+    /// Looks up the deepest GPU-ready checkpoint matching `history` whose `consumed_tokens`
+    /// is at most `max_consumed_tokens` (enabling strict-prefix exact-match backoff so at
+    /// least one tail token remains to prefill).
+    pub fn lookup_up_to(
+        &self,
+        history: &PrefixHistory,
+        max_consumed_tokens: u64,
+    ) -> Result<Lookup> {
         self.history_matches(history)?;
         let selected = self
             .nodes
             .values()
             .filter(|node| {
-                node.ready && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
+                node.ready
+                    && node.prefix.consumed_tokens <= max_consumed_tokens
+                    && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
             })
             .max_by_key(|node| node.prefix.consumed_tokens)
             .map(|node| node.id);
@@ -608,6 +621,28 @@ impl PrefixCheckpointCache {
                 })
             }
         }
+    }
+
+    /// Returns any GPU-ready, unpinned leaf checkpoint (`child_count == 0`, `pins == 0`)
+    /// strictly beneath `root` in the checkpoint tree so callers can reclaim an entire
+    /// branching unpinned subtree bottom-up cleanly.
+    pub fn unpinned_ready_leaf_descendant(&self, root: CheckpointId) -> Option<CheckpointId> {
+        if !self.nodes.contains_key(&root) {
+            return None;
+        }
+        for node in self.nodes.values() {
+            if node.id == root || !node.ready || node.pins != 0 || node.child_count != 0 {
+                continue;
+            }
+            let mut cur = node.parent;
+            while let Some(pid) = cur {
+                if pid == root {
+                    return Some(node.id);
+                }
+                cur = self.nodes.get(&pid).and_then(|parent| parent.parent);
+            }
+        }
+        None
     }
 
     pub fn page_chain(&self, id: CheckpointId) -> Result<Vec<PageId>> {
@@ -790,6 +825,133 @@ impl PrefixCheckpointCache {
     /// Resolves a synthetic `kvlink_checkpoint_id` handle to its [`CheckpointId`].
     pub fn synthetic_checkpoint_id(&self, handle: &str) -> Option<CheckpointId> {
         self.synthetic_handles.get(handle).copied()
+    }
+
+    /// Returns the registered synthetic handle for `id`, if any.
+    pub fn synthetic_checkpoint_handle(&self, id: CheckpointId) -> Option<&str> {
+        self.checkpoint_handles.get(&id).map(String::as_str)
+    }
+
+    /// Publishes an immutable synthetic child checkpoint extending an existing ready checkpoint
+    /// `parent` (typically a mounted synthetic KVLink view) with newly completed `tail_pages`
+    /// and a `STATE_ROWS` snapshot at `snapshot.consumed_tokens`, keyed under a fresh synthetic
+    /// handle (`"kvlink-park-{id}"` by default) so it never collides with token-0 `PrefixHistory`
+    /// lookups while preserving full parent-chain page sharing and zero-leak tree eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_synthetic_child_checkpoint(
+        &mut self,
+        parent: Option<CheckpointId>,
+        tail_pages: &[PageId],
+        snapshot: StateSnapshot,
+        core_parameters_digest: [u8; 16],
+        ready_after: Fence,
+        role: RetentionRole,
+        use_epoch: u64,
+        handle_prefix: &str,
+    ) -> Result<(CheckpointId, String)> {
+        let consumed_tokens = snapshot.consumed_tokens;
+        let parent_chain = match parent {
+            Some(id) => self.chain(id)?,
+            None => Vec::new(),
+        };
+        let parent_len = if let Some(id) = parent {
+            let parent_node = self.checkpoint(id)?;
+            if !parent_node.ready {
+                return Err("synthetic child checkpoint parent is not GPU-ready".into());
+            }
+            parent_node.prefix.consumed_tokens
+        } else {
+            0
+        };
+        let tail_tokens = consumed_tokens
+            .checked_sub(parent_len)
+            .ok_or("synthetic child checkpoint endpoint precedes its parent")?;
+        if tail_tokens == 0
+            || consumed_tokens / self.page_tokens as u64
+                - parent_len / self.page_tokens as u64
+                != tail_pages.len() as u64
+        {
+            return Err(
+                "synthetic child checkpoint must extend its parent and transfer exactly the additional complete pages"
+                    .into(),
+            );
+        }
+        let mut candidate_pages = HashSet::with_capacity(tail_pages.len());
+        for &page in tail_pages {
+            if page.0 >= self.page_capacity
+                || self.owned_pages.contains(&page)
+                || !candidate_pages.insert(page)
+            {
+                return Err(
+                    "synthetic child checkpoint tail pages are out of capacity, duplicated, or already owned"
+                        .into(),
+                );
+            }
+        }
+        if snapshot.id.0 >= self.snapshot_capacity || self.owned_snapshots.contains(&snapshot.id) {
+            return Err(
+                "synthetic child checkpoint snapshot is out of capacity or already owned".into(),
+            );
+        }
+        let next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or("checkpoint ID counter exhausted")?;
+        let id = CheckpointId::new(self.next_id);
+        let handle = format!("{handle_prefix}{}", id.value());
+        if self.synthetic_handles.contains_key(&handle) {
+            return Err(format!("synthetic checkpoint handle {handle:?} already exists").into());
+        }
+        let prefix = Self::synthetic_prefix_key(
+            self.identity,
+            &handle,
+            consumed_tokens,
+            core_parameters_digest,
+        );
+        let bucket = prefix.digest;
+        let ready = ready_after <= self.completed;
+        let node = Checkpoint {
+            id,
+            parent,
+            prefix,
+            bucket,
+            tail_pages: tail_pages.to_vec(),
+            snapshot: snapshot.id,
+            ready_after,
+            ready,
+            last_use: ready_after,
+            child_count: 0,
+            only_child: None,
+            direct_pins: 0,
+            pins: 0,
+            accessed: use_epoch,
+            role,
+            reused: false,
+            reused_at_evicted_pages: self.evicted_pages,
+            reused_at_evicted_nodes: self.evicted_checkpoints,
+        };
+        self.next_id = next_id;
+        self.owned_pages.extend(candidate_pages);
+        self.owned_snapshots.insert(snapshot.id);
+        if let Some(pid) = parent {
+            let parent_node = self.nodes.get_mut(&pid).unwrap();
+            parent_node.child_count += 1;
+            parent_node.only_child = if parent_node.child_count == 1 {
+                Some(id)
+            } else {
+                None
+            };
+        }
+        for ancestor in parent_chain {
+            let anc = self.nodes.get_mut(&ancestor).unwrap();
+            anc.last_use = anc.last_use.max(ready_after);
+        }
+        self.prefixes.insert(prefix, id);
+        self.synthetic_handles.insert(handle.clone(), id);
+        self.checkpoint_handles.insert(id, handle.clone());
+        self.count(&node);
+        self.nodes.insert(id, node);
+        Ok((id, handle))
     }
 
     /// Copy-on-write clone of `source_id` replacing `[p_start..p_end)` with `replacement_pages`

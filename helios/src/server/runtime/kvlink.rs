@@ -110,10 +110,14 @@ pub(super) enum KvControlCommand {
         request: crate::kvlink::KvMountRequest,
         core_parameters: crate::model::CoreParameters,
         ephemeral: bool,
+        cache_manifest: bool,
         started: std::time::Instant,
         reply: oneshot::Sender<Result<crate::kvlink::KvMountResponse>>,
     },
     ReleaseView {
+        checkpoint_handle: String,
+    },
+    ReleaseManifestView {
         checkpoint_handle: String,
     },
     Patch {
@@ -182,6 +186,9 @@ pub(super) struct KvLinkWorkerState {
     /// In-flight multi-agent live hot-swap broadcast batches awaiting GPU snapshot drain.
     pub hotswap_batches: HashMap<u64, PendingHotSwapBatch>,
     pub next_hotswap_batch_id: u64,
+    /// Bounded LRU cache of `H_bus` manifest root views backing `(H_bus, tail_token_ids)`
+    /// linear prefix caching behind `kvlink_brick_ids + kvlink_tail_only=true`.
+    pub manifest_views: crate::kvlink::ManifestViewCache,
     pub synthetic_tokens: HashMap<String, Vec<u32>>,
     pub synthetic_params: HashMap<String, [u8; 16]>,
 }
@@ -366,6 +373,9 @@ impl ModelRuntime {
             loop_telemetry_output: None,
             kvlink_checkpoint_id: None,
             kvlink_agent_id: None,
+            kvlink_tail_only: false,
+            kvlink_tail_cache: false,
+            explicit_output_limit: false,
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_kv_command(KvControlCommand::Extract {
@@ -389,7 +399,7 @@ impl ModelRuntime {
         &self,
         request: crate::kvlink::KvMountRequest,
     ) -> Result<crate::kvlink::KvMountResponse> {
-        self.kv_mount_mode(request, false).await
+        self.kv_mount_mode(request, false, false).await
     }
 
     /// Atomically composes and pins an ephemeral inline View checkpoint (`refcount = 1`) for
@@ -398,13 +408,24 @@ impl ModelRuntime {
         &self,
         request: crate::kvlink::KvMountRequest,
     ) -> Result<crate::kvlink::KvMountResponse> {
-        self.kv_mount_mode(request, true).await
+        self.kv_mount_mode(request, true, false).await
+    }
+
+    /// Borrows a cached `H_bus` manifest root view (or composes + pins one into the bounded
+    /// `ManifestViewCache` LRU) for `/v1/chat/completions` with `kvlink_brick_ids` +
+    /// `kvlink_tail_only = true`, enabling `(H_bus, tail_token_ids)` linear prefix caching.
+    pub async fn kv_mount_cached_manifest(
+        &self,
+        request: crate::kvlink::KvMountRequest,
+    ) -> Result<crate::kvlink::KvMountResponse> {
+        self.kv_mount_mode(request, false, true).await
     }
 
     async fn kv_mount_mode(
         &self,
         request: crate::kvlink::KvMountRequest,
         ephemeral: bool,
+        cache_manifest: bool,
     ) -> Result<crate::kvlink::KvMountResponse> {
         let started = std::time::Instant::now();
         if request.brick_ids.is_empty() {
@@ -425,6 +446,7 @@ impl ModelRuntime {
             request,
             core_parameters,
             ephemeral,
+            cache_manifest,
             started,
             reply: reply_tx,
         })?;
@@ -440,6 +462,15 @@ impl ModelRuntime {
     pub fn kv_release_view(&self, checkpoint_handle: String) {
         if self.healthy() {
             let _ = self.kv_sender.send(KvControlCommand::ReleaseView {
+                checkpoint_handle,
+            });
+        }
+    }
+
+    /// Fire-and-forget release of a cached `H_bus` manifest root borrow (invoked from `Drop`).
+    pub fn kv_release_manifest_view(&self, checkpoint_handle: String) {
+        if self.healthy() {
+            let _ = self.kv_sender.send(KvControlCommand::ReleaseManifestView {
                 checkpoint_handle,
             });
         }
@@ -829,6 +860,7 @@ impl<'a> Worker<'a> {
                         pool_plan: None,
                         restore_wait: RestoreWait::default(),
                         grammar_reasoning_mode: None,
+                        parked_synthetic_handle: None,
                         pending_extract: Some(PendingKvExtract {
                             brick_id,
                             primer_len,
@@ -850,15 +882,24 @@ impl<'a> Worker<'a> {
                     request,
                     core_parameters,
                     ephemeral,
+                    cache_manifest,
                     started,
                     reply,
                 } => {
-                    let result =
-                        self.handle_kv_mount_inner(request, core_parameters, ephemeral, started);
+                    let result = self.handle_kv_mount_inner(
+                        request,
+                        core_parameters,
+                        ephemeral,
+                        cache_manifest,
+                        started,
+                    );
                     let _ = reply.send(result);
                 }
                 KvControlCommand::ReleaseView { checkpoint_handle } => {
                     self.handle_kv_release_view(&checkpoint_handle);
+                }
+                KvControlCommand::ReleaseManifestView { checkpoint_handle } => {
+                    self.handle_kv_release_manifest_view(&checkpoint_handle);
                 }
                 KvControlCommand::Patch {
                     request,
@@ -968,12 +1009,21 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Resolves `incoming.prompt.kvlink_checkpoint_id` during `Worker::admit`, splicing the
-    /// synthetic checkpoint's prefix tokens when `kvlink_tail_only` supplied only the suffix.
+    /// Resolves `incoming.prompt.kvlink_checkpoint_id` (or an active `parked_synthetic_handle`
+    /// from a checkpoint-preserving park) during `Worker::admit`, splicing the synthetic
+    /// checkpoint's prefix tokens explicitly whenever `prompt.kvlink_tail_only && !readmitted`.
     pub(super) fn resolve_kvlink_synthetic_attach(
         &self,
         incoming: &mut Incoming,
     ) -> std::result::Result<Option<crate::cache::CheckpointId>, Error> {
+        if let Some(parked_handle) = incoming.parked_synthetic_handle.as_deref() {
+            if let Some(lookup) = self.scheduler.lookup_synthetic_checkpoint(parked_handle)?
+                && incoming.prompt.tokens.len() >= lookup.consumed_tokens as usize
+            {
+                incoming.host_lookup = false;
+                return Ok(lookup.checkpoint);
+            }
+        }
         let Some(handle) = incoming.prompt.kvlink_checkpoint_id.clone() else {
             return Ok(None);
         };
@@ -998,21 +1048,19 @@ impl<'a> Worker<'a> {
             ));
         }
         let consumed = lookup.consumed_tokens as usize;
-        if incoming.prompt.tokens.len() < consumed {
-            let prefix_tokens = self
-                .kvlink
-                .synthetic_tokens
-                .get(&handle)
-                .filter(|toks| toks.len() == consumed)
-                .cloned()
-                .unwrap_or_else(|| vec![0; consumed]);
-            let mut combined = Vec::with_capacity(consumed + incoming.prompt.tokens.len());
-            combined.extend_from_slice(&prefix_tokens);
-            combined.extend_from_slice(&incoming.prompt.tokens);
-            crate::model::prompt_metadata(&mut incoming.prompt.data)
-                .resize_text(combined.len())?;
-            incoming.prompt.tokens = combined;
-        }
+        let prefix_tokens = self
+            .kvlink
+            .synthetic_tokens
+            .get(&handle)
+            .filter(|toks| toks.len() == consumed)
+            .cloned()
+            .unwrap_or_else(|| vec![0; consumed]);
+        splice_kvlink_synthetic_prompt(
+            &mut incoming.prompt,
+            incoming.readmitted,
+            &prefix_tokens,
+            self.config.limits.max_sequence_tokens,
+        )?;
         incoming.host_lookup = false;
         Ok(lookup.checkpoint)
     }
@@ -1028,6 +1076,7 @@ impl<'a> Worker<'a> {
         request: crate::kvlink::KvMountRequest,
         core_parameters: crate::model::CoreParameters,
         ephemeral: bool,
+        cache_manifest: bool,
         started: std::time::Instant,
     ) -> Result<crate::kvlink::KvMountResponse> {
         let mode = crate::kvlink::ComposeMode::parse(&request.compose_mode, request.gamma)
@@ -1058,7 +1107,7 @@ impl<'a> Worker<'a> {
 
         // Level-1 Canonical View Dedup: concurrent agents mounting identical brick lists share
         // ONE `CheckpointId` and 1x physical VRAM pages (0 copies, 0 extra STATE_ROWS slots).
-        if let Some(entry) = self.kvlink.mounted_views.get_mut(&view_key) {
+        if !cache_manifest && let Some(entry) = self.kvlink.mounted_views.get_mut(&view_key) {
             let handle = entry.handle.clone();
             let cp_id = entry.checkpoint_id;
             let cached_tokens = entry.total_tokens;
@@ -1103,9 +1152,49 @@ impl<'a> Worker<'a> {
             }
         }
 
+        let h_bus = if cache_manifest {
+            let h_bus = crate::kvlink::compute_manifest_bus_hash(&bricks, mode, &core_parameters);
+            if let Some(hit) = self.kvlink.manifest_views.borrow_hit(&h_bus, &bricks) {
+                if self
+                    .scheduler
+                    .lookup_synthetic_checkpoint(&hit.checkpoint_handle)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    let now_ms = crate::kvlink::unix_now_ms();
+                    let gdsf_clock = self.kvlink.ram_gdsf_clock;
+                    for brick in &bricks {
+                        if let Some(rec) = self.kvlink.bricks.get_mut(&brick.brick_id) {
+                            rec.freq = rec.freq.saturating_add(1);
+                            rec.last_used_ms = now_ms;
+                            rec.stamp_gdsf_h(gdsf_clock);
+                        }
+                    }
+                    return Ok(crate::kvlink::KvMountResponse {
+                        checkpoint_id: hit.checkpoint_handle,
+                        total_tokens: hit.total_tokens,
+                        n_pages: hit.n_pages,
+                        shared_pages_reused: hit.n_pages,
+                        allocated_pages: 0,
+                        view_cache_hit: true,
+                        compose_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+                let _ = self
+                    .kvlink
+                    .manifest_views
+                    .remove_active_by_handle(&hit.checkpoint_handle);
+            }
+            Some(h_bus)
+        } else {
+            None
+        };
+
         // Zero-copy tail-borrowing fast path for single-brick `orig_pos_offset == 0` under
-        // `naive_last` when the brick already owns a ready synthetic checkpoint handle.
-        if mode == crate::kvlink::ComposeMode::NaiveLast
+        // `naive_last` when NOT building a domain-separated cached `H_bus` manifest root.
+        if !cache_manifest
+            && mode == crate::kvlink::ComposeMode::NaiveLast
             && bricks.len() == 1
             && bricks[0].orig_pos_offset == 0
             && !bricks[0].state_stripped()
@@ -1236,7 +1325,21 @@ impl<'a> Worker<'a> {
                 return Err(error);
             }
         };
-        if ephemeral {
+        if let Some(h_bus) = h_bus {
+            if let Err(error) = self.scheduler.pin_checkpoint(cp_id) {
+                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
+                return Err(error);
+            }
+            let evicted = self.kvlink.manifest_views.insert_and_borrow(
+                h_bus,
+                cp_id,
+                handle.clone(),
+                &bricks,
+                total_tokens,
+                total_pages,
+            );
+            self.reclaim_manifest_view_entries(evicted);
+        } else if ephemeral {
             if self.kvlink.ephemeral_views.register(handle.clone(), cp_id) {
                 if let Err(error) = self.scheduler.pin_checkpoint(cp_id) {
                     let _ = self.kvlink.ephemeral_views.release(&handle);
@@ -1245,17 +1348,19 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        self.kvlink.mounted_views.insert(
-            view_key,
-            MountedViewCacheEntry {
-                checkpoint_id: cp_id,
-                handle: handle.clone(),
-                brick_ids: request.brick_ids.clone(),
-                total_tokens,
-                n_pages: total_pages,
-                persistent: !ephemeral,
-            },
-        );
+        if !cache_manifest {
+            self.kvlink.mounted_views.insert(
+                view_key,
+                MountedViewCacheEntry {
+                    checkpoint_id: cp_id,
+                    handle: handle.clone(),
+                    brick_ids: request.brick_ids.clone(),
+                    total_tokens,
+                    n_pages: total_pages,
+                    persistent: !ephemeral,
+                },
+            );
+        }
         let now_ms = crate::kvlink::unix_now_ms();
         let gdsf_clock = self.kvlink.ram_gdsf_clock;
         let mut combined_tokens = Vec::with_capacity(total_tokens as usize);
@@ -1278,6 +1383,31 @@ impl<'a> Worker<'a> {
             allocated_pages: copy_needed_pages,
             view_cache_hit: false,
         })
+    }
+
+    fn reclaim_manifest_view_entries(&mut self, entries: Vec<crate::kvlink::ManifestViewEntry>) {
+        for entry in entries {
+            let _ = self.scheduler.unpin_checkpoint(entry.checkpoint_id);
+            let (_, reclaimed) = self
+                .scheduler
+                .try_reclaim_unpinned_checkpoint(entry.checkpoint_id)
+                .unwrap_or((0, false));
+            if reclaimed {
+                self.kvlink.synthetic_tokens.remove(&entry.checkpoint_handle);
+                self.kvlink.synthetic_params.remove(&entry.checkpoint_handle);
+            }
+        }
+    }
+
+    fn invalidate_manifest_views_for_bricks(&mut self, brick_ids: &[String]) {
+        let evicted = self.kvlink.manifest_views.invalidate_for_bricks(brick_ids);
+        self.reclaim_manifest_view_entries(evicted);
+    }
+
+    fn handle_kv_release_manifest_view(&mut self, checkpoint_handle: &str) {
+        if let Some(evicted) = self.kvlink.manifest_views.release(checkpoint_handle) {
+            self.reclaim_manifest_view_entries(vec![evicted]);
+        }
     }
 
     fn handle_kv_release_view(&mut self, checkpoint_handle: &str) {
@@ -1464,6 +1594,8 @@ impl<'a> Worker<'a> {
             request.delete_files,
         );
         let evicted = removed.len();
+        let evicted_ids: Vec<String> = removed.iter().map(|b| b.brick_id.clone()).collect();
+        self.invalidate_manifest_views_for_bricks(&evicted_ids);
         for brick in removed {
             self.invalidate_mounted_views_for_brick(&brick.brick_id);
             if let Some(cp_id) = brick.checkpoint_id {
@@ -1766,6 +1898,7 @@ impl<'a> Worker<'a> {
                 }
                 return Err(err);
             }
+            self.invalidate_manifest_views_for_bricks(std::slice::from_ref(brick_id));
 
             if let Some(cp_id) = snapshot.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
@@ -1960,6 +2093,8 @@ impl<'a> Worker<'a> {
             core_parameters,
             mem_avail,
         )?;
+        self.invalidate_mounted_views_for_brick(&request.brick_id);
+        self.invalidate_manifest_views_for_bricks(std::slice::from_ref(&request.brick_id));
         if let Some(old_vram) = replaced_vram {
             if let Some(cp_id) = old_vram.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
@@ -2092,6 +2227,7 @@ impl<'a> Worker<'a> {
             return Err(err);
         }
         self.invalidate_mounted_views_for_brick(&brick_id_for_inval);
+        self.invalidate_manifest_views_for_bricks(std::slice::from_ref(&brick_id));
         if let Some(old_cp) = replaced_cp
             && old_cp != cp_id
         {
@@ -2414,6 +2550,7 @@ impl<'a> Worker<'a> {
         &mut self,
         slot: usize,
         park: &WaitForkPark,
+        publish_terminal: bool,
     ) -> Result<()> {
         let Some(request) = self.active[slot].as_ref() else {
             return Ok(());
@@ -2441,13 +2578,25 @@ impl<'a> Worker<'a> {
                 termination: crate::output::Termination::OutputLimit,
                 stop_sequence: None,
             });
-            self.scheduler.cancel(handle)?;
+            if publish_terminal {
+                self.scheduler.finish(handle)?;
+            } else {
+                self.scheduler.cancel(handle)?;
+            }
             self.clear_active_slot(slot);
             return Ok(());
         }
         let mut tokens = live.tokens()[..park.exact_len].to_vec();
         tokens.push(park.replacement);
-        self.park_with_tokens(slot, tokens, park.emitted, park.remaining, false, None, false)
+        self.park_with_tokens(
+            slot,
+            tokens,
+            park.emitted,
+            park.remaining,
+            publish_terminal,
+            None,
+            false,
+        )
     }
 
     fn handle_kv_active(&self) -> Result<crate::kvlink::KvActiveResponse> {
@@ -2582,6 +2731,7 @@ impl<'a> Worker<'a> {
             if active.pending_grammar_park.is_some()
                 || active.pending_loop_break.is_some()
                 || active.pending_hotswap.is_some()
+                || active.pending_wait_fork_park.is_some()
             {
                 continue;
             }
@@ -3512,6 +3662,47 @@ impl<'a> Worker<'a> {
         );
         Ok(true)
     }
+}
+
+/// Explicitly splices a mounted KVLink synthetic checkpoint's `prefix_tokens` onto `prompt`
+/// when `prompt.kvlink_tail_only && !readmitted`, and fails closed when `!prompt.kvlink_tail_only`
+/// and `prompt.tokens.len() < prefix_tokens.len()`.
+///
+/// Clearing `prompt.kvlink_tail_only = false` immediately after splicing guarantees that any
+/// subsequent re-admission (preemption, reasoning cut, loop break, or `WaitForkGovernor` park)
+/// never double-prepends `prefix_tokens`.
+pub fn splice_kvlink_synthetic_prompt(
+    prompt: &mut Prompt,
+    readmitted: bool,
+    prefix_tokens: &[u32],
+    max_sequence_tokens: usize,
+) -> Result<()> {
+    let consumed = prefix_tokens.len();
+    if prompt.kvlink_tail_only && !readmitted {
+        super::super::request::adjust_tail_only_output_limit(
+            prompt,
+            consumed,
+            max_sequence_tokens,
+        )?;
+        let mut combined = Vec::with_capacity(consumed + prompt.tokens.len());
+        combined.extend_from_slice(prefix_tokens);
+        combined.extend_from_slice(&prompt.tokens);
+        for boundary in &mut prompt.message_boundaries {
+            *boundary += consumed;
+        }
+        crate::model::prompt_metadata(&mut prompt.data).resize_text(combined.len())?;
+        prompt.tokens = combined;
+        prompt.kvlink_tail_only = false;
+    } else if !prompt.kvlink_tail_only && prompt.tokens.len() < consumed {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!(
+                "prompt length ({}) is shorter than mounted kvlink checkpoint ({consumed} tokens); pass kvlink_tail_only: true to supply only the suffix",
+                prompt.tokens.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Deferred rollback/replacement state when [`super::super::loop_policy::WaitForkGovernor`]

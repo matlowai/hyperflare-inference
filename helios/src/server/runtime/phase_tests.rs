@@ -223,6 +223,9 @@ impl Fixture {
             loop_telemetry_output: None,
             kvlink_checkpoint_id: None,
             kvlink_agent_id: None,
+            kvlink_tail_only: false,
+            kvlink_tail_cache: false,
+            explicit_output_limit: false,
             ignore_eos: false,
             grammar: None,
             grammar_reasoning: None,
@@ -243,6 +246,10 @@ impl Fixture {
         let outcome = RequestOutcome::new(self.metrics.clone(), false);
         (
             Incoming {
+                initial_kvlink_checkpoint_id: None,
+                initial_prompt_len: None,
+                ephemeral_hotswap_handles: Vec::new(),
+                hotswap_count: 0,
                 _capacity: None,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
@@ -267,6 +274,8 @@ impl Fixture {
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
+                pending_extract: None,
+                parked_synthetic_handle: None,
             },
             Generation {
                 events: receiver,
@@ -2586,6 +2595,10 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
     let handle = worker
         .scheduler
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt,
             message_boundaries: vec![],
             preserve_message_anchor: false,
@@ -4052,6 +4065,10 @@ fn group_runtime(
     let (sender, receiver) = mpsc::sync_channel(2);
     (
         ModelRuntime {
+            kv_sender: mpsc::sync_channel(1).0,
+            kvlink_nvme_offload_dir: None,
+            #[cfg(feature = "runtime-core")]
+            lora_patcher: None,
             sender,
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
@@ -4314,6 +4331,10 @@ fn exercise_text_preemption(
         let pressure = worker
             .scheduler
             .admit(RequestSpec {
+                force_boundary_snapshots: false,
+                skip_host_prefix_offload: false,
+                synthetic_checkpoint: None,
+                synthetic_tail_cache: false,
                 prompt: vec![3; page_tokens * 5],
                 max_new_tokens: 1,
                 growable_output: false,
@@ -4572,6 +4593,10 @@ fn http_state_for(
     )
     .unwrap();
     let model = Arc::new(ModelRuntime {
+            kv_sender: mpsc::sync_channel(1).0,
+            kvlink_nvme_offload_dir: None,
+            #[cfg(feature = "runtime-core")]
+            lora_patcher: None,
         sender,
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
@@ -6091,6 +6116,10 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
             let occupied = worker
                 .scheduler
                 .admit(RequestSpec {
+                    force_boundary_snapshots: false,
+                    skip_host_prefix_offload: false,
+                    synthetic_checkpoint: None,
+                    synthetic_tail_cache: false,
                     prompt: vec![1; 2],
                     message_boundaries: vec![],
                     conditioning: vec![],
@@ -6832,6 +6861,10 @@ fn unpinned_checkpoint(
     end: usize,
 ) -> crate::cache::CheckpointId {
     let spec = RequestSpec {
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
         prompt: vec![token; end + 1],
         message_boundaries: vec![],
         conditioning: vec![],
@@ -6994,6 +7027,10 @@ fn publication_copy_pins_survive_ancestor_compaction() {
     assert_eq!(pins(&worker, b), 1);
     let (incoming, generation) = fixture.incoming(vec![1; 70], 4);
     let spec = RequestSpec {
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
         prompt: incoming.prompt.tokens.clone(),
         message_boundaries: vec![],
         conditioning: vec![],
@@ -7168,6 +7205,10 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
         assert_eq!(pins(&worker, id), 0);
         assert_eq!(worker.deferred_stores, [(id, reason)]);
         let spec = RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![1; 70],
             message_boundaries: vec![],
             conditioning: vec![],
@@ -7463,6 +7504,10 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
     let parked_tokens = parked_incoming.prompt.tokens.clone();
 
     let request = RequestSpec {
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
         prompt: parked_tokens,
         message_boundaries: vec![],
         conditioning: vec![],
@@ -10797,6 +10842,10 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
             let pressure = worker
                 .scheduler
                 .admit(RequestSpec {
+                    force_boundary_snapshots: false,
+                    skip_host_prefix_offload: false,
+                    synthetic_checkpoint: None,
+                    synthetic_tail_cache: false,
                     prompt: vec![3; page_tokens * 5],
                     max_new_tokens: 1,
                     growable_output: false,

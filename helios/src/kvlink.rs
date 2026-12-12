@@ -15,7 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blake2::{Blake2b, Digest, digest::consts::U16};
+use blake2::{
+    Blake2b, Digest,
+    digest::consts::{U16, U32},
+};
 use flare_selene::{CacheGeometry, CheckpointId, PageId, StateSlotId};
 
 use crate::{
@@ -869,6 +872,263 @@ impl EphemeralViewTracker {
     }
 }
 
+/// Default bounded LRU capacity for cached inline `H_bus` manifest root views backing
+/// `(H_bus, tail_token_ids)` linear prefix caching behind `kvlink_brick_ids`.
+pub const DEFAULT_MAX_CACHED_MANIFEST_VIEWS: usize = 16;
+
+/// Computes the deterministic, collision-free 256-bit manifest fingerprint `H_bus` over:
+/// - `core_parameters_digest(core_parameters)`
+/// - `mode` discriminant and canonical `gamma.to_bits()`
+/// - primer-aware GDN composition weights (`decay_blend_batch_weights_for_bricks`)
+/// - ordered constituent bricks: `brick_id`, monotonic `revision`, `orig_pos_offset`,
+///   `n_tokens`, `state_stripped()`, and exact `tokens` content.
+///
+/// Any brick swap, re-extraction of the same `brick_id`, compose-mode/gamma change,
+/// core-parameter change, or primer-offset change produces a distinct `H_bus`.
+pub fn compute_manifest_bus_hash(
+    bricks: &[BrickRecord],
+    mode: ComposeMode,
+    core_parameters: &CoreParameters,
+) -> [u8; 32] {
+    let mut hash = Blake2b::<U32>::new();
+    hash.update(b"kvlink-hbus-manifest-v1\0");
+    hash.update(core_parameters_digest(core_parameters));
+    match mode {
+        ComposeMode::NaiveZero => {
+            hash.update([0u8]);
+        }
+        ComposeMode::NaiveLast => {
+            hash.update([1u8]);
+        }
+        ComposeMode::DecayBlend { gamma } => {
+            hash.update([2u8]);
+            let canonical_gamma = if gamma == 0.0 { 0.0f32 } else { gamma };
+            hash.update(canonical_gamma.to_bits().to_le_bytes());
+        }
+    }
+    let weights = decay_blend_batch_weights_for_bricks(bricks, mode);
+    hash.update((weights.len() as u64).to_le_bytes());
+    for &w in &weights {
+        let canonical = if w == 0.0 { 0.0f32 } else { w };
+        hash.update(canonical.to_bits().to_le_bytes());
+    }
+    hash.update((bricks.len() as u64).to_le_bytes());
+    for brick in bricks {
+        hash.update((brick.brick_id.len() as u64).to_le_bytes());
+        hash.update(brick.brick_id.as_bytes());
+        hash.update(brick.revision.to_le_bytes());
+        hash.update(brick.orig_pos_offset.to_le_bytes());
+        hash.update(brick.n_tokens.to_le_bytes());
+        hash.update([u8::from(brick.state_stripped())]);
+        hash.update((brick.tokens.len() as u64).to_le_bytes());
+        for &tok in &brick.tokens {
+            hash.update(tok.to_le_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+/// Cached composed root view entry for one `H_bus` manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestViewEntry {
+    pub h_bus: [u8; 32],
+    pub checkpoint_id: CheckpointId,
+    pub checkpoint_handle: String,
+    pub brick_ids: Vec<String>,
+    pub brick_revisions: Vec<u64>,
+    pub total_tokens: u64,
+    pub n_pages: usize,
+    pub last_used_seq: u64,
+    pub active_borrows: usize,
+}
+
+/// Bounded LRU cache of composed `H_bus` root view checkpoints enabling `(H_bus, tail_token_ids)`
+/// linear prefix caching across multi-round `kvlink_brick_ids + kvlink_tail_only` agent turns.
+///
+/// Pin ownership invariant:
+/// - Each live entry in `active` or `draining` holds **exactly 1 direct pin** on `checkpoint_id`.
+/// - When an entry is evicted (LRU) or invalidated (constituent brick evicted/overwritten/offloaded):
+///   - If `active_borrows == 0`, it is returned immediately so the caller calls `unpin_checkpoint`
+///     + `try_reclaim_unpinned_checkpoint` (reclaiming the root and all unpinned tail descendants).
+///   - If `active_borrows > 0`, it moves into `draining` (unreachable by future requests) and is
+///     returned for unpin + subtree reclamation the instant the final live borrow calls `release`.
+#[derive(Clone, Debug)]
+pub struct ManifestViewCache {
+    max_entries: usize,
+    clock: u64,
+    active: HashMap<[u8; 32], ManifestViewEntry>,
+    by_handle: HashMap<String, [u8; 32]>,
+    draining: HashMap<String, ManifestViewEntry>,
+}
+
+impl Default for ManifestViewCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_CACHED_MANIFEST_VIEWS)
+    }
+}
+
+impl ManifestViewCache {
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            clock: 0,
+            active: HashMap::new(),
+            by_handle: HashMap::new(),
+            draining: HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    pub fn draining_len(&self) -> usize {
+        self.draining.len()
+    }
+
+    /// Borrows an existing cached `H_bus` root view if present AND every constituent brick
+    /// matches both `brick_id` and `revision`.
+    pub fn borrow_hit(
+        &mut self,
+        h_bus: &[u8; 32],
+        bricks: &[BrickRecord],
+    ) -> Option<ManifestViewEntry> {
+        let entry = self.active.get_mut(h_bus)?;
+        if entry.brick_ids.len() != bricks.len()
+            || entry.brick_revisions.len() != bricks.len()
+            || !entry
+                .brick_ids
+                .iter()
+                .zip(entry.brick_revisions.iter())
+                .zip(bricks.iter())
+                .all(|((id, &rev), b)| id == &b.brick_id && rev == b.revision)
+        {
+            return None;
+        }
+        self.clock = self.clock.saturating_add(1);
+        entry.last_used_seq = self.clock;
+        entry.active_borrows = entry.active_borrows.saturating_add(1);
+        Some(entry.clone())
+    }
+
+    /// Inserts a newly composed `H_bus` root view with `active_borrows = 1` and returns any
+    /// idle LRU-evicted entries whose pins & checkpoint subtrees must be reclaimed immediately.
+    pub fn insert_and_borrow(
+        &mut self,
+        h_bus: [u8; 32],
+        checkpoint_id: CheckpointId,
+        checkpoint_handle: String,
+        bricks: &[BrickRecord],
+        total_tokens: u64,
+        n_pages: usize,
+    ) -> Vec<ManifestViewEntry> {
+        let mut reclaim_now = Vec::new();
+        if let Some(prev) = self.active.remove(&h_bus) {
+            self.by_handle.remove(&prev.checkpoint_handle);
+            if prev.active_borrows == 0 {
+                reclaim_now.push(prev);
+            } else {
+                self.draining.insert(prev.checkpoint_handle.clone(), prev);
+            }
+        }
+        self.clock = self.clock.saturating_add(1);
+        let entry = ManifestViewEntry {
+            h_bus,
+            checkpoint_id,
+            checkpoint_handle: checkpoint_handle.clone(),
+            brick_ids: bricks.iter().map(|b| b.brick_id.clone()).collect(),
+            brick_revisions: bricks.iter().map(|b| b.revision).collect(),
+            total_tokens,
+            n_pages,
+            last_used_seq: self.clock,
+            active_borrows: 1,
+        };
+        self.by_handle.insert(checkpoint_handle, h_bus);
+        self.active.insert(h_bus, entry);
+
+        while self.active.len() > self.max_entries {
+            // Prefer evicting the oldest idle entry; if all entries are borrowed, evict the
+            // oldest non-current entry into `draining` so `active.len()` stays strictly bounded.
+            let victim_key = self
+                .active
+                .iter()
+                .filter(|(k, _)| **k != h_bus)
+                .min_by_key(|(_, e)| (e.active_borrows > 0, e.last_used_seq))
+                .map(|(k, _)| *k);
+            let Some(victim_key) = victim_key else {
+                break;
+            };
+            if let Some(victim) = self.active.remove(&victim_key) {
+                self.by_handle.remove(&victim.checkpoint_handle);
+                if victim.active_borrows == 0 {
+                    reclaim_now.push(victim);
+                } else {
+                    self.draining.insert(victim.checkpoint_handle.clone(), victim);
+                }
+            }
+        }
+        reclaim_now
+    }
+
+    /// Releases one live HTTP request borrow on `checkpoint_handle`.
+    ///
+    /// Returns `Some(entry)` ONLY when `checkpoint_handle` was in `draining` (invalidated or
+    /// LRU-evicted while in use) and its `active_borrows` just reached `0`, signaling the caller
+    /// to unpin & reclaim the checkpoint subtree immediately.
+    pub fn release(&mut self, checkpoint_handle: &str) -> Option<ManifestViewEntry> {
+        if let Some(entry) = self.draining.get_mut(checkpoint_handle) {
+            entry.active_borrows = entry.active_borrows.saturating_sub(1);
+            if entry.active_borrows == 0 {
+                return self.draining.remove(checkpoint_handle);
+            }
+            return None;
+        }
+        if let Some(&h_bus) = self.by_handle.get(checkpoint_handle)
+            && let Some(entry) = self.active.get_mut(&h_bus)
+        {
+            entry.active_borrows = entry.active_borrows.saturating_sub(1);
+        }
+        None
+    }
+
+    /// Invalidates every cached `H_bus` manifest referencing any brick in `brick_ids`.
+    /// Idle entries are returned immediately for unpin + subtree reclamation; borrowed entries
+    /// move into `draining` until their last active request drops its guard.
+    pub fn invalidate_for_bricks(&mut self, brick_ids: &[String]) -> Vec<ManifestViewEntry> {
+        if brick_ids.is_empty() || self.active.is_empty() {
+            return Vec::new();
+        }
+        let victims: Vec<[u8; 32]> = self
+            .active
+            .iter()
+            .filter(|(_, e)| e.brick_ids.iter().any(|id| brick_ids.contains(id)))
+            .map(|(k, _)| *k)
+            .collect();
+        let mut reclaim_now = Vec::new();
+        for key in victims {
+            if let Some(entry) = self.active.remove(&key) {
+                self.by_handle.remove(&entry.checkpoint_handle);
+                if entry.active_borrows == 0 {
+                    reclaim_now.push(entry);
+                } else {
+                    self.draining.insert(entry.checkpoint_handle.clone(), entry);
+                }
+            }
+        }
+        reclaim_now
+    }
+
+    /// Removes an active entry by handle (e.g., if its backing checkpoint is no longer ready).
+    pub fn remove_active_by_handle(&mut self, checkpoint_handle: &str) -> Option<ManifestViewEntry> {
+        let h_bus = self.by_handle.remove(checkpoint_handle)?;
+        self.active.remove(&h_bus)
+    }
+}
+
 /// Validates that `bricks` carry sufficient `STATE_ROWS` for `mode`, failing closed with
 /// HTTP `409 Conflict` if a `Stripped` brick is mounted as the tail under `naive_last` or
 /// if all mounted bricks are `Stripped` under `decay_blend`.
@@ -1369,6 +1629,9 @@ pub struct BrickRecord {
     pub aligned_64: bool,
     /// Page alignment of the model core that produced this brick (e.g. `64` on Qwen4, `128` on Inkling 2).
     pub page_tokens: usize,
+    /// Monotonic per-registry revision stamped by [`BrickRegistry::register`] so re-extracting
+    /// or replacing the same `brick_id` ALWAYS yields a distinct `H_bus` manifest fingerprint.
+    pub revision: u64,
 }
 
 /// Current Unix epoch timestamp in milliseconds.
@@ -1425,6 +1688,7 @@ impl BrickRecord {
             core_parameters_digest: digest,
             aligned_64,
             page_tokens,
+            revision: 0,
         }
     }
 
@@ -1485,6 +1749,7 @@ impl BrickRecord {
 pub struct BrickRegistry {
     bricks: HashMap<String, BrickRecord>,
     ram_payloads: HashMap<String, OffloadedBrickPayload>,
+    next_revision: u64,
     page_tokens: usize,
 }
 
@@ -1492,6 +1757,7 @@ impl Default for BrickRegistry {
     fn default() -> Self {
         Self {
             bricks: HashMap::new(),
+            next_revision: 0,
             ram_payloads: HashMap::new(),
             page_tokens: KVLINK_PAGE_TOKENS,
         }
@@ -1555,6 +1821,8 @@ impl BrickRegistry {
         if record.tier == BrickTier::Vram {
             self.ram_payloads.remove(&record.brick_id);
         }
+        self.next_revision = self.next_revision.saturating_add(1);
+        record.revision = self.next_revision;
         self.bricks.insert(record.brick_id.clone(), record);
         Ok(())
     }
@@ -2219,6 +2487,39 @@ pub fn decay_blend_batch_weights(n_bricks: usize, mode: ComposeMode) -> Vec<f32>
             weights
         }
     }
+}
+
+/// Primer-aware GDN composition weights for a concrete brick sequence `bricks`.
+///
+/// When `mode` is [`ComposeMode::DecayBlend`] and at least one file brick beyond Slot-0
+/// (`bricks[1..]`) is primer-conditioned (`orig_pos_offset > 0`), Slot-0 (`bricks[0]`, the
+/// standalone system/user primer `b0`) is ALREADY folded into every primer-conditioned file
+/// brick's `STATE_ROWS`. Blending `b0`'s standalone GDN state back on top double-counts the
+/// primer and washes out `bricks[1..]` (e.g., `N = 2` `[b0, f1]` would get `[0.6, 0.4]`
+/// instead of `[0.0, 1.0]`). In that case, Slot-0 receives weight `0.0` and normalized
+/// `decay_blend(gamma)` weights are computed strictly over `bricks[1..]`.
+///
+/// For legacy unprimed brick lists (`bricks[1..].iter().all(|b| b.orig_pos_offset == 0)`),
+/// single-brick mounts (`bricks.len() <= 1`), and non-`DecayBlend` modes, this returns the
+/// exact same weights as [`decay_blend_batch_weights`].
+pub fn decay_blend_batch_weights_for_bricks(
+    bricks: &[BrickRecord],
+    mode: ComposeMode,
+) -> Vec<f32> {
+    if bricks.is_empty() {
+        return Vec::new();
+    }
+    if matches!(mode, ComposeMode::DecayBlend { .. })
+        && bricks.len() >= 2
+        && bricks[1..].iter().any(|b| b.orig_pos_offset > 0)
+    {
+        let tail = decay_blend_batch_weights(bricks.len() - 1, mode);
+        let mut weights = Vec::with_capacity(bricks.len());
+        weights.push(0.0);
+        weights.extend(tail);
+        return weights;
+    }
+    decay_blend_batch_weights(bricks.len(), mode)
 }
 
 /// Kernel arguments for `kvb2_mount_k_mrope_fp8`.
@@ -3126,7 +3427,7 @@ impl KvLinkGpuComposer {
                     "no brick retains STATE_ROWS for mount",
                 )
             })?;
-        let last_row_addr = geometry
+        let mut copy_row_addr = geometry
             .row
             .address
             .checked_add(u64::from(last_present_slot.0) * row_bytes)
@@ -3136,10 +3437,14 @@ impl KvLinkGpuComposer {
             ComposeMode::NaiveZero => (Vec::new(), Vec::new(), true),
             ComposeMode::NaiveLast => (Vec::new(), Vec::new(), false),
             ComposeMode::DecayBlend { .. } => {
-                let raw_weights = decay_blend_batch_weights(bricks.len(), mode);
+                let raw_weights = decay_blend_batch_weights_for_bricks(bricks, mode);
                 let mut ptrs = Vec::with_capacity(bricks.len());
                 let mut weights = Vec::with_capacity(bricks.len());
+                let mut stripped_positive = false;
                 for (brick, &w) in bricks.iter().zip(raw_weights.iter()) {
+                    if w <= 0.0 {
+                        continue;
+                    }
                     if let BrickState::Present(slot) = brick.state {
                         let addr = geometry
                             .row
@@ -3148,14 +3453,19 @@ impl KvLinkGpuComposer {
                             .ok_or("brick state row address overflow")?;
                         ptrs.push(addr);
                         weights.push(w);
+                    } else {
+                        stripped_positive = true;
                     }
                 }
-                if ptrs.len() <= 1 {
+                if ptrs.is_empty() {
+                    (Vec::new(), Vec::new(), false)
+                } else if ptrs.len() == 1 {
+                    copy_row_addr = ptrs[0];
                     (Vec::new(), Vec::new(), false)
                 } else {
-                    // Only renormalize if any brick was stripped; when all bricks are Present,
-                    // weights remain bit-identical to `decay_blend_batch_weights`.
-                    if ptrs.len() < bricks.len() {
+                    // Only renormalize if any positive-weight brick was stripped; otherwise
+                    // weights remain bit-identical to `decay_blend_batch_weights_for_bricks`.
+                    if stripped_positive {
                         let sum: f32 = weights.iter().sum();
                         if sum > 0.0 {
                             for w in &mut weights {
@@ -3195,7 +3505,7 @@ impl KvLinkGpuComposer {
                 &src_pages_flat,
                 &dst_pages_flat,
                 &delta_pos_flat,
-                last_row_addr,
+                copy_row_addr,
                 dst_row_addr,
                 &gdn_src_ptrs,
                 &gdn_weights,

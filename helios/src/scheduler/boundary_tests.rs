@@ -81,6 +81,10 @@ fn scheduler_with_concurrency(snapshots: u32, mtp: bool, page_tokens: usize, act
 }
 fn spec(system: Option<usize>, prompt: usize, output: u32) -> RequestSpec {
     RequestSpec {
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
         message_boundaries: system.into_iter().collect(),
         prompt: (0..prompt as u32).collect(),
         conditioning: vec![],

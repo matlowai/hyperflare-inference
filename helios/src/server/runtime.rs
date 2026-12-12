@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod kvlink;
+pub use kvlink::splice_kvlink_synthetic_prompt;
 mod loop_detector;
 pub use loop_detector::*;
 use kvlink::{HotSwapPark, KvControlCommand, KvLinkWorkerState, PendingKvExtract};
@@ -83,6 +84,19 @@ pub struct Prompt {
     /// Optional stable logical agent identifier for live `GET /v1/kv/active` and
     /// `POST /v1/kv/hotswap` orchestration.
     pub kvlink_agent_id: Option<String>,
+    /// True when `tokens` contains ONLY the uncached suffix following the mounted KVLink
+    /// synthetic checkpoint (`kvlink_tail_only: true`), so `Worker::admit` MUST prepend the
+    /// synthetic checkpoint's prefix tokens unconditionally on initial admission regardless of
+    /// whether `tokens.len() < consumed` or `tokens.len() >= consumed`. Cleared to `false` once
+    /// spliced so subsequent re-admissions never double-prepend.
+    pub kvlink_tail_only: bool,
+    /// True when attached to a cached `H_bus` inline manifest root view (`kvlink_brick_ids` +
+    /// `kvlink_tail_only = true`), enabling `(H_bus, tail_token_ids)` radix tail prefix caching.
+    pub kvlink_tail_cache: bool,
+    /// True when the caller explicitly requested `max_tokens` / `max_completion_tokens`
+    /// (so context overflows after splicing `kvlink_tail_only` prefix tokens fail closed with
+    /// `AdmissionError::Context` rather than silently clamping the user's explicit cap).
+    pub explicit_output_limit: bool,
 }
 
 #[derive(Clone)]
@@ -397,6 +411,10 @@ struct Incoming {
     /// `Some(true)` validates reasoning tokens on the host so speculation and
     /// two-frame pipelining stay enabled; `Some(false)` enforces masks on GPU.
     grammar_reasoning_mode: Option<bool>,
+    /// Transient `kvlink-park-*` synthetic child checkpoint published when a `synthetic_attached`
+    /// request parks via `finish_for_park`, reused once on re-admission to avoid re-prefilling
+    /// `<think>` and reclaimed automatically on completion or cancellation.
+    parked_synthetic_handle: Option<String>,
     /// Present when this internal prefill request was launched by `POST /v1/kv/extract`.
     pending_extract: Option<PendingKvExtract>,
     /// Initial synthetic KVLink checkpoint handle attached on first admission (preserved across
@@ -573,6 +591,7 @@ impl Incoming {
             skip_host_prefix_offload: self.prompt.skip_host_prefix_offload
                 || self.prompt.kvlink_checkpoint_id.is_some(),
             synthetic_checkpoint: None,
+            synthetic_tail_cache: self.prompt.kvlink_tail_cache,
         }
     }
 
@@ -830,6 +849,7 @@ struct Active<'a> {
     pending_grammar_park: Option<GrammarPark>,
     pending_loop_break: Option<LoopBreakPark>,
     pending_hotswap: Option<HotSwapPark>,
+    pending_wait_fork_park: Option<kvlink::WaitForkPark>,
     loop_detector: ThinkLoopDetector,
     entropy: EntropyTracker,
 }
@@ -1539,6 +1559,7 @@ impl ModelRuntime {
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
+                parked_synthetic_handle: None,
                 pending_extract: None,
                 initial_kvlink_checkpoint_id: None,
                 initial_prompt_len: None,
@@ -2053,6 +2074,11 @@ impl<'a> Worker<'a> {
                 }
             };
             if incoming.cancelled.load(Ordering::Acquire) {
+                if let Some(parked_handle) = incoming.parked_synthetic_handle.take() {
+                    let _ = self
+                        .scheduler
+                        .reclaim_transient_synthetic_park_by_handle(&parked_handle);
+                }
                 if let Some(parked) = &parked {
                     incoming.finish_cancelled(parked.carried);
                 } else {
@@ -2086,6 +2112,11 @@ impl<'a> Worker<'a> {
             let synthetic_checkpoint = match self.resolve_kvlink_synthetic_attach(&mut incoming) {
                 Ok(cp) => cp,
                 Err(error) => {
+                    if let Some(parked_handle) = incoming.parked_synthetic_handle.take() {
+                        let _ = self
+                            .scheduler
+                            .reclaim_transient_synthetic_park_by_handle(&parked_handle);
+                    }
                     incoming.reject_admission(error);
                     continue;
                 }
@@ -2148,10 +2179,16 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 Err(error) => {
+                    if let Some(parked_handle) = incoming.parked_synthetic_handle.take() {
+                        let _ = self
+                            .scheduler
+                            .reclaim_transient_synthetic_park_by_handle(&parked_handle);
+                    }
                     incoming.reject_admission(error);
                     continue;
                 }
             };
+            incoming.parked_synthetic_handle = None;
             incoming.blocked = None;
             self.scheduler.set_arrival(
                 handle,
@@ -2352,6 +2389,7 @@ impl<'a> Worker<'a> {
                 pending_grammar_park: None,
                 pending_loop_break: None,
                 pending_hotswap: None,
+                pending_wait_fork_park: None,
                 loop_detector: parked.loop_detector,
                 entropy: parked.entropy,
             });
@@ -2547,6 +2585,8 @@ impl<'a> Worker<'a> {
         let mut loop_breaks: Vec<(usize, RequestHandle, LoopBreakPark)> = Vec::new();
         let mut loop_checkpoint_parks: Vec<(usize, RequestHandle, LoopBreakPark, bool)> = Vec::new();
         let mut wait_fork_replaces: Vec<(usize, RequestHandle, kvlink::WaitForkPark)> = Vec::new();
+        let mut wait_fork_checkpoint_parks: Vec<(usize, RequestHandle, kvlink::WaitForkPark, bool)> =
+            Vec::new();
         let speculative = !self.config.speculative_widths.is_empty();
         let can_toggle_in_place = self.can_toggle_grammar_in_place;
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
@@ -2562,6 +2602,9 @@ impl<'a> Worker<'a> {
                     .iter()
                     .any(|(_, h, _, _)| *h == token.request)
                 || wait_fork_replaces.iter().any(|(_, h, _)| *h == token.request)
+                || wait_fork_checkpoint_parks
+                    .iter()
+                    .any(|(_, h, _, _)| *h == token.request)
             {
                 continue;
             }
@@ -2569,7 +2612,11 @@ impl<'a> Worker<'a> {
                 .as_mut()
                 .filter(|a| a.request == token.request)
             {
-                if request.pending_grammar_park.is_some() || request.pending_loop_break.is_some() {
+                if request.pending_grammar_park.is_some()
+                    || request.pending_loop_break.is_some()
+                    || request.pending_hotswap.is_some()
+                    || request.pending_wait_fork_park.is_some()
+                {
                     continue;
                 }
                 let speculative_grammar = request.incoming.speculative_grammar_reasoning();
@@ -2685,16 +2732,27 @@ impl<'a> Worker<'a> {
                             if exact_len_before + 1 < self.config.limits.max_sequence_tokens {
                                 emitted_token = alt;
                                 wait_fork_replaced = true;
-                                wait_fork_replaces.push((
-                                    slot,
-                                    token.request,
-                                    kvlink::WaitForkPark {
-                                        exact_len: exact_len_before,
-                                        emitted: emitted_after,
-                                        remaining,
-                                        replacement: alt,
-                                    },
-                                ));
+                                let park = kvlink::WaitForkPark {
+                                    exact_len: exact_len_before,
+                                    emitted: emitted_after,
+                                    remaining,
+                                    replacement: alt,
+                                };
+                                if skipped_incl_cur == 1
+                                    && remaining > 0
+                                    && live.error_code.is_none()
+                                    && !live.deferred_prefill()
+                                    && live.consumed_tokens == exact_len_before as u64
+                                {
+                                    wait_fork_checkpoint_parks.push((
+                                        slot,
+                                        token.request,
+                                        park,
+                                        live.pending() > 0,
+                                    ));
+                                } else {
+                                    wait_fork_replaces.push((slot, token.request, park));
+                                }
                             }
                         }
                     }
@@ -3137,6 +3195,26 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 self.advance_paused_hotswap(slot, lane.request)?;
+            } else if active.pending_wait_fork_park.is_some() {
+                let live = self.scheduler.request(lane.request)?;
+                if !live.paused_for_park() || live.pending() != 0 {
+                    continue;
+                }
+                let exact_len = active.pending_wait_fork_park.as_ref().unwrap().exact_len;
+                if live.error_code.is_some() {
+                    self.active[slot].as_mut().unwrap().pending_wait_fork_park = None;
+                    self.scheduler.finish_for_park(lane.request)?;
+                } else if live.consumed_tokens <= exact_len as u64 && !live.deferred_prefill() {
+                    self.scheduler.finish_for_park(lane.request)?;
+                } else {
+                    let park = self.active[slot]
+                        .as_mut()
+                        .unwrap()
+                        .pending_wait_fork_park
+                        .take()
+                        .unwrap();
+                    wait_fork_replaces.push((slot, lane.request, park));
+                }
             }
         }
         for (slot, handle, park, pause_for_drain) in checkpoint_parks {
@@ -3155,6 +3233,22 @@ impl<'a> Worker<'a> {
             }
             self.active[slot].as_mut().unwrap().pending_loop_break = Some(park);
         }
+        for (slot, handle, park, pause_for_drain) in wait_fork_checkpoint_parks {
+            if self.active[slot].as_ref().is_some_and(|a| {
+                a.request == handle
+                    && a.pending_grammar_park.is_none()
+                    && a.pending_loop_break.is_none()
+                    && a.pending_hotswap.is_none()
+                    && a.pending_wait_fork_park.is_none()
+            }) {
+                if pause_for_drain {
+                    self.scheduler.pause_for_park(handle)?;
+                } else {
+                    self.scheduler.finish_for_park(handle)?;
+                }
+                self.active[slot].as_mut().unwrap().pending_wait_fork_park = Some(park);
+            }
+        }
         for (slot, _, park) in transitions {
             self.park_grammar_transition(slot, &park)?;
         }
@@ -3167,8 +3261,9 @@ impl<'a> Worker<'a> {
                     && a.pending_grammar_park.is_none()
                     && a.pending_loop_break.is_none()
                     && a.pending_hotswap.is_none()
+                    && a.pending_wait_fork_park.is_none()
             }) {
-                self.execute_wait_fork_replace(slot, &park)?;
+                self.execute_wait_fork_replace(slot, &park, false)?;
             }
         }
         Ok(())
@@ -3255,6 +3350,27 @@ impl<'a> Worker<'a> {
                         progress = true;
                         continue;
                     }
+                }
+            }
+            if let Some(request) = &mut self.active[slot] {
+                let live = self.scheduler.request(request.request)?;
+                if live.phase == RequestPhase::Finishing
+                    && live.last_use() <= self.scheduler.completed()
+                    && !live.paused_for_park()
+                    && let Some(park) = request.pending_wait_fork_park.take()
+                {
+                    if let Some(error) = live.error_code {
+                        let handle = request.request;
+                        request
+                            .incoming
+                            .fail(ExecutionError::Device { code: error }.into());
+                        self.scheduler.finish(handle)?;
+                        self.clear_active_slot(slot);
+                    } else {
+                        self.execute_wait_fork_replace(slot, &park, true)?;
+                    }
+                    progress = true;
+                    continue;
                 }
             }
             if self.park_if_preempted(slot)? {
@@ -3512,6 +3628,7 @@ impl<'a> Worker<'a> {
         if active.pending_grammar_park.is_some()
             || active.pending_loop_break.is_some()
             || active.pending_hotswap.is_some()
+            || active.pending_wait_fork_park.is_some()
         {
             return Ok(false);
         }
@@ -3604,11 +3721,12 @@ impl<'a> Worker<'a> {
         let (prompt_tokens, reused) = (live.prompt_tokens, live.reused_prompt_tokens());
         let checkpoint_accounting = live.checkpoint_accounting();
         let live_last_output_ns = live.accounting().last_output_ns;
-        if publish_terminal {
-            self.scheduler.finish(handle)?;
+        let published_cp = if publish_terminal {
+            self.scheduler.finish(handle)?
         } else {
             self.scheduler.cancel(handle)?;
-        }
+            None
+        };
         let mut active = self.clear_active_slot(slot).unwrap();
         let last_output_ns = live_last_output_ns
             .into_iter()
@@ -3618,6 +3736,16 @@ impl<'a> Worker<'a> {
             active.reasoning = None;
         }
         let mut incoming = active.incoming;
+        incoming.parked_synthetic_handle = if incoming.prompt.kvlink_checkpoint_id.is_some() {
+            published_cp.and_then(|cp_id| {
+                self.scheduler
+                    .synthetic_checkpoint_handle(cp_id)
+                    .filter(|h| h.starts_with(crate::scheduler::SYNTHETIC_PARK_HANDLE_PREFIX))
+                    .map(str::to_owned)
+            })
+        } else {
+            None
+        };
         if rebuild_text_metadata {
             crate::model::prompt_metadata(&mut incoming.prompt.data).resize_text(tokens.len())?;
         } else {
@@ -4907,6 +5035,10 @@ mod tests {
             .measured_graph_durations(&crate::scheduler::tests::duration_graphs(4))
             .unwrap();
         let spec = |token, grammar_constrained| RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             message_boundaries: vec![],
             prompt: vec![token],
             conditioning: vec![],
@@ -5013,6 +5145,9 @@ mod tests {
                 loop_telemetry_output: None,
                 kvlink_checkpoint_id: None,
                 kvlink_agent_id: None,
+                kvlink_tail_only: false,
+                kvlink_tail_cache: false,
+                explicit_output_limit: false,
             },
             events,
             admission: Mutex::new(Some(admission)),
@@ -5034,6 +5169,7 @@ mod tests {
             pool_plan: None,
             restore_wait: RestoreWait::default(),
             grammar_reasoning_mode: None,
+            parked_synthetic_handle: None,
             pending_extract: None,
             initial_kvlink_checkpoint_id: None,
             initial_prompt_len: None,
@@ -5200,6 +5336,10 @@ mod tests {
 
     fn retirement_spec(grammar_constrained: bool) -> RequestSpec {
         RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             message_boundaries: vec![],
             prompt: vec![0],
             conditioning: vec![],
@@ -5330,6 +5470,7 @@ mod tests {
             pending_grammar_park: None,
             pending_loop_break: None,
             pending_hotswap: None,
+            pending_wait_fork_park: None,
             loop_detector: ThinkLoopDetector::new(),
             entropy: EntropyTracker::default(),
         };
@@ -5530,6 +5671,7 @@ mod tests {
             pending_grammar_park: None,
             pending_loop_break: None,
             pending_hotswap: None,
+            pending_wait_fork_park: None,
             loop_detector: ThinkLoopDetector::new(),
             entropy: EntropyTracker::default(),
         };
@@ -5894,6 +6036,10 @@ mod tests {
         )
         .unwrap();
         let spec = || RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             message_boundaries: vec![],
             prompt: vec![7],
             conditioning: vec![],

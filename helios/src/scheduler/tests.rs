@@ -246,6 +246,10 @@ fn duration_graphs_for_batches(active: usize, batches: &[usize]) -> Vec<crate::e
 
 pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
     RequestSpec {
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
         message_boundaries: vec![],
         prompt: (0..tokens as u32).collect(),
         conditioning: vec![],
@@ -2423,6 +2427,10 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
     s.enable_speculation(&[1, 2]).unwrap();
     let handle = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             message_boundaries: vec![],
             prompt: vec![7; 4],
             conditioning: vec![],

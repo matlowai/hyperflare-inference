@@ -138,6 +138,10 @@ fn engine_with_geometry(
 
 fn add(s: &mut RequestScheduler, id: u32, prompt: usize, output: u32) -> RequestHandle {
     s.admit(RequestSpec {
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
         prompt: vec![id; prompt],
         message_boundaries: vec![],
         conditioning: vec![],
@@ -1210,6 +1214,10 @@ fn long_conversations_use_work_budget_and_cross_unselected_messages() {
     let mut handles = Vec::new();
     for id in 1..=4 {
         handles.push(s.admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![id; 32768],
             message_boundaries: (32..32768).step_by(32).collect(),
             conditioning: vec![],
@@ -1797,6 +1805,10 @@ fn prerequisite_cohort_accounts_for_ready_batch_mates() {
     let decode = add(&mut s, 15, 64, 4096);
     let prefill = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![16; 32768],
             message_boundaries: vec![512],
             conditioning: vec![],
@@ -2429,6 +2441,10 @@ fn mixed_cancellation_keeps_other_rows_live_and_retires_pages_only_after_complet
     assert_eq!(s.free_pages.len(), free);
     assert!(
         s.admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![3; 64],
             message_boundaries: vec![],
             conditioning: vec![],
@@ -3189,7 +3205,7 @@ fn terminal_snapshot_publishes_exact_partial_page_for_shared_cache_geometries() 
         let publications = s.stats().snapshot_publications;
         let fence = Fence(s.submitted.0 + 1);
         s.commit(&plan, fence).unwrap();
-        let spec = RequestSpec { prompt: vec![1; page_tokens + 1], message_boundaries: vec![],
+        let spec = RequestSpec { force_boundary_snapshots: false, skip_host_prefix_offload: false, synthetic_checkpoint: None, synthetic_tail_cache: false, prompt: vec![1; page_tokens + 1], message_boundaries: vec![],
             conditioning: vec![], max_new_tokens: 1, grammar_constrained: false,
             prompt_logprobs: false, growable_output: false, preserve_message_anchor: false };
         assert_eq!(s.plan_admission(&spec).unwrap().resident_tokens(), 0);
@@ -3280,6 +3296,10 @@ fn feedback_prefill_tails_progress_before_existing_generations_finish() {
             let handles = (0..4)
                 .map(|id| {
                     s.admit(RequestSpec {
+                        force_boundary_snapshots: false,
+                        skip_host_prefix_offload: false,
+                        synthetic_checkpoint: None,
+                        synthetic_tail_cache: false,
                         prompt: vec![id; 87],
                         message_boundaries: vec![42, 82, 87],
                         conditioning: vec![],
@@ -3542,6 +3562,10 @@ fn retiring_boundary_capture_stamps_terminal_start_and_resuming_capture_leaves_i
 
     let handle = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![1; 1024],
             message_boundaries: vec![768, 1024],
             conditioning: vec![],
@@ -4847,6 +4871,10 @@ fn terminal_prefill_runs_at_checkpoint_boundary_cut() {
     .unwrap();
     let handle = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![9; 1536],
             message_boundaries: vec![512],
             conditioning: vec![],
@@ -5017,6 +5045,10 @@ fn deferred_prefill_requires_terminal_prefill_for_small_cuts_refresh_and_decode(
     set_cost(&mut s, GraphKind::Snapshot, 1, 1, 10 * MS);
     let handle = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![5; 1024],
             message_boundaries: vec![768, 1024],
             conditioning: vec![],
@@ -5163,6 +5195,10 @@ fn mixed_graphs_excluded_for_deferred_prefill_and_prompt_logprobs() {
     // 1. prompt_logprobs requests exclude fast Mixed durations (1 ms) and price only ScoredPrefill (20 ms).
     let scored = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![7; 512],
             message_boundaries: vec![],
             conditioning: vec![],
@@ -6181,6 +6217,10 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
     scored.graph_durations(&graphs).unwrap();
     let h = scored
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![7; 32_768],
             message_boundaries: vec![],
             conditioning: vec![],
@@ -6209,6 +6249,10 @@ fn cold_scored_prefill_checkpoint_cuts_and_atomic_spans_use_natural_fit_discover
     let mut cut_sched = cold_deepseek_16k_engine(false);
     let h = cut_sched
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![8; 4_096],
             message_boundaries: vec![1_000],
             conditioning: vec![],
@@ -6300,6 +6344,10 @@ fn run_turn_to_completion(
 ) -> (u64, Vec<u32>) {
     let h = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt,
             message_boundaries,
             conditioning: vec![],
@@ -7294,6 +7342,10 @@ fn first_output_wait_pricing_is_inert_for_throughput_zero_decoders_and_score_onl
     ready(&mut scored, &[dec]);
     let score_only = scored
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![7; 128],
             message_boundaries: vec![128],
             conditioning: vec![],
@@ -7372,6 +7424,10 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
     // Returning prompt with 204 tokens (fits in single P256) and interior anchor at 202.
     let handle = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![42; 204],
             message_boundaries: vec![202],
             conditioning: vec![],
@@ -7418,6 +7474,10 @@ fn forced_anchor_cut_preserves_first_output_wait_clock_without_exempting_service
     // By contrast, a multi-chunk prompt exceeding max capacity (5120 > 4096) resets wait clock.
     let long = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![99; 5120],
             message_boundaries: vec![4096, 5120],
             conditioning: vec![],
@@ -7601,6 +7661,10 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
     // so scheduler picks P128 (token_capacity == prefill == 128) and preserves wait clock.
     let anchor_eq = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![11; 204],
             message_boundaries: vec![128],
             conditioning: vec![],
@@ -7634,6 +7698,10 @@ fn anchor_wait_preservation_at_bucket_capacity_and_reset_on_message_cut() {
     // 2. Non-anchor RetentionRole::Message cut (128 < anchor 202) resets first_output_wait_ns.
     let msg_cut = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![22; 204],
             message_boundaries: vec![128, 202],
             conditioning: vec![],
@@ -7709,6 +7777,10 @@ fn terminal_prefill_clearing_deferred_state_at_interior_anchor_preserves_wait() 
     // remaining suffix (256 tokens) that otherwise fits in one TerminalPrefill(256).
     let handle = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![7; 768],
             message_boundaries: vec![700],
             conditioning: vec![],
@@ -9183,6 +9255,10 @@ fn first_output_wait_preserved_across_age_priced_non_terminal_prefill_chunks() {
     assert!(plain.policy.decode_age_price > 0.0 && plain.has_active_age_priced_stream());
     let msg = plain
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![55; 204],
             message_boundaries: vec![128, 202],
             conditioning: vec![],
@@ -9299,6 +9375,10 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
     // smaller non-terminal Prefill(256) chunk and the active decoder under waiting age.
     let single = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![11; 1536],
             message_boundaries: vec![1534],
             conditioning: vec![],
@@ -9402,6 +9482,10 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
     // after deferred_prefill == true and remaining tokens drop <= max_terminal.
     let multi = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![22; 3072],
             message_boundaries: vec![3070],
             conditioning: vec![],
@@ -9451,6 +9535,10 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
     // Case 4a: TerminalPrefill with !deferred_prefill stopping at interior cut=1534 is unchanged.
     let fresh_cut = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![33; 1536],
             message_boundaries: vec![1534],
             conditioning: vec![],
@@ -10238,6 +10326,10 @@ fn packed_prefill_burst_beats_solo_preserves_isolation_and_respects_budget() {
         let t1 = add(&mut s, 41, 96, 16);
         let scored = s
             .admit(RequestSpec {
+                force_boundary_snapshots: false,
+                skip_host_prefix_offload: false,
+                synthetic_checkpoint: None,
+                synthetic_tail_cache: false,
                 prompt: (1..=96).collect(),
                 message_boundaries: vec![],
                 conditioning: vec![],
@@ -12219,6 +12311,10 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
     set_cost(&mut tb, GraphKind::Snapshot, 1, 1, MS / 10);
     let h_int = tb
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![1; 1024],
             message_boundaries: vec![512],
             conditioning: vec![],
@@ -12248,6 +12344,10 @@ fn cold_seed_backoff_prompt_only_mixed_speculative_terminal_boundary_and_forced_
 
     let h_term = tb
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![2; 128],
             message_boundaries: vec![128],
             conditioning: vec![],

@@ -2220,6 +2220,7 @@ mod tests {
     fn disabled_offload_needs_no_model_metadata_or_cuda_resources() {
         let progress = StartupProgress::silent();
         let mut model = NativeModel {
+            lora_patcher: None,
             _core_files: Vec::new(),
             ranks: Vec::new(),
             server_config: serde_json::Value::Null,
@@ -2238,6 +2239,7 @@ mod tests {
                 compression: Default::default(),
                 memory_bytes: Some(0),
                 disk: Some("unopened-prefix-cache".into()),
+                disk_max_write_bytes_per_day: None,
                 disk_limit: Some(0),
                 drain_on_shutdown: Default::default(),
                 max_age: std::time::Duration::ZERO,

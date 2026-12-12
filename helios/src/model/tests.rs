@@ -124,6 +124,10 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
     .unwrap();
     scheduler.measured_graph_durations(&manifest.graphs).unwrap();
     let spec = RequestSpec {
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
         message_boundaries: vec![],
         prompt: vec![7; 4],
         conditioning: vec![],
@@ -378,6 +382,10 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
     .unwrap();
     scheduler.measured_graph_durations(&manifest.graphs).unwrap();
     let spec = RequestSpec {
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
         message_boundaries: vec![],
         prompt: vec![7; 4],
         conditioning: vec![],
@@ -523,6 +531,10 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
         .unwrap();
     let handle = scheduler
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             message_boundaries: vec![],
             prompt: vec![7; 65],
             conditioning: vec![],
@@ -672,6 +684,10 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
     let prompt: Vec<u32> = (0..4113).collect();
     let handle = scheduler
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             message_boundaries: vec![],
             prompt: prompt.clone(),
             conditioning: vec![],
@@ -985,6 +1001,10 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
         .unwrap();
     let handle = scheduler
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             message_boundaries: vec![],
             prompt: vec![7; 65],
             conditioning: vec![],
@@ -1101,6 +1121,10 @@ fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
     scheduler.fixed_speculative_width(Some(8)).unwrap();
     let handle = scheduler
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             message_boundaries: vec![],
             prompt: vec![7; 65],
             conditioning: vec![],
@@ -1232,6 +1256,10 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
             let prompt = vec![token; count];
             let h = scheduler
                 .admit(RequestSpec {
+                    force_boundary_snapshots: false,
+                    skip_host_prefix_offload: false,
+                    synthetic_checkpoint: None,
+                    synthetic_tail_cache: false,
                     prompt: prompt.clone(),
                     message_boundaries: vec![],
                     conditioning: vec![],
@@ -1446,6 +1474,10 @@ fn state_transfer_and_resume_upload_fixture() {
         let prompt = vec![7; 64];
         let handle = scheduler
             .admit(RequestSpec {
+                force_boundary_snapshots: false,
+                skip_host_prefix_offload: false,
+                synthetic_checkpoint: None,
+                synthetic_tail_cache: false,
                 message_boundaries: vec![],
                 prompt: prompt.clone(),
                 conditioning: vec![],
@@ -1666,6 +1698,10 @@ fn grammar_packing_fixture() -> (
     for _ in 0..8 {
         let handle = scheduler
             .admit(RequestSpec {
+                force_boundary_snapshots: false,
+                skip_host_prefix_offload: false,
+                synthetic_checkpoint: None,
+                synthetic_tail_cache: false,
                 message_boundaries: vec![],
                 prompt: vec![7; 66],
                 conditioning: vec![],
@@ -1985,6 +2021,10 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
         .unwrap();
     let handle = scheduler
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![7; 4],
             message_boundaries: vec![],
             conditioning: vec![],
@@ -2100,7 +2140,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
                 scheduler.fixed_speculative_width(Some(8)).unwrap();
             }
             scheduler.measured_graph_durations(&manifest.graphs).unwrap();
-            let handle = scheduler.admit(RequestSpec { message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
+            let handle = scheduler.admit(RequestSpec { force_boundary_snapshots: false, skip_host_prefix_offload: false, synthetic_checkpoint: None, synthetic_tail_cache: false, message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
                 max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false, preserve_message_anchor: false }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
@@ -2354,6 +2394,10 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
         let prompt: Vec<u32> = (start_tok..start_tok + count as u32).collect();
         let h = scheduler
             .admit(RequestSpec {
+                force_boundary_snapshots: false,
+                skip_host_prefix_offload: false,
+                synthetic_checkpoint: None,
+                synthetic_tail_cache: false,
                 prompt: prompt.clone(),
                 message_boundaries: vec![],
                 conditioning: vec![],
@@ -2831,6 +2875,10 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
         let prompt: Vec<u32> = (start_tok..start_tok + len as u32).collect();
         let h = scheduler
             .admit(RequestSpec {
+                force_boundary_snapshots: false,
+                skip_host_prefix_offload: false,
+                synthetic_checkpoint: None,
+                synthetic_tail_cache: false,
                 prompt: prompt.clone(),
                 message_boundaries: vec![],
                 conditioning: vec![],

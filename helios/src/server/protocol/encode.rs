@@ -290,6 +290,14 @@ impl Encoder {
     pub fn report_cached_tokens(&mut self, index: usize, cached: u64) {
         self.usage[index].cached = cached;
     }
+    /// Update the reported prompt token count for the prompt owning `index`
+    /// (e.g., after splicing a mounted KVLink synthetic prefix onto a `kvlink_tail_only` prompt).
+    pub fn report_prompt_tokens(&mut self, index: usize, tokens: usize) {
+        let prompt_index = index / self.choices_per_prompt.max(1);
+        if let Some(prompt) = self.prompts.get_mut(prompt_index) {
+            prompt.tokens = tokens;
+        }
+    }
     /// Record how many of a choice's generated tokens the output pipeline
     /// published as reasoning. The count is absolute, so streaming usage can
     /// refresh it with the decoder's running total on every chunk.

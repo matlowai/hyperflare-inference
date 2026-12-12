@@ -35,7 +35,10 @@ pub(crate) use config::{PreloadedFrontend, preload_frontend};
 pub use dashboard::view;
 pub use metrics::Snapshot;
 pub use inference::{LoopBreakerMode, Options as RequestOptions};
-pub use request::{render_chat_prefix_for_system, render_kvlink_chat_tail};
+pub use request::{
+    adjust_tail_only_output_limit, render_chat_prefix_for_system, render_kvlink_chat_tail,
+};
+pub use runtime::{ReasoningCut, splice_kvlink_synthetic_prompt};
 /// Decodes an OpenAI Chat Completions JSON body into normalized request options
 /// (exposed for offline verification of Phase 1/2 HTTP request options).
 pub fn decode_chat_options(body: Value) -> Result<RequestOptions> {

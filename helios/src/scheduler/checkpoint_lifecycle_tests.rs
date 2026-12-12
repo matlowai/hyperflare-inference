@@ -993,6 +993,10 @@ fn deferred_prefill_reservations_match_lifecycle_model() {
 
     let handle = s
         .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
             prompt: vec![3; 1024],
             message_boundaries: vec![768, 1024],
             conditioning: vec![],

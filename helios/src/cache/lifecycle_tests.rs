@@ -51,6 +51,9 @@ impl Fixture {
         let cache = &self.cache;
         Self {
             cache: PrefixCheckpointCache {
+                checkpoint_handles: Default::default(),
+                shared_pages: Default::default(),
+                synthetic_handles: Default::default(),
                 identity: cache.identity,
                 page_tokens: cache.page_tokens,
                 page_capacity: cache.page_capacity,

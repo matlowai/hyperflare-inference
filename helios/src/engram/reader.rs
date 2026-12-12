@@ -618,6 +618,8 @@ struct UnixLane {
     pread_fds: Vec<std::os::fd::RawFd>,
     free_slots: Vec<u16>,
     slot_read: Vec<usize>,
+    #[cfg(test)]
+    completed_reads: usize,
     in_flight: usize,
     /// Set after a hard `io_uring_enter` failure or a panic inside `read`. A
     /// broken lane is never reused, keeping unconsumed or kernel-held slots
@@ -694,6 +696,8 @@ impl UnixLane {
                             pread_fds: raw_fds,
                             free_slots: (0..depth as u16).rev().collect(),
                             slot_read: vec![0; depth],
+                            #[cfg(test)]
+                            completed_reads: 0,
                             in_flight: 0,
                             broken: None,
                         })
@@ -708,6 +712,8 @@ impl UnixLane {
                             pread_fds: raw_fds,
                             free_slots: (0..depth as u16).rev().collect(),
                             slot_read: vec![0; depth],
+                            #[cfg(test)]
+                            completed_reads: 0,
                             in_flight: 0,
                             broken: None,
                         })
@@ -723,6 +729,8 @@ impl UnixLane {
                     pread_fds: raw_fds,
                     free_slots: (0..depth as u16).rev().collect(),
                     slot_read: vec![0; depth],
+                    #[cfg(test)]
+                    completed_reads: 0,
                     in_flight: 0,
                     broken: None,
                 })
@@ -746,6 +754,10 @@ impl UnixLane {
             self.broken.get_or_insert_with(|| reason.clone());
             Err(reason.into())
         });
+        #[cfg(test)]
+        if result.is_ok() {
+            self.completed_reads += reads.len();
+        }
         if self.broken.is_some() {
             self.drain_held();
         }
@@ -2536,7 +2548,7 @@ mod tests {
         // An unconsumed SQE left behind after a hard submit failure must not block
         // `drain_held` waiting for a completion the kernel never received.
         let entry = opcode::Nop::new().build().user_data(0);
-        unsafe { lane.ring.submission().push(&entry) }.unwrap();
+        unsafe { lane.ring.as_mut().expect("io_uring test lane").submission().push(&entry) }.unwrap();
         lane.in_flight += 1;
         lane.drain_held();
         assert_eq!(lane.in_flight, 1);
@@ -2700,12 +2712,12 @@ mod tests {
             reader.gather(&planes, &ids, &mut actual).unwrap();
             assert_eq!(actual, expected, "worker count {workers} corrupted rows");
             assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 80);
-            // Helper lanes must have executed reads (their slot_read table was populated).
+            // Count successful reads on both io_uring and pread lanes.
             if let Data::Disk(disk) = &reader.data {
                 let used_lanes = disk
                     .lanes
                     .iter()
-                    .filter(|lane| lane.slot_read.iter().any(|&idx| idx > 0))
+                    .filter(|lane| lane.completed_reads > 0)
                     .count();
                 let lane_depth = DEPTH / workers;
                 let expected_lanes = 80usize.div_ceil(lane_depth).min(workers);

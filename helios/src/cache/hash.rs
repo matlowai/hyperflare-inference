@@ -26,6 +26,8 @@ pub struct ConditioningEvent {
 #[derive(Clone, Debug)]
 pub struct PrefixHistory {
     identity: [u8; 32],
+    /// Token count anchored by a mounted KVLink synthetic root (`0` for standard token-0 histories).
+    root_tokens: usize,
     boundaries: Vec<PrefixKey>,
     tail: Vec<u32>,
     tail_events: Vec<ConditioningEvent>,
@@ -53,6 +55,7 @@ impl PrefixHistory {
         }
         Self {
             identity,
+            root_tokens: 0,
             boundaries: vec![PrefixKey {
                 consumed_tokens: 0,
                 digest: hash.finalize().into(),
@@ -62,6 +65,52 @@ impl PrefixHistory {
             tokens: Vec::new(),
             events: Vec::new(),
         }
+    }
+
+    /// Creates a domain-separated `PrefixHistory` anchored at a mounted KVLink synthetic root
+    /// checkpoint `root_key` (`root_key.consumed_tokens == root_tokens.len()`, aligned to
+    /// `HASH_BLOCK_TOKENS`).
+    ///
+    /// - `key_at(pos)` returns `None` for all `pos < root_tokens.len()`, preventing any
+    ///   cross-match against normal token-0 prefix checkpoints.
+    /// - `key_at(root_tokens.len())` returns `Some(root_key)`, matching the mounted `H_bus` root
+    ///   checkpoint natively in `PrefixCheckpointCache::lookup_up_to` and `publish_with_retention`.
+    /// - Subsequent `append(tail_tokens, tail_events)` chains 64-token hash blocks directly from
+    ///   `root_key.digest`, strictly isolating every `H_bus` manifest namespace.
+    pub fn with_synthetic_root(
+        identity: [u8; 32],
+        root_key: PrefixKey,
+        root_tokens: &[u32],
+    ) -> Result<Self> {
+        let root_len = root_tokens.len();
+        if root_len == 0
+            || root_key.consumed_tokens != root_len as u64
+            || !root_len.is_multiple_of(HASH_BLOCK_TOKENS)
+        {
+            return Err(
+                "synthetic prefix root must be nonempty, block-aligned, and match root_key.consumed_tokens"
+                    .into(),
+            );
+        }
+        let root_blocks = root_len / HASH_BLOCK_TOKENS;
+        let mut boundaries = Vec::with_capacity(root_blocks + 1);
+        boundaries.resize(
+            root_blocks,
+            PrefixKey {
+                consumed_tokens: 0,
+                digest: [0u8; 16],
+            },
+        );
+        boundaries.push(root_key);
+        Ok(Self {
+            identity,
+            root_tokens: root_len,
+            boundaries,
+            tail: Vec::with_capacity(HASH_BLOCK_TOKENS),
+            tail_events: Vec::new(),
+            tokens: root_tokens.to_vec(),
+            events: Vec::new(),
+        })
     }
 
     pub fn identity(&self) -> [u8; 32] {
@@ -74,7 +123,7 @@ impl PrefixHistory {
 
     pub fn key_at(&self, consumed_tokens: u64) -> Option<PrefixKey> {
         let end = usize::try_from(consumed_tokens).ok()?;
-        if end > self.tokens.len() {
+        if end < self.root_tokens || end > self.tokens.len() {
             return None;
         }
         let index = end / HASH_BLOCK_TOKENS;
@@ -107,7 +156,8 @@ impl PrefixHistory {
     }
 
     pub fn aligned_boundaries(&self) -> &[PrefixKey] {
-        &self.boundaries[1..]
+        let start = self.root_tokens / HASH_BLOCK_TOKENS + 1;
+        self.boundaries.get(start..).unwrap_or(&[])
     }
 
     /// Digest of the aligned boundary at or below `consumed_tokens`, which keys
