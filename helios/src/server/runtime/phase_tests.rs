@@ -12631,7 +12631,7 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
 
 // Drive the real worker and scheduler with synthetic frame completions. The
 // pending sample belongs to the token tape, never to the consumed snapshot.
-fn check_live_swap_resume(extension: usize, cache_tail: bool, replace: bool) {
+fn check_live_swap_resume(extension: usize, cache_tail: bool, replace: bool, in_flight: bool) {
     let mut fixture = Fixture::new();
     fixture.config.limits.max_sequence_tokens = 256;
     let (sender, receiver) = mpsc::channel();
@@ -12702,6 +12702,7 @@ fn check_live_swap_resume(extension: usize, cache_tail: bool, replace: bool) {
 
     let endpoint = (64 + extension) as u64;
     let mut seq = 0;
+    let mut delayed = None;
     let mut samples = [2, 3].into_iter();
     for _ in 0..12 {
         let step = worker.plan().unwrap().0.unwrap();
@@ -12714,20 +12715,16 @@ fn check_live_swap_resume(extension: usize, cache_tail: bool, replace: bool) {
                 && lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64);
         let sample = generates.then(|| samples.next().unwrap());
         let frame = completion(&worker, &step, seq, sample);
+        if in_flight && sample == Some(3) {
+            delayed = Some((step.kind, frame));
+            break;
+        }
         worker.complete(step.kind, frame).unwrap();
         worker.publish().unwrap();
         if sample == Some(3) {
             break;
         }
     }
-    let active = worker.active.iter().flatten().next().unwrap();
-    let live = worker.scheduler.request(active.request).unwrap();
-    let mut expected = vec![0; 64];
-    expected.extend(vec![1; extension - 1]);
-    expected.extend([2, 3]);
-    assert_eq!(live.tokens(), expected);
-    assert_eq!(live.consumed_tokens, endpoint);
-
     let (reply, mut response) = oneshot::channel();
     commands
         .send(KvControlCommand::HotSwap {
@@ -12744,6 +12741,17 @@ fn check_live_swap_resume(extension: usize, cache_tail: bool, replace: bool) {
         })
         .unwrap();
     assert!(worker.drain_kv_commands().unwrap());
+    if let Some((kind, frame)) = delayed {
+        worker.complete(kind, frame).unwrap();
+    }
+    let active = worker.active.iter().flatten().next().unwrap();
+    let live = worker.scheduler.request(active.request).unwrap();
+    let mut expected = vec![0; 64];
+    expected.extend(vec![1; extension - 1]);
+    expected.extend([2, 3]);
+    assert_eq!(live.tokens(), expected);
+    assert_eq!(live.consumed_tokens, endpoint);
+
     for _ in 0..8 {
         worker.publish().unwrap();
         if !worker.parked.is_empty() {
@@ -12820,25 +12828,34 @@ fn check_live_swap_resume(extension: usize, cache_tail: bool, replace: bool) {
 #[test]
 fn live_swap_resume_explicit_handle() {
     for extension in [63, 64, 65] {
-        check_live_swap_resume(extension, false, false);
+        check_live_swap_resume(extension, false, false, false);
     }
 }
 
 #[test]
 fn live_swap_resume_aligned_manifest() {
-    check_live_swap_resume(64, true, false);
+    check_live_swap_resume(64, true, false, false);
 }
 
 #[test]
 fn live_swap_resume_partial_manifest() {
     for extension in [63, 65, 9, 40] {
-        check_live_swap_resume(extension, true, false);
+        check_live_swap_resume(extension, true, false, false);
     }
 }
 
 #[test]
 fn live_swap_resume_replaces_only_the_selected_page() {
     for extension in [63, 64, 65] {
-        check_live_swap_resume(extension, true, true);
+        check_live_swap_resume(extension, true, true, false);
+    }
+}
+
+#[test]
+fn live_swap_resume_publishes_frame_already_in_flight_once() {
+    for replace in [false, true] {
+        for extension in [63, 64, 65] {
+            check_live_swap_resume(extension, true, replace, true);
+        }
     }
 }

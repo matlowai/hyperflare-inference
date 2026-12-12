@@ -2612,9 +2612,14 @@ impl<'a> Worker<'a> {
                 .as_mut()
                 .filter(|a| a.request == token.request)
             {
+                // A live swap retains the in-flight frame in the scheduler's
+                // token history. Feed it to the grammar and output exactly once
+                // before parking, or the two cursors will disagree on resume.
                 if request.pending_grammar_park.is_some()
                     || request.pending_loop_break.is_some()
-                    || request.pending_hotswap.is_some()
+                    || request.pending_hotswap.as_ref().is_some_and(|park| {
+                        !matches!(park.excise_mode, kvlink::HotSwapExciseMode::None)
+                    })
                     || request.pending_wait_fork_park.is_some()
                 {
                     continue;
@@ -2694,7 +2699,10 @@ impl<'a> Worker<'a> {
                     .is_some_and(|reasoning| reasoning.reasoning_open());
                 let mut emitted_token = token.token;
                 let mut wait_fork_replaced = false;
-                if was_open && request.loop_detector.has_wait_governor() {
+                if was_open
+                    && request.pending_hotswap.is_none()
+                    && request.loop_detector.has_wait_governor()
+                {
                     let raw_lp_ref = completion
                         .logprobs
                         .as_ref()
