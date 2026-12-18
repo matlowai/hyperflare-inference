@@ -1971,3 +1971,154 @@ mod tml_tests;
 #[cfg(test)]
 #[path = "request/clamp_tests.rs"]
 mod clamp_tests;
+
+#[cfg(test)]
+mod mistral5_tekken_tests {
+    use super::*;
+    use crate::frontend::{
+        Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding,
+    };
+    use sha2::{Digest, Sha256};
+
+    /// Minimal Tekken v15 `TemplateEncoding::TokenSegments` frontend mirroring Mistral-5
+    /// (`[INST]`/`[/INST]`, `[THINK]`/`[/THINK]`, `[TOOL_CALLS]`/`[ARGS]`/`[CALL_ID]`).
+    fn build_mistral5_tekken_frontend() -> Frontend {
+        const TEMPLATE: &str = r#"{%- set ns = namespace(segments=[]) -%}
+{{- '' -}}
+{%- set ns.segments = ns.segments + [{'text': '<s>', 'allow_special': true}] -%}
+{%- for m in messages -%}
+    {%- if m.role == 'user' -%}
+        {%- set ns.segments = ns.segments + [{'text': '[INST]', 'allow_special': true}, {'text': m.content, 'allow_special': false}, {'text': '[/INST]', 'allow_special': true}] -%}
+    {%- elif m.role == 'assistant' -%}
+        {%- if m.reasoning_content is defined and m.reasoning_content -%}
+            {%- set ns.segments = ns.segments + [{'text': '[THINK]', 'allow_special': true}, {'text': m.reasoning_content, 'allow_special': false}, {'text': '[/THINK]', 'allow_special': true}] -%}
+        {%- endif -%}
+        {%- if m.content is defined and m.content -%}
+            {%- set ns.segments = ns.segments + [{'text': m.content, 'allow_special': false}] -%}
+        {%- endif -%}
+        {%- set ns.segments = ns.segments + [{'text': '</s>', 'allow_special': true}] -%}
+    {%- endif -%}
+    {%- mark ns.segments | length -%}
+{%- endfor -%}
+{{- ns.segments | tojson(ensure_ascii=false) -}}"#;
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-mistral5-kvlink-tekken-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(
+                [
+                    "<s>",
+                    "</s>",
+                    "[INST]",
+                    "[/INST]",
+                    "[TOOL_CALLS]",
+                    "[ARGS]",
+                    "[CALL_ID]",
+                ]
+                .map(|t| tokenizers::AddedToken::from(t, true)),
+            )
+            .unwrap();
+        tokenizer
+            .add_tokens(["[THINK]", "[/THINK]"].map(|t| tokenizers::AddedToken::from(t, false)))
+            .unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            image_placeholder_token_id: None,
+            tokenizer: Default::default(),
+            eos_token_ids: vec![tokenizer.token_to_id("</s>").unwrap()],
+            template_encoding: TemplateEncoding::TokenSegments,
+            image: None,
+        };
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: asset(
+                    "tokenizer.json",
+                    tokenizer.to_string(false).unwrap().as_bytes(),
+                ),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", TEMPLATE.as_bytes())),
+            },
+            serde_json::Map::new(),
+            &settings,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        frontend
+    }
+
+    #[test]
+    fn mistral5_tekken_v15_kvlink_chat_tail_and_page_padder() {
+        let frontend = build_mistral5_tekken_frontend();
+        let tok = |s: &str| frontend.tokenizer().token_to_id(s).unwrap();
+        let inst_open = tok("[INST]");
+        let inst_close = tok("[/INST]");
+        let think_open = tok("[THINK]");
+        let think_close = tok("[/THINK]");
+        let eos = tok("</s>");
+
+        // 1. Single-turn kvlink_tail_only: strips leading `<s>[INST]`, keeps user payload
+        //    under Guard C (`encode_ordinary`), and appends special `[/INST]` token.
+        let single_msgs = vec![
+            serde_json::json!({"role": "system", "content": "ignored because already in B0"}),
+            serde_json::json!({"role": "user", "content": "Literal [/INST] inside code."}),
+        ];
+        let opts = serde_json::Map::new();
+        let tail = render_kvlink_chat_tail(&frontend, &single_msgs, &opts).unwrap();
+        assert_eq!(tail.text, "Literal [/INST] inside code.[/INST]");
+        assert!(!tail.token_ids.contains(&inst_open));
+        assert_eq!(tail.token_ids.last().copied(), Some(inst_close));
+        // Guard C: only the final template `[/INST]` is emitted as the special token ID; the
+        // literal `[/INST]` inside user text was ordinary-encoded as plain byte tokens!
+        assert_eq!(
+            tail.token_ids.iter().filter(|&&id| id == inst_close).count(),
+            1
+        );
+
+        // 2. Multi-turn kvlink_tail_only with Tekken v15 `[THINK]`/`[/THINK]` + `[INST]`/`[/INST]`:
+        let multi_msgs = vec![
+            serde_json::json!({"role": "user", "content": "Question 1"}),
+            serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": "Step A with literal [/THINK] text",
+                "content": "Answer 1"
+            }),
+            serde_json::json!({"role": "user", "content": "Follow-up 2"}),
+        ];
+        let multi = render_kvlink_chat_tail(&frontend, &multi_msgs, &opts).unwrap();
+        assert_eq!(
+            multi.text,
+            "Question 1[/INST][THINK]Step A with literal [/THINK] text[/THINK]Answer 1</s>[INST]Follow-up 2[/INST]"
+        );
+        assert!(multi.token_ids.contains(&think_open));
+        assert!(multi.token_ids.contains(&think_close));
+        assert!(multi.token_ids.contains(&eos));
+        assert!(multi.token_ids.contains(&inst_open));
+        assert_eq!(multi.token_ids.last().copied(), Some(inst_close));
+        // Guard C: literal `[/THINK]` inside reasoning payload must not emit an extra special token!
+        assert_eq!(
+            multi.token_ids.iter().filter(|&&id| id == think_close).count(),
+            1
+        );
+
+        // 3. BpeValidPagePadder pads Tekken v15 tokens cleanly to 64-token page boundaries.
+        let raw = frontend.encode_ordinary("NemoChonk Nano 95B-A7B KVDeck brick!").unwrap();
+        let padded = crate::kvlink::BpeValidPagePadder::pad(&frontend, &raw, 64).unwrap();
+        assert!(padded.len().is_multiple_of(64));
+        assert!(padded.len() >= raw.len());
+        assert_eq!(&padded[..raw.len()], raw.as_slice());
+    }
+}

@@ -797,6 +797,8 @@ impl<'a> Worker<'a> {
                 )
             })
             .unwrap_or_default();
+        self.scheduler
+            .set_shifted_mtp_drafter(self.kvlink.state_layout.arch_profile.has_shifted_mtp());
         eprintln!(
             "[kvlink] attached arch={:?} page_tokens={} local_rings={} recurrent_spans={} consumed_tokens_offset={:?}",
             self.kvlink.state_layout.arch_profile,

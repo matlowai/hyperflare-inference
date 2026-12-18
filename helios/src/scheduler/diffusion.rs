@@ -943,6 +943,7 @@ impl RequestScheduler {
             admissions: 0,
             ttft_interleave: 0,
             ttft_owe_oldest: false,
+            shifted_mtp_drafter: false,
         })
     }
 

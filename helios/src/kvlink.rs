@@ -92,6 +92,12 @@ pub const CODEC_ENCODING_BYTES: u32 = 0;
 pub const CODEC_ENCODING_FLOAT32_MATRIX_128: u32 = 1;
 /// Selene `CodecField.encoding` wire ID for BF16 tensors (`qsa.{L}.raw_keys`, `last_hidden`, etc.).
 pub const CODEC_ENCODING_BFLOAT16: u32 = 2;
+/// Selene `CodecField.encoding` wire ID for 20-byte BF16 convolution slices (`Convolution20`).
+pub const CODEC_ENCODING_CONVOLUTION_20: u32 = 20;
+/// Selene `CodecField.encoding` wire ID for 32-byte BF16 convolution slices (`Convolution32`).
+pub const CODEC_ENCODING_CONVOLUTION_32: u32 = 32;
+/// Selene `CodecField.encoding` wire ID for Mistral-5 planar FP8 DSA `index_k` pages (`64 * 132 = 8_448` B).
+pub const CODEC_ENCODING_INDEX_132: u32 = 41;
 
 /// ELF machine ID for NVIDIA CUDA cubins (`EM_CUDA`).
 const EM_CUDA: u16 = 190;
@@ -237,6 +243,8 @@ impl ComposeMode {
 
 /// Elements per `Float32Matrix128` GDN recurrent head (`128 × 128` FP32 = `65_536` bytes).
 pub const GDN_RECURRENT_HEAD_ELEMS: usize = 128 * 128;
+/// Elements per Mistral-5 Gated DeltaProduct (GDP) recurrent head (`64 × 128` FP32 = `32_768` bytes).
+pub const MISTRAL5_GDP_HEAD_ELEMS: usize = 64 * 128;
 /// Maximum number of active bricks supported by the native SM120 GPU `kvb2_batch_gdn_ortho_*`
 /// 3-kernel path (`K > 32` falls back automatically to `compose_gdn_ortho_gpu_via_host`).
 pub const KVB2_GDN_ORTHO_MAX_K: usize = 32;
@@ -267,9 +275,14 @@ fn jepa_gdn_ortho_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
-fn infer_gdn_head_elems(n_elems: usize) -> usize {
-    if n_elems >= GDN_RECURRENT_HEAD_ELEMS && n_elems.is_multiple_of(GDN_RECURRENT_HEAD_ELEMS) {
+fn infer_recurrent_head_elems(n_elems: usize, arch_head_elems: usize) -> usize {
+    let target = if arch_head_elems > 0 {
+        arch_head_elems
+    } else {
         GDN_RECURRENT_HEAD_ELEMS
+    };
+    if n_elems >= target && n_elems.is_multiple_of(target) {
+        target
     } else {
         n_elems.max(1)
     }
@@ -625,7 +638,7 @@ pub fn compose_gdn_ortho_heads(
     };
 
     if n_heads > 1
-        && total_len >= GDN_RECURRENT_HEAD_ELEMS
+        && total_len >= MISTRAL5_GDP_HEAD_ELEMS
         && let Some(pool) = jepa_gdn_ortho_pool()
     {
         pool.install(|| {
@@ -663,12 +676,34 @@ pub fn compose_gdn_ortho_span_host_with_damping(
     symmetric: bool,
     gamma_gdn: f32,
 ) -> Result<()> {
+    compose_gdn_ortho_span_host_with_head_elems(
+        dst,
+        bricks,
+        warm,
+        GDN_RECURRENT_HEAD_ELEMS,
+        symmetric,
+        gamma_gdn,
+    )
+}
+
+/// Architecture-aware mount-boundary damped recurrent span composer: partitions `dst` using
+/// `arch_head_elems` (`8_192` for Mistral-5 GDP `64 × 128`, `16_384` for Qwen4 GDN `128 × 128`)
+/// so Mistral-5's `24 × 64 × 128 = 196_608` floats per layer never collapse into 12 merged
+/// `128 × 128` head pairs during Löwdin/MGS Gram orthogonalization.
+pub fn compose_gdn_ortho_span_host_with_head_elems(
+    dst: &mut [f32],
+    bricks: &[&[f32]],
+    warm: Option<&[f32]>,
+    arch_head_elems: usize,
+    symmetric: bool,
+    gamma_gdn: f32,
+) -> Result<()> {
     let g = validate_gamma_gdn(Some(gamma_gdn))?;
     if g == 0.0 {
         dst.fill(0.0);
         return Ok(());
     }
-    let head_elems = infer_gdn_head_elems(dst.len());
+    let head_elems = infer_recurrent_head_elems(dst.len(), arch_head_elems);
     compose_gdn_ortho_heads(dst, bricks, warm, head_elems, symmetric)?;
     if g != 1.0 {
         let g64 = f64::from(g);
@@ -1551,9 +1586,10 @@ pub fn reduce_3way_keystone_autoboost_host(
 }
 
 /// Flattens `state_layout.recurrent_spans` into per-head `(byte_offsets, n_elems, max_head_elems)`
-/// descriptors matching [`infer_gdn_head_elems`] for the native SM120 `kvb2_batch_gdn_ortho_*`
-/// kernels.
+/// descriptors using `state_layout.arch_profile.recurrent_head_elems()` (`8_192` for Mistral-5 GDP,
+/// `16_384` for Qwen4 GDN) for the native SM120 `kvb2_batch_gdn_ortho_*` kernels.
 pub fn build_gdn_ortho_head_plan(state_layout: &StateRowKvLinkLayout) -> (Vec<u64>, Vec<i64>, i64) {
+    let arch_head_elems = state_layout.arch_profile.recurrent_head_elems();
     let mut head_offsets = Vec::new();
     let mut head_elems_vec = Vec::new();
     let mut max_head_elems = 0i64;
@@ -1567,7 +1603,7 @@ pub fn build_gdn_ortho_head_plan(state_layout: &StateRowKvLinkLayout) -> (Vec<u6
         if n_elems_usize == 0 {
             continue;
         }
-        let head_elems = infer_gdn_head_elems(n_elems_usize);
+        let head_elems = infer_recurrent_head_elems(n_elems_usize, arch_head_elems);
         let n_heads = n_elems_usize / head_elems;
         let head_bytes = (head_elems as u64) * 4;
         let head_elems_i64 = head_elems as i64;
@@ -3709,8 +3745,33 @@ pub enum KvArchProfile {
         local_ring_pages: u32,
         local_ring_page_bytes: u64,
     },
+    /// Mistral-5 / NemoChonk Nano (`mistral5`): 100% pure NoPE Sparse MQA + planar FP8 DSA
+    /// `index_k` (`INDEX_132`) + 32-layer rank-3 Householder Gated DeltaProduct (GDP) FP32
+    /// recurrent state (`64 × 128 = 8_192` elems/head) + optional 1-token-shifted depth-3 MTP.
+    Mistral5NoPeGdp {
+        gdp_head_elems: usize,
+        has_mtp: bool,
+    },
     /// Position-invariant / NoPE architecture (0 K-rotation, no QSA invalidation).
     PositionInvariant,
+}
+
+impl KvArchProfile {
+    /// Returns the per-head FP32 element count for recurrent state Löwdin/MGS orthogonalization
+    /// (`8_192` for Mistral-5 GDP `64 × 128`, `16_384` for Qwen4 GDN `128 × 128`).
+    pub fn recurrent_head_elems(self) -> usize {
+        match self {
+            Self::Mistral5NoPeGdp { gdp_head_elems, .. } if gdp_head_elems > 0 => gdp_head_elems,
+            Self::Mistral5NoPeGdp { .. } => MISTRAL5_GDP_HEAD_ELEMS,
+            _ => GDN_RECURRENT_HEAD_ELEMS,
+        }
+    }
+
+    /// True when this architecture attaches a 1-token-shifted speculative MTP drafter that
+    /// requires safe 2-step draft-width clamping on synthetic checkpoint attaches.
+    pub fn has_shifted_mtp(self) -> bool {
+        matches!(self, Self::Mistral5NoPeGdp { has_mtp: true, .. })
+    }
 }
 
 /// Parses `"layer{L}.key"` or `"cache.layer{L}.key"` into `Some(L)`.
@@ -3719,6 +3780,19 @@ fn parse_layer_dot_key_index(plane_name: &str) -> Option<usize> {
         .strip_prefix("cache.")
         .unwrap_or(plane_name);
     let rest = base.strip_prefix("layer")?;
+    let digits = rest.strip_suffix(".key")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
+/// Parses `"block{B}.key"` or `"cache.block{B}.key"` into `Some(B)` (Mistral-5 Sparse MQA).
+fn parse_block_dot_key_index(plane_name: &str) -> Option<usize> {
+    let base = plane_name
+        .strip_prefix("cache.")
+        .unwrap_or(plane_name);
+    let rest = base.strip_prefix("block")?;
     let digits = rest.strip_suffix(".key")?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -3785,7 +3859,7 @@ impl StateRowKvLinkLayout {
             .collect();
         row_fields.sort_unstable_by_key(|f| f.offset);
 
-        let recurrent_spans: Vec<(u64, u64)> = row_fields
+        let mut recurrent_spans: Vec<(u64, u64)> = row_fields
             .iter()
             .filter(|f| {
                 f.encoding == CODEC_ENCODING_FLOAT32_MATRIX_128 && f.length.is_multiple_of(4)
@@ -3804,9 +3878,100 @@ impl StateRowKvLinkLayout {
             })
         });
 
-        // 2. Fallback for cores without `draft_cursor`: in `qwen38/state.py`, `consumed_tokens`
-        //    is the first 8-byte `Bytes` (`encoding == 0`) field immediately following the
-        //    GDN recurrent/conv + PLE block.
+        // 2. Scan KV page planes and contract markers for architecture detection.
+        let mut global_layer_keys: Vec<(usize, u64)> = Vec::new();
+        let mut has_block_key = false;
+        let mut has_index_k_plane = false;
+        let mut has_mtp_plane = false;
+        let mut has_selector_plane = false;
+        for plane in &geometry.planes {
+            let lower = plane.name.to_ascii_lowercase();
+            let base = lower.strip_prefix("cache.").unwrap_or(lower.as_str());
+            if lower.contains("selector") || lower.contains("compressed_k") {
+                has_selector_plane = true;
+            }
+            if !lower.contains("draft")
+                && let Some(layer_idx) = parse_layer_dot_key_index(&plane.name)
+            {
+                global_layer_keys.push((layer_idx, plane.unit_bytes));
+            }
+            if parse_block_dot_key_index(&plane.name).is_some() {
+                has_block_key = true;
+            }
+            if base.ends_with(".index_k") {
+                has_index_k_plane = true;
+            }
+            if base.starts_with("mtp.") {
+                has_mtp_plane = true;
+            }
+        }
+        let has_index_132_codec = geometry
+            .codec_fields
+            .iter()
+            .any(|f| f.encoding == CODEC_ENCODING_INDEX_132);
+        let has_tml_marker = contract
+            .is_some_and(|c| c.frontend.assistant_marker.contains("message_model"));
+        let has_mistral_marker = contract
+            .is_some_and(|c| c.frontend.assistant_marker.contains("[/INST]"));
+        let zero_pos_dims = contract.is_none_or(|c| c.frontend.position_dimensions == 0);
+
+        let mut arch_profile = KvArchProfile::QwenMrRope;
+        let mut local_ring_offsets = Vec::new();
+        let mut local_ring_pages = 0u32;
+        let mut local_ring_page_bytes = 0u64;
+
+        // 3a. Detect Mistral-5 / NemoChonk Nano (`Mistral5NoPeGdp`):
+        //     - `block{B}.key` + `.index_k` (`INDEX_132`) Sparse MQA planes, zero QSA selector,
+        //       and `position_dimensions == 0` or `[/INST]` assistant marker.
+        //     - Discover all 32 GDP `block{B}.recurrent` FP32 spans (`local_heads * 64 * 128 * 4`
+        //       = `786_432 B` TP1 / `393_216 B` TP2 / `196_608 B` TP4) directly from the leading
+        //       interleaved `(block{B}.convolution [BF16], block{B}.recurrent [BYTES])` prefix
+        //       pairs in `row_fields` (`ignition/preparation/contract.py` tags `(H, 64, 128)` FP32
+        //       as `CodecEncoding.BYTES` rather than `FLOAT32_MATRIX_128`).
+        if has_block_key
+            && (has_index_k_plane || has_index_132_codec)
+            && !has_selector_plane
+            && (zero_pos_dims || has_mistral_marker)
+        {
+            arch_profile = KvArchProfile::Mistral5NoPeGdp {
+                gdp_head_elems: MISTRAL5_GDP_HEAD_ELEMS,
+                has_mtp: has_mtp_plane,
+            };
+            if recurrent_spans.is_empty() {
+                let head_bytes = (MISTRAL5_GDP_HEAD_ELEMS as u64).saturating_mul(4);
+                let mut expected_pair: Option<(u64, u64)> = None;
+                let mut idx = 0usize;
+                while idx + 1 < row_fields.len() {
+                    let f_conv = row_fields[idx];
+                    let f_rec = row_fields[idx + 1];
+                    let conv_ok = matches!(
+                        f_conv.encoding,
+                        CODEC_ENCODING_BFLOAT16
+                            | CODEC_ENCODING_CONVOLUTION_20
+                            | CODEC_ENCODING_CONVOLUTION_32
+                    ) && f_conv.length > 0;
+                    let rec_ok = f_rec.encoding == CODEC_ENCODING_BYTES
+                        && head_bytes > 0
+                        && f_rec.length >= head_bytes
+                        && f_rec.length.is_multiple_of(head_bytes);
+                    if !conv_ok || !rec_ok {
+                        break;
+                    }
+                    match expected_pair {
+                        None => expected_pair = Some((f_conv.length, f_rec.length)),
+                        Some((exp_conv, exp_rec))
+                            if f_conv.length == exp_conv && f_rec.length == exp_rec => {}
+                        Some(_) => break,
+                    }
+                    recurrent_spans.push((f_rec.offset, f_rec.length));
+                    idx += 2;
+                }
+            }
+        }
+
+        // 3b. Fallback for cores without `draft_cursor`: in `qwen38/state.py` and
+        //     `mistral5/pool.py`, `consumed_tokens` is the first 8-byte `Bytes` (`encoding == 0`)
+        //     field following the recurrent/conv block.
         if consumed_tokens_offset.is_none() {
             let after_gdn = recurrent_spans
                 .iter()
@@ -3827,36 +3992,15 @@ impl StateRowKvLinkLayout {
                 .min();
         }
 
-        // 3. Detect Inkling 2 bounded-local relative-position architecture (`Arch #3`):
-        //    - Global planes named `[cache.]layer{L}.key` / `.value`, zero selector planes,
-        //      zero FP32 GDN recurrent spans, TMLv0 assistant marker or 128-tok non-MRoPE layout.
-        //    - First `2 * n_local_layers` regions in `STATE_ROWS` starting at offset `0` are
-        //      contiguous FP8 local K/V rings of `ring_pages = (1024 / page_tokens) + 1` pages
-        //      (Inkling 2 Mini: 8 global visits {5,11,17,23,29,35,41,47} => 40 local visits =>
-        //      80 rings × 9 × 131,072 B = 94,371,840 B <= consumed_tokens_offset).
-        let mut global_layer_keys: Vec<(usize, u64)> = Vec::new();
-        let mut has_selector_plane = false;
-        for plane in &geometry.planes {
-            let lower = plane.name.to_ascii_lowercase();
-            if lower.contains("selector") || lower.contains("compressed_k") {
-                has_selector_plane = true;
-            }
-            if !lower.contains("draft")
-                && let Some(layer_idx) = parse_layer_dot_key_index(&plane.name)
-            {
-                global_layer_keys.push((layer_idx, plane.unit_bytes));
-            }
-        }
-        let has_tml_marker = contract
-            .is_some_and(|c| c.frontend.assistant_marker.contains("message_model"));
-        let zero_pos_dims = contract.is_none_or(|c| c.frontend.position_dimensions == 0);
-
-        let mut arch_profile = KvArchProfile::QwenMrRope;
-        let mut local_ring_offsets = Vec::new();
-        let mut local_ring_pages = 0u32;
-        let mut local_ring_page_bytes = 0u64;
-
-        if !global_layer_keys.is_empty()
+        // 3c. Detect Inkling 2 bounded-local relative-position architecture (`Arch #3`):
+        //     - Global planes named `[cache.]layer{L}.key` / `.value`, zero selector planes,
+        //       zero FP32 GDN recurrent spans, TMLv0 assistant marker or 128-tok non-MRoPE layout.
+        //     - First `2 * n_local_layers` regions in `STATE_ROWS` starting at offset `0` are
+        //       contiguous FP8 local K/V rings of `ring_pages = (1024 / page_tokens) + 1` pages
+        //       (Inkling 2 Mini: 8 global visits {5,11,17,23,29,35,41,47} => 40 local visits =>
+        //       80 rings × 9 × 131,072 B = 94,371,840 B <= consumed_tokens_offset).
+        if matches!(arch_profile, KvArchProfile::QwenMrRope)
+            && !global_layer_keys.is_empty()
             && !has_selector_plane
             && recurrent_spans.is_empty()
             && zero_pos_dims
@@ -3987,12 +4131,13 @@ pub enum KvPlaneKind {
 }
 
 /// Architecture-aware plane classification: routes all planes on RelPos / NoPE architectures
-/// (`Inkling2RelPos`, `PositionInvariant`) straight to zero-rotation `PositionInvariant` copy!
+/// (`Inkling2RelPos`, `Mistral5NoPeGdp`, `PositionInvariant`) straight to zero-rotation
+/// `PositionInvariant` copy!
 pub fn classify_kv_plane_for_arch(name: &str, arch: KvArchProfile) -> KvPlaneKind {
     match arch {
-        KvArchProfile::Inkling2RelPos { .. } | KvArchProfile::PositionInvariant => {
-            KvPlaneKind::PositionInvariant
-        }
+        KvArchProfile::Inkling2RelPos { .. }
+        | KvArchProfile::Mistral5NoPeGdp { .. }
+        | KvArchProfile::PositionInvariant => KvPlaneKind::PositionInvariant,
         KvArchProfile::QwenMrRope => classify_kv_plane(name),
     }
 }
@@ -4119,6 +4264,35 @@ pub fn compose_state_row_bytes_host(
     compose_state_row_bytes_host_with_warm(dst_row, brick_rows, None, layout, mode, total_tokens)
 }
 
+/// Architecture-aware host `STATE_ROWS` recurrent orthogonalization helper: routes
+/// `layout.arch_profile.recurrent_head_elems()` (`8_192` for Mistral-5 GDP, `16_384` for
+/// Qwen4 GDN) and optional mount-boundary damping `gamma_gdn` cleanly through
+/// [`compose_state_row_bytes_host_with_warm_and_damping`].
+pub fn compose_gdn_ortho_state_row_bytes(
+    dst_row: &mut [u8],
+    brick_rows: &[&[u8]],
+    warm_row: Option<&[u8]>,
+    layout: &StateRowKvLinkLayout,
+    symmetric: bool,
+    gamma_gdn: f32,
+    total_tokens: u64,
+) -> Result<()> {
+    let mode = if symmetric {
+        ComposeMode::JepaGdnOrthoSymNorm
+    } else {
+        ComposeMode::JepaGdnOrthoNorm
+    };
+    compose_state_row_bytes_host_with_warm_and_damping(
+        dst_row,
+        brick_rows,
+        warm_row,
+        layout,
+        mode,
+        gamma_gdn,
+        total_tokens,
+    )
+}
+
 /// Pure host reference implementation of `STATE_ROWS` composition with optional primer row
 /// `warm_row` (`S_warm`) for `JepaGdnOrthoNorm` / `JepaGdnOrthoSymNorm`.
 pub fn compose_state_row_bytes_host_with_warm(
@@ -4127,6 +4301,28 @@ pub fn compose_state_row_bytes_host_with_warm(
     warm_row: Option<&[u8]>,
     layout: &StateRowKvLinkLayout,
     mode: ComposeMode,
+    total_tokens: u64,
+) -> Result<()> {
+    compose_state_row_bytes_host_with_warm_and_damping(
+        dst_row,
+        brick_rows,
+        warm_row,
+        layout,
+        mode,
+        DEFAULT_GDN_DAMPING_GAMMA,
+        total_tokens,
+    )
+}
+
+/// Pure host reference implementation of `STATE_ROWS` composition with optional primer row
+/// `warm_row` (`S_warm`) and mount-boundary damping `gamma_gdn`.
+pub fn compose_state_row_bytes_host_with_warm_and_damping(
+    dst_row: &mut [u8],
+    brick_rows: &[&[u8]],
+    warm_row: Option<&[u8]>,
+    layout: &StateRowKvLinkLayout,
+    mode: ComposeMode,
+    gamma_gdn: f32,
     total_tokens: u64,
 ) -> Result<()> {
     if brick_rows.is_empty() {
@@ -4185,11 +4381,13 @@ pub fn compose_state_row_bytes_host_with_warm(
                 let brick_vecs: Vec<Vec<f32>> = brick_rows.iter().map(|r| read_f32s(r)).collect();
                 let brick_slices: Vec<&[f32]> = brick_vecs.iter().map(|v| v.as_slice()).collect();
                 let warm_vec = warm_row.map(read_f32s);
-                compose_gdn_ortho_span_host(
+                compose_gdn_ortho_span_host_with_head_elems(
                     &mut acc,
                     &brick_slices,
                     warm_vec.as_deref(),
+                    layout.arch_profile.recurrent_head_elems(),
                     mode.is_jepa_gdn_ortho_sym(),
+                    gamma_gdn,
                 )?;
             }
         }
@@ -5923,10 +6121,11 @@ impl KvLinkGpuComposer {
             let src_slices: Vec<&[f32]> =
                 src_bufs.iter().map(|b| &b[..n_elems]).collect();
             let warm_slice = warm_row_addr.map(|_| &warm_buf[..n_elems]);
-            compose_gdn_ortho_span_host_with_damping(
+            compose_gdn_ortho_span_host_with_head_elems(
                 &mut dst_buf[..n_elems],
                 &src_slices,
                 warm_slice,
+                state_layout.arch_profile.recurrent_head_elems(),
                 symmetric,
                 gamma_gdn,
             )?;
@@ -9062,6 +9261,348 @@ mod tests {
             table
                 .bind(crate::cache::IndexPageId(0), PageId(4_096))
                 .is_err()
+        );
+    }
+
+    /// Helper constructing a faithful Mistral-5 / NemoChonk Nano (`mistral5`) `CacheGeometry`
+    /// matching `hyperflare_recipes/recipes/mistral5/pool.py` + `contract.py` for TP1 (`world=1`)
+    /// or TP2 (`world=2`), with or without depth-3 shifted MTP.
+    fn build_mistral5_test_geometry(
+        world: u64,
+        include_mtp: bool,
+        speculative_tokens: u64,
+        mtp_trailing_pages: bool,
+    ) -> (CacheGeometry, Vec<(u64, u64)>, u64) {
+        let sparse_blocks = [3usize, 7, 12, 17, 22, 27, 32, 36];
+        let mut planes = Vec::new();
+        let mut codec_fields = Vec::new();
+        let mut next_addr = 0x2000_0000u64;
+        let mut push_plane = |name: String, unit_bytes: u64, encoding: u32| {
+            planes.push(Plane {
+                name: name.clone(),
+                address: next_addr,
+                unit_bytes,
+            });
+            codec_fields.push(CodecField {
+                buffer: name,
+                offset: 0,
+                length: unit_bytes,
+                encoding,
+            });
+            next_addr += 0x100_0000;
+        };
+
+        for b in sparse_blocks {
+            push_plane(format!("cache.block{b}.key"), 16_384, CODEC_ENCODING_BYTES);
+            push_plane(format!("cache.block{b}.value"), 16_384, CODEC_ENCODING_BYTES);
+            push_plane(format!("cache.block{b}.key_scales"), 512, CODEC_ENCODING_BYTES);
+            push_plane(format!("cache.block{b}.value_scales"), 512, CODEC_ENCODING_BYTES);
+            push_plane(format!("cache.block{b}.index_k"), 8_448, CODEC_ENCODING_INDEX_132);
+        }
+        if include_mtp {
+            push_plane("cache.mtp.key".into(), 32_768, CODEC_ENCODING_BFLOAT16);
+            push_plane("cache.mtp.value".into(), 32_768, CODEC_ENCODING_BFLOAT16);
+            push_plane("cache.mtp.index_k".into(), 8_448, CODEC_ENCODING_INDEX_132);
+        }
+
+        let mut cursor = 0u64;
+        let align256 = |x: u64| x.div_ceil(256) * 256;
+        let mut push_row_field = |length: u64, encoding: u32| -> u64 {
+            let off = align256(cursor);
+            codec_fields.push(CodecField {
+                buffer: "state_pool".into(),
+                offset: off,
+                length,
+                encoding,
+            });
+            cursor = off + length;
+            off
+        };
+
+        // 32 GDP blocks: interleaved (block{B}.convolution [BF16], block{B}.recurrent [BYTES]).
+        let local_heads = 24 / world;
+        let conv_channels = 16_896 / world;
+        let conv_width = 3 + speculative_tokens;
+        let conv_bytes = conv_channels * conv_width * 2;
+        let rec_bytes = local_heads * (MISTRAL5_GDP_HEAD_ELEMS as u64) * 4;
+        let mut expected_rec_spans = Vec::with_capacity(32);
+        for _ in 0..32 {
+            let _conv_off = push_row_field(conv_bytes, CODEC_ENCODING_BFLOAT16);
+            let rec_off = push_row_field(rec_bytes, CODEC_ENCODING_BYTES);
+            expected_rec_spans.push((rec_off, rec_bytes));
+        }
+        // Partial KV/index pages for 8 Sparse MQA blocks.
+        for _ in sparse_blocks {
+            push_row_field(16_384, CODEC_ENCODING_BYTES);
+            push_row_field(16_384, CODEC_ENCODING_BYTES);
+            push_row_field(512, CODEC_ENCODING_BYTES);
+            push_row_field(512, CODEC_ENCODING_BYTES);
+            push_row_field(8_448, CODEC_ENCODING_INDEX_132);
+        }
+        // Optional trailing shifted MTP pages (2 pages when `mtp_trailing_pages = true`).
+        if include_mtp {
+            let mult = if mtp_trailing_pages { 2 } else { 1 };
+            push_row_field(32_768 * mult, CODEC_ENCODING_BFLOAT16);
+            push_row_field(32_768 * mult, CODEC_ENCODING_BFLOAT16);
+            push_row_field(8_448 * mult, CODEC_ENCODING_INDEX_132);
+        }
+        // `last_hidden` [3072] BF16 + `consumed_tokens` [1] i64.
+        let _last_hidden = push_row_field(3_072 * 2, CODEC_ENCODING_BFLOAT16);
+        let consumed_off = push_row_field(8, CODEC_ENCODING_BYTES);
+        let row_bytes = align256(cursor);
+
+        let geometry = CacheGeometry {
+            page_tokens: 64,
+            page_capacity: 1_024,
+            row_capacity: 32,
+            row: Plane {
+                name: "state_pool".into(),
+                address: 0x1000_0000,
+                unit_bytes: row_bytes,
+            },
+            planes,
+            placement: Default::default(),
+            codec_fields,
+            snapshot_pages: Vec::new(),
+        };
+        (geometry, expected_rec_spans, consumed_off)
+    }
+
+    #[test]
+    fn mistral5_nemochonk_nano_arch_profile_32_gdp_spans_and_zero_rotation() {
+        // 1. TP1 with depth-3 MTP enabled (`786_432` B per GDP layer × 32 layers).
+        let (geom_tp1_mtp, exp_tp1_spans, exp_tp1_consumed) =
+            build_mistral5_test_geometry(1, true, 3, true);
+        let layout_tp1 = StateRowKvLinkLayout::from_geometry_and_contract(&geom_tp1_mtp, None);
+        assert_eq!(
+            layout_tp1.arch_profile,
+            KvArchProfile::Mistral5NoPeGdp {
+                gdp_head_elems: MISTRAL5_GDP_HEAD_ELEMS,
+                has_mtp: true,
+            }
+        );
+        assert_eq!(layout_tp1.arch_profile.recurrent_head_elems(), 8_192);
+        assert!(layout_tp1.arch_profile.has_shifted_mtp());
+        assert_eq!(layout_tp1.recurrent_spans.len(), 32);
+        assert_eq!(layout_tp1.recurrent_spans, exp_tp1_spans);
+        assert!(layout_tp1.recurrent_spans.iter().all(|&(_, len)| len == 786_432));
+        assert_eq!(layout_tp1.consumed_tokens_offset, Some(exp_tp1_consumed));
+        assert!(layout_tp1.qsa_raw_invalidate_spans.is_empty());
+        assert!(layout_tp1.qsa_raw_anchor_offsets.is_empty());
+        assert!(layout_tp1.local_ring_offsets.is_empty());
+
+        // Every Mistral-5 KV / scale / index_k / MTP plane MUST route to PositionInvariant (0 RoPE!).
+        for plane in &geom_tp1_mtp.planes {
+            assert_eq!(
+                classify_kv_plane_for_arch(&plane.name, layout_tp1.arch_profile),
+                KvPlaneKind::PositionInvariant,
+                "Mistral-5 NoPE plane {} must never be rotated as Qwen MRoPE",
+                plane.name
+            );
+        }
+        // Contrast: under QwenMrRope, `cache.block3.key` WOULD have been misclassified as MainKeyFp8!
+        assert_eq!(
+            classify_kv_plane_for_arch("cache.block3.key", KvArchProfile::QwenMrRope),
+            KvPlaneKind::MainKeyFp8
+        );
+
+        // 2. TP2 plain without MTP (`393_216` B per GDP layer × 32 layers, `has_mtp = false`).
+        let (geom_tp2_plain, exp_tp2_spans, exp_tp2_consumed) =
+            build_mistral5_test_geometry(2, false, 0, false);
+        let layout_tp2 = StateRowKvLinkLayout::from_geometry_and_contract(&geom_tp2_plain, None);
+        assert_eq!(
+            layout_tp2.arch_profile,
+            KvArchProfile::Mistral5NoPeGdp {
+                gdp_head_elems: MISTRAL5_GDP_HEAD_ELEMS,
+                has_mtp: false,
+            }
+        );
+        assert!(!layout_tp2.arch_profile.has_shifted_mtp());
+        assert_eq!(layout_tp2.recurrent_spans.len(), 32);
+        assert_eq!(layout_tp2.recurrent_spans, exp_tp2_spans);
+        assert!(layout_tp2.recurrent_spans.iter().all(|&(_, len)| len == 393_216));
+        assert_eq!(layout_tp2.consumed_tokens_offset, Some(exp_tp2_consumed));
+    }
+
+    #[test]
+    fn mistral5_gdp_8192_head_plan_and_lowdin_ortho_no_pair_merging() {
+        // 1. Verify `build_gdn_ortho_head_plan` produces 768 × 8,192 heads at TP1 and
+        //    384 × 8,192 heads at TP2 (NEVER collapsing into 12/6 fake 16,384-elem head pairs!).
+        let (geom_tp1, _, _) = build_mistral5_test_geometry(1, true, 3, true);
+        let layout_tp1 = StateRowKvLinkLayout::from_geometry_and_contract(&geom_tp1, None);
+        let (offs_tp1, elems_tp1, max_tp1) = build_gdn_ortho_head_plan(&layout_tp1);
+        assert_eq!(offs_tp1.len(), 32 * 24);
+        assert_eq!(elems_tp1.len(), 32 * 24);
+        assert_eq!(max_tp1, 8_192);
+        assert!(elems_tp1.iter().all(|&e| e == 8_192));
+        assert_eq!(offs_tp1[1] - offs_tp1[0], (8_192 * 4) as u64);
+
+        let (geom_tp2, _, _) = build_mistral5_test_geometry(2, false, 0, false);
+        let layout_tp2 = StateRowKvLinkLayout::from_geometry_and_contract(&geom_tp2, None);
+        let (offs_tp2, elems_tp2, max_tp2) = build_gdn_ortho_head_plan(&layout_tp2);
+        assert_eq!(offs_tp2.len(), 32 * 12);
+        assert_eq!(max_tp2, 8_192);
+        assert!(elems_tp2.iter().all(|&e| e == 8_192));
+
+        // 2. Construct a compact 1-layer, 2-head GDP row (`2 × 8_192 = 16_384` f32s = 65_536 B):
+        //    NOTE: `16_384` is an exact multiple of `GDN_RECURRENT_HEAD_ELEMS` (`16_384`), so
+        //    Bug C (Qwen 16_384 fallback) would merge head 0 and head 1 into ONE 16_384-elem head!
+        let conv_off = 0u64;
+        let conv_bytes = 256u64;
+        let rec_off = 256u64;
+        let rec_elems = 2 * MISTRAL5_GDP_HEAD_ELEMS;
+        let rec_bytes = (rec_elems * 4) as u64;
+        let mtp_off = rec_off + rec_bytes;
+        let mtp_bytes = 256u64;
+        let consumed_off = mtp_off + mtp_bytes;
+        let row_len = (consumed_off + 256) as usize;
+
+        let layout = StateRowKvLinkLayout {
+            arch_profile: KvArchProfile::Mistral5NoPeGdp {
+                gdp_head_elems: MISTRAL5_GDP_HEAD_ELEMS,
+                has_mtp: true,
+            },
+            recurrent_spans: vec![(rec_off, rec_bytes)],
+            consumed_tokens_offset: Some(consumed_off),
+            ..Default::default()
+        };
+
+        let mut warm_f32 = vec![0.0f32; rec_elems];
+        let mut b0_f32 = vec![0.0f32; rec_elems];
+        let mut b1_f32 = vec![0.0f32; rec_elems];
+        // Give head 0 and head 1 deliberately distinct correlation regimes:
+        // - Head 0: strongly aligned deltas (cos ~ 1.0)
+        // - Head 1: orthogonal deltas (cos ~ 0.0)
+        // Merging head 0 + head 1 into one 16,384-elem Gram matrix would corrupt both!
+        for i in 0..MISTRAL5_GDP_HEAD_ELEMS {
+            let x = ((i % 97) as f32 - 48.0) * 0.01;
+            warm_f32[i] = 0.25 * x;
+            b0_f32[i] = warm_f32[i] + x;
+            b1_f32[i] = warm_f32[i] + 1.5 * x;
+
+            let j = MISTRAL5_GDP_HEAD_ELEMS + i;
+            warm_f32[j] = -0.1 * x;
+            if i < MISTRAL5_GDP_HEAD_ELEMS / 2 {
+                b0_f32[j] = warm_f32[j] + 2.0 * x;
+                b1_f32[j] = warm_f32[j];
+            } else {
+                b0_f32[j] = warm_f32[j];
+                b1_f32[j] = warm_f32[j] + 2.0 * x;
+            }
+        }
+
+        let pack_row = |vals: &[f32], conv_tag: u8, mtp_tag: u8| -> Vec<u8> {
+            let mut row = vec![0u8; row_len];
+            row[conv_off as usize..(conv_off + conv_bytes) as usize].fill(conv_tag);
+            for (chunk, &v) in row[rec_off as usize..(rec_off + rec_bytes) as usize]
+                .chunks_exact_mut(4)
+                .zip(vals.iter())
+            {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            row[mtp_off as usize..(mtp_off + mtp_bytes) as usize].fill(mtp_tag);
+            row
+        };
+        let warm_row = pack_row(&warm_f32, 0x11, 0x22);
+        let brick0_row = pack_row(&b0_f32, 0x33, 0x44);
+        let brick1_row = pack_row(&b1_f32, 0x55, 0x66);
+
+        let mut dst_row = vec![0u8; row_len];
+        compose_gdn_ortho_state_row_bytes(
+            &mut dst_row,
+            &[&brick0_row, &brick1_row],
+            Some(&warm_row),
+            &layout,
+            true,
+            1.0,
+            131_072,
+        )
+        .unwrap();
+
+        // Direct 8,192-elem reference must match bit-for-bit (<= 1e-6).
+        let mut ref_8192 = vec![0.0f32; rec_elems];
+        compose_gdn_ortho_heads(
+            &mut ref_8192,
+            &[&b0_f32, &b1_f32],
+            Some(&warm_f32),
+            MISTRAL5_GDP_HEAD_ELEMS,
+            true,
+        )
+        .unwrap();
+        let got_f32: Vec<f32> = dst_row[rec_off as usize..(rec_off + rec_bytes) as usize]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!(
+            test_max_abs_diff(&got_f32, &ref_8192) < 1e-6,
+            "Mistral-5 GDP 8,192-elem Löwdin mismatch: {}",
+            test_max_abs_diff(&got_f32, &ref_8192)
+        );
+
+        // And it MUST strictly differ from the buggy 16,384-elem merged-pair output!
+        let mut buggy_16384 = vec![0.0f32; rec_elems];
+        compose_gdn_ortho_heads(
+            &mut buggy_16384,
+            &[&b0_f32, &b1_f32],
+            Some(&warm_f32),
+            GDN_RECURRENT_HEAD_ELEMS,
+            true,
+        )
+        .unwrap();
+        assert!(
+            test_max_abs_diff(&got_f32, &buggy_16384) > 1e-2,
+            "expected distinct output vs buggy 16,384-elem head-pair merge"
+        );
+
+        // Last brick's conv1d and trailing shifted MTP pages are preserved; consumed_tokens stamped!
+        assert_eq!(
+            &dst_row[conv_off as usize..(conv_off + conv_bytes) as usize],
+            &[0x55u8; 256]
+        );
+        assert_eq!(
+            &dst_row[mtp_off as usize..(mtp_off + mtp_bytes) as usize],
+            &[0x66u8; 256]
+        );
+        assert_eq!(
+            i64::from_le_bytes(
+                dst_row[consumed_off as usize..(consumed_off + 8) as usize]
+                    .try_into()
+                    .unwrap()
+            ),
+            131_072
+        );
+    }
+
+    #[test]
+    fn mistral5_shifted_mtp_draft_clamp_on_synthetic_attach() {
+        use crate::scheduler::{
+            KVLINK_DFLASH_REFRESH_STEPS, KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD,
+            dflash_refresh_steps_for_attach, speculative_refresh_steps_for_attach,
+        };
+        // Non-synthetic requests are never clamped (even with shifted MTP).
+        assert_eq!(speculative_refresh_steps_for_attach(false, 0, true), 0);
+        assert_eq!(speculative_refresh_steps_for_attach(false, 64, true), 0);
+
+        // Mistral-5 shifted MTP (`has_shifted_mtp = true`) clamps 2 steps on synthetic attach
+        // for both short tails (< 16) and longer tails (>= 16) as P0 safe seam default.
+        assert_eq!(
+            speculative_refresh_steps_for_attach(true, 4, true),
+            KVLINK_DFLASH_REFRESH_STEPS
+        );
+        assert_eq!(
+            speculative_refresh_steps_for_attach(true, KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD + 64, true),
+            KVLINK_DFLASH_REFRESH_STEPS
+        );
+        assert_eq!(KVLINK_DFLASH_REFRESH_STEPS, 2);
+
+        // Non-shifted DFlash2 (`has_shifted_mtp = false`) preserves exact `< 16` threshold.
+        assert_eq!(
+            dflash_refresh_steps_for_attach(true, KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD - 1),
+            KVLINK_DFLASH_REFRESH_STEPS
+        );
+        assert_eq!(
+            dflash_refresh_steps_for_attach(true, KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD),
+            0
         );
     }
 }

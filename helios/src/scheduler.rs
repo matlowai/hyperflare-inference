@@ -227,7 +227,25 @@ pub const KVLINK_DFLASH_REFRESH_STEPS: u8 = 2;
 /// Returns how many initial decode steps should clamp speculative proposal width to `1`
 /// so DFlash2's sliding-window FP8 ring refreshes cleanly after a synthetic checkpoint attach.
 pub fn dflash_refresh_steps_for_attach(is_synthetic: bool, tail_tokens: usize) -> u8 {
-    if is_synthetic && tail_tokens < KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD {
+    speculative_refresh_steps_for_attach(is_synthetic, tail_tokens, false)
+}
+
+/// Returns how many initial decode steps should clamp speculative proposal width to `1`
+/// after attaching to a synthetic KVLink checkpoint:
+/// - For non-shifted drafters (DFlash2): clamps for `KVLINK_DFLASH_REFRESH_STEPS` (`2`) steps
+///   when `tail_tokens < KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD` (`16`).
+/// - For 1-token-shifted drafters (Mistral-5 depth-3 MTP with `draft_page_tables` `page_offset=1`):
+///   always clamps initial `KVLINK_DFLASH_REFRESH_STEPS` (`2`) steps on synthetic checkpoint
+///   attach so shifted MTP boundary pages refresh safely before full depth-3 speculation.
+pub fn speculative_refresh_steps_for_attach(
+    is_synthetic: bool,
+    tail_tokens: usize,
+    has_shifted_mtp: bool,
+) -> u8 {
+    if !is_synthetic {
+        return 0;
+    }
+    if has_shifted_mtp || tail_tokens < KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD {
         KVLINK_DFLASH_REFRESH_STEPS
     } else {
         0
@@ -1012,6 +1030,10 @@ pub struct RequestScheduler {
     ttft_interleave: u32,
     /// `TtftOrder::Shortest`: the next guarded round belongs to the oldest overdue request.
     ttft_owe_oldest: bool,
+    /// True when the loaded core attaches a 1-token-shifted MTP drafter (e.g. Mistral-5
+    /// `Mistral5NoPeGdp { has_mtp: true, .. }`), triggering safe 2-step draft clamping on
+    /// synthetic KVLink checkpoint attaches.
+    shifted_mtp_drafter: bool,
 }
 
 fn validate_state_slot_extent(limits: &SchedulerLimits, rows: usize) -> Result<()> {
@@ -1123,7 +1145,14 @@ impl RequestScheduler {
             admissions: 0,
             ttft_interleave: 0,
             ttft_owe_oldest: false,
+            shifted_mtp_drafter: false,
         })
+    }
+
+    /// Configures whether the attached model uses a 1-token-shifted MTP drafter requiring
+    /// safe 2-step draft-width clamping on synthetic KVLink checkpoint attaches.
+    pub fn set_shifted_mtp_drafter(&mut self, enabled: bool) {
+        self.shifted_mtp_drafter = enabled;
     }
 
     pub fn execution_width(&self) -> usize {
@@ -3260,9 +3289,10 @@ impl RequestScheduler {
             synthetic_attached: spec.synthetic_checkpoint.is_some(),
             synthetic_tail_cache: spec.synthetic_checkpoint.is_some()
                 && spec.synthetic_tail_cache,
-            dflash_refresh_steps: dflash_refresh_steps_for_attach(
+            dflash_refresh_steps: speculative_refresh_steps_for_attach(
                 spec.synthetic_checkpoint.is_some(),
                 spec.prompt.len().saturating_sub(consumed as usize),
+                self.shifted_mtp_drafter,
             ),
             capture_prompt_endpoint: false,
             prompt_logprobs: spec.prompt_logprobs,
