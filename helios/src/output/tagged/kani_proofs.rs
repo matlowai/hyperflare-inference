@@ -181,3 +181,32 @@ fn select_candidate_picks_earliest_closer_and_tracks_outer_closed() {
         assert_eq!(outer_closed, end < consumed);
     }
 }
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn miss_search_cursor_preserves_split_closers_and_char_boundaries() {
+    const SAMPLES: [&str; 6] = ["", "a", "abcdef", "aé世界b", "αβγδε", "1234567890"];
+    let idx = usize::from(kani::any::<u8>()) % SAMPLES.len();
+    let buffer = SAMPLES[idx];
+    let search_from: usize = kani::any();
+    let max_close: usize = kani::any();
+    kani::assume(search_from <= buffer.len());
+    kani::assume(buffer.is_char_boundary(search_from));
+    kani::assume(max_close <= 16);
+
+    let next = miss_search_cursor(buffer, search_from, max_close);
+
+    assert!(next >= search_from);
+    assert!(next <= buffer.len());
+    assert!(buffer.is_char_boundary(next));
+    // Any closing tag of length <= max_close starting at pos < next fits inside buffer
+    // (so if a closer was absent in buffer[search_from..], no split closer can start before next).
+    if next > search_from && max_close > 0 {
+        assert!(next - 1 + max_close <= buffer.len());
+    }
+    if buffer.len() >= max_close {
+        assert!(buffer.len() - next <= max_close + 2);
+    }
+    kani::cover!(next > search_from, "cursor advances on miss");
+    kani::cover!(next == search_from, "cursor stays monotonic when suffix is short");
+}

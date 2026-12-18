@@ -47,10 +47,10 @@ class Memory:
 
 @pytest.fixture
 def packed_storage(monkeypatch):
-    from b12x.sequence._shared import disk_table
+    from ignition.preparation import persistent as persistent_mod
 
-    original_view = disk_table._tensor_from_pointer
-    monkeypatch.setattr(disk_table, "_tensor_from_pointer", lambda pointer, **kwargs:
+    original_view = persistent_mod.tensor_from_pointer
+    monkeypatch.setattr(persistent_mod, "tensor_from_pointer", lambda pointer, **kwargs:
         original_view(pointer, **dict(kwargs, device=torch.device("cpu"))))
     memory = Memory()
     storage = CoreStorage.__new__(CoreStorage)
@@ -271,7 +271,7 @@ def test_packed_mapping_is_exported_as_fixed_storage(monkeypatch, packed_storage
     with storage:
         tensor = persistent_zeros((64,), torch.uint8, "cuda:0")
     storage.transports, storage.peer_storage = [], None
-    storage.graph_pool = SimpleNamespace(snapshot=lambda **kwargs: [])
+    storage.graph_pool = SimpleNamespace(id=(1, 1))
     storage.local_ranks, storage.integrated = 1, False
     monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda **kwargs: [])
     monkeypatch.setattr(flare_heliopause, "current_context", lambda: (1, 0))
@@ -336,3 +336,182 @@ def test_tensor_accounting_includes_packed_destinations_until_close(packed_stora
         packed_storage.close()
         assert allocated_tensor_bytes("cuda:0") == 512
     assert allocated_tensor_bytes("cuda:0") == 512
+
+
+def test_tensor_from_pointer_primary_and_dlpack_fallback_without_b12x(monkeypatch):
+    import gc
+    import sys
+    from ignition.preparation import persistent as persistent_mod
+
+    monkeypatch.setitem(sys.modules, "b12x", None)
+    monkeypatch.setitem(sys.modules, "b12x.sequence", None)
+
+    raw = (C.c_uint8 * 64)(*range(64))
+    address = C.addressof(raw)
+
+    primary = persistent_mod.tensor_from_pointer(
+        address, shape=(8, 4), dtype=torch.bfloat16, device=torch.device("cpu"), nbytes=64
+    )
+    assert primary.data_ptr() == address
+    assert primary.shape == (8, 4) and primary.dtype == torch.bfloat16
+    assert primary.view(torch.uint8).reshape(-1).tolist() == list(range(64))
+
+    monkeypatch.setattr(torch._C, "_construct_storage_from_data_pointer", None, raising=False)
+    fallback = persistent_mod.tensor_from_pointer(
+        address, shape=(8, 4), dtype=torch.bfloat16, device=torch.device("cpu"), nbytes=64
+    )
+    assert fallback.data_ptr() == address
+    assert fallback.shape == (8, 4) and fallback.dtype == torch.bfloat16
+    assert fallback.view(torch.uint8).reshape(-1).tolist() == list(range(64))
+    fallback.view(torch.uint8)[0, 0] = 0xAA
+    assert raw[0] == 0xAA
+
+    del fallback, primary
+    gc.collect()
+    assert raw[0] == 0xAA
+    assert persistent_mod._LIVE_DLPACK == {}
+
+
+def test_storage_from_pointer_dlpack_cuda_device_and_error_cleanup(monkeypatch):
+    import gc
+    from ignition.preparation import persistent as persistent_mod
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    observed = []
+
+    def fake_from_dlpack(obj):
+        observed.append(obj.__dlpack_device__())
+        capsule = obj.__dlpack__()
+        assert len(persistent_mod._LIVE_DLPACK) == 1
+        managed, shape_arr, strides_arr = next(iter(persistent_mod._LIVE_DLPACK.values()))
+        assert managed.dl_tensor.device.device_type == persistent_mod._DLPACK_CUDA
+        assert managed.dl_tensor.device.device_id == observed[-1][1]
+        assert managed.dl_tensor.data == 0x123400
+        assert shape_arr[0] == 256 and strides_arr[0] == 1
+        del capsule
+        gc.collect()
+        assert persistent_mod._LIVE_DLPACK == {}
+        return torch.empty(0, dtype=torch.uint8)
+
+    monkeypatch.setattr(torch, "from_dlpack", fake_from_dlpack)
+    persistent_mod._storage_from_pointer_dlpack(0x123400, torch.device("cuda", 2), 256)
+    persistent_mod._storage_from_pointer_dlpack(0x123400, torch.device("cuda"), 256)
+    assert observed == [(persistent_mod._DLPACK_CUDA, 2), (persistent_mod._DLPACK_CUDA, 3)]
+    assert persistent_mod._LIVE_DLPACK == {}
+
+    # Early torch.from_dlpack failure before __dlpack__() does not leak _LIVE_DLPACK.
+    def fail_before_dlpack(obj):
+        raise RuntimeError("rejected before capsule creation")
+
+    monkeypatch.setattr(torch, "from_dlpack", fail_before_dlpack)
+    with pytest.raises(RuntimeError, match="rejected before capsule creation"):
+        persistent_mod._storage_from_pointer_dlpack(0x123400, torch.device("cuda", 2), 256)
+    assert persistent_mod._LIVE_DLPACK == {}
+
+    # Failure inside PyCapsule_New also cleans up _LIVE_DLPACK.
+    monkeypatch.setattr(torch, "from_dlpack", lambda obj: obj.__dlpack__())
+    monkeypatch.setattr(
+        persistent_mod,
+        "_PYCAPSULE_NEW",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("capsule alloc failed")),
+    )
+    with pytest.raises(RuntimeError, match="capsule alloc failed"):
+        persistent_mod._storage_from_pointer_dlpack(0x123400, torch.device("cpu"), 64)
+    assert persistent_mod._LIVE_DLPACK == {}
+
+
+def test_runtime_patches_workers_guard_missing_b12x(monkeypatch):
+    import sys
+    import types
+    from ignition.runtime_patches import workers
+
+    monkeypatch.setitem(sys.modules, "b12x", None)
+    monkeypatch.setitem(sys.modules, "b12x.preparation", None)
+    workers.register_hooks()
+    workers.unregister_hooks()
+
+    # A transitive ModuleNotFoundError inside an installed b12x package must propagate.
+    class BrokenB12xFinder:
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "b12x.preparation":
+                raise ModuleNotFoundError("missing internal b12x module", name="b12x._lib.missing")
+            return None
+
+    pkg = types.ModuleType("b12x")
+    pkg.__path__ = []
+    monkeypatch.setitem(sys.modules, "b12x", pkg)
+    monkeypatch.delitem(sys.modules, "b12x.preparation", raising=False)
+    finder = BrokenB12xFinder()
+    monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+    with pytest.raises(ModuleNotFoundError, match="missing internal b12x module"):
+        workers.register_hooks()
+    with pytest.raises(ModuleNotFoundError, match="missing internal b12x module"):
+        workers.unregister_hooks()
+
+
+def test_persistent_multi_slab_rollover_enforces_aggregate_budget(packed_storage, monkeypatch):
+    storage = packed_storage
+    # packed_storage has granularity=128 and _persistent_total_bytes=4096.
+    # Cap each slab at 2048 bytes so allocations roll across slabs and enforce aggregate budget.
+    monkeypatch.setattr(CoreStorage, "MAX_PERSISTENT_ARENA_BYTES", 2048)
+    with storage:
+        a = persistent_empty((1500,), torch.uint8, "cuda:0")
+        # 1500 bytes backed to 1536 bytes in slab 0; next 1024-byte tensor rolls into slab 1.
+        b = persistent_empty((1024,), torch.uint8, "cuda:0")
+        assert len(storage._persistent_arenas) == 2
+        assert len(storage.persistent_regions) == 2
+        # Slab 1 capacity is capped at min(remaining=4096-1536=2560, 2048) = 2048.
+        assert storage._persistent_arenas[1].capacity == 2048
+        c = persistent_empty((1024,), torch.uint8, "cuda:0")
+        assert sum(item.used for item in storage._persistent_arenas) == 1500 + 1024 + 1024
+        # Slab 0 has 1536 - 1500 = 36 bytes of tail slack.
+        unused = storage._persistent_arenas[0].unused_ranges() + storage._persistent_arenas[1].unused_ranges()
+        assert unused == [(a.data_ptr() + 1500, a.data_ptr() + 1536)]
+        # Remaining aggregate budget is 4096 - 1536 - 2048 = 512 bytes; 1024 must raise MemoryError.
+        with pytest.raises(MemoryError, match="reserved device capacity"):
+            persistent_empty((1024,), torch.uint8, "cuda:0")
+        assert a.data_ptr() != b.data_ptr() and b.data_ptr() != c.data_ptr()
+    storage.close()
+    assert storage._persistent_closed
+    assert not storage.memory.mapped
+
+
+def test_persistent_copy_preserve_host_with_packed_storage(packed_storage):
+    from types import SimpleNamespace
+    from ignition.preparation.persistent import persistent_copy
+
+    host_buf = torch.arange(16, dtype=torch.int32)
+    region = SimpleNamespace(
+        address=host_buf.data_ptr(),
+        extent=host_buf.numel() * host_buf.element_size(),
+        closed=False,
+    )
+    packed_storage.host_regions = [region]
+    with packed_storage:
+        kept = persistent_copy(host_buf, preserve_host=True)
+        # Active host region tensor is preserved in place when preserve_host=True.
+        assert kept is host_buf
+        # Closed host region or preserve_host=False allocates a fresh copy in packed storage.
+        cuda_like = torch.arange(16, dtype=torch.int32)
+        cuda_region = SimpleNamespace(
+            address=cuda_like.data_ptr(),
+            extent=cuda_like.numel() * cuda_like.element_size(),
+            closed=True,
+        )
+        packed_storage.host_regions = [cuda_region]
+        not_kept = persistent_copy(cuda_like, preserve_host=True)
+        assert not_kept is not cuda_like
+        assert torch.equal(not_kept, cuda_like)
+    packed_storage.close()
+
+
+def test_persistent_full_packs_and_fills_value(packed_storage):
+    from ignition.preparation.persistent import persistent_full
+
+    with packed_storage:
+        filled = persistent_full((8,), -1.0, torch.float32, "cuda:0")
+    assert filled.shape == (8,)
+    assert filled.dtype is torch.float32
+    assert filled.eq(-1.0).all()
+    assert packed_storage.memory.address <= filled.data_ptr() < packed_storage.memory.address + packed_storage._persistent_arena.used
+    packed_storage.close()

@@ -16,7 +16,7 @@ use crate::{
     PageCopier,
     copier::{Job, Reply},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Registration precedes cache sizing; copying starts with the final cache geometry.
 struct Copier {
@@ -134,6 +134,14 @@ impl PoolBuilder<'_> {
             model: scope.model_identity,
             layout: scope.layout_fingerprint,
         };
+        // The pool worker sends display text to its peers. Keep the local approval error
+        // so a caller can distinguish a budget shortfall from a failed registration.
+        let approval_error = Arc::new(OnceLock::new());
+        let worker_error = Arc::clone(&approval_error);
+        let attach_error = |error: crate::Error| match approval_error.get() {
+            Some(kind) => crate::Error::caused_by(error.to_string(), std::io::Error::from(*kind)),
+            None => error,
+        };
         let config = PoolConfig {
             address: pool_address(&options.address)?,
             ca: options.ca.clone(),
@@ -145,7 +153,10 @@ impl PoolBuilder<'_> {
             claim_slots: 2,
 
             registration_context,
-            approve: Some(Arc::new(move |plan| budget.approve(plan))),
+            approve: Some(Arc::new(move |plan| budget.approve(plan).map_err(|error| {
+                let _ = worker_error.set(error.kind());
+                error.to_string()
+            }))),
         };
         let (client, agent, records) = match peers {
             Some(mut peers) if peers.rank != 0 => {
@@ -165,7 +176,7 @@ impl PoolBuilder<'_> {
                         .clone()
                         .map(|records| Box::new(records) as Box<dyn crate::pool::RankRecords>),
                     approve: config.approve,
-                })?;
+                }).map_err(attach_error)?;
                 (None, Some(agent), records)
             }
             peers => {
@@ -176,7 +187,7 @@ impl PoolBuilder<'_> {
                     registrar,
                     super::Roots::System,
                     wait,
-                )?;
+                ).map_err(attach_error)?;
                 (Some(client), None, None)
             }
         };

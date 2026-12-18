@@ -857,7 +857,9 @@ async fn fill(target: &Target, id: Id, filled: mpsc::UnboundedReceiver<Filled>) 
             match frame {
                 ToInstance::Grant(shape) => {
                     let length = shape.length;
-                    if !fits_slot(target, length) {
+                    // Packed replica-only legs legitimately grant zero bytes; raw zero-byte
+                    // grants are still rejected by `Coverage::accept`.
+                    if length > target.staging.slot_bytes() {
                         return Err(invalid(format!(
                             "window {} has an unusable length ({length})",
                             shape.index
@@ -1610,6 +1612,68 @@ mod tests {
         assert_eq!(staging.take_now(), Some(taken[1]));
         assert_eq!(staging.slot_bytes(), 4 * PAGE as u64);
         assert_eq!(staging.offset(2), 2 * 4 * PAGE as u64);
+    }
+
+    #[tokio::test]
+    async fn a_put_accepts_zero_byte_packed_replica_grant_and_sends_empty_filled() {
+        let rig = rig(2, None);
+        let channel = rig
+            .dial
+            .open(Open {
+                id: Id::Put(7),
+                reference: rig.reference(11),
+            })
+            .unwrap();
+        let (mut stream, token) = rig.accept().await;
+        assert_eq!(token, [11; TOKEN_BYTES]);
+        let replica_only = Shape {
+            index: 0,
+            record: 0,
+            first_page: 0,
+            page_count: 0,
+            row: true,
+            length: 0,
+        };
+        ToInstance::Grant(replica_only.clone())
+            .write(&mut stream)
+            .await
+            .unwrap();
+        let events = rig.until(|e| matches!(e, Event::Granted { .. })).await;
+        let Some(Event::Granted {
+            id: Id::Put(7),
+            shape: granted,
+            slot,
+        }) = events.into_iter().last()
+        else {
+            panic!("expected zero-byte packed grant");
+        };
+        assert_eq!(granted, replica_only);
+        assert!(channel.send(Filled {
+            index: 0,
+            row_xxh3: None,
+            page_xxh3: Vec::new(),
+            slot,
+            length: 0,
+        }));
+        let frame = ToManager::read(&mut stream, MAX_WINDOW_PAGES)
+            .await
+            .unwrap();
+        assert_eq!(
+            frame,
+            ToManager::Filled {
+                index: 0,
+                row_xxh3: None,
+                page_xxh3: Vec::new(),
+            }
+        );
+        let events = rig.until(|e| matches!(e, Event::Sent { .. })).await;
+        assert!(matches!(
+            events.last(),
+            Some(Event::Sent { id: Id::Put(7), index: 0, slot: sent }) if *sent == slot
+        ));
+        ToInstance::End.write(&mut stream).await.unwrap();
+        let _ = rig.until(|e| matches!(e, Event::Closed { .. })).await;
+        drop(channel);
     }
 
     #[test]

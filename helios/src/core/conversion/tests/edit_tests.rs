@@ -8,11 +8,7 @@ use super::*;
 const TEMPLATE: &str = "{{ reasoning_effort|default('xhigh') }}{%- mark -%}";
 const MEDIUM: &str = "{{ reasoning_effort|default('medium') }}{%- mark -%}";
 
-fn editable_fixture(
-    scratch: &Scratch,
-    key: &signature::Ed25519KeyPair,
-    derived_template: bool,
-) -> Fixture {
+fn editable_fixture(scratch: &Scratch, key: &signature::Ed25519KeyPair) -> Fixture {
     let mut source = fixture(scratch);
     let meta = Metadata::open(&source.directory).unwrap();
     let envelope = protect::envelope(&meta.envelope).unwrap();
@@ -27,26 +23,6 @@ fn editable_fixture(
         }),
         sha256: id.as_bytes().to_vec(),
     });
-    let mut derivations = meta.derivations.clone().unwrap();
-    if derived_template {
-        let prefix = &TEMPLATE.as_bytes()[..7];
-        let prefix_id = PayloadId::of(prefix);
-        core.payloads.push(descriptor(prefix_id, prefix));
-        derivations.derivations.push(wire::Derivation {
-            target_payload_id: prefix_id.as_bytes().to_vec(),
-            operations: vec![wire::DerivationOperation {
-                operation: Some(wire::derivation_operation::Operation::Copy(
-                    wire::DerivationCopy {
-                        source_payload_id: id.as_bytes().to_vec(),
-                        source_offset: 0,
-                        destination_offset: 0,
-                        contiguous_bytes: 7,
-                        ..Default::default()
-                    },
-                )),
-            }],
-        });
-    }
     let public_key = key.public_key().as_ref().try_into().unwrap();
     source.publishers[0].public_key = public_key;
     let mut builder = protect::EnvelopeBuilder::new(
@@ -75,7 +51,7 @@ fn editable_fixture(
         if name.starts_with(container::ALIGNMENT_PREFIX)
             || name == reader::MANIFEST
             || name == reader::LOCATIONS
-            || name == reader::DERIVATIONS
+            || name == reader::LEGACY_DERIVATIONS
         {
             continue;
         }
@@ -104,14 +80,6 @@ fn editable_fixture(
             Source::Bytes(TEMPLATE.as_bytes().to_vec()),
         )
         .unwrap();
-    let encoded = derivations.encode_to_vec();
-    writer
-        .add(
-            reader::DERIVATIONS,
-            encoded.len() as u64,
-            Source::Bytes(encoded),
-        )
-        .unwrap();
     writer.finish().unwrap();
     fs::rename(temp, source.directory.join("model.safetensors")).unwrap();
     source
@@ -126,7 +94,7 @@ fn key() -> signature::Ed25519KeyPair {
 fn frontend_edits_preserve_payloads_and_source_and_verify_signatures() {
     let scratch = Scratch::new("edit");
     let signing = key();
-    let source = editable_fixture(&scratch, &signing, false);
+    let source = editable_fixture(&scratch, &signing);
     for (suffix, template) in [("alias", None), ("both", Some(MEDIUM.as_bytes()))] {
         let before = Metadata::open(&source.directory).unwrap();
         let original = fs::read(source.directory.join("model.safetensors")).unwrap();
@@ -201,7 +169,7 @@ fn frontend_edits_preserve_payloads_and_source_and_verify_signatures() {
 fn invalid_edits_and_untrusted_sources_leave_no_output() {
     let scratch = Scratch::new("edit-reject");
     let signing = key();
-    let source = editable_fixture(&scratch, &signing, false);
+    let source = editable_fixture(&scratch, &signing);
     for (name, alias, template, trusted) in [
         ("empty", None, None, true),
         ("bad-name", Some(""), None, true),
@@ -227,37 +195,10 @@ fn invalid_edits_and_untrusted_sources_leave_no_output() {
 }
 
 #[test]
-fn template_payload_remains_available_to_derivations() {
-    let scratch = Scratch::new("edit-template-derivation");
-    let signing = key();
-    let source = editable_fixture(&scratch, &signing, true);
-    let output = scratch.join("edited");
-    edit(&EditRequest {
-        source: &source.directory,
-        output: &output,
-        publishers: &source.publishers,
-        key: &signing,
-        served_model_name: None,
-        chat_template: Some(MEDIUM.as_bytes()),
-    })
-    .unwrap();
-    let verified = Verified::open(&output, None).unwrap();
-    verified.payload_files().unwrap().verify().unwrap();
-    assert_eq!(
-        tensor_bytes(verified.metadata.primary(), "frontend.chat-template"),
-        TEMPLATE.as_bytes()
-    );
-    assert_eq!(
-        tensor_bytes(verified.metadata.primary(), "frontend.chat-template-1"),
-        MEDIUM.as_bytes()
-    );
-}
-
-#[test]
 fn packed_input_keeps_stored_executable_bytes() {
     let scratch = Scratch::new("edit-packed");
     let signing = key();
-    let source = editable_fixture(&scratch, &signing, false);
+    let source = editable_fixture(&scratch, &signing);
     let packed = scratch.join("input.safetensors");
     pack(&source.directory, &packed).unwrap();
     let output = scratch.join("edited");

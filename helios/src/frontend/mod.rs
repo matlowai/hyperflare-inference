@@ -8,7 +8,9 @@
 
 mod deepseek;
 mod boundaries;
-mod tml;
+mod prefix;
+pub use prefix::RenderedPrefix;
+pub(crate) mod tml;
 mod templates;
 #[cfg(feature = "images")]
 pub mod images;
@@ -146,6 +148,8 @@ pub enum PromptEncoder {
     DeepseekV41 = 2,
     /// TMLv0 message frames: role and content-kind control tokens around ordinary text.
     TmlV0 = 3,
+    /// Raw tokenizer encoding with add_special_tokens=false and no chat template asset.
+    RawText = 4,
 }
 
 impl PromptEncoder {
@@ -175,6 +179,7 @@ impl TryFrom<i32> for PromptEncoder {
             1 => Ok(Self::DeepseekV4),
             2 => Ok(Self::DeepseekV41),
             3 => Ok(Self::TmlV0),
+            4 => Ok(Self::RawText),
             _ => Err("unsupported prompt encoder"),
         }
     }
@@ -329,6 +334,11 @@ const PARALLEL_ENCODE_SEARCH_WINDOW_BYTES: usize = 8 * 1024;
 const PARALLEL_ENCODE_MAX_THREADS: usize = 16;
 const PARALLEL_ENCODE_MIN_STRADDLE_BYTES: usize = 256;
 const PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES: usize = 4 * 1024;
+const DIRTY_WINDOW_MIN_REGION_BYTES: usize = PARALLEL_ENCODE_MIN_CHUNK_BYTES;
+const DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES: usize = PARALLEL_ENCODE_MIN_CHUNK_BYTES;
+const DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES: usize = PARALLEL_ENCODE_TARGET_CHUNK_BYTES;
+const DIRTY_WINDOW_SEARCH_BYTES: usize = PARALLEL_ENCODE_SEARCH_WINDOW_BYTES;
+const DIRTY_WINDOW_MAX_VERIFY_ATTEMPTS: usize = 4;
 
 fn default_parallel_encode_threads() -> usize {
     std::thread::available_parallelism()
@@ -464,13 +474,7 @@ impl EncodeThreadBudget {
     }
 }
 
-fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
+use crate::floor_char_boundary;
 
 fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
@@ -535,11 +539,12 @@ fn tokenizer_is_parallel_eligible(tokenizer: &Tokenizer, add_special_tokens: boo
 /// offsets to sequential encoding over a straddling window.
 ///
 /// The window extends past any contiguous Unicode whitespace run touching `cut`
-/// on either side (up to `PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES`) plus
-/// `straddle_half` bytes beyond the whitespace run, so added tokens with
-/// `lstrip`/`rstrip` or whitespace-spanning pre-tokenizers cannot interact
-/// across `cut` outside the verified slice. Cuts touching a whitespace run
-/// longer than that bound are rejected.
+/// on either side plus `straddle_half` bytes beyond it, and then expands both
+/// window edges past any straddled contiguous non-whitespace run (each bounded by
+/// `PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES`). This prevents added tokens
+/// with `lstrip`/`rstrip`, whitespace-spanning pre-tokenizers, or long (`>256` B)
+/// pre-tokens from interacting across `cut` outside the verified slice. Cuts
+/// whose whitespace or non-whitespace extension exceeds that bound are rejected.
 fn verify_split_boundary(
     tokenizer: &Tokenizer,
     text: &str,
@@ -547,8 +552,102 @@ fn verify_split_boundary(
     prev_cut: usize,
     straddle_half: usize,
 ) -> bool {
+    verify_split_boundary_detail(tokenizer, text, cut, prev_cut, straddle_half).is_some()
+}
+
+fn expand_verify_window_edges(
+    text: &str,
+    mut win_start: usize,
+    mut win_end: usize,
+    min_start: usize,
+    max_end: usize,
+) -> Option<(usize, usize)> {
+    if text[win_start..max_end]
+        .chars()
+        .next()
+        .is_some_and(|ch| !ch.is_whitespace())
+    {
+        let win_start_base = win_start;
+        for ch in text[min_start..win_start].chars().rev() {
+            if ch.is_whitespace() {
+                break;
+            }
+            win_start -= ch.len_utf8();
+            if win_start_base - win_start > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+                return None;
+            }
+        }
+        if min_start > 0
+            && win_start == min_start
+            && text[..min_start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| !ch.is_whitespace())
+        {
+            return None;
+        }
+        // Include a single preceding non-newline whitespace character (e.g. `' '`) so
+        // regexes such as `[^\r\n\p{L}\p{N}]?\p{L}+` see the same leading separator.
+        if let Some(ch) = text[min_start..win_start]
+            .chars()
+            .next_back()
+            .filter(|ch| ch.is_whitespace() && *ch != '\n' && *ch != '\r')
+        {
+            win_start -= ch.len_utf8();
+        }
+    }
+    if text[min_start..win_end]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| !ch.is_whitespace())
+    {
+        let win_end_base = win_end;
+        for ch in text[win_end..max_end].chars() {
+            if ch.is_whitespace() {
+                break;
+            }
+            win_end += ch.len_utf8();
+            if win_end - win_end_base > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+                return None;
+            }
+        }
+        if max_end < text.len()
+            && win_end == max_end
+            && text[max_end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| !ch.is_whitespace())
+        {
+            return None;
+        }
+        for ch in text[win_end..max_end].chars() {
+            if ch != '\r' && ch != '\n' {
+                break;
+            }
+            win_end += ch.len_utf8();
+            if win_end - win_end_base > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+                return None;
+            }
+        }
+        if max_end < text.len()
+            && win_end == max_end
+            && text[max_end..].starts_with(['\r', '\n'])
+        {
+            return None;
+        }
+    }
+    Some((win_start, win_end))
+}
+
+fn verify_split_boundary_detail(
+    tokenizer: &Tokenizer,
+    text: &str,
+    cut: usize,
+    prev_cut: usize,
+    straddle_half: usize,
+) -> Option<(u32, (usize, usize))> {
     if cut <= prev_cut || cut >= text.len() || !text.is_char_boundary(cut) {
-        return false;
+        return None;
     }
     let mut left_ws_start = cut;
     for ch in text[prev_cut..cut].chars().rev() {
@@ -557,11 +656,11 @@ fn verify_split_boundary(
         }
         left_ws_start -= ch.len_utf8();
         if cut - left_ws_start > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
-            return false;
+            return None;
         }
     }
     if prev_cut > 0 && left_ws_start.saturating_sub(straddle_half) < prev_cut {
-        return false;
+        return None;
     }
     let mut right_ws_end = cut;
     for ch in text[cut..].chars() {
@@ -570,33 +669,36 @@ fn verify_split_boundary(
         }
         right_ws_end += ch.len_utf8();
         if right_ws_end - cut > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
-            return false;
+            return None;
         }
     }
-    let win_start = floor_char_boundary(text, left_ws_start.saturating_sub(straddle_half));
-    let win_end = ceil_char_boundary(
+    let raw_start = floor_char_boundary(text, left_ws_start.saturating_sub(straddle_half));
+    let raw_end = ceil_char_boundary(
         text,
         right_ws_end.saturating_add(straddle_half).min(text.len()),
     );
+    let (win_start, win_end) =
+        expand_verify_window_edges(text, raw_start, raw_end, prev_cut, text.len())?;
     if win_start >= cut || win_end <= cut {
-        return false;
+        return None;
     }
     let (Ok(full), Ok(left), Ok(right)) = (
         tokenizer.encode(&text[win_start..win_end], false),
         tokenizer.encode(&text[win_start..cut], false),
         tokenizer.encode(&text[cut..win_end], false),
     ) else {
-        return false;
+        return None;
     };
     let (l_ids, r_ids, f_ids) = (left.get_ids(), right.get_ids(), full.get_ids());
     if l_ids.len() < 2 || r_ids.len() < 2 || l_ids.len() + r_ids.len() != f_ids.len() {
-        return false;
+        return None;
     }
     if !l_ids.iter().chain(r_ids.iter()).eq(f_ids.iter()) {
-        return false;
+        return None;
     }
     let rel_cut = cut - win_start;
-    left.get_offsets()
+    let l_off = left.get_offsets();
+    if !l_off
         .iter()
         .copied()
         .chain(
@@ -606,6 +708,207 @@ fn verify_split_boundary(
                 .map(|&(start, end)| (rel_cut + start, rel_cut + end)),
         )
         .eq(full.get_offsets().iter().copied())
+    {
+        return None;
+    }
+    let last_id = *l_ids.last()?;
+    let last_off = *l_off.last()?;
+    Some((last_id, (win_start + last_off.0, win_start + last_off.1)))
+}
+
+/// Verifies that `cut` (a byte offset in `text` strictly inside `gap_bytes`) is an exact
+/// split point for `ordinary_tokenizer` whose straddling verification window stays within
+/// `[min_win_start..gap_bytes.end]`, and that pass 1's tokens in `gap_tokens` agree with
+/// `ordinary_tokenizer` immediately flanking `cut`.
+///
+/// Returns `Some((tok_idx, win_end))` where `tok_idx` splits `gap_tokens` at `cut` and
+/// `win_end` is the exclusive byte end of the verified window.
+#[allow(clippy::too_many_arguments)]
+fn verify_gap_cut(
+    ordinary_tokenizer: &Tokenizer,
+    text: &str,
+    gap_bytes: std::ops::Range<usize>,
+    gap_tokens: std::ops::Range<usize>,
+    ids: &[u32],
+    offsets: &[(usize, usize)],
+    cut: usize,
+    min_win_start: usize,
+    straddle_half: usize,
+) -> Option<(usize, usize)> {
+    if cut <= min_win_start || cut >= gap_bytes.end || !text.is_char_boundary(cut) {
+        return None;
+    }
+    let mut left_ws_start = cut;
+    for ch in text[min_win_start..cut].chars().rev() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        left_ws_start -= ch.len_utf8();
+        if cut - left_ws_start > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return None;
+        }
+    }
+    if left_ws_start < min_win_start.saturating_add(straddle_half) {
+        return None;
+    }
+    let mut right_ws_end = cut;
+    for ch in text[cut..gap_bytes.end].chars() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        right_ws_end += ch.len_utf8();
+        if right_ws_end - cut > PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES {
+            return None;
+        }
+    }
+    if right_ws_end.saturating_add(straddle_half) > gap_bytes.end {
+        return None;
+    }
+    let raw_start = floor_char_boundary(text, left_ws_start - straddle_half).max(min_win_start);
+    let raw_end = ceil_char_boundary(text, right_ws_end + straddle_half).min(gap_bytes.end);
+    let (win_start, win_end) =
+        expand_verify_window_edges(text, raw_start, raw_end, min_win_start, gap_bytes.end)?;
+    if win_start >= cut || win_end <= cut {
+        return None;
+    }
+    let rel = offsets[gap_tokens.clone()].partition_point(|&(_, end)| end <= cut);
+    let tok_idx = gap_tokens.start + rel;
+    if tok_idx <= gap_tokens.start || tok_idx >= gap_tokens.end {
+        return None;
+    }
+    if offsets[tok_idx - 1].1 > cut || offsets[tok_idx].0 < cut {
+        return None;
+    }
+    let (Ok(full), Ok(left), Ok(right)) = (
+        ordinary_tokenizer.encode(&text[win_start..win_end], false),
+        ordinary_tokenizer.encode(&text[win_start..cut], false),
+        ordinary_tokenizer.encode(&text[cut..win_end], false),
+    ) else {
+        return None;
+    };
+    let (l_ids, r_ids, f_ids) = (left.get_ids(), right.get_ids(), full.get_ids());
+    if l_ids.len() < 2 || r_ids.len() < 2 || l_ids.len() + r_ids.len() != f_ids.len() {
+        return None;
+    }
+    if !l_ids.iter().chain(r_ids.iter()).eq(f_ids.iter()) {
+        return None;
+    }
+    let rel_cut = cut - win_start;
+    let (l_off, r_off) = (left.get_offsets(), right.get_offsets());
+    if !l_off
+        .iter()
+        .copied()
+        .chain(r_off.iter().map(|&(s, e)| (rel_cut + s, rel_cut + e)))
+        .eq(full.get_offsets().iter().copied())
+    {
+        return None;
+    }
+    let last_l_off = *l_off.last()?;
+    let first_r_off = *r_off.first()?;
+    if ids[tok_idx - 1] != *l_ids.last()?
+        || offsets[tok_idx - 1] != (win_start + last_l_off.0, win_start + last_l_off.1)
+        || ids[tok_idx] != r_ids[0]
+        || offsets[tok_idx] != (cut + first_r_off.0, cut + first_r_off.1)
+    {
+        return None;
+    }
+    Some((tok_idx, win_end))
+}
+
+/// Searches `search_range` inside a clean gap for a verified split boundary, preferring
+/// positions immediately after a newline run and falling back to positions before an ASCII
+/// space preceded by non-whitespace. When `reverse` is true, prefers the cut closest to the
+/// end of `search_range`; otherwise prefers the cut closest to its start.
+#[allow(clippy::too_many_arguments)]
+fn find_gap_cut(
+    ordinary_tokenizer: &Tokenizer,
+    text: &str,
+    gap_bytes: std::ops::Range<usize>,
+    gap_tokens: std::ops::Range<usize>,
+    ids: &[u32],
+    offsets: &[(usize, usize)],
+    search_range: std::ops::Range<usize>,
+    min_win_start: usize,
+    straddle_half: usize,
+    reverse: bool,
+) -> Option<(usize, usize, usize)> {
+    if search_range.start >= search_range.end
+        || !text.is_char_boundary(gap_bytes.start)
+        || !text.is_char_boundary(gap_bytes.end)
+    {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let try_predicate = |matches: fn(&str, &[u8], usize) -> bool| -> Option<(usize, usize, usize)> {
+        let mut attempts = 0usize;
+        if reverse {
+            for pos in search_range.clone().rev() {
+                if !matches(text, bytes, pos) {
+                    continue;
+                }
+                if let Some((tok_idx, win_end)) = verify_gap_cut(
+                    ordinary_tokenizer,
+                    text,
+                    gap_bytes.clone(),
+                    gap_tokens.clone(),
+                    ids,
+                    offsets,
+                    pos,
+                    min_win_start,
+                    straddle_half,
+                ) {
+                    return Some((pos, tok_idx, win_end));
+                }
+                attempts += 1;
+                if attempts >= DIRTY_WINDOW_MAX_VERIFY_ATTEMPTS {
+                    break;
+                }
+            }
+        } else {
+            for pos in search_range.clone() {
+                if !matches(text, bytes, pos) {
+                    continue;
+                }
+                if let Some((tok_idx, win_end)) = verify_gap_cut(
+                    ordinary_tokenizer,
+                    text,
+                    gap_bytes.clone(),
+                    gap_tokens.clone(),
+                    ids,
+                    offsets,
+                    pos,
+                    min_win_start,
+                    straddle_half,
+                ) {
+                    return Some((pos, tok_idx, win_end));
+                }
+                attempts += 1;
+                if attempts >= DIRTY_WINDOW_MAX_VERIFY_ATTEMPTS {
+                    break;
+                }
+            }
+        }
+        None
+    };
+
+    fn is_after_newline(text: &str, bytes: &[u8], pos: usize) -> bool {
+        pos > 0
+            && bytes[pos - 1] == b'\n'
+            && bytes[pos] != b'\n'
+            && bytes[pos] != b'\r'
+            && text.is_char_boundary(pos)
+    }
+
+    fn is_before_space(text: &str, bytes: &[u8], pos: usize) -> bool {
+        bytes[pos] == b' '
+            && text.is_char_boundary(pos)
+            && !text[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+    }
+
+    try_predicate(is_after_newline).or_else(|| try_predicate(is_before_space))
 }
 
 /// Selects verified UTF-8 split ranges for up to `max_threads` concurrent workers.
@@ -632,18 +935,7 @@ fn find_parallel_chunks_with_threads(
     if threads < 2 {
         return None;
     }
-    let max_added_len = tokenizer
-        .get_added_vocabulary()
-        .get_vocab()
-        .keys()
-        .map(String::len)
-        .max()
-        .unwrap_or(0);
-    // Reserve space beyond the longest added token so single-word boundary checks
-    // (one character before/after the match) also fit inside the verified window.
-    let straddle_half = max_added_len
-        .saturating_add(16)
-        .max(PARALLEL_ENCODE_MIN_STRADDLE_BYTES);
+    let straddle_half = tokenizer_straddle_half(tokenizer);
     let bytes = text.as_bytes();
     let mut cuts = Vec::with_capacity(threads - 1);
     let mut prev_cut = 0usize;
@@ -697,6 +989,20 @@ fn find_parallel_chunks_with_threads(
     }
     ranges.push(start..text.len());
     Some(ranges)
+}
+
+fn tokenizer_straddle_half(tokenizer: &Tokenizer) -> usize {
+    // Reserve space beyond the longest added token so single-word boundary checks
+    // (one character before/after the match) also fit inside the verified window.
+    tokenizer
+        .get_added_vocabulary()
+        .get_vocab()
+        .keys()
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(16)
+        .max(PARALLEL_ENCODE_MIN_STRADDLE_BYTES)
 }
 
 fn map_tokenizer_error(error: tokenizers::Error) -> Error {
@@ -779,10 +1085,19 @@ fn encode_with_budget(
     Ok((ids, offsets))
 }
 
+#[derive(Clone, Copy, Debug)]
+struct JsonTemplateSupport {
+    json_schema: bool,
+    json_object: bool,
+}
+
 pub struct Frontend {
     prompt_encoder: PromptEncoder,
     image_placeholder_token_id: Option<u32>,
     tokenizer: Tokenizer,
+    /// Half-width in bytes of the longest added-vocabulary token, used to size split-boundary
+    /// verification windows without rescanning the added vocabulary on each request.
+    straddle_half: usize,
     /// The tokenizer without its added vocabulary, for text that must not spell controls.
     ordinary_tokenizer: Tokenizer,
     /// The added tokens that request text may not spell: the special tokens, the ones the chat
@@ -799,8 +1114,25 @@ pub struct Frontend {
     effort_levels: std::sync::OnceLock<Vec<String>>,
     vocabulary_bytes: std::sync::OnceLock<Result<vocabulary::VocabularyBytes>>,
     inline_system_messages: std::sync::OnceLock<bool>,
+    json_template_support: std::sync::OnceLock<JsonTemplateSupport>,
     defaults: Map<String, Json>,
     encode_threads: EncodeThreadBudget,
+}
+
+pub(super) struct EncodedSpans {
+    unique: Vec<(Vec<u32>, Vec<(usize, usize)>)>,
+    index: Vec<usize>,
+}
+
+impl EncodedSpans {
+    pub(super) fn get(&self, span_idx: usize) -> (&[u32], &[(usize, usize)]) {
+        let (ids, offsets) = &self.unique[self.index[span_idx]];
+        (ids, offsets)
+    }
+
+    pub(super) fn total_tokens(&self) -> usize {
+        self.index.iter().map(|&u| self.unique[u].0.len()).sum()
+    }
 }
 
 impl Frontend {
@@ -897,6 +1229,65 @@ impl Frontend {
         self.defaults.get(name)
     }
 
+    fn json_template_support(&self) -> JsonTemplateSupport {
+        if self.prompt_encoder != PromptEncoder::Jinja {
+            return JsonTemplateSupport {
+                json_schema: false,
+                json_object: false,
+            };
+        }
+        *self.json_template_support.get_or_init(|| {
+            let template = self.template.as_ref().unwrap();
+            let mut base_context = self.defaults.clone();
+            base_context.insert(
+                "messages".into(),
+                serde_json::json!([{"role":"user","content":"Hello"}]),
+            );
+            base_context.insert("add_generation_prompt".into(), false.into());
+            base_context.insert("continue_final_message".into(), false.into());
+
+            let marker = "FLARE_JSON_SCHEMA_PROBE";
+            let mut schema_context = base_context.clone();
+            schema_context.insert(
+                "json_schema".into(),
+                serde_json::json!({"type":"object","properties":{marker:{"type":"string"}}}),
+            );
+            let json_schema = template
+                .render(&schema_context, &[])
+                .is_ok_and(|rendered| rendered.text.contains(marker));
+
+            let mut obj_context = base_context.clone();
+            obj_context.insert("response_format".into(), "json_object".into());
+            let mut json_object = false;
+            // Bracket the probe with baseline renders so a second-boundary tick in templates
+            // calling `strftime_now` cannot produce a false positive or false negative.
+            for _ in 0..2 {
+                let before = template.render(&base_context, &[]).ok().map(|r| r.text);
+                let with_obj = template.render(&obj_context, &[]).ok().map(|r| r.text);
+                let after = template.render(&base_context, &[]).ok().map(|r| r.text);
+                if before.is_some() && before == after {
+                    json_object = with_obj.is_some() && with_obj != before;
+                    break;
+                }
+            }
+
+            JsonTemplateSupport {
+                json_schema,
+                json_object,
+            }
+        })
+    }
+
+    /// Whether a Jinja chat template natively renders a `json_schema` template variable.
+    pub fn renders_json_schema(&self) -> bool {
+        self.json_template_support().json_schema
+    }
+
+    /// Whether a Jinja chat template natively reacts to `response_format = "json_object"`.
+    pub fn renders_json_object_format(&self) -> bool {
+        self.json_template_support().json_object
+    }
+
     pub fn normalize_inline_system_messages(&self, messages: &mut [Json]) -> Result<()> {
         if self.prompt_encoder != PromptEncoder::Jinja {
             return Ok(());
@@ -957,13 +1348,32 @@ impl Frontend {
     }
 
     pub fn load(assets: FrontendAssets, template_defaults: Map<String, Json>) -> Result<Self> {
-        Self::load_encoder(assets, template_defaults, PromptEncoder::Jinja, None)
+        Self::load_encoder(assets, template_defaults, PromptEncoder::Jinja, None, true)
     }
 
     pub fn load_with_settings(
         assets: FrontendAssets,
         template_defaults: Map<String, Json>,
         settings: &FrontendSettings,
+    ) -> Result<Self> {
+        Self::load_with_settings_and_marks(assets, template_defaults, settings, true)
+    }
+
+    /// Loads a frontend whose Jinja template does not require `{%- mark -%}` message boundaries
+    /// (used for encode-only diffusion models with no prefix-cache checkpoint boundaries).
+    pub fn load_with_settings_unmarked(
+        assets: FrontendAssets,
+        template_defaults: Map<String, Json>,
+        settings: &FrontendSettings,
+    ) -> Result<Self> {
+        Self::load_with_settings_and_marks(assets, template_defaults, settings, false)
+    }
+
+    fn load_with_settings_and_marks(
+        assets: FrontendAssets,
+        template_defaults: Map<String, Json>,
+        settings: &FrontendSettings,
+        require_boundary_marks: bool,
     ) -> Result<Self> {
         if settings.prompt_encoder != PromptEncoder::Jinja && assets.chat_template.is_some() {
             return Err(deepseek::invalid(
@@ -982,6 +1392,7 @@ impl Frontend {
             template_defaults,
             settings.prompt_encoder,
             settings.image_placeholder_token_id,
+            require_boundary_marks,
         )
         .map(|frontend| {
             frontend
@@ -1026,6 +1437,7 @@ impl Frontend {
         template_defaults: Map<String, Json>,
         prompt_encoder: PromptEncoder,
         image_placeholder_token_id: Option<u32>,
+        require_boundary_marks: bool,
     ) -> Result<Self> {
         let mut tokenizer = Tokenizer::from_bytes(assets.tokenizer.read()?).map_err(|error| {
             Error::frontend(FrontendError::Tokenizer(Failure::boxed(
@@ -1064,7 +1476,12 @@ impl Frontend {
             )))
         })?;
         let template = if prompt_encoder == PromptEncoder::Jinja {
-            Some(templates::compile(&template_source).map_err(|error| {
+            let compiled = if require_boundary_marks {
+                templates::compile(&template_source)
+            } else {
+                templates::compile_unmarked(&template_source)
+            };
+            Some(compiled.map_err(|error| {
                 Error::frontend(FrontendError::Template(Failure::caused_by(error.to_string(), error)))
             })?)
         } else { None };
@@ -1118,6 +1535,7 @@ impl Frontend {
             .map(|(&id, _)| id)
             .chain(image_placeholder_token_id)
             .collect();
+        let straddle_half = tokenizer_straddle_half(&tokenizer);
         let frontend = Self {
             prompt_encoder,
             image_placeholder_token_id,
@@ -1125,7 +1543,9 @@ impl Frontend {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
+            json_template_support: Default::default(),
             tokenizer,
+            straddle_half,
             ordinary_tokenizer,
             controls,
             spelled_image_placeholder: None,
@@ -1136,7 +1556,7 @@ impl Frontend {
             encode_threads: EncodeThreadBudget::new(default_parallel_encode_threads()),
         };
         match prompt_encoder {
-            PromptEncoder::Jinja => {}
+            PromptEncoder::Jinja | PromptEncoder::RawText => {}
             PromptEncoder::TmlV0 => tml::validate_defaults(&frontend)?,
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => deepseek::validate_defaults(&frontend)?,
         }
@@ -1150,6 +1570,26 @@ impl Frontend {
     /// Encodes `text` without the added vocabulary, so a spelled control stays ordinary text.
     pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
         Ok(encode_with_budget(&self.ordinary_tokenizer, text, false, &self.encode_threads)?.0)
+    }
+
+    /// Encodes raw prompt text with `add_special_tokens = false` and no chat template rendering.
+    pub fn encode_raw(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode(text, false)
+    }
+
+    /// Encodes a single text prompt for diffusion conditioning.
+    ///
+    /// Uses raw tokenization (`add_special_tokens = false`) when configured with
+    /// [`PromptEncoder::RawText`], and renders a single user message through the configured
+    /// prompt template otherwise.
+    pub fn render_prompt(&self, prompt: &str) -> Result<Vec<u32>> {
+        if self.prompt_encoder == PromptEncoder::RawText {
+            return self.encode_raw(prompt);
+        }
+        let messages = [serde_json::json!({ "role": "user", "content": prompt })];
+        let mut options = Map::new();
+        options.insert("add_generation_prompt".into(), Json::Bool(true));
+        Ok(self.render_chat(&messages, &options)?.token_ids)
     }
 
     pub fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
@@ -1174,20 +1614,57 @@ impl Frontend {
             PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
                 return deepseek::render(self, messages, options);
             }
+            PromptEncoder::RawText => {
+                return Err(Error::frontend(FrontendError::Input(Failure::new(
+                    "raw text prompt encoder does not support chat templates",
+                ))));
+            }
         }
         if messages.is_empty() {
             return Err(Error::frontend(FrontendError::Input(Failure::new(
                 "Cannot apply chat template to an empty conversation. Provide at least one message.",
             ))));
         }
-        self.render_jinja(messages, options)
+        Ok(self.render_jinja_inner(messages, options, None, false)?.0)
     }
 
-    fn render_jinja(
+    /// Renders `messages` while reusing verified tokenized prefixes from `previous` when
+    /// available, returning `(rendered_prompt, next_prefix, reused_prefix_tokens)`.
+    pub fn render_chat_with_prefix(
         &self,
         messages: &[Json],
         options: &Map<String, Json>,
-    ) -> Result<RenderedPrompt> {
+        previous: Option<&RenderedPrefix>,
+    ) -> Result<(RenderedPrompt, Option<RenderedPrefix>, usize)> {
+        match self.prompt_encoder {
+            PromptEncoder::Jinja => {}
+            PromptEncoder::TmlV0 => {
+                return tml::render_with_prefix(self, messages, options, previous, true);
+            }
+            PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
+                return deepseek::render_with_prefix(self, messages, options, previous, true);
+            }
+            PromptEncoder::RawText => {
+                return Err(Error::frontend(FrontendError::Input(Failure::new(
+                    "raw text prompt encoder does not support chat templates",
+                ))));
+            }
+        }
+        if messages.is_empty() {
+            return Err(Error::frontend(FrontendError::Input(Failure::new(
+                "Cannot apply chat template to an empty conversation. Provide at least one message.",
+            ))));
+        }
+        self.render_jinja_inner(messages, options, previous, true)
+    }
+
+    fn render_jinja_inner(
+        &self,
+        messages: &[Json],
+        options: &Map<String, Json>,
+        previous: Option<&RenderedPrefix>,
+        build_prefix: bool,
+    ) -> Result<(RenderedPrompt, Option<RenderedPrefix>, usize)> {
         let mut context = self.defaults.clone();
         context.extend(options.clone());
         let continuation = match context.remove("continue_final_message") {
@@ -1342,6 +1819,7 @@ impl Frontend {
             .iter()
             .map(|segment| segment.text.as_str())
             .collect();
+        let continued = final_text.is_some();
         if let Some(final_text) = final_text {
             let marker = "CONTINUE_FINAL_MESSAGE_TAG";
             let index = text.rfind(marker).filter(|_| text.contains(final_text.trim())).ok_or_else(|| Error::frontend(FrontendError::Input(Failure::new("continue_final_message is set but the final message does not appear in the chat after applying the chat template!"))))?;
@@ -1351,70 +1829,467 @@ impl Frontend {
                 text.truncate(text.trim_end().len());
             }
         }
-        let mut remaining = text.len();
+        let marks_monotonic = !byte_boundaries.windows(2).any(|w| w[0] > w[1]);
+        if !segmented && !continued && hint_bytes.is_empty() && marks_monotonic
+            && let Some(RenderedPrefix {
+                kind:
+                    prefix::PrefixKind::JinjaText {
+                        text: prev_text,
+                        token_ids: prev_ids,
+                        ordinary: prev_ordinary,
+                        cuts: prev_cuts,
+                        mark_ends: prev_marks,
+                        has_images: prev_images,
+                    },
+            }) = previous
+            && (self.spelled_image_placeholder.is_none()
+                || (!*prev_images && image_sources.is_empty()))
+            && tokenizer_is_parallel_eligible(&self.tokenizer, false)
+        {
+            if let Some((token_ids, message_boundaries, next_prefix, reused)) =
+                self.try_reuse_jinja_text_prefix(
+                    &text,
+                    &ordinary,
+                    &byte_boundaries,
+                    image_sources.len(),
+                    prev_text,
+                    prev_ids,
+                    prev_ordinary,
+                    prev_cuts,
+                    prev_marks,
+                    build_prefix,
+                )?
+            {
+                return Ok((
+                    RenderedPrompt {
+                        message_boundaries,
+                        text,
+                        token_ids,
+                        image_sources,
+                        image_checkpoint_hints,
+                        ordinary,
+                    },
+                    next_prefix,
+                    reused,
+                ));
+            }
+        }
+        if segmented && !continued && hint_bytes.is_empty() && marks_monotonic
+            && let Some(RenderedPrefix {
+                kind:
+                    prefix::PrefixKind::JinjaSegments {
+                        text: prev_text,
+                        token_ids: prev_ids,
+                        segments: prev_segs,
+                        mark_ends: prev_marks,
+                    },
+            }) = previous
+        {
+            if let Some((token_ids, message_boundaries, next_prefix, reused)) =
+                self.try_reuse_jinja_segments_prefix(
+                    &text,
+                    &segments,
+                    &byte_boundaries,
+                    prev_text,
+                    prev_ids,
+                    prev_segs,
+                    prev_marks,
+                    build_prefix,
+                )?
+            {
+                return Ok((
+                    RenderedPrompt {
+                        message_boundaries,
+                        text,
+                        token_ids,
+                        image_sources,
+                        image_checkpoint_hints,
+                        ordinary: Vec::new(),
+                    },
+                    next_prefix,
+                    reused,
+                ));
+            }
+        }
         let mut token_ids = Vec::new();
         let mut offsets = Vec::new();
-        let mut byte_start = 0;
+        let mut text_cuts = Vec::new();
+        let mut dirty_tokens = Vec::new();
+        let mut seg_meta = Vec::new();
+        let mut remaining = text.len();
+        let mut byte_start = 0usize;
+        let mut active = Vec::with_capacity(segments.len());
         for segment in &mut segments {
             segment.text.truncate(remaining.min(segment.text.len()));
-            remaining -= segment.text.len();
-            let tokenizer = if segment.allow_special {
-                &self.tokenizer
-            } else {
-                &self.ordinary_tokenizer
-            };
-            let (seg_ids, seg_offsets) = encode_with_budget(
-                tokenizer,
-                &segment.text,
-                false,
-                &self.encode_threads,
-            )?;
-            let first = token_ids.len();
-            if segmented {
-                token_ids.extend_from_slice(&seg_ids);
-                offsets.extend_from_slice(&seg_offsets);
-            } else {
+            let len = segment.text.len();
+            remaining -= len;
+            active.push((byte_start, segment.text.as_str(), segment.allow_special));
+            byte_start += len;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if segmented {
+            let inputs: Vec<_> = active.iter().map(|&(_, s, allow)| (s, allow)).collect();
+            let encoded = self.encode_spans(&inputs)?;
+            let total = encoded.total_tokens();
+            token_ids.reserve(total);
+            offsets.reserve(total);
+            for (span_idx, (start, seg_text, allow_special)) in active.into_iter().enumerate() {
+                let (seg_ids, seg_offsets) = encoded.get(span_idx);
+                token_ids.extend_from_slice(seg_ids);
+                offsets.extend(seg_offsets.iter().map(|&(a, b)| (start + a, start + b)));
+                if build_prefix {
+                    seg_meta.push((start + seg_text.len(), token_ids.len(), allow_special));
+                }
+            }
+        } else {
+            for (start, seg_text, allow_special) in active {
+                let tokenizer = if allow_special {
+                    &self.tokenizer
+                } else {
+                    &self.ordinary_tokenizer
+                };
+                let (seg_ids, seg_offsets) =
+                    encode_with_budget(tokenizer, seg_text, false, &self.encode_threads)?;
+                let first = token_ids.len();
+                token_ids.reserve(seg_ids.len().saturating_add(64));
+                offsets.reserve(seg_offsets.len().saturating_add(64));
                 self.push_segment(
-                    &segment.text,
+                    seg_text,
                     &ordinary,
                     &seg_ids,
                     &seg_offsets,
                     image_sources.len(),
                     &mut token_ids,
                     &mut offsets,
+                    build_prefix.then_some(&mut text_cuts),
+                    build_prefix.then_some(&mut dirty_tokens),
                 )?;
-            }
-            for span in &mut offsets[first..] {
-                *span = (byte_start + span.0, byte_start + span.1);
-            }
-            byte_start += segment.text.len();
-            if remaining == 0 {
-                break;
+                for span in &mut offsets[first..] {
+                    *span = (start + span.0, start + span.1);
+                }
             }
         }
         let message_boundaries =
             boundaries::token_ends(&byte_boundaries, &hint_bytes, &offsets, text.len())?;
-        Ok(RenderedPrompt {
-            message_boundaries,
-            text,
-            token_ids,
-            image_sources,
-            image_checkpoint_hints,
-            // Segmented text is not the template output the ranges index.
-            ordinary: if segmented { Vec::new() } else { ordinary },
-        })
+        let next_prefix = build_prefix.then(|| {
+            let mark_ends = prefix::record_mark_ends(&byte_boundaries, &offsets, text.len());
+            if segmented {
+                RenderedPrefix {
+                    kind: prefix::PrefixKind::JinjaSegments {
+                        text: text.clone(),
+                        token_ids: token_ids.clone(),
+                        segments: seg_meta,
+                        mark_ends,
+                    },
+                }
+            } else {
+                prefix::add_clean_mark_cuts(&mut text_cuts, &mark_ends, &token_ids, &offsets, &dirty_tokens);
+                RenderedPrefix {
+                    kind: prefix::PrefixKind::JinjaText {
+                        text: text.clone(),
+                        token_ids: token_ids.clone(),
+                        ordinary: ordinary.clone(),
+                        cuts: text_cuts,
+                        mark_ends,
+                        has_images: !image_sources.is_empty(),
+                    },
+                }
+            }
+        });
+        Ok((
+            RenderedPrompt {
+                message_boundaries,
+                text,
+                token_ids,
+                image_sources,
+                image_checkpoint_hints,
+                // Segmented text is not the template output the ranges index.
+                ordinary: if segmented { Vec::new() } else { ordinary },
+            },
+            next_prefix,
+            0,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_reuse_jinja_text_prefix(
+        &self,
+        text: &str,
+        ordinary: &[std::ops::Range<usize>],
+        byte_boundaries: &[usize],
+        images: usize,
+        prev_text: &str,
+        prev_ids: &[u32],
+        prev_ordinary: &[std::ops::Range<usize>],
+        prev_cuts: &[prefix::TextCut],
+        prev_marks: &[(usize, Option<usize>)],
+        build_prefix: bool,
+    ) -> Result<Option<(Vec<u32>, Vec<usize>, Option<RenderedPrefix>, usize)>> {
+        let lcp = prefix::longest_common_prefix(text.as_bytes(), prev_text.as_bytes());
+        for cut in prev_cuts.iter().rev().filter(|c| c.byte_end <= lcp) {
+            if cut.byte_end == 0
+                || cut.byte_end >= text.len()
+                || cut.byte_end > prev_text.len()
+                || cut.token_end == 0
+                || cut.token_end > prev_ids.len()
+            {
+                continue;
+            }
+            if !prefix::ordinary_prefix_matches(ordinary, prev_ordinary, cut.byte_end) {
+                continue;
+            }
+            let Some((last_id, last_span)) = verify_split_boundary_detail(
+                &self.tokenizer,
+                text,
+                cut.byte_end,
+                0,
+                self.straddle_half,
+            ) else {
+                continue;
+            };
+            if last_id != cut.last_token_id || last_span != cut.last_token_span {
+                continue;
+            }
+            // Verify every byte mark strictly inside the prefix is known before encoding suffix.
+            if byte_boundaries
+                .iter()
+                .filter(|&&b| b < cut.byte_end)
+                .any(|&b| prev_marks.binary_search_by_key(&b, |(m, _)| *m).is_err())
+            {
+                continue;
+            }
+            let suffix = &text[cut.byte_end..];
+            let suffix_ordinary = prefix::shift_ordinary_suffix(ordinary, cut.byte_end);
+            let (seg_ids, seg_offsets) =
+                encode_with_budget(&self.tokenizer, suffix, false, &self.encode_threads)?;
+            let mut suffix_ids = Vec::with_capacity(seg_ids.len().saturating_add(64));
+            let mut suffix_offsets = Vec::with_capacity(seg_offsets.len().saturating_add(64));
+            let mut suffix_cuts = Vec::new();
+            let mut suffix_dirty = Vec::new();
+            let first_region_dirty = self.push_segment(
+                suffix,
+                &suffix_ordinary,
+                &seg_ids,
+                &seg_offsets,
+                images,
+                &mut suffix_ids,
+                &mut suffix_offsets,
+                build_prefix.then_some(&mut suffix_cuts),
+                build_prefix.then_some(&mut suffix_dirty),
+            )?;
+            if !cut.after_closing_token && first_region_dirty {
+                continue;
+            }
+            let total_tokens = cut.token_end + suffix_ids.len();
+            let Some((mut message_boundaries, suffix_byte_marks)) = prefix::resolve_prefix_marks(
+                byte_boundaries,
+                cut.byte_end,
+                cut.token_end,
+                total_tokens,
+                prev_marks,
+            ) else {
+                continue;
+            };
+            let suffix_boundary_tokens =
+                boundaries::token_ends(&suffix_byte_marks, &[], &suffix_offsets, suffix.len())?;
+            for tok in suffix_boundary_tokens {
+                let shifted = cut.token_end + tok;
+                if shifted < total_tokens && message_boundaries.last() != Some(&shifted) {
+                    message_boundaries.push(shifted);
+                }
+            }
+            let mut token_ids = Vec::with_capacity(total_tokens);
+            token_ids.extend_from_slice(&prev_ids[..cut.token_end]);
+            token_ids.extend_from_slice(&suffix_ids);
+            let next_prefix = build_prefix.then(|| {
+                let suffix_marks =
+                    prefix::record_mark_ends(&suffix_byte_marks, &suffix_offsets, suffix.len());
+                prefix::add_clean_mark_cuts(
+                    &mut suffix_cuts,
+                    &suffix_marks,
+                    &suffix_ids,
+                    &suffix_offsets,
+                    &suffix_dirty,
+                );
+                let mut cuts: Vec<prefix::TextCut> = prev_cuts
+                    .iter()
+                    .filter(|c| c.byte_end <= cut.byte_end)
+                    .cloned()
+                    .collect();
+                for mut sc in suffix_cuts {
+                    sc.byte_end += cut.byte_end;
+                    sc.token_end += cut.token_end;
+                    sc.last_token_span = (
+                        sc.last_token_span.0 + cut.byte_end,
+                        sc.last_token_span.1 + cut.byte_end,
+                    );
+                    if cuts.last().is_none_or(|c| c.byte_end < sc.byte_end) {
+                        cuts.push(sc);
+                    }
+                }
+                let mut mark_ends: Vec<(usize, Option<usize>)> = prev_marks
+                    .iter()
+                    .copied()
+                    .filter(|&(b, _)| b < cut.byte_end)
+                    .collect();
+                if byte_boundaries.contains(&cut.byte_end) {
+                    mark_ends.push((cut.byte_end, Some(cut.token_end)));
+                }
+                for (b, tok) in suffix_marks {
+                    mark_ends.push((b + cut.byte_end, tok.map(|t| t + cut.token_end)));
+                }
+                RenderedPrefix {
+                    kind: prefix::PrefixKind::JinjaText {
+                        text: text.to_owned(),
+                        token_ids: token_ids.clone(),
+                        ordinary: ordinary.to_vec(),
+                        cuts,
+                        mark_ends,
+                        has_images: images > 0,
+                    },
+                }
+            });
+            return Ok(Some((token_ids, message_boundaries, next_prefix, cut.token_end)));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_reuse_jinja_segments_prefix(
+        &self,
+        text: &str,
+        segments: &[TokenSegment],
+        byte_boundaries: &[usize],
+        prev_text: &str,
+        prev_ids: &[u32],
+        prev_segs: &[(usize, usize, bool)],
+        prev_marks: &[(usize, Option<usize>)],
+        build_prefix: bool,
+    ) -> Result<Option<(Vec<u32>, Vec<usize>, Option<RenderedPrefix>, usize)>> {
+        let mut matched = 0usize;
+        let mut prev_byte_start = 0usize;
+        let mut cut_byte = 0usize;
+        let mut cut_tok = 0usize;
+        for (segment, &(seg_byte_end, seg_tok_end, seg_special)) in
+            segments.iter().zip(prev_segs.iter())
+        {
+            if segment.allow_special != seg_special
+                || seg_byte_end > prev_text.len()
+                || seg_tok_end > prev_ids.len()
+                || segment.text.as_bytes() != &prev_text.as_bytes()[prev_byte_start..seg_byte_end]
+            {
+                break;
+            }
+            matched += 1;
+            prev_byte_start = seg_byte_end;
+            cut_byte = seg_byte_end;
+            cut_tok = seg_tok_end;
+        }
+        if matched == 0 || cut_tok == 0 {
+            return Ok(None);
+        }
+        if byte_boundaries
+            .iter()
+            .filter(|&&b| b < cut_byte)
+            .any(|&b| prev_marks.binary_search_by_key(&b, |(m, _)| *m).is_err())
+        {
+            return Ok(None);
+        }
+        let suffix_inputs: Vec<_> = segments[matched..]
+            .iter()
+            .map(|segment| (segment.text.as_str(), segment.allow_special))
+            .collect();
+        let encoded_suffix = self.encode_spans(&suffix_inputs)?;
+        let suffix_total = encoded_suffix.total_tokens();
+        let mut suffix_ids = Vec::with_capacity(suffix_total);
+        let mut suffix_offsets = Vec::with_capacity(suffix_total);
+        let mut suffix_byte_start = 0usize;
+        let mut seg_meta = if build_prefix {
+            prev_segs[..matched].to_vec()
+        } else {
+            Vec::new()
+        };
+        for (span_idx, segment) in segments[matched..].iter().enumerate() {
+            let (seg_ids, seg_offsets) = encoded_suffix.get(span_idx);
+            suffix_ids.extend_from_slice(seg_ids);
+            suffix_offsets.extend(
+                seg_offsets
+                    .iter()
+                    .map(|&(a, b)| (suffix_byte_start + a, suffix_byte_start + b)),
+            );
+            suffix_byte_start += segment.text.len();
+            if build_prefix {
+                seg_meta.push((
+                    cut_byte + suffix_byte_start,
+                    cut_tok + suffix_ids.len(),
+                    segment.allow_special,
+                ));
+            }
+        }
+        let total_tokens = cut_tok + suffix_ids.len();
+        let Some((mut message_boundaries, suffix_byte_marks)) = prefix::resolve_prefix_marks(
+            byte_boundaries,
+            cut_byte,
+            cut_tok,
+            total_tokens,
+            prev_marks,
+        ) else {
+            return Ok(None);
+        };
+        let suffix_len = text.len() - cut_byte;
+        let suffix_boundary_tokens =
+            boundaries::token_ends(&suffix_byte_marks, &[], &suffix_offsets, suffix_len)?;
+        for tok in suffix_boundary_tokens {
+            let shifted = cut_tok + tok;
+            if shifted < total_tokens && message_boundaries.last() != Some(&shifted) {
+                message_boundaries.push(shifted);
+            }
+        }
+        let mut token_ids = Vec::with_capacity(total_tokens);
+        token_ids.extend_from_slice(&prev_ids[..cut_tok]);
+        token_ids.extend_from_slice(&suffix_ids);
+        let next_prefix = build_prefix.then(|| {
+            let suffix_marks =
+                prefix::record_mark_ends(&suffix_byte_marks, &suffix_offsets, suffix_len);
+            let mut mark_ends: Vec<(usize, Option<usize>)> = prev_marks
+                .iter()
+                .copied()
+                .filter(|&(b, _)| b < cut_byte)
+                .collect();
+            if byte_boundaries.contains(&cut_byte) {
+                mark_ends.push((cut_byte, Some(cut_tok)));
+            }
+            for (b, tok) in suffix_marks {
+                mark_ends.push((b + cut_byte, tok.map(|t| t + cut_tok)));
+            }
+            RenderedPrefix {
+                kind: prefix::PrefixKind::JinjaSegments {
+                    text: text.to_owned(),
+                    token_ids: token_ids.clone(),
+                    segments: seg_meta,
+                    mark_ends,
+                },
+            }
+        });
+        Ok(Some((token_ids, message_boundaries, next_prefix, cut_tok)))
     }
 
     /// Appends the tokens of a prompt segment to `ids_out` and `offsets_out`, with byte spans
     /// relative to `text`, so that request text spelling a control stays ordinary. `ids` and
     /// `offsets` are the segment encoded with the added vocabulary. Added tokens other than
     /// spelled controls (template controls and lexical tokens such as `/nothink`) delimit
-    /// regions; only a region that holds a spelled control is encoded again, without the added
+    /// regions; only a region that holds a spelled control is encoded again without the added
     /// vocabulary.
     ///
-    /// That second encoding allocates host memory after the host cache is sized. The memory draws
-    /// on the headroom `host_pool_budget` (selene/src/offload.rs) leaves unallocated:
-    /// `HOST_SERVICE_HEADROOM_BYTES` (2 GiB) plus one twentieth of total memory.
+    /// For chunk-safe tokenizers, large clean spans within a dirty region are retained from pass 1
+    /// across verified split boundaries so only narrow windows around spelled controls are
+    /// re-encoded, falling back to full-region re-encoding whenever verified cuts are unavailable
+    /// or spelled controls are dense. Any second encoding allocates host memory after the host
+    /// cache is sized, drawing on the headroom `host_pool_budget` (`selene/src/offload.rs`) leaves
+    /// unallocated: `host_service_headroom_bytes(total)` plus one twentieth of total memory.
+    #[allow(clippy::too_many_arguments)]
     fn push_segment(
         &self,
         text: &str,
@@ -1424,7 +2299,9 @@ impl Frontend {
         images: usize,
         ids_out: &mut Vec<u32>,
         offsets_out: &mut Vec<(usize, usize)>,
-    ) -> Result<()> {
+        mut cuts_out: Option<&mut Vec<prefix::TextCut>>,
+        mut dirty_ranges_out: Option<&mut Vec<std::ops::Range<usize>>>,
+    ) -> Result<bool> {
         let added = self
             .tokenizer
             .get_added_vocabulary()
@@ -1455,14 +2332,35 @@ impl Frontend {
                 || positional == Some(id)
         };
         let (mut from, mut from_byte, mut dirty) = (0, 0, false);
+        let mut first_region = true;
+        let mut first_region_dirty = false;
         for at in 0..=ids.len() {
             if at < ids.len() && !closes(at) {
                 dirty |= self.controls.contains(&ids[at]) && added.contains_key(&ids[at]);
                 continue;
             }
+            if first_region {
+                first_region_dirty = dirty;
+                first_region = false;
+            }
+            let out_start = ids_out.len();
             if dirty {
                 let end = offsets.get(at).map_or(text.len(), |span| span.0);
-                self.push_ordinary(text, from_byte..end, ids_out, offsets_out)?;
+                self.push_dirty_region(
+                    text,
+                    ids,
+                    offsets,
+                    from..at,
+                    from_byte..end,
+                    |idx| self.controls.contains(&ids[idx]) && added.contains_key(&ids[idx]),
+                    ids_out,
+                    offsets_out,
+                )?;
+                if let Some(ranges) = dirty_ranges_out.as_deref_mut()
+                    && ids_out.len() > out_start
+                {
+                    ranges.push(out_start..ids_out.len());
+                }
             } else {
                 ids_out.extend_from_slice(&ids[from..at]);
                 offsets_out.extend_from_slice(&offsets[from..at]);
@@ -1471,11 +2369,303 @@ impl Frontend {
                 ids_out.push(ids[at]);
                 offsets_out.push(offsets[at]);
                 from_byte = offsets[at].1;
+                if let Some(cuts) = cuts_out.as_deref_mut()
+                    && offsets[at].1 > 0
+                {
+                    cuts.push(prefix::TextCut {
+                        byte_end: offsets[at].1,
+                        token_end: ids_out.len(),
+                        last_token_id: ids[at],
+                        last_token_span: offsets[at],
+                        after_closing_token: true,
+                    });
+                }
             }
             from = at + 1;
             dirty = false;
         }
-        Ok(())
+        Ok(first_region_dirty)
+    }
+
+    /// Re-encodes a dirty region (`region_tokens`, covering `region_bytes`) without the added
+    /// vocabulary while preserving clean spans from pass 1 across verified split boundaries.
+    ///
+    /// `is_spelled_control` identifies the spelled controls in `region_tokens` (all other added
+    /// tokens close the region in `push_segment`). Clean gaps between those controls were encoded
+    /// by pass 1 without added-token matches, so splitting a gap at a verified
+    /// `ordinary_tokenizer` boundary whose straddling window stays inside the gap yields exact
+    /// token and offset parity with re-encoding the entire region.
+    #[allow(clippy::too_many_arguments)]
+    fn push_dirty_region(
+        &self,
+        text: &str,
+        ids: &[u32],
+        offsets: &[(usize, usize)],
+        region_tokens: std::ops::Range<usize>,
+        region_bytes: std::ops::Range<usize>,
+        is_spelled_control: impl Fn(usize) -> bool,
+        ids_out: &mut Vec<u32>,
+        offsets_out: &mut Vec<(usize, usize)>,
+    ) -> Result<()> {
+        if region_bytes.end.saturating_sub(region_bytes.start) < DIRTY_WINDOW_MIN_REGION_BYTES
+            || !tokenizer_is_parallel_eligible(&self.ordinary_tokenizer, false)
+        {
+            return self.push_ordinary(text, region_bytes, ids_out, offsets_out);
+        }
+
+        let straddle = PARALLEL_ENCODE_MIN_STRADDLE_BYTES;
+
+        let mut dirty_byte_start: Option<usize> = None;
+        let mut gap_tok_start = region_tokens.start;
+        let mut gap_byte_start = region_bytes.start;
+
+        for idx in region_tokens.clone() {
+            if !is_spelled_control(idx) {
+                continue;
+            }
+            let gap_tok_end = idx;
+            let gap_byte_end = offsets[idx].0;
+            let gap_len = gap_byte_end.saturating_sub(gap_byte_start);
+
+            if let Some(open_dirty) = dirty_byte_start {
+                // Interior clean gap between consecutive spelled controls: keep a verified clean
+                // middle slice only if it saves at least `DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES`,
+                // so dense controls coalesce into one parallelizable `push_ordinary` call.
+                if gap_len >= DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES + 2 * straddle {
+                    let start_lo = gap_byte_start.saturating_add(straddle);
+                    let start_hi = start_lo.saturating_add(DIRTY_WINDOW_SEARCH_BYTES).min(
+                        gap_byte_end
+                            .saturating_sub(DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES + straddle),
+                    );
+                    if let Some((cut_r, tok_r, win_r_end)) = find_gap_cut(
+                        &self.ordinary_tokenizer,
+                        text,
+                        gap_byte_start..gap_byte_end,
+                        gap_tok_start..gap_tok_end,
+                        ids,
+                        offsets,
+                        start_lo..start_hi,
+                        gap_byte_start,
+                        straddle,
+                        false,
+                    ) {
+                        let end_hi = gap_byte_end.saturating_sub(straddle);
+                        let end_lo = end_hi
+                            .saturating_sub(DIRTY_WINDOW_SEARCH_BYTES)
+                            .max(cut_r.saturating_add(DIRTY_WINDOW_MIN_INTERIOR_KEEP_BYTES))
+                            .max(win_r_end.saturating_add(straddle));
+                        if let Some((cut_l, tok_l, _)) = find_gap_cut(
+                            &self.ordinary_tokenizer,
+                            text,
+                            gap_byte_start..gap_byte_end,
+                            gap_tok_start..gap_tok_end,
+                            ids,
+                            offsets,
+                            end_lo..end_hi,
+                            win_r_end,
+                            straddle,
+                            true,
+                        ) && tok_l > tok_r
+                        {
+                            self.push_ordinary(text, open_dirty..cut_r, ids_out, offsets_out)?;
+                            ids_out.extend_from_slice(&ids[tok_r..tok_l]);
+                            offsets_out.extend_from_slice(&offsets[tok_r..tok_l]);
+                            dirty_byte_start = Some(cut_l);
+                        }
+                    }
+                }
+            } else {
+                // Leading clean gap before the first spelled control in the region.
+                let mut opened = region_bytes.start;
+                if gap_len >= DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES + straddle {
+                    let end_hi = gap_byte_end.saturating_sub(straddle);
+                    let end_lo = end_hi
+                        .saturating_sub(DIRTY_WINDOW_SEARCH_BYTES)
+                        .max(gap_byte_start.saturating_add(DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES))
+                        .max(gap_byte_start.saturating_add(straddle));
+                    if let Some((cut_l, tok_l, _)) = find_gap_cut(
+                        &self.ordinary_tokenizer,
+                        text,
+                        gap_byte_start..gap_byte_end,
+                        gap_tok_start..gap_tok_end,
+                        ids,
+                        offsets,
+                        end_lo..end_hi,
+                        gap_byte_start,
+                        straddle,
+                        true,
+                    ) {
+                        ids_out.extend_from_slice(&ids[region_tokens.start..tok_l]);
+                        offsets_out.extend_from_slice(&offsets[region_tokens.start..tok_l]);
+                        opened = cut_l;
+                    }
+                }
+                dirty_byte_start = Some(opened);
+            }
+
+            gap_tok_start = idx + 1;
+            gap_byte_start = offsets[idx].1;
+        }
+
+        let Some(open_dirty) = dirty_byte_start else {
+            return self.push_ordinary(text, region_bytes, ids_out, offsets_out);
+        };
+
+        // Trailing clean gap after the last spelled control in the region.
+        let tail_len = region_bytes.end.saturating_sub(gap_byte_start);
+        if tail_len >= DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES + straddle {
+            let start_lo = gap_byte_start.saturating_add(straddle);
+            let start_hi = start_lo
+                .saturating_add(DIRTY_WINDOW_SEARCH_BYTES)
+                .min(region_bytes.end.saturating_sub(DIRTY_WINDOW_MIN_EDGE_KEEP_BYTES))
+                .min(region_bytes.end.saturating_sub(straddle));
+            if let Some((cut_r, tok_r, _)) = find_gap_cut(
+                &self.ordinary_tokenizer,
+                text,
+                gap_byte_start..region_bytes.end,
+                gap_tok_start..region_tokens.end,
+                ids,
+                offsets,
+                start_lo..start_hi,
+                gap_byte_start,
+                straddle,
+                false,
+            ) {
+                self.push_ordinary(text, open_dirty..cut_r, ids_out, offsets_out)?;
+                ids_out.extend_from_slice(&ids[tok_r..region_tokens.end]);
+                offsets_out.extend_from_slice(&offsets[tok_r..region_tokens.end]);
+                return Ok(());
+            }
+        }
+
+        self.push_ordinary(text, open_dirty..region_bytes.end, ids_out, offsets_out)
+    }
+
+    /// Statelessly batch-encodes independent prompt spans `(text, allow_special)`,
+    /// deduplicating identical spans within the call and partitioning work by byte weight
+    /// across `encode_threads` without retaining cross-request cache state.
+    pub(super) fn encode_spans(&self, spans: &[(&str, bool)]) -> Result<EncodedSpans> {
+        if spans.is_empty() {
+            return Ok(EncodedSpans {
+                unique: Vec::new(),
+                index: Vec::new(),
+            });
+        }
+        let mut unique: Vec<(Vec<u32>, Vec<(usize, usize)>)> = Vec::new();
+        let mut index = Vec::with_capacity(spans.len());
+        let mut to_encode = Vec::new();
+        let mut empty_slot: Option<usize> = None;
+        let mut seen: std::collections::HashMap<(&str, bool), usize> = Default::default();
+        for (span_idx, &(text, allow_special)) in spans.iter().enumerate() {
+            if text.is_empty() {
+                let slot = *empty_slot.get_or_insert_with(|| {
+                    let s = unique.len();
+                    unique.push((Vec::new(), Vec::new()));
+                    s
+                });
+                index.push(slot);
+                continue;
+            }
+            if let Some(&slot) = seen.get(&(text, allow_special)) {
+                index.push(slot);
+                continue;
+            }
+            let slot = unique.len();
+            unique.push((Vec::new(), Vec::new()));
+            seen.insert((text, allow_special), slot);
+            index.push(slot);
+            to_encode.push((slot, span_idx, text.len()));
+        }
+        if to_encode.is_empty() {
+            return Ok(EncodedSpans { unique, index });
+        }
+        let encode_one = |span_idx: usize, parallel_single: bool| -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+            let (text, allow_special) = spans[span_idx];
+            let tok = if allow_special {
+                &self.tokenizer
+            } else {
+                &self.ordinary_tokenizer
+            };
+            if parallel_single {
+                encode_with_budget(tok, text, false, &self.encode_threads)
+            } else {
+                let enc = tok.encode(text, false).map_err(map_tokenizer_error)?;
+                Ok((enc.get_ids().to_vec(), enc.get_offsets().to_vec()))
+            }
+        };
+        let total_bytes: usize = to_encode.iter().map(|&(_, _, len)| len).sum();
+        let max_threads = self.encode_threads.max_threads();
+        let large_cut = (total_bytes / max_threads.max(1)).max(PARALLEL_ENCODE_MIN_BYTES);
+        let mut small = Vec::new();
+        let mut small_bytes = 0usize;
+        for (slot, span_idx, len) in to_encode {
+            let tok = if spans[span_idx].1 {
+                &self.tokenizer
+            } else {
+                &self.ordinary_tokenizer
+            };
+            if max_threads >= 2 && len > large_cut && tokenizer_is_parallel_eligible(tok, false) {
+                unique[slot] = encode_one(span_idx, true)?;
+            } else {
+                small_bytes += len;
+                small.push((slot, span_idx, len));
+            }
+        }
+        if small.len() >= 2 && small_bytes >= PARALLEL_ENCODE_MIN_BYTES && max_threads >= 2 {
+            let desired = (small_bytes / PARALLEL_ENCODE_TARGET_CHUNK_BYTES).clamp(2, small.len());
+            let mut permit = self.encode_threads.acquire(desired);
+            let threads = permit.threads().min(small.len());
+            if threads >= 2 {
+                small.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+                let mut buckets: Vec<(usize, Vec<(usize, usize)>)> =
+                    (0..threads).map(|_| (0, Vec::new())).collect();
+                for (slot, span_idx, len) in small {
+                    let bucket = buckets.iter_mut().min_by_key(|(w, _)| *w).unwrap();
+                    bucket.0 += len;
+                    bucket.1.push((slot, span_idx));
+                }
+                buckets.retain(|(_, items)| !items.is_empty());
+                permit.shrink_to(buckets.len());
+                let run = |items: &[(usize, usize)]| {
+                    items
+                        .iter()
+                        .map(|&(slot, span_idx)| {
+                            encode_one(span_idx, false).map(|(ids, o)| (slot, ids, o))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                };
+                let parts = std::thread::scope(|scope| {
+                    let handles: Vec<_> = buckets[1..]
+                        .iter()
+                        .map(|(_, items)| {
+                            scope.spawn(move || {
+                                #[cfg(test)]
+                                let _helper = self.encode_threads.enter_helper();
+                                run(items)
+                            })
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(buckets.len());
+                    out.push(run(&buckets[0].1));
+                    out.extend(handles.into_iter().map(|h| h.join().unwrap()));
+                    out
+                });
+                for part in parts {
+                    for (slot, ids, offs) in part? {
+                        unique[slot] = (ids, offs);
+                    }
+                }
+            } else {
+                for (slot, span_idx, _) in small {
+                    unique[slot] = encode_one(span_idx, false)?;
+                }
+            }
+        } else {
+            for (slot, span_idx, _) in small {
+                unique[slot] = encode_one(span_idx, true)?;
+            }
+        }
+        Ok(EncodedSpans { unique, index })
     }
 
     /// Appends the encoding of `text[range]` without the added vocabulary, with byte spans
@@ -1653,12 +2843,14 @@ mod tests {
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
             tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            straddle_half: 0,
             template,
             template_source: source,
             bos_token_id: None,
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
+            json_template_support: Default::default(),
             defaults: Map::new(),
             encode_threads: EncodeThreadBudget::new(1),
         }
@@ -1756,12 +2948,14 @@ mod tests {
                 spelled_image_placeholder: None,
                 template_encoding: TemplateEncoding::Text,
                 tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+                straddle_half: 0,
                 template,
                 template_source: source,
                 bos_token_id: None,
                 vocabulary_bytes: Default::default(),
                 effort_levels: Default::default(),
                 inline_system_messages: Default::default(),
+                json_template_support: Default::default(),
                 defaults: Map::new(),
                 encode_threads: EncodeThreadBudget::new(1),
             };
@@ -1816,11 +3010,13 @@ mod tests {
             vocabulary_bytes: Default::default(),
             effort_levels: Default::default(),
             inline_system_messages: Default::default(),
+            json_template_support: Default::default(),
             ordinary_tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
             controls: Default::default(),
             spelled_image_placeholder: None,
             template_encoding: TemplateEncoding::Text,
             tokenizer: Tokenizer::new(tokenizers::models::bpe::BPE::default()),
+            straddle_half: 0,
             template,
             template_source: source.to_owned(),
             defaults: Map::new(),
@@ -2385,5 +3581,678 @@ mod tests {
         assert_eq!(frontend.max_encode_threads(), 4);
         let frontend = frontend.with_max_encode_threads(64);
         assert_eq!(frontend.max_encode_threads(), PARALLEL_ENCODE_MAX_THREADS);
+    }
+
+    #[test]
+    fn verify_gap_cut_checks_pass1_agreement_and_whitespace_limit() {
+        let tokenizer = byte_level_bpe_tokenizer(&[]);
+        let line = "the quick brown fox jumps over 123 lazy dogs!\n";
+        let gap = line.repeat(200);
+        let enc = tokenizer.encode(gap.as_str(), false).unwrap();
+        let mut ids = enc.get_ids().to_vec();
+        let offsets = enc.get_offsets().to_vec();
+
+        // A newline boundary well inside the gap verifies and maps to an exact token split.
+        let cut = gap[4000..].find('\n').unwrap() + 4000 + 1;
+        let (tok_idx, win_end) = verify_gap_cut(
+            &tokenizer,
+            &gap,
+            0..gap.len(),
+            0..ids.len(),
+            &ids,
+            &offsets,
+            cut,
+            0,
+            PARALLEL_ENCODE_MIN_STRADDLE_BYTES,
+        )
+        .expect("clean newline boundary should verify");
+        assert_eq!(offsets[tok_idx - 1].1, cut);
+        assert_eq!(offsets[tok_idx].0, cut);
+        assert!(win_end > cut && win_end <= gap.len());
+
+        // Perturbing a pass-1 token flanking the cut must cause rejection.
+        ids[tok_idx] ^= 1;
+        assert!(
+            verify_gap_cut(
+                &tokenizer,
+                &gap,
+                0..gap.len(),
+                0..ids.len(),
+                &ids,
+                &offsets,
+                cut,
+                0,
+                PARALLEL_ENCODE_MIN_STRADDLE_BYTES,
+            )
+            .is_none(),
+            "mismatched pass-1 token flanking cut must be rejected"
+        );
+
+        // A whitespace run exceeding PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES must be rejected.
+        let long_ws = format!(
+            "{}{}\n{}",
+            line.repeat(40),
+            " ".repeat(PARALLEL_ENCODE_MAX_VERIFY_WHITESPACE_BYTES + 128),
+            line.repeat(40)
+        );
+        let ws_enc = tokenizer.encode(long_ws.as_str(), false).unwrap();
+        let ws_cut = long_ws.find("  \n").unwrap() + 3;
+        assert!(
+            verify_gap_cut(
+                &tokenizer,
+                &long_ws,
+                0..long_ws.len(),
+                0..ws_enc.get_ids().len(),
+                ws_enc.get_ids(),
+                ws_enc.get_offsets(),
+                ws_cut,
+                0,
+                PARALLEL_ENCODE_MIN_STRADDLE_BYTES,
+            )
+            .is_none(),
+            "whitespace run beyond verification bound must be rejected"
+        );
+    }
+
+    fn build_prefix_test_frontend(
+        encoder: PromptEncoder,
+        template: Option<&str>,
+        encoding: TemplateEncoding,
+        extra_specials: &[&str],
+    ) -> Frontend {
+        let mut specials = vec![
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜System｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<｜deepseek_image｜>",
+            "<|message_user|>",
+            "<|message_model|>",
+            "<|message_system|>",
+            "<|message_tool|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|content_xml|>",
+            "<|content_image|>",
+            "<|content_invoke_tool_json|>",
+            "<|content_tool_error|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ];
+        specials.extend_from_slice(extra_specials);
+        let mut tokenizer = byte_level_bpe_tokenizer(&[]);
+        let _ = tokenizer.add_special_tokens(
+            specials
+                .iter()
+                .map(|&s| tokenizers::AddedToken::from(s, true))
+                .collect::<Vec<_>>(),
+        );
+        let _ = tokenizer.add_tokens([tokenizers::AddedToken::from("｜DSML｜", false)]);
+        let eos = tokenizer.token_to_id("<|im_end|>").unwrap();
+        let tok_json = tokenizer.to_string(false).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "flare-prefix-reuse-{}-{:?}-{}",
+            std::process::id(),
+            std::thread::current().id(),
+            encoder as i32
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let tok_path = dir.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_json).unwrap();
+        let chat_template = template.map(|src| {
+            let tpl_path = dir.join(format!("template-{}.jinja", encoding as i32));
+            std::fs::write(&tpl_path, src).unwrap();
+            Asset {
+                path: tpl_path,
+                range: None,
+                sha256: format!("{:x}", Sha256::digest(src.as_bytes())),
+            }
+        });
+        let settings = FrontendSettings {
+            prompt_encoder: encoder,
+            image_placeholder_token_id: tokenizer.token_to_id("<｜deepseek_image｜>"),
+            tokenizer: TokenizerSettings::default(),
+            eos_token_ids: vec![eos],
+            template_encoding: encoding,
+            #[cfg(feature = "images")]
+            image: None,
+        };
+        Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: tok_path,
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(tok_json.as_bytes())),
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template,
+            },
+            Map::new(),
+            &settings,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn incremental_prefix_reuse_matches_cold_render_across_all_encoders() {
+        // 1. JinjaText with special closing tokens and spelled controls in request text.
+        let chatml = concat!(
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n",
+            "{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}",
+            "{{ m.content }}<|im_end|>\n{% mark %}{% endfor %}<|im_start|>assistant\n"
+        );
+        let jinja = build_prefix_test_frontend(
+            PromptEncoder::Jinja,
+            Some(chatml),
+            TemplateEncoding::Text,
+            &[],
+        );
+        let opts = Map::new();
+        let turn1 = vec![
+            serde_json::json!({"role": "system", "content": "You are a precise coding assistant."}),
+            serde_json::json!({"role": "user", "content": format!("Analyze this file: {} literal <|im_end|> marker.", "alpha beta gamma\n".repeat(40))}),
+        ];
+        let (p1, pref1, reused1) = jinja.render_chat_with_prefix(&turn1, &opts, None).unwrap();
+        assert_eq!(reused1, 0);
+        let pref1 = pref1.expect("prefix handle should be captured");
+        assert!(pref1.estimated_bytes() > p1.token_ids.len() * 4);
+
+        let mut turn2 = turn1.clone();
+        turn2.push(serde_json::json!({"role": "assistant", "reasoning_content": "plan", "content": "Checking details."}));
+        turn2.push(serde_json::json!({"role": "user", "content": "Now run tests and report literal <think> text."}));
+        let cold2 = jinja.render_chat(&turn2, &opts).unwrap();
+        let (inc2, pref2, reused2) = jinja
+            .render_chat_with_prefix(&turn2, &opts, Some(&pref1))
+            .unwrap();
+        assert!(reused2 > 100, "expected large prefix reuse, got {reused2}");
+        assert_eq!(inc2.token_ids, cold2.token_ids);
+        assert_eq!(inc2.message_boundaries, cold2.message_boundaries);
+        assert_eq!(inc2.text, cold2.text);
+        assert_eq!(inc2.ordinary, cold2.ordinary);
+
+        // Changing system prompt forces divergence cleanly with exact parity.
+        let mut diverged = turn2.clone();
+        diverged[0] = serde_json::json!({"role": "system", "content": "Different system prompt."});
+        let cold_div = jinja.render_chat(&diverged, &opts).unwrap();
+        let (inc_div, _, reused_div) = jinja
+            .render_chat_with_prefix(&diverged, &opts, pref2.as_ref())
+            .unwrap();
+        assert_eq!(reused_div, 0);
+        assert_eq!(inc_div.token_ids, cold_div.token_ids);
+        assert_eq!(inc_div.message_boundaries, cold_div.message_boundaries);
+
+        // 2. JinjaSegments (TokenSegments).
+        let segmented_tpl = concat!(
+            "[",
+            "{% for m in messages %}",
+            "{\"text\":\"<|im_start|>\",\"allow_special\":true},",
+            "{\"text\":{{ (m.role ~ ':' ~ m.content) | tojson }},\"allow_special\":false},",
+            "{\"text\":\"<|im_end|>\",\"allow_special\":true}{% mark loop.index * 3 %},",
+            "{% endfor %}",
+            "{\"text\":\"<|im_start|>assistant\",\"allow_special\":true}",
+            "]"
+        );
+        let jinja_seg = build_prefix_test_frontend(
+            PromptEncoder::Jinja,
+            Some(segmented_tpl),
+            TemplateEncoding::TokenSegments,
+            &[],
+        );
+        let (_, seg_pref1, _) = jinja_seg.render_chat_with_prefix(&turn1, &opts, None).unwrap();
+        let cold_seg2 = jinja_seg.render_chat(&turn2, &opts).unwrap();
+        let (inc_seg2, _, reused_seg2) = jinja_seg
+            .render_chat_with_prefix(&turn2, &opts, seg_pref1.as_ref())
+            .unwrap();
+        assert!(reused_seg2 > 100, "expected segmented prefix reuse, got {reused_seg2}");
+        assert_eq!(inc_seg2.token_ids, cold_seg2.token_ids);
+        assert_eq!(inc_seg2.message_boundaries, cold_seg2.message_boundaries);
+
+        // 3. DeepSeek V4 native encoder.
+        let deepseek = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV4,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        );
+        let mut ds_opts = Map::new();
+        ds_opts.insert("add_generation_prompt".into(), serde_json::json!(true));
+        let (_, ds_pref1, _) = deepseek
+            .render_chat_with_prefix(&turn1, &ds_opts, None)
+            .unwrap();
+        let cold_ds2 = deepseek.render_chat(&turn2, &ds_opts).unwrap();
+        let (inc_ds2, _, reused_ds2) = deepseek
+            .render_chat_with_prefix(&turn2, &ds_opts, ds_pref1.as_ref())
+            .unwrap();
+        assert!(reused_ds2 > 100, "expected DeepSeek prefix reuse, got {reused_ds2}");
+        assert_eq!(inc_ds2.token_ids, cold_ds2.token_ids);
+        assert_eq!(inc_ds2.message_boundaries, cold_ds2.message_boundaries);
+
+        // 4. TMLv0 native encoder with tool call -> tool result name resolution across turns.
+        let tml = build_prefix_test_frontend(
+            PromptEncoder::TmlV0,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        );
+        let tml_turn1 = vec![
+            serde_json::json!({"role": "system", "content": "Be brief."}),
+            serde_json::json!({"role": "user", "content": "Check repo status."}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "git_status", "arguments": {"short": true}}}]
+            }),
+        ];
+        let (_, tml_pref1, _) = tml.render_chat_with_prefix(&tml_turn1, &opts, None).unwrap();
+        let mut tml_turn2 = tml_turn1.clone();
+        tml_turn2.push(serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "clean"}));
+        let cold_tml2 = tml.render_chat(&tml_turn2, &opts).unwrap();
+        let (inc_tml2, _, reused_tml2) = tml
+            .render_chat_with_prefix(&tml_turn2, &opts, tml_pref1.as_ref())
+            .unwrap();
+        assert!(reused_tml2 > 10, "expected TMLv0 prefix reuse, got {reused_tml2}");
+        assert_eq!(inc_tml2.token_ids, cold_tml2.token_ids);
+        assert_eq!(inc_tml2.message_boundaries, cold_tml2.message_boundaries);
+        assert_eq!(inc_tml2.text, cold_tml2.text);
+    }
+
+    #[test]
+    fn incremental_prefix_reuse_edge_cases_match_cold_render() {
+        let opts = Map::new();
+
+        // 1. Non-monotonic TokenSegments marks on Turn 2+ return an error matching cold render.
+        let bad_seg_tpl = concat!(
+            "[",
+            "{% for m in messages %}",
+            "{\"text\":\"<|im_start|>\",\"allow_special\":true},",
+            "{\"text\":{{ (m.role ~ ':' ~ m.content) | tojson }},\"allow_special\":false},",
+            "{\"text\":\"<|im_end|>\",\"allow_special\":true}{% mark loop.index * 3 %},",
+            "{% if loop.last and messages|length > 2 %}{% mark 1 %}{% endif %}",
+            "{% endfor %}",
+            "{\"text\":\"<|im_start|>assistant\",\"allow_special\":true}",
+            "]"
+        );
+        let jinja_seg = build_prefix_test_frontend(
+            PromptEncoder::Jinja,
+            Some(bad_seg_tpl),
+            TemplateEncoding::TokenSegments,
+            &[],
+        );
+        let seg_t1 = vec![
+            serde_json::json!({"role": "system", "content": "System."}),
+            serde_json::json!({"role": "user", "content": "Hello."}),
+        ];
+        let (_, seg_pref1, _) = jinja_seg
+            .render_chat_with_prefix(&seg_t1, &opts, None)
+            .unwrap();
+        let mut seg_t2 = seg_t1.clone();
+        seg_t2.push(serde_json::json!({"role": "assistant", "content": "Hi."}));
+        assert!(jinja_seg.render_chat(&seg_t2, &opts).is_err());
+        assert!(
+            jinja_seg
+                .render_chat_with_prefix(&seg_t2, &opts, seg_pref1.as_ref())
+                .is_err(),
+            "non-monotonic TokenSegments marks on Turn 2+ must fail identically to cold render"
+        );
+
+        // 2. DeepSeek V4 same-length later edit preserves prefix reuse before the edited message.
+        let deepseek = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV4,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        );
+        let mut ds_opts = Map::new();
+        ds_opts.insert("add_generation_prompt".into(), serde_json::json!(true));
+        let ds_t1 = vec![
+            serde_json::json!({"role": "system", "content": "Keep instructions stable across turns."}),
+            serde_json::json!({"role": "user", "content": "First user message with enough tokens to reuse."}),
+            serde_json::json!({"role": "assistant", "content": "AAAA"}),
+            serde_json::json!({"role": "user", "content": "Follow-up."}),
+        ];
+        let (_, ds_pref1, _) = deepseek
+            .render_chat_with_prefix(&ds_t1, &ds_opts, None)
+            .unwrap();
+        let mut ds_t2 = ds_t1.clone();
+        ds_t2[2] = serde_json::json!({"role": "assistant", "content": "BBBB"});
+        let cold_ds = deepseek.render_chat(&ds_t2, &ds_opts).unwrap();
+        let (inc_ds, _, reused_ds) = deepseek
+            .render_chat_with_prefix(&ds_t2, &ds_opts, ds_pref1.as_ref())
+            .unwrap();
+        assert!(
+            reused_ds > 20,
+            "same-length edit in message 2 must still reuse prefix from messages 0..2, got {reused_ds}"
+        );
+        assert_eq!(inc_ds.token_ids, cold_ds.token_ids);
+        assert_eq!(inc_ds.message_boundaries, cold_ds.message_boundaries);
+
+        // 3. TMLv0 reordered nested tool-call argument keys invalidate prefix at the changed message.
+        let tml = build_prefix_test_frontend(
+            PromptEncoder::TmlV0,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        );
+        let mut nested1 = serde_json::Map::new();
+        nested1.insert("alpha".into(), serde_json::json!(1));
+        nested1.insert("beta".into(), serde_json::json!(2));
+        let mut nested2 = serde_json::Map::new();
+        nested2.insert("beta".into(), serde_json::json!(2));
+        nested2.insert("alpha".into(), serde_json::json!(1));
+        let tml_t1 = vec![
+            serde_json::json!({"role": "system", "content": "Be brief."}),
+            serde_json::json!({"role": "user", "content": "Run tool."}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "check", "arguments": {"nested": serde_json::Value::Object(nested1)}}}]
+            }),
+        ];
+        let tml_t2 = vec![
+            serde_json::json!({"role": "system", "content": "Be brief."}),
+            serde_json::json!({"role": "user", "content": "Run tool."}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "check", "arguments": {"nested": serde_json::Value::Object(nested2)}}}]
+            }),
+        ];
+        let (cold_tml1, tml_pref1, _) = tml
+            .render_chat_with_prefix(&tml_t1, &opts, None)
+            .unwrap();
+        let cold_tml2 = tml.render_chat(&tml_t2, &opts).unwrap();
+        assert_ne!(
+            cold_tml1.text, cold_tml2.text,
+            "preserve_order must distinguish key ordering in serialized TML tool arguments"
+        );
+        let (inc_tml2, _, reused_tml2) = tml
+            .render_chat_with_prefix(&tml_t2, &opts, tml_pref1.as_ref())
+            .unwrap();
+        assert!(
+            reused_tml2 > 0 && reused_tml2 < cold_tml2.token_ids.len(),
+            "TML should reuse messages 0..2 and re-encode message 2, got reused={reused_tml2}"
+        );
+        assert_eq!(inc_tml2.token_ids, cold_tml2.token_ids);
+        assert_eq!(inc_tml2.text, cold_tml2.text);
+        assert_eq!(inc_tml2.message_boundaries, cold_tml2.message_boundaries);
+    }
+
+    #[test]
+    fn raw_text_encoder_and_render_prompt_support_diffusion_frontends() {
+        assert_eq!(PromptEncoder::try_from(4).unwrap(), PromptEncoder::RawText);
+        assert_eq!(i32::from(PromptEncoder::RawText), 4);
+
+        let raw = build_prefix_test_frontend(
+            PromptEncoder::RawText,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        );
+        assert_eq!(raw.prompt_encoder(), PromptEncoder::RawText);
+        let tokens = raw.encode_raw("hello world").unwrap();
+        assert_eq!(tokens, raw.encode("hello world", false).unwrap());
+        assert_eq!(raw.render_prompt("hello world").unwrap(), tokens);
+        assert!(raw.render_prompt("").unwrap().is_empty());
+        assert!(
+            raw.render_chat(
+                &[serde_json::json!({"role": "user", "content": "hello"})],
+                &serde_json::Map::new(),
+            )
+            .is_err()
+        );
+
+        // Jinja diffusion frontend renders a single user message through its chat template.
+        let jinja = build_prefix_test_frontend(
+            PromptEncoder::Jinja,
+            Some("{% mark %}PROMPT:{{ messages[0].content }}|END"),
+            TemplateEncoding::Text,
+            &[],
+        );
+        assert_eq!(
+            jinja.render_prompt("a red fox").unwrap(),
+            jinja.encode("PROMPT:a red fox|END", false).unwrap()
+        );
+        assert_eq!(
+            jinja.render_prompt("").unwrap(),
+            jinja.encode("PROMPT:|END", false).unwrap()
+        );
+    }
+
+    #[test]
+    fn verify_split_boundary_expands_past_long_non_whitespace_runs() {
+        use tokenizers::SplitDelimiterBehavior;
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        use tokenizers::pre_tokenizers::sequence::Sequence;
+        use tokenizers::pre_tokenizers::split::Split;
+
+        // 1. GPT-4 / Qwen2.5 regex + ByteLevel with merges `(">", ">")` and `(">", "\n")`:
+        //    301 '>' chars followed by '\n' merges the odd trailing '>' with '\n', whereas a
+        //    fixed 256-byte window sees 256 (even) '>' chars and would falsely accept the cut.
+        let mut qwen_gt_tok = byte_level_bpe_tokenizer(&[(">", ">"), (">", "Ċ")]);
+        qwen_gt_tok.with_pre_tokenizer(Some(Sequence::new(vec![
+            Split::new(
+                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                SplitDelimiterBehavior::Isolated,
+                false,
+            )
+            .unwrap()
+            .into(),
+            ByteLevel::new(false, false, false).into(),
+        ])));
+        let prefix = "hello world 123\n".repeat(20);
+        let gt_text = format!("{prefix}a{}\nbar\n", ">".repeat(301));
+        let gt_cut = prefix.len() + 1 + 301;
+        let straddle = tokenizer_straddle_half(&qwen_gt_tok);
+        assert!(
+            !verify_split_boundary(&qwen_gt_tok, &gt_text, gt_cut, 0, straddle),
+            "must reject cut after odd >256 B punctuation run that merges with trailing newline"
+        );
+
+        // verify_gap_cut must reject the same >256 B straddle inside a clean gap.
+        let enc = qwen_gt_tok.encode(gt_text.as_str(), false).unwrap();
+        assert!(
+            verify_gap_cut(
+                &qwen_gt_tok,
+                &gt_text,
+                0..gt_text.len(),
+                0..enc.get_ids().len(),
+                enc.get_ids(),
+                enc.get_offsets(),
+                gt_cut,
+                0,
+                straddle,
+            )
+            .is_none(),
+            "verify_gap_cut must reject cut after odd >256 B punctuation run"
+        );
+
+        // 2. Long >256 B word run `"a" * 301 + "b"` with merges `("a", "a")` and `("a", "b")`.
+        let word_tok = byte_level_bpe_tokenizer(&[("a", "a"), ("a", "b")]);
+        let word_text = format!("{prefix} {}b hello\n", "a".repeat(301));
+        let word_cut = prefix.len() + 1 + 301;
+        assert!(
+            !verify_split_boundary(
+                &word_tok,
+                &word_text,
+                word_cut,
+                0,
+                tokenizer_straddle_half(&word_tok),
+            ),
+            "must reject mid-word cut after odd >256 B alphabetic run"
+        );
+    }
+
+    #[test]
+    fn parallel_span_tokenization_matches_sequential_across_multi_span_encoders() {
+        // 1. DeepSeek V4.1: >64 KiB prompt split into dozens of <32 KiB spans (cold + incremental).
+        let ds_par = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV41,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        )
+        .with_max_encode_threads(4);
+        let mut ds_msgs = vec![serde_json::json!({
+            "role": "system",
+            "content": format!("Policy café 🚀.\n{}", "rule 123 the fox.\n".repeat(40))
+        })];
+        for turn in 0..24 {
+            ds_msgs.push(serde_json::json!({
+                "role": "user",
+                "content": format!(
+                    "Turn {turn}: literal `<｜User｜>` and 日本語 café 😀\n{}",
+                    "The quick brown fox jumps over 123 lazy dogs!\n".repeat(45)
+                )
+            }));
+            ds_msgs.push(serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": format!("Thinking {turn}: {}", "checking 123.\n".repeat(25)),
+                "content": "",
+                "tool_calls": [{
+                    "id": format!("call_{turn}"),
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": format!("{{\"path\":\"src/f{turn}.rs\"}}")}
+                }]
+            }));
+            ds_msgs.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{turn}"),
+                "content": format!("fn f{turn}() {{ /* {} */ }}\n", "the 123 code ".repeat(60))
+            }));
+        }
+        ds_msgs.push(serde_json::json!({"role": "user", "content": "Final question."}));
+        let mut ds_opts = Map::new();
+        ds_opts.insert("add_generation_prompt".into(), serde_json::json!(true));
+        let (ds_p1, ds_pref, _) = ds_par
+            .render_chat_with_prefix(&ds_msgs, &ds_opts, None)
+            .unwrap();
+        assert!(ds_p1.text.len() > PARALLEL_ENCODE_MIN_BYTES * 2);
+        // Append multi-span turn and verify warm prefix reuse parity.
+        let mut ds_msgs2 = ds_msgs.clone();
+        for extra in 24..36 {
+            ds_msgs2.push(serde_json::json!({
+                "role": "assistant",
+                "reasoning_content": format!("Delta think {extra}: {}", "step 123.\n".repeat(30)),
+                "content": format!("Answer {extra}: {}", "the fox 123.\n".repeat(50))
+            }));
+            ds_msgs2.push(serde_json::json!({
+                "role": "user",
+                "content": format!("Follow-up {extra}: {}", "check café 😀.\n".repeat(50))
+            }));
+        }
+        let (ds_p2, _, ds_reused) = ds_par
+            .render_chat_with_prefix(&ds_msgs2, &ds_opts, ds_pref.as_ref())
+            .unwrap();
+        assert!(ds_reused > 0);
+        assert_eq!(ds_par.encode_threads.active_threads(), 0);
+        assert!(ds_par.encode_threads.peak_helpers() <= 3);
+        let ds_seq = ds_par.with_max_encode_threads(1);
+        let ds_s1 = ds_seq.render_chat(&ds_msgs, &ds_opts).unwrap();
+        let ds_s2 = ds_seq.render_chat(&ds_msgs2, &ds_opts).unwrap();
+        assert_eq!(ds_p1.text, ds_s1.text);
+        assert_eq!(ds_p1.token_ids, ds_s1.token_ids);
+        assert_eq!(ds_p1.message_boundaries, ds_s1.message_boundaries);
+        assert_eq!(ds_p2.token_ids, ds_s2.token_ids);
+        assert_eq!(ds_p2.message_boundaries, ds_s2.message_boundaries);
+
+        // 2. TMLv0: multi-turn tool calls, prefix reuse, and continue_final_message parity.
+        let tml_par = build_prefix_test_frontend(
+            PromptEncoder::TmlV0,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        )
+        .with_max_encode_threads(4);
+        let (tml_p1, tml_pref, _) = tml_par
+            .render_chat_with_prefix(&ds_msgs2[..30], &Map::new(), None)
+            .unwrap();
+        assert!(tml_p1.text.len() > PARALLEL_ENCODE_MIN_BYTES);
+        let (tml_p2, _, tml_reused) = tml_par
+            .render_chat_with_prefix(&ds_msgs2[..60], &Map::new(), tml_pref.as_ref())
+            .unwrap();
+        assert!(tml_reused > 0);
+        let mut tml_cont = ds_msgs2[..20].to_vec();
+        tml_cont.push(serde_json::json!({
+            "role": "assistant",
+            "content": "Continuing partial answer café",
+            "_checkpoint_hints": [1]
+        }));
+        let mut cont_opts = Map::new();
+        cont_opts.insert("add_generation_prompt".into(), serde_json::json!(false));
+        cont_opts.insert("continue_final_message".into(), serde_json::json!(true));
+        let tml_cp = tml_par.render_chat(&tml_cont, &cont_opts).unwrap();
+        assert_eq!(tml_par.encode_threads.active_threads(), 0);
+        assert!(tml_par.encode_threads.peak_helpers() <= 3);
+        let tml_seq = tml_par.with_max_encode_threads(1);
+        let tml_s1 = tml_seq.render_chat(&ds_msgs2[..30], &Map::new()).unwrap();
+        let tml_s2 = tml_seq.render_chat(&ds_msgs2[..60], &Map::new()).unwrap();
+        let tml_cs = tml_seq.render_chat(&tml_cont, &cont_opts).unwrap();
+        assert_eq!(tml_p1.text, tml_s1.text);
+        assert_eq!(tml_p1.token_ids, tml_s1.token_ids);
+        assert_eq!(tml_p1.message_boundaries, tml_s1.message_boundaries);
+        assert_eq!(tml_p2.token_ids, tml_s2.token_ids);
+        assert_eq!(tml_p2.message_boundaries, tml_s2.message_boundaries);
+        assert_eq!(tml_cp.text, tml_cs.text);
+        assert_eq!(tml_cp.token_ids, tml_cs.token_ids);
+        assert_eq!(tml_cp.message_boundaries, tml_cs.message_boundaries);
+
+        // 3. Jinja TokenSegments: cold + warm prefix reuse parity including duplicate spans.
+        let seg_template = concat!(
+            "{%- set ns = namespace(segments=[]) -%}",
+            "{%- for m in messages -%}",
+            "{%- set ns.segments = ns.segments + [{'text': '<|im_start|>' ~ m.role ~ '\\n', 'allow_special': true}, {'text': m.content, 'allow_special': false}, {'text': '<|im_end|>\\n', 'allow_special': true}] -%}",
+            "{%- mark ns.segments | length -%}",
+            "{%- endfor -%}",
+            "{{ ns.segments | tojson }}"
+        );
+        let seg_par = build_prefix_test_frontend(
+            PromptEncoder::Jinja,
+            Some(seg_template),
+            TemplateEncoding::TokenSegments,
+            &[],
+        )
+        .with_max_encode_threads(4);
+        let seg_msgs: Vec<Json> = (0..40)
+            .map(|i| {
+                // Repeat identical content on even turns to exercise in-batch span deduplication
+                // while keeping unique span bytes well above PARALLEL_ENCODE_MIN_BYTES.
+                let body = if i % 2 == 0 {
+                    format!("Repeated segment body café 😀.\n{}", "the 123 fox.\n".repeat(180))
+                } else {
+                    format!("Unique turn {i} body <|im_end|> literal.\n{}", "the 123 fox.\n".repeat(180))
+                };
+                serde_json::json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": body})
+            })
+            .collect();
+        let (seg_p1, seg_pref, _) = seg_par
+            .render_chat_with_prefix(&seg_msgs, &Map::new(), None)
+            .unwrap();
+        assert!(seg_p1.text.len() > PARALLEL_ENCODE_MIN_BYTES * 2);
+        let mut seg_msgs2 = seg_msgs.clone();
+        for extra in 40..56 {
+            seg_msgs2.push(serde_json::json!({
+                "role": if extra % 2 == 0 { "user" } else { "assistant" },
+                "content": format!("Extra turn {extra} payload.\n{}", "the 123 fox.\n".repeat(180))
+            }));
+        }
+        let (seg_p2, _, seg_reused) = seg_par
+            .render_chat_with_prefix(&seg_msgs2, &Map::new(), seg_pref.as_ref())
+            .unwrap();
+        assert!(seg_reused > 0);
+        assert_eq!(seg_par.encode_threads.active_threads(), 0);
+        assert!(seg_par.encode_threads.peak_helpers() <= 3);
+        let seg_seq = seg_par.with_max_encode_threads(1);
+        let seg_s1 = seg_seq.render_chat(&seg_msgs, &Map::new()).unwrap();
+        let seg_s2 = seg_seq.render_chat(&seg_msgs2, &Map::new()).unwrap();
+        assert_eq!(seg_p1.text, seg_s1.text);
+        assert_eq!(seg_p1.token_ids, seg_s1.token_ids);
+        assert_eq!(seg_p1.message_boundaries, seg_s1.message_boundaries);
+        assert_eq!(seg_p2.token_ids, seg_s2.token_ids);
+        assert_eq!(seg_p2.message_boundaries, seg_s2.message_boundaries);
     }
 }

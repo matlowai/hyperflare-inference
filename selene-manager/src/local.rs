@@ -28,10 +28,29 @@ pub const PAGE_BYTES: u64 = 4096;
 const PID_ZERO_HOLD: Duration = Duration::from_secs(60);
 use flare_selene::shared::region::{ARENA_FILE, Region, STAGING_FILE};
 
+/// Identity of a Linux PID namespace from `stat("/proc/self/ns/pid")`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct PidNamespace {
+    dev: u64,
+    ino: u64,
+}
+
+impl PidNamespace {
+    fn current() -> Result<Self> {
+        let meta = fs::metadata("/proc/self/ns/pid")
+            .map_err(|error| step_error("stat", Path::new("/proc/self/ns/pid"), error))?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+}
+
 /// One manager instance's shared-memory regions and the windows granted from them.
 pub struct Local {
     instance: String,
     directory: PathBuf,
+    pid_ns: PidNamespace,
     _lock: File,
     arena: Arena,
     staging: Arena,
@@ -40,7 +59,7 @@ pub struct Local {
     arena_size: u64,
     staging_size: u64,
     region_files: [(u64, u64); 2],
-    holders: HashMap<u64, u32>,
+    holders: HashMap<u64, (u32, u64, Option<u128>)>,
     pid_zero_holders: HashMap<u64, u128>,
     /// Identifies this set of region files. It changes exactly when the files are recreated, so
     /// a process that registered the old files can tell the new ones are different.
@@ -53,10 +72,37 @@ pub struct Local {
 
 /// The reused regions' previous run: nothing in them is granted until every process that held
 /// a session then has reconnected, exited, or reached the pid-zero bound in PROTOCOL.md 8.6.
+struct PriorHolder {
+    pidfd: Option<OwnedFd>,
+    start: u64,
+    /// True once `process_start(pid) == Some(start)` has been confirmed for `pidfd`.
+    /// When false (for example `/proc/<pid>/stat` was transiently unreadable), `poll_prior_at`
+    /// keeps re-checking `process_start(pid)` so PID reuse cannot stay pinned behind an
+    /// unverified descriptor.
+    verified: bool,
+    /// True when this watch originated from a legacy 2-field row without `pidns=`. Such rows
+    /// must never be re-tagged with `self.pid_ns` when persisting the snapshot.
+    legacy: bool,
+    nonce: Option<u128>,
+}
+
+/// A persisted visible-PID holder whose PID cannot be trusted in this manager's PID namespace
+/// (either recorded in a different PID namespace or in a legacy 2-field snapshot without a
+/// namespace tag). Held conservatively until `pid_zero_deadline` unless settled by reconnect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OpaquePriorHolder {
+    pid: u32,
+    start: u64,
+    pid_ns: Option<PidNamespace>,
+    nonce: Option<u128>,
+}
+
 struct Prior {
-    /// Pid to a descriptor that reports its exit; `None` when the process cannot be watched,
-    /// which holds until it reconnects.
-    holders: HashMap<u32, Option<OwnedFd>>,
+    /// Same-namespace PID to its recorded start time and exit descriptor; `pidfd == None` when
+    /// `pidfd_open` failed, in which case exit or pid reuse is detected via `process_start` and
+    /// `pid_exited`.
+    holders: HashMap<u32, PriorHolder>,
+    opaque_holders: Vec<OpaquePriorHolder>,
     pid_zero_holders: HashSet<u128>,
     pid_zero_deadline: Instant,
     /// The whole of both regions, so no grant or store allocation can land in them.
@@ -114,12 +160,44 @@ pub fn lock_pool(name: &str, socket: &Path) -> Result<File> {
     Ok(lock)
 }
 
+pub struct PreparedAccept {
+    connection: u64,
+    pid: u32,
+    start: Option<u64>,
+    nonce: Option<u128>,
+}
+
+enum StagedHolder {
+    None,
+    Accept {
+        connection: u64,
+        visible: Option<(u32, u64, Option<u128>)>,
+        pid_zero: Option<u128>,
+        clear_prior_pid: Option<u32>,
+        clear_prior_nonce: Option<u128>,
+    },
+    SettlePrior {
+        pid: Option<u32>,
+        nonce: Option<u128>,
+    },
+}
+
 impl Local {
     /// Owns `/dev/shm/selene/<instance>`: takes the exclusive lock, reclaims the debris a
     /// crashed owner left behind and reuses its arena and staging files when they have the
     /// configured sizes (same files, inodes and offsets), else creates fresh, preallocated
     /// ones under a new generation.
     pub fn open(instance: &str, arena_bytes: usize, staging_bytes: usize) -> Result<Self> {
+        let pid_ns = PidNamespace::current()?;
+        Self::open_with_pid_ns(instance, arena_bytes, staging_bytes, pid_ns)
+    }
+
+    fn open_with_pid_ns(
+        instance: &str,
+        arena_bytes: usize,
+        staging_bytes: usize,
+        pid_ns: PidNamespace,
+    ) -> Result<Self> {
         let started = Instant::now();
         validate_instance(instance)?;
         let root = Path::new(SHM_ROOT);
@@ -230,7 +308,8 @@ impl Local {
             );
         }
         let prior = if reused.is_some() {
-            Prior::read(&directory, &arena, &staging, instance, started)
+            Prior::read_with_pid_ns(&directory, &arena, &staging, instance, started, pid_ns)
+                .map_err(|error| step_error("read previous holders in", &directory, error))?
         } else {
             None
         };
@@ -242,6 +321,7 @@ impl Local {
         let local = Self {
             instance: instance.to_owned(),
             directory,
+            pid_ns,
             _lock: lock,
             arena,
             staging,
@@ -256,7 +336,7 @@ impl Local {
             held: Arc::new(std::sync::atomic::AtomicBool::new(prior.is_some())),
             prior,
         };
-        local.persist_holders();
+        local.persist_holders()?;
         Ok(local)
     }
 
@@ -276,40 +356,167 @@ impl Local {
         self.prior.is_some()
     }
 
-    /// Persists visible pids and pid-zero process nonces, including unresolved prior holders,
-    /// so a restart knows whose copies could still be in flight.
-    fn persist_holders(&self) {
-        let mut pids: Vec<u32> = self.holders.values().copied().collect();
-        if let Some(prior) = &self.prior {
-            pids.extend(prior.holders.keys());
-        }
-        pids.sort_unstable();
-        pids.dedup();
+    fn opaque_matches_clear(holder: &OpaquePriorHolder, clear_nonce: Option<u128>) -> bool {
+        // Only cross-namespace rows that carry a recorded process nonce can settle early by
+        // nonce; namespace-unknown legacy 2-field rows (`pid_ns == None`) never settle early
+        // from local `(pid, start)` matching.
+        holder.pid_ns.is_some() && clear_nonce.is_some() && holder.nonce == clear_nonce
+    }
+
+    /// Persists visible pids (tagged with their PID namespace), opaque cross-namespace/legacy
+    /// prior holders, and pid-zero process nonces so a restart knows whose copies could still
+    /// be in flight.
+    fn write_holders_snapshot(
+        directory: &Path,
+        pid_ns: PidNamespace,
+        visible: &std::collections::BTreeMap<u32, (u64, Option<u128>)>,
+        opaque: &[OpaquePriorHolder],
+        pid_zero: &[u128],
+    ) -> Result<()> {
         let mut text = String::new();
-        for pid in pids {
-            if let Some(start) = process_start(pid) {
-                text.push_str(&format!("{pid} {start}\n"));
+        for (pid, (start, nonce)) in visible {
+            match nonce {
+                Some(n) => text.push_str(&format!(
+                    "{pid} {start} pidns={}:{} nonce={n:032x}\n",
+                    pid_ns.dev, pid_ns.ino
+                )),
+                None => text.push_str(&format!(
+                    "{pid} {start} pidns={}:{}\n",
+                    pid_ns.dev, pid_ns.ino
+                )),
             }
         }
-        let mut pid_zero_holders: Vec<_> = self.pid_zero_holders.values().copied().collect();
+        for holder in opaque {
+            match (holder.pid_ns, holder.nonce) {
+                (Some(ns), Some(n)) => text.push_str(&format!(
+                    "{} {} pidns={}:{} nonce={n:032x}\n",
+                    holder.pid, holder.start, ns.dev, ns.ino
+                )),
+                (Some(ns), None) => text.push_str(&format!(
+                    "{} {} pidns={}:{}\n",
+                    holder.pid, holder.start, ns.dev, ns.ino
+                )),
+                (None, _) => text.push_str(&format!("{} {}\n", holder.pid, holder.start)),
+            }
+        }
+        for nonce in pid_zero {
+            text.push_str(&format!("0 {nonce:032x}\n"));
+        }
+        write_atomically(&directory.join(HOLDERS_FILE), text.as_bytes())
+    }
+
+    fn build_holders_snapshot(
+        &self,
+        staged: StagedHolder,
+    ) -> (
+        std::collections::BTreeMap<u32, (u64, Option<u128>)>,
+        Vec<OpaquePriorHolder>,
+        Vec<u128>,
+    ) {
+        let (replace_conn, clear_prior_pid, clear_prior_nonce, add_visible, add_pid_zero) =
+            match staged {
+                StagedHolder::None => (None, None, None, None, None),
+                StagedHolder::Accept {
+                    connection,
+                    visible,
+                    pid_zero,
+                    clear_prior_pid,
+                    clear_prior_nonce,
+                } => (
+                    Some(connection),
+                    clear_prior_pid,
+                    clear_prior_nonce,
+                    visible,
+                    pid_zero,
+                ),
+                StagedHolder::SettlePrior { pid, nonce } => (None, pid, nonce, None, None),
+            };
+        let mut visible = std::collections::BTreeMap::new();
+        let mut record_visible = |pid: u32, start: u64, nonce: Option<u128>| {
+            // Preserve the newest observed start time per visible PID so a lingering exited
+            // connection cannot overwrite a live process that recycled the same PID.
+            visible
+                .entry(pid)
+                .and_modify(|existing: &mut (u64, Option<u128>)| {
+                    if start > existing.0 {
+                        *existing = (start, nonce);
+                    } else if start == existing.0 && existing.1.is_none() {
+                        existing.1 = nonce;
+                    }
+                })
+                .or_insert((start, nonce));
+        };
+        let mut opaque_holders = Vec::new();
         if let Some(prior) = &self.prior {
-            pid_zero_holders.extend(&prior.pid_zero_holders);
+            for (&prior_pid, holder) in &prior.holders {
+                if clear_prior_pid != Some(prior_pid) {
+                    if holder.legacy {
+                        opaque_holders.push(OpaquePriorHolder {
+                            pid: prior_pid,
+                            start: holder.start,
+                            pid_ns: None,
+                            nonce: None,
+                        });
+                    } else {
+                        record_visible(prior_pid, holder.start, holder.nonce);
+                    }
+                }
+            }
+        }
+        for (&conn, &(live_pid, live_start, live_nonce)) in &self.holders {
+            if replace_conn != Some(conn) {
+                record_visible(live_pid, live_start, live_nonce);
+            }
+        }
+        if let Some((pid, start, nonce)) = add_visible {
+            record_visible(pid, start, nonce);
+        }
+        if let Some(prior) = &self.prior {
+            for holder in &prior.opaque_holders {
+                if !Self::opaque_matches_clear(holder, clear_prior_nonce) {
+                    opaque_holders.push(*holder);
+                }
+            }
+        }
+        opaque_holders.sort_unstable();
+        opaque_holders.dedup();
+
+        let mut pid_zero_holders: Vec<u128> = self
+            .pid_zero_holders
+            .iter()
+            .filter_map(|(&conn, &n)| (replace_conn != Some(conn)).then_some(n))
+            .collect();
+        if let Some(prior) = &self.prior {
+            for &n in &prior.pid_zero_holders {
+                if clear_prior_nonce != Some(n) {
+                    pid_zero_holders.push(n);
+                }
+            }
+        }
+        if let Some(n) = add_pid_zero {
+            pid_zero_holders.push(n);
         }
         pid_zero_holders.sort_unstable();
         pid_zero_holders.dedup();
-        for nonce in pid_zero_holders {
-            text.push_str(&format!("0 {nonce:032x}\n"));
-        }
-        let _ = write_atomically(&self.directory.join(HOLDERS_FILE), text.as_bytes());
+        (visible, opaque_holders, pid_zero_holders)
+    }
+
+    fn persist_holders_with(&self, staged: StagedHolder) -> Result<()> {
+        let (visible, opaque, pid_zero_holders) = self.build_holders_snapshot(staged);
+        Self::write_holders_snapshot(&self.directory, self.pid_ns, &visible, &opaque, &pid_zero_holders)
+    }
+
+    pub(crate) fn persist_holders(&self) -> Result<()> {
+        self.persist_holders_with(StagedHolder::None)
     }
 
     /// Releases the previous run's hold once all recorded holders are released.
     fn settle_prior(&mut self) {
-        if self
-            .prior
-            .as_ref()
-            .is_some_and(|prior| prior.holders.is_empty() && prior.pid_zero_holders.is_empty())
-        {
+        if self.prior.as_ref().is_some_and(|prior| {
+            prior.holders.is_empty()
+                && prior.opaque_holders.is_empty()
+                && prior.pid_zero_holders.is_empty()
+        }) {
             self.prior = None;
             self.held.store(false, std::sync::atomic::Ordering::Release);
             eprintln!(
@@ -381,31 +588,121 @@ impl Local {
         self.staging.used()
     }
 
-    /// Records a live pool process for restart recovery; the pool owns its pidfd.
-    pub fn accept(&mut self, connection: u64, pid: u32, nonce: Option<[u8; 16]>) -> Result<()> {
-        if pid != 0 {
-            self.holders.insert(connection, pid);
-        } else if let Some(nonce) = nonce {
-            self.pid_zero_holders
-                .insert(connection, u128::from_le_bytes(nonce));
+    /// Validates and prepares a holder acceptance without mutating in-memory or on-disk state.
+    pub fn prepare_accept(
+        &self,
+        connection: u64,
+        pid: u32,
+        nonce: Option<[u8; 16]>,
+    ) -> Result<PreparedAccept> {
+        let nonce_u128 = nonce.map(u128::from_le_bytes);
+        if pid == 0 && nonce_u128.is_none() {
+            return Ok(PreparedAccept {
+                connection,
+                pid: 0,
+                start: None,
+                nonce: None,
+            });
+        }
+        let start = if pid != 0 {
+            Some(
+                process_start(pid)
+                    .ok_or_else(|| invalid(format!("cannot read start time for holder pid {pid}")))?,
+            )
         } else {
+            None
+        };
+        Ok(PreparedAccept {
+            connection,
+            pid,
+            start,
+            nonce: nonce_u128,
+        })
+    }
+
+    /// Persists the post-accept holders snapshot on disk without mutating in-memory state.
+    pub fn persist_prepared_accept(&self, prepared: &PreparedAccept) -> Result<()> {
+        if prepared.pid == 0 && prepared.nonce.is_none() {
             return Ok(());
         }
+        self.persist_holders_with(StagedHolder::Accept {
+            connection: prepared.connection,
+            visible: prepared.start.map(|s| (prepared.pid, s, prepared.nonce)),
+            pid_zero: (prepared.pid == 0).then_some(prepared.nonce).flatten(),
+            clear_prior_pid: (prepared.pid != 0).then_some(prepared.pid),
+            clear_prior_nonce: prepared.nonce,
+        })
+    }
+
+    /// Commits a prepared and persisted holder acceptance in memory (infallible).
+    pub fn commit_accept(&mut self, prepared: PreparedAccept) {
+        if prepared.pid == 0 && prepared.nonce.is_none() {
+            return;
+        }
+        if let Some(start) = prepared.start {
+            self.holders
+                .insert(prepared.connection, (prepared.pid, start, prepared.nonce));
+            self.pid_zero_holders.remove(&prepared.connection);
+        } else if let Some(n) = prepared.nonce {
+            self.pid_zero_holders.insert(prepared.connection, n);
+            self.holders.remove(&prepared.connection);
+        }
         // A reconnect follows drainage under the dead manager (PROTOCOL.md section 8.1).
+        self.clear_prior_identity((prepared.pid != 0).then_some(prepared.pid), prepared.nonce);
+    }
+
+    /// Records a live pool process for restart recovery; the pool owns its pidfd.
+    pub fn accept(&mut self, connection: u64, pid: u32, nonce: Option<[u8; 16]>) -> Result<()> {
+        let prepared = self.prepare_accept(connection, pid, nonce)?;
+        // Build and persist the post-accept holder set before mutating in-memory state so a
+        // failed holders-file write fails closed without granting unrecorded shared access.
+        self.persist_prepared_accept(&prepared)?;
+        self.commit_accept(prepared);
+        Ok(())
+    }
+
+    fn clear_prior_identity(&mut self, pid: Option<u32>, nonce: Option<u128>) {
         if let Some(prior) = &mut self.prior {
-            if pid != 0 && prior.holders.remove(&pid).is_some() {
+            if let Some(pid) = pid
+                && prior.holders.remove(&pid).is_some()
+            {
                 eprintln!(
                     "selene: instance '{}': process {pid} of the previous run reconnected, {} left",
                     self.instance,
                     prior.holders.len()
                 );
             }
-            if let Some(nonce) = nonce {
-                prior.pid_zero_holders.remove(&u128::from_le_bytes(nonce));
+            if let Some(n) = nonce {
+                prior.pid_zero_holders.remove(&n);
             }
+            prior
+                .opaque_holders
+                .retain(|holder| !Self::opaque_matches_clear(holder, nonce));
             self.settle_prior();
         }
-        self.persist_holders();
+    }
+
+    /// Settles a previous-run hold for a process reattaching without shared-memory access
+    /// (for example in data-channel mode) without recording a new shared-memory hold.
+    pub fn settle_prior_holder(&mut self, pid: u32, nonce: Option<[u8; 16]>) -> Result<()> {
+        let nonce_u128 = nonce.map(u128::from_le_bytes);
+        let clear_pid = (pid != 0).then_some(pid);
+        let matches = self.prior.as_ref().is_some_and(|prior| {
+            clear_pid.is_some_and(|p| prior.holders.contains_key(&p))
+                || nonce_u128.is_some_and(|n| prior.pid_zero_holders.contains(&n))
+                || prior
+                    .opaque_holders
+                    .iter()
+                    .any(|h| Self::opaque_matches_clear(h, nonce_u128))
+        });
+        if !matches {
+            return Ok(());
+        }
+        self.persist_holders_with(StagedHolder::SettlePrior {
+            pid: clear_pid,
+            nonce: nonce_u128,
+        })?;
+        self.clear_prior_identity(clear_pid, nonce_u128);
         Ok(())
     }
 
@@ -413,22 +710,65 @@ impl Local {
     pub fn close(&mut self, connection: u64) {
         self.holders.remove(&connection);
         self.pid_zero_holders.remove(&connection);
-        self.persist_holders();
+        if let Err(error) = self.persist_holders() {
+            eprintln!(
+                "selene: instance '{}': cannot persist holders after closing connection {connection}: {error}",
+                self.instance
+            );
+        }
     }
 
     pub fn poll_prior(&mut self) {
         self.poll_prior_at(Instant::now());
     }
 
+    fn prior_without_pidfd_gone(
+        recorded_start: u64,
+        observed_start: Option<u64>,
+        exited: bool,
+    ) -> bool {
+        // Only confirmed PID reuse (a successfully observed different start time) or confirmed
+        // exit (`ESRCH`) releases a prior holder; an unreadable /proc/<pid>/stat keeps the hold.
+        observed_start.is_some_and(|start| start != recorded_start) || exited
+    }
+
+    fn prior_holder_gone(
+        pid: u32,
+        holder: &mut PriorHolder,
+        read_start: impl FnOnce(u32) -> Option<u64>,
+    ) -> bool {
+        if holder.verified
+            && let Some(fd) = holder.pidfd.as_ref()
+        {
+            return pidfd_exited(fd);
+        }
+        let observed = read_start(pid);
+        if observed.is_some_and(|start| start != holder.start) {
+            return true;
+        }
+        if let Some(fd) = holder.pidfd.as_ref() {
+            if observed == Some(holder.start) {
+                holder.verified = true;
+            }
+            return pidfd_exited(fd);
+        }
+        if observed == Some(holder.start) {
+            return false;
+        }
+        pid_exited(pid)
+    }
+
     fn poll_prior_at(&mut self, now: Instant) {
+        self.poll_prior_with(now, process_start);
+    }
+
+    fn poll_prior_with(&mut self, now: Instant, mut read_start: impl FnMut(u32) -> Option<u64>) {
         if let Some(prior) = &mut self.prior {
-            let before = prior.holders.len() + prior.pid_zero_holders.len();
+            let before =
+                prior.holders.len() + prior.opaque_holders.len() + prior.pid_zero_holders.len();
             let instance = &self.instance;
-            prior.holders.retain(|pid, pidfd| {
-                let gone = match pidfd.as_ref() {
-                    Some(fd) => pidfd_exited(fd),
-                    None => pid_exited(*pid),
-                };
+            prior.holders.retain(|pid, holder| {
+                let gone = Self::prior_holder_gone(*pid, holder, &mut read_start);
                 if gone {
                     eprintln!(
                         "selene: instance '{instance}': process {pid} of the previous run exited"
@@ -436,22 +776,39 @@ impl Local {
                 }
                 !gone
             });
-            if now >= prior.pid_zero_deadline && !prior.pid_zero_holders.is_empty() {
-                let mut prefixes: Vec<_> = prior
-                    .pid_zero_holders
-                    .drain()
-                    .map(|nonce| format!("{nonce:032x}")[..8].to_owned())
-                    .collect();
-                prefixes.sort_unstable();
-                eprintln!(
-                    "selene: instance '{instance}': released pid-zero holders after {} s: {}",
-                    PID_ZERO_HOLD.as_secs(),
-                    prefixes.join(", ")
-                );
+            if now >= prior.pid_zero_deadline {
+                if !prior.pid_zero_holders.is_empty() {
+                    let mut prefixes: Vec<_> = prior
+                        .pid_zero_holders
+                        .drain()
+                        .map(|nonce| format!("{nonce:032x}")[..8].to_owned())
+                        .collect();
+                    prefixes.sort_unstable();
+                    eprintln!(
+                        "selene: instance '{instance}': released pid-zero holders after {} s: {}",
+                        PID_ZERO_HOLD.as_secs(),
+                        prefixes.join(", ")
+                    );
+                }
+                if !prior.opaque_holders.is_empty() {
+                    let count = prior.opaque_holders.len();
+                    prior.opaque_holders.clear();
+                    eprintln!(
+                        "selene: instance '{instance}': released {count} cross-namespace/legacy holder(s) after {} s",
+                        PID_ZERO_HOLD.as_secs()
+                    );
+                }
             }
-            if prior.holders.len() + prior.pid_zero_holders.len() != before {
+            let after =
+                prior.holders.len() + prior.opaque_holders.len() + prior.pid_zero_holders.len();
+            if after != before {
                 self.settle_prior();
-                self.persist_holders();
+                if let Err(error) = self.persist_holders() {
+                    eprintln!(
+                        "selene: instance '{}': cannot persist previous-run holder release: {error}",
+                        self.instance
+                    );
+                }
             }
         }
     }
@@ -705,69 +1062,273 @@ pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 /// When a process started, in clock ticks since boot: with its pid it names one process, so a
 /// recycled pid is not mistaken for the one that held a session.
-fn process_start(pid: u32) -> Option<u64> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name may contain spaces and parentheses; everything after the last ')' is plain.
-    let rest = &text[text.rfind(')')? + 1..];
+fn parse_proc_stat_start(bytes: &[u8]) -> Option<u64> {
+    // The comm field may contain spaces, parentheses, or truncated non-UTF-8 bytes;
+    // everything after the final ')' is ASCII.
+    let after_comm = bytes.get(bytes.iter().rposition(|&b| b == b')')? + 1..)?;
+    let rest = std::str::from_utf8(after_comm).ok()?;
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
+    let bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_start(&bytes)
+}
+
+enum ParsedHolderRow {
+    PidZero(u128),
+    Visible {
+        pid: u32,
+        start: u64,
+        pid_ns: Option<PidNamespace>,
+        nonce: Option<u128>,
+    },
+}
+
+fn parse_hex_nonce(text: &str) -> Result<u128> {
+    if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid(format!("malformed holder nonce '{text}'")));
+    }
+    u128::from_str_radix(text, 16)
+        .map_err(|_| invalid(format!("malformed holder nonce '{text}'")))
+}
+
+fn parse_pid_ns(text: &str) -> Result<PidNamespace> {
+    let Some((dev_s, ino_s)) = text.split_once(':') else {
+        return Err(invalid(format!("malformed holder pidns '{text}'")));
+    };
+    if dev_s.is_empty()
+        || ino_s.is_empty()
+        || !dev_s.bytes().all(|b| b.is_ascii_digit())
+        || !ino_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid(format!("malformed holder pidns '{text}'")));
+    }
+    let dev = dev_s
+        .parse::<u64>()
+        .map_err(|_| invalid(format!("malformed holder pidns '{text}'")))?;
+    let ino = ino_s
+        .parse::<u64>()
+        .map_err(|_| invalid(format!("malformed holder pidns '{text}'")))?;
+    Ok(PidNamespace { dev, ino })
+}
+
+fn parse_holder_row(line: &str) -> Result<ParsedHolderRow> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.is_empty() {
+        return Err(invalid("blank line in holders file"));
+    }
+    if fields[0] == "0" {
+        if fields.len() != 2 {
+            return Err(invalid(format!("malformed pid-zero holder row '{line}'")));
+        }
+        return Ok(ParsedHolderRow::PidZero(parse_hex_nonce(fields[1])?));
+    }
+    if fields.len() < 2 || fields.len() > 4 {
+        return Err(invalid(format!("malformed holder row '{line}'")));
+    }
+    if !fields[0].bytes().all(|b| b.is_ascii_digit())
+        || !fields[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid(format!("malformed holder row '{line}'")));
+    }
+    let pid = fields[0]
+        .parse::<u32>()
+        .map_err(|_| invalid(format!("malformed holder pid in '{line}'")))?;
+    if pid == 0 {
+        return Err(invalid(format!("malformed holder pid in '{line}'")));
+    }
+    let start = fields[1]
+        .parse::<u64>()
+        .map_err(|_| invalid(format!("malformed holder start time in '{line}'")))?;
+    let mut pid_ns = None;
+    let mut nonce = None;
+    for &field in &fields[2..] {
+        if let Some(rest) = field.strip_prefix("pidns=") {
+            if pid_ns.is_some() {
+                return Err(invalid(format!("duplicate pidns in holder row '{line}'")));
+            }
+            pid_ns = Some(parse_pid_ns(rest)?);
+        } else if let Some(rest) = field.strip_prefix("nonce=") {
+            if nonce.is_some() {
+                return Err(invalid(format!("duplicate nonce in holder row '{line}'")));
+            }
+            nonce = Some(parse_hex_nonce(rest)?);
+        } else {
+            return Err(invalid(format!(
+                "unknown token '{field}' in holder row '{line}'"
+            )));
+        }
+    }
+    if nonce.is_some() && pid_ns.is_none() {
+        return Err(invalid(format!(
+            "holder row with nonce requires pidns: '{line}'"
+        )));
+    }
+    Ok(ParsedHolderRow::Visible {
+        pid,
+        start,
+        pid_ns,
+        nonce,
+    })
+}
+
 impl Prior {
-    /// The processes the last run recorded that are still the same live processes. `None` when
-    /// there are none, so nothing needs holding.
-    fn read(
+    /// The processes the last run recorded that are still live (or cannot be proved exited in
+    /// this PID namespace). `None` when there are none, so nothing needs holding.
+    fn read_with_pid_ns(
         directory: &Path,
         arena: &Arena,
         staging: &Arena,
         instance: &str,
         started: Instant,
-    ) -> Option<Self> {
-        let text = fs::read_to_string(directory.join(HOLDERS_FILE)).ok()?;
-        let mut holders = HashMap::new();
-        let mut pid_zero_holders = HashSet::new();
+        current_pid_ns: PidNamespace,
+    ) -> Result<Option<Self>> {
+        Self::read_with_hooks(
+            directory,
+            arena,
+            staging,
+            instance,
+            started,
+            current_pid_ns,
+            watch_pid,
+            process_start,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_with_hooks(
+        directory: &Path,
+        arena: &Arena,
+        staging: &Arena,
+        instance: &str,
+        started: Instant,
+        current_pid_ns: PidNamespace,
+        mut watch_fn: impl FnMut(u32) -> (Option<OwnedFd>, bool),
+        mut read_start: impl FnMut(u32) -> Option<u64>,
+    ) -> Result<Option<Self>> {
+        let text = match fs::read_to_string(directory.join(HOLDERS_FILE)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut parsed_rows = Vec::new();
         for line in text.lines() {
-            // PID 0 cannot name a client process; `0 <hex>` records its process nonce.
-            if let Some(nonce) = line.strip_prefix("0 ") {
-                if let Ok(nonce) = u128::from_str_radix(nonce, 16) {
+            parsed_rows.push(parse_holder_row(line)?);
+        }
+        let mut holders: HashMap<u32, PriorHolder> = HashMap::new();
+        let mut opaque_holders = Vec::new();
+        let mut pid_zero_holders = HashSet::new();
+        for row in parsed_rows {
+            match row {
+                ParsedHolderRow::PidZero(nonce) => {
                     pid_zero_holders.insert(nonce);
                 }
-                continue;
-            }
-            let mut fields = line.split_whitespace();
-            let (Some(pid), Some(start)) = (
-                fields.next().and_then(|field| field.parse::<u32>().ok()),
-                fields.next().and_then(|field| field.parse::<u64>().ok()),
-            ) else {
-                continue;
-            };
-            if process_start(pid) != Some(start) {
-                continue;
-            }
-            let (pidfd, exited) = watch_pid(pid);
-            if !exited {
-                holders.insert(pid, pidfd);
+                ParsedHolderRow::Visible {
+                    pid,
+                    start,
+                    pid_ns: Some(ns),
+                    nonce,
+                } if ns == current_pid_ns => {
+                    let (pidfd, exited) = watch_fn(pid);
+                    let observed = read_start(pid);
+                    if Local::prior_without_pidfd_gone(start, observed, exited)
+                        || pidfd.as_ref().is_some_and(pidfd_exited)
+                    {
+                        continue;
+                    }
+                    let verified = pidfd.is_some() && observed == Some(start);
+                    match holders.entry(pid) {
+                        std::collections::hash_map::Entry::Occupied(mut existing) => {
+                            let cur = existing.get_mut();
+                            if cur.legacy || start > cur.start {
+                                *cur = PriorHolder {
+                                    pidfd,
+                                    start,
+                                    verified,
+                                    legacy: false,
+                                    nonce,
+                                };
+                            } else if start == cur.start && cur.nonce.is_none() {
+                                cur.nonce = nonce;
+                            }
+                        }
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(PriorHolder {
+                                pidfd,
+                                start,
+                                verified,
+                                legacy: false,
+                                nonce,
+                            });
+                        }
+                    }
+                }
+                ParsedHolderRow::Visible {
+                    pid,
+                    start,
+                    pid_ns,
+                    nonce,
+                } => {
+                    opaque_holders.push(OpaquePriorHolder {
+                        pid,
+                        start,
+                        pid_ns,
+                        nonce,
+                    });
+                    // For a legacy 2-field row without `pidns=`, also preserve unbounded local
+                    // tracking whenever local identity has NOT been disproved (including when
+                    // `pidfd_open` fails without `ESRCH` or `/proc/<pid>/stat` is transiently
+                    // unreadable) so a same-namespace upgrade never releases a live holder early
+                    // at 60 s, while `opaque_holders` still enforces the full 60 s floor and
+                    // `legacy: true` prevents re-tagging the row with `pidns=<current>`.
+                    if pid_ns.is_none() {
+                        let (pidfd, exited) = watch_fn(pid);
+                        let observed = read_start(pid);
+                        if !Local::prior_without_pidfd_gone(start, observed, exited)
+                            && !pidfd.as_ref().is_some_and(pidfd_exited)
+                        {
+                            let verified = pidfd.is_some() && observed == Some(start);
+                            holders.entry(pid).or_insert(PriorHolder {
+                                pidfd,
+                                start,
+                                verified,
+                                legacy: true,
+                                nonce: None,
+                            });
+                        }
+                    }
+                }
             }
         }
-        if holders.is_empty() && pid_zero_holders.is_empty() {
-            return None;
+        opaque_holders.sort_unstable();
+        opaque_holders.dedup();
+        if holders.is_empty() && opaque_holders.is_empty() && pid_zero_holders.is_empty() {
+            return Ok(None);
         }
         let mut pids: Vec<_> = holders.keys().copied().collect();
         pids.sort_unstable();
+        let opaque_only = opaque_holders
+            .iter()
+            .filter(|o| o.pid_ns.is_some() || !holders.contains_key(&o.pid))
+            .count();
         eprintln!(
             "selene: instance '{instance}' holds its shared regions for {} previous-run \
-             process(es) (visible pids {pids:?}, {} pid-zero holders held at most {} s)",
-            holders.len() + pid_zero_holders.len(),
+             process(es) (visible pids {pids:?}, {} cross-namespace/legacy, {} pid-zero holders held at most {} s)",
+            holders.len() + opaque_only + pid_zero_holders.len(),
+            opaque_holders.len(),
             pid_zero_holders.len(),
             PID_ZERO_HOLD.as_secs()
         );
         let mut extents = arena.reserve_all();
         extents.extend(staging.reserve_all());
-        Some(Self {
+        Ok(Some(Self {
             holders,
+            opaque_holders,
             pid_zero_holders,
             pid_zero_deadline: started + PID_ZERO_HOLD,
             _extents: extents,
-        })
+        }))
     }
 }
 
@@ -848,10 +1409,24 @@ mod tests {
         reopen_sized(name, 64 * 1024, 64 * 1024)
     }
 
-    fn reopen_sized(name: &str, arena: usize, staging: usize) -> Local {
+    fn reopen_result(name: &str, arena: usize, staging: usize) -> io::Result<Local> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match Local::open(name, arena, staging) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn reopen_with_pid_ns(name: &str, arena: usize, staging: usize, pid_ns: PidNamespace) -> Local {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Local::open_with_pid_ns(name, arena, staging, pid_ns) {
                 Ok(local) => return local,
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
@@ -861,6 +1436,11 @@ mod tests {
                 Err(error) => panic!("reopening instance '{name}' failed: {error}"),
             }
         }
+    }
+
+    fn reopen_sized(name: &str, arena: usize, staging: usize) -> Local {
+        reopen_result(name, arena, staging)
+            .unwrap_or_else(|error| panic!("reopening instance '{name}' failed: {error}"))
     }
 
     struct ChildGuard(Child);
@@ -1173,7 +1753,7 @@ mod tests {
         drop(first);
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(other, &path).unwrap();
-        let error = Local::open(&name, 64 * 1024, 64 * 1024).err().unwrap();
+        let error = reopen_result(&name, 64 * 1024, 64 * 1024).err().unwrap();
         assert!(error.to_string().contains("not a regular file owned"));
         assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
         assert_eq!(inode(other), original);
@@ -1315,5 +1895,537 @@ mod tests {
         assert_eq!(local.staging_used(), 4096);
         drop(hold);
         assert_eq!(local.staging_used(), 0);
+    }
+
+    #[test]
+    fn prior_holder_preserves_recorded_start_time_and_detects_pid_reuse_without_pidfd() {
+        let name = instance("prior-pid-reuse");
+        let (mut local, _cleanup) = local(&name, 64 * 1024, 64 * 1024);
+        let self_pid = std::process::id();
+        let actual_start = process_start(self_pid).unwrap();
+        let stale_start = actual_start.wrapping_add(1);
+        let mut holders = HashMap::new();
+        holders.insert(
+            self_pid,
+            PriorHolder {
+                pidfd: None,
+                start: stale_start,
+                verified: false,
+                legacy: false,
+                nonce: None,
+            },
+        );
+        let mut extents = local.arena.reserve_all();
+        extents.extend(local.staging.reserve_all());
+        local.prior = Some(Prior {
+            holders,
+            opaque_holders: Vec::new(),
+            pid_zero_holders: HashSet::new(),
+            pid_zero_deadline: Instant::now() + PID_ZERO_HOLD,
+            _extents: extents,
+        });
+        local
+            .held
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        // Unavailable /proc start time must fail closed (keep the hold) when exit is not confirmed.
+        assert!(!Local::prior_without_pidfd_gone(stale_start, None, false));
+        // Confirmed exit or confirmed PID reuse releases the hold.
+        assert!(Local::prior_without_pidfd_gone(stale_start, None, true));
+        assert!(Local::prior_without_pidfd_gone(
+            stale_start,
+            Some(actual_start),
+            false
+        ));
+        assert!(!Local::prior_without_pidfd_gone(
+            actual_start,
+            Some(actual_start),
+            false
+        ));
+
+        // Persisting holders must keep the recorded prior start time, never overwriting it
+        // with a recycled process's new /proc/<pid>/stat start time.
+        local.persist_holders().unwrap();
+        let persisted = fs::read_to_string(local.directory().join(HOLDERS_FILE)).unwrap();
+        assert_eq!(persisted, format!("{self_pid} {stale_start} pidns={}:{}\n", local.pid_ns.dev, local.pid_ns.ino));
+
+        // Polling without a pidfd must detect the start-time mismatch as PID reuse and
+        // release the hold immediately even though the PID itself is alive.
+        local.poll_prior();
+        assert!(!local.held_for_previous_run());
+        assert!(!local.held.load(std::sync::atomic::Ordering::Acquire));
+        assert!(local.staging().allocate(4096).is_some());
+    }
+
+    #[test]
+    fn accept_fails_closed_without_mutating_state_when_holders_write_fails() {
+        let name = instance("accept-persist-fail");
+        let (mut first, _cleanup) = local(&name, 64 * 1024, 64 * 1024);
+        first.accept(1, std::process::id(), None).unwrap();
+        drop(first);
+
+        let mut second = reopen(&name);
+        assert!(second.held_for_previous_run());
+        // Obstruct holders.tmp with a directory so write_atomically fails deterministically.
+        let tmp_dir = second.directory().join("holders.tmp");
+        fs::create_dir(&tmp_dir).unwrap();
+        assert!(second.accept(2, std::process::id(), None).is_err());
+        assert!(
+            second.held_for_previous_run(),
+            "failed accept must not clear prior hold"
+        );
+        assert!(!second.holders.contains_key(&2));
+        fs::remove_dir(&tmp_dir).unwrap();
+        second.accept(2, std::process::id(), None).unwrap();
+        assert!(!second.held_for_previous_run());
+    }
+
+    #[test]
+    fn accept_fails_closed_when_start_time_unavailable_and_preserves_existing_live_holders() {
+        let name = instance("accept-start-fail");
+        let (mut local, _cleanup) = local(&name, 64 * 1024, 64 * 1024);
+
+        // An exited child has no /proc/<pid>/stat entry; accept must fail closed without
+        // mutating in-memory state.
+        let mut dead = spawn_sleeper();
+        let dead_pid = dead.0.id();
+        dead.0.kill().unwrap();
+        dead.0.wait().unwrap();
+        let err = local.accept(1, dead_pid, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!local.holders.contains_key(&1));
+
+        // An already-accepted live holder retains its captured (pid, start) across later
+        // accepts even if its /proc entry is no longer readable.
+        local.holders.insert(10, (dead_pid, 4242, None));
+        local.accept(2, std::process::id(), None).unwrap();
+        let persisted = fs::read_to_string(local.directory().join(HOLDERS_FILE)).unwrap();
+        assert!(
+            persisted.contains(&format!("{dead_pid} 4242 pidns={}:{}\n", local.pid_ns.dev, local.pid_ns.ino)),
+            "captured live holder must not be dropped on subsequent accept: {persisted}"
+        );
+    }
+
+    #[test]
+    fn reopen_fails_closed_when_holders_file_cannot_be_read() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let name = instance("holders-unreadable");
+        let (mut first, _cleanup) = local(&name, 64 * 1024, 64 * 1024);
+        first.accept(1, std::process::id(), None).unwrap();
+        let holders_path = first.directory().join(HOLDERS_FILE);
+        drop(first);
+
+        fs::set_permissions(&holders_path, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = reopen_result(&name, 64 * 1024, 64 * 1024);
+        fs::set_permissions(&holders_path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(
+            res.is_err(),
+            "unreadable holders file must fail startup rather than silently dropping holds"
+        );
+        // Original holders file was not overwritten.
+        let preserved = fs::read_to_string(&holders_path).unwrap();
+        assert!(preserved.contains(&format!("{} ", std::process::id())));
+    }
+
+    #[test]
+    fn parse_proc_stat_start_handles_invalid_utf8_comm_and_rejects_truncated() {
+        // 19 fields after ')': state(0), ppid(1), ..., start_time is index 19 (field 22).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"12345 (worker)name\xff\xfe) S ");
+        for i in 0..18 {
+            raw.extend_from_slice(format!("{i} ").as_bytes());
+        }
+        raw.extend_from_slice(b"987654321 0 0
+");
+        assert_eq!(parse_proc_stat_start(&raw), Some(987654321));
+        assert_eq!(parse_proc_stat_start(b"12345 (no-close-paren S 1 2"), None);
+        assert_eq!(parse_proc_stat_start(b"12345 (short) S 1 2 3
+"), None);
+    }
+
+    #[test]
+    fn pid_reuse_preserves_newest_start_across_unrelated_snapshot_and_restart() {
+        let name = instance("pid-reuse-merge");
+        let (mut first, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let dir = first.directory().to_path_buf();
+        let live_pid = std::process::id();
+        let live_start = process_start(live_pid).expect("live process start time");
+        let stale_start = live_start.saturating_sub(500);
+        assert_ne!(stale_start, live_start);
+
+        // Simulate lingering exited connections with older starts alongside a live connection
+        // that recycled the same PID (multiple keys guarantee both iteration orders in HashMap).
+        for conn in 10..20 {
+            first.holders.insert(conn, (live_pid, stale_start, None));
+        }
+        first.holders.insert(2, (live_pid, live_start, None));
+        first.accept(3, 0, Some([0x77; 16])).unwrap();
+        let (vis, _, _) = first.build_holders_snapshot(StagedHolder::None);
+        assert_eq!(vis.get(&live_pid), Some(&(live_start, None)));
+
+        // Close the unrelated pid-zero holder before restart so the restart hold assertion
+        // proves the visible-PID row specifically survived.
+        first.close(3);
+        let text = fs::read_to_string(dir.join(HOLDERS_FILE)).unwrap();
+        assert_eq!(text.trim(), format!("{live_pid} {live_start} pidns={}:{}", first.pid_ns.dev, first.pid_ns.ino));
+        drop(first);
+
+        // Restart must recognize the live visible-PID process and keep the shared regions held.
+        let second = reopen(&name);
+        assert!(
+            second.held_for_previous_run(),
+            "restart must retain hold for live recycled PID"
+        );
+    }
+
+    #[test]
+    fn prior_rejects_malformed_rows_without_overwriting_holders() {
+        let name = instance("malformed-holders");
+        let (first, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let dir = first.directory().to_path_buf();
+        let ns = first.pid_ns;
+        drop(first);
+
+        let pid = std::process::id();
+        let start = process_start(pid).unwrap();
+        let valid_row = format!("{pid} {start} pidns={}:{}", ns.dev, ns.ino);
+
+        for (label, content) in [
+            ("bad-pid-zero-short", "0 deadbeef\n".to_owned()),
+            ("bad-pid-zero-extra", format!("0 {:032x} extra\n", 7u128)),
+            ("bad-pid-zero-nonhex", format!("0 {}\n", "g".repeat(32))),
+            ("garbage-only", "not-a-valid-row\n".to_owned()),
+            ("blank-line", "\n".to_owned()),
+            ("bad-pidns", format!("{pid} {start} pidns=notnum\n")),
+            ("unknown-token", format!("{pid} {start} pidns={}:{} bogus=1\n", ns.dev, ns.ino)),
+            ("mixed-valid-and-corrupt", format!("{valid_row}\n0 badnonce\n")),
+        ] {
+            fs::write(dir.join(HOLDERS_FILE), &content).unwrap();
+            let err = reopen_result(&name, 64 << 10, 64 << 10).err().unwrap_or_else(|| {
+                panic!("case '{label}' must fail closed on malformed holders file")
+            });
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "case '{label}': {err}");
+            assert_eq!(
+                fs::read_to_string(dir.join(HOLDERS_FILE)).unwrap(),
+                content,
+                "case '{label}' must not overwrite holders file on error"
+            );
+        }
+
+        // Empty file remains valid (no prior holders).
+        fs::write(dir.join(HOLDERS_FILE), "").unwrap();
+        let clean = reopen(&name);
+        assert!(!clean.held_for_previous_run());
+    }
+
+    #[test]
+    fn cross_pid_namespace_and_legacy_rows_stay_held_until_reconnect_or_deadline() {
+        let name = instance("cross-pidns");
+        let (mut first, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let dir = first.directory().to_path_buf();
+        let orig_ns = first.pid_ns;
+        let other_ns = PidNamespace {
+            dev: orig_ns.dev,
+            ino: orig_ns.ino.wrapping_add(1),
+        };
+        let nonce = [0xab; 16];
+        let mut dead = spawn_sleeper();
+        let dead_pid = dead.0.id();
+        let dead_start = process_start(dead_pid).unwrap();
+        first.accept(1, dead_pid, Some(nonce)).unwrap();
+        dead.0.kill().unwrap();
+        dead.0.wait().unwrap();
+        drop(first);
+
+        // Reopening in a DIFFERENT PID namespace must NOT trust local ESRCH for `dead_pid`.
+        let mut cross = reopen_with_pid_ns(&name, 64 << 10, 64 << 10, other_ns);
+        assert!(
+            cross.held_for_previous_run(),
+            "different PID namespace must hold prior visible row conservatively"
+        );
+        // Polling before deadline keeps the hold active even though `dead_pid` is ESRCH locally.
+        cross.poll_prior();
+        assert!(cross.held_for_previous_run());
+        // Persisted snapshot retains the original PID namespace tag and nonce.
+        let snap = fs::read_to_string(dir.join(HOLDERS_FILE)).unwrap();
+        assert!(
+            snap.contains(&format!(
+                "{dead_pid} {dead_start} pidns={}:{} nonce={:032x}",
+                orig_ns.dev,
+                orig_ns.ino,
+                u128::from_le_bytes(nonce)
+            )),
+            "persisted snapshot lost original pidns/nonce: {snap}"
+        );
+        // Reconnecting with the holder's process nonce settles it immediately even across pidns.
+        cross.settle_prior_holder(0, Some(nonce)).unwrap();
+        assert!(!cross.held_for_previous_run());
+        drop(cross);
+
+        // Cross-namespace row without nonce releases only at pid_zero_deadline.
+        fs::write(
+            dir.join(HOLDERS_FILE),
+            format!("{dead_pid} {dead_start} pidns={}:{}\n", orig_ns.dev, orig_ns.ino),
+        )
+        .unwrap();
+        let mut cross2 = reopen_with_pid_ns(&name, 64 << 10, 64 << 10, other_ns);
+        assert!(cross2.held_for_previous_run());
+        cross2.poll_prior_at(Instant::now() + PID_ZERO_HOLD - Duration::from_secs(1));
+        assert!(cross2.held_for_previous_run());
+        cross2.poll_prior_at(Instant::now() + PID_ZERO_HOLD + Duration::from_secs(1));
+        assert!(!cross2.held_for_previous_run());
+        drop(cross2);
+
+        // Legacy 2-field row (`<pid> <start>` without pidns) does NOT release on local ESRCH
+        // or mismatched start time, and releases after PID_ZERO_HOLD.
+        fs::write(dir.join(HOLDERS_FILE), format!("{dead_pid} {dead_start}\n")).unwrap();
+        let mut legacy = reopen(&name);
+        assert!(legacy.held_for_previous_run());
+        legacy.poll_prior();
+        assert!(
+            legacy.held_for_previous_run(),
+            "legacy 2-field row must not release on local ESRCH"
+        );
+        legacy.poll_prior_at(Instant::now() + PID_ZERO_HOLD + Duration::from_secs(1));
+        assert!(!legacy.held_for_previous_run());
+        drop(legacy);
+
+        // Legacy 2-field row matching a live local `(pid, start)` MUST NOT settle early before
+        // `PID_ZERO_HOLD` (protecting against cross-namespace collisions) AND MUST stay held
+        // past `PID_ZERO_HOLD` while the matching local process remains alive (preserving
+        // unbounded holds across same-namespace upgrades).
+        let my_pid = std::process::id();
+        let my_start = process_start(my_pid).unwrap();
+        fs::write(dir.join(HOLDERS_FILE), format!("{my_pid} {my_start}\n")).unwrap();
+        let mut legacy_live = reopen(&name);
+        assert!(legacy_live.held_for_previous_run());
+        // Before 60 s: local reconnect cannot drop the opaque legacy floor early.
+        legacy_live.settle_prior_holder(my_pid, None).unwrap();
+        assert!(
+            legacy_live.held_for_previous_run(),
+            "legacy row without pidns must not clear before PID_ZERO_HOLD on local (pid, start)"
+        );
+        // After 60 s: once the local process had already reconnected above, the hold releases.
+        legacy_live.poll_prior_at(Instant::now() + PID_ZERO_HOLD + Duration::from_secs(1));
+        assert!(!legacy_live.held_for_previous_run());
+        drop(legacy_live);
+
+        // If the matching live local process has NOT reconnected or exited after 60 s, the
+        // verified local watch keeps the hold active past `PID_ZERO_HOLD`.
+        fs::write(dir.join(HOLDERS_FILE), format!("{my_pid} {my_start}\n")).unwrap();
+        let mut legacy_unbounded = reopen(&name);
+        assert!(legacy_unbounded.held_for_previous_run());
+        legacy_unbounded.poll_prior_at(Instant::now() + PID_ZERO_HOLD + Duration::from_secs(1));
+        assert!(
+            legacy_unbounded.held_for_previous_run(),
+            "live locally verified legacy holder must stay held past PID_ZERO_HOLD"
+        );
+        legacy_unbounded.settle_prior_holder(my_pid, None).unwrap();
+        assert!(!legacy_unbounded.held_for_previous_run());
+        drop(legacy_unbounded);
+
+        // Same-namespace visible holder MUST NOT be cleared by a DIFFERENT PID presenting its nonce.
+        let holder_child = spawn_sleeper();
+        let holder_pid = holder_child.0.id();
+        let holder_start = process_start(holder_pid).unwrap();
+        let holder_nonce = [0xcd; 16];
+        fs::write(
+            dir.join(HOLDERS_FILE),
+            format!(
+                "{holder_pid} {holder_start} pidns={}:{} nonce={:032x}\n",
+                orig_ns.dev,
+                orig_ns.ino,
+                u128::from_le_bytes(holder_nonce)
+            ),
+        )
+        .unwrap();
+        let mut same_ns = reopen(&name);
+        assert!(same_ns.held_for_previous_run());
+        // Different PID (`my_pid != holder_pid`) with matching nonce must NOT clear `holder_pid`.
+        same_ns.settle_prior_holder(my_pid, Some(holder_nonce)).unwrap();
+        assert!(
+            same_ns.held_for_previous_run(),
+            "different PID presenting the same nonce must not clear a same-namespace visible holder"
+        );
+        // Same PID DOES settle it.
+        same_ns.settle_prior_holder(holder_pid, Some(holder_nonce)).unwrap();
+        assert!(!same_ns.held_for_previous_run());
+    }
+
+    #[test]
+    fn legacy_row_keeps_unbounded_watch_without_pidfd_or_readable_start_and_never_retags() {
+        let name = instance("legacy-inconclusive");
+        let (mut local, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let dir = local.directory().to_path_buf();
+        let ns = local.pid_ns;
+        let my_pid = std::process::id();
+        let my_start = process_start(my_pid).unwrap();
+        let legacy_text = format!("{my_pid} {my_start}\n");
+        fs::write(dir.join(HOLDERS_FILE), &legacy_text).unwrap();
+
+        // Case 1: pidfd_open fails (e.g. EMFILE/ENOSYS -> `(None, false)`) while process is alive
+        // and `/proc/<pid>/stat` matches. Must stay held PAST 60 s and must NOT re-tag with `pidns=`.
+        let prior_no_pidfd = Prior::read_with_hooks(
+            &dir,
+            &local.arena,
+            &local.staging,
+            &name,
+            Instant::now(),
+            ns,
+            |_| (None, false),
+            |_| Some(my_start),
+        )
+        .unwrap()
+        .expect("prior hold active");
+        assert!(prior_no_pidfd.holders.contains_key(&my_pid));
+        assert!(prior_no_pidfd.holders[&my_pid].legacy);
+        local.prior = Some(prior_no_pidfd);
+        local.held.store(true, std::sync::atomic::Ordering::Release);
+        local.persist_holders().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join(HOLDERS_FILE)).unwrap(),
+            legacy_text,
+            "legacy row must NOT be re-tagged with current pidns on persist"
+        );
+        local.poll_prior_with(Instant::now() + PID_ZERO_HOLD + Duration::from_secs(1), |_| {
+            Some(my_start)
+        });
+        assert!(
+            local.held_for_previous_run(),
+            "live legacy holder without pidfd must remain held past PID_ZERO_HOLD"
+        );
+        // Once start-time mismatch proves PID reuse after the 60 s floor, the hold releases.
+        local.poll_prior_with(Instant::now() + PID_ZERO_HOLD + Duration::from_secs(2), |_| {
+            Some(my_start.wrapping_add(5))
+        });
+        assert!(!local.held_for_previous_run());
+
+        // Case 2: `/proc/<pid>/stat` transiently unreadable (`None`) at startup while `!exited`.
+        // Must stay held PAST 60 s while still unreadable, then release if reuse is later observed.
+        fs::write(dir.join(HOLDERS_FILE), &legacy_text).unwrap();
+        let prior_unreadable = Prior::read_with_hooks(
+            &dir,
+            &local.arena,
+            &local.staging,
+            &name,
+            Instant::now(),
+            ns,
+            watch_pid,
+            |_| None,
+        )
+        .unwrap()
+        .expect("prior hold active");
+        assert!(prior_unreadable.holders.contains_key(&my_pid));
+        assert!(!prior_unreadable.holders[&my_pid].verified);
+        assert!(prior_unreadable.holders[&my_pid].legacy);
+        local.prior = Some(prior_unreadable);
+        local.held.store(true, std::sync::atomic::Ordering::Release);
+        local.poll_prior_with(Instant::now() + PID_ZERO_HOLD + Duration::from_secs(1), |_| None);
+        assert!(
+            local.held_for_previous_run(),
+            "legacy holder with transiently unreadable /proc must stay held past PID_ZERO_HOLD"
+        );
+        local.poll_prior_with(Instant::now() + PID_ZERO_HOLD + Duration::from_secs(2), |_| {
+            Some(my_start.wrapping_add(9))
+        });
+        assert!(!local.held_for_previous_run());
+    }
+
+    #[test]
+    fn unverified_pidfd_retries_process_start_and_releases_on_pid_reuse() {
+        let name = instance("unverified-pidfd");
+        let (mut local, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let self_pid = std::process::id();
+        let actual_start = process_start(self_pid).unwrap();
+        let stale_start = actual_start.wrapping_sub(17);
+        let (pidfd, exited) = watch_pid(self_pid);
+        assert!(!exited);
+        let pidfd = pidfd.expect("pidfd_open for live self");
+
+        let mut extents = local.arena.reserve_all();
+        extents.extend(local.staging.reserve_all());
+        local.prior = Some(Prior {
+            holders: HashMap::from([(
+                self_pid,
+                PriorHolder {
+                    pidfd: Some(pidfd),
+                    start: stale_start,
+                    verified: false,
+                    legacy: false,
+                    nonce: None,
+                },
+            )]),
+            opaque_holders: Vec::new(),
+            pid_zero_holders: HashSet::new(),
+            pid_zero_deadline: Instant::now() + PID_ZERO_HOLD,
+            _extents: extents,
+        });
+        local.held.store(true, std::sync::atomic::Ordering::Release);
+
+        // While /proc/<pid>/stat remains transiently unreadable, keep the hold and stay unverified.
+        local.poll_prior_with(Instant::now(), |_| None);
+        assert!(local.held_for_previous_run());
+        assert!(!local.prior.as_ref().unwrap().holders[&self_pid].verified);
+
+        // Once /proc/<pid>/stat becomes readable and reports a different start time, release the hold
+        // even though the live pidfd has not exited.
+        local.poll_prior_with(Instant::now(), |_| Some(actual_start));
+        assert!(
+            !local.held_for_previous_run(),
+            "unverified pidfd must release hold once PID reuse is observed"
+        );
+
+        // Verified pidfd stays on the fast pidfd_exited path without re-reading /proc/<pid>/stat.
+        let (pidfd2, _) = watch_pid(self_pid);
+        let mut holder = PriorHolder {
+            pidfd: pidfd2,
+            start: actual_start,
+            verified: false,
+            legacy: false,
+            nonce: None,
+        };
+        assert!(!Local::prior_holder_gone(self_pid, &mut holder, |_| Some(actual_start)));
+        assert!(holder.verified);
+        let mut called = false;
+        assert!(!Local::prior_holder_gone(self_pid, &mut holder, |_| {
+            called = true;
+            Some(stale_start)
+        }));
+        assert!(!called, "verified pidfd must not re-read /proc/<pid>/stat");
+    }
+
+    #[test]
+    fn settle_prior_holder_noop_when_absent_and_fails_closed_on_write_error() {
+        let name = instance("settle-prior-only");
+        let pid = std::process::id();
+        let (mut first, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let dir = first.directory().to_path_buf();
+        // Non-prior channel-only settle must be a no-op and leave holders untouched.
+        first.settle_prior_holder(pid, None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(HOLDERS_FILE)).unwrap(), "");
+        // Now record a real shared-memory holder and crash.
+        first.accept(1, pid, None).unwrap();
+        drop(first);
+
+        let mut second = reopen(&name);
+        assert!(second.held_for_previous_run());
+
+        // Obstruct holders.tmp so settlement write fails closed without releasing the hold.
+        let holders_tmp = dir.join("holders.tmp");
+        fs::create_dir(&holders_tmp).unwrap();
+        assert!(second.settle_prior_holder(pid, None).is_err());
+        assert!(second.held_for_previous_run());
+        fs::remove_dir(&holders_tmp).unwrap();
+
+        // Retry settles the prior hold WITHOUT recording pid as a new shm holder.
+        second.settle_prior_holder(pid, None).unwrap();
+        assert!(!second.held_for_previous_run());
+        drop(second);
+
+        // Second restart while the same live process is still running must NOT hold regions.
+        let third = reopen(&name);
+        assert!(!third.held_for_previous_run());
     }
 }

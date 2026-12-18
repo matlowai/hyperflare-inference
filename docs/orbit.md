@@ -102,8 +102,13 @@ exclusions through `plan_resolved_core`):
 Placement prints each member's node, GPU, and cache state before payload transfer, applies
 explicit or saved memory limits (inheriting controller `[memory] reserve` when unset) and
 integrated-GPU host reserves to both payload-format and legacy single-deployment cores, and
-does not verify ring adjacency (ring routing follows selected rank order). `--dry-run` stops
-here without launching or writing saved groups.
+does not verify ring adjacency (ring routing follows selected rank order). For multi-deployment
+cores when `--deployment` and `--tensor-parallel` are omitted, Orbit evaluates resident
+deployments before offload, preferring an exact match to explicit multi-host node lists
+(`--nodes`, `--cluster`, or saved `[[group]] nodes`, which take precedence and target multi-host
+TP) or `--gpus` alone (which targets single-host TP) and wider fitting multi-host tensor-parallel
+sizes before falling through to smaller deployments when fewer nodes are available. `--dry-run` stops here without launching or writing
+saved groups.
 
 ## Launching, lifecycle, and groups
 
@@ -141,8 +146,10 @@ definition (core, `serving`, `rank_zero`, nodes, GPUs, ring/chain, `roce_hairpin
 `transfer_streams`, publisher profiles, trust store, and executable override, with local
 paths absolute) to `orbit.toml` after placement validation and before `RUN` so startup
 failures can be retried (`roce_hairpin` defaults to `false` when absent in pre-existing
-records so saved ring/chain groups retain CPU proxy relaying unless updated). Saved
-`serving` and `rank_zero` words precede CLI overrides; `--no-advertise` saved in
+records so saved ring/chain groups retain CPU proxy relaying unless updated). An explicit
+`--roce-ring` or `--roce-chain` replaces the saved topology; `--roce-proxy` or
+`--roce-hairpin` can change only the relay mode on a saved topology. Saved `serving` and
+`rank_zero` words precede CLI overrides, including `--kv-cache-extend off`; `--no-advertise` saved in
 `rank_zero` stays sticky until removed from `orbit.toml`. When neither CLI nor saved group
 specifies `--memory-limit`, `orbit run` inherits `[memory] reserve` from controller config at
 launch without writing it into `serving` (explicit saved or CLI `--memory-limit` wins). Merged
@@ -164,7 +171,12 @@ Agents own rank processes across controller disconnect, sleep, or crash. Ctrl-C 
 `orbit run` stops the group; Ctrl-C in `orbit attach` detaches only. `orbit stop` sends
 `STOP` (`SIGTERM`) to rank zero first and waits for `EXIT` so collectives drain; peers still
 running 30 seconds after rank zero exits receive `STOP` (peers are not signaled during
-drain). Because `flare-agent.service` sets no `KillMode`, systemd's default `control-group`
+drain). `orbit sleep [--cluster NAME] [--level 1|2] [--timeout SECS] [GROUP]` and
+`orbit wake [--cluster NAME] [GROUP]` target rank zero of matching running groups over
+authenticated `SLEEP` and `WAKE` frames (negotiated via `Hello.sleep` within protocol 7);
+rank zero's agent forwards the request to rank zero's local HTTP `/v1/sleep` or `/v1/wake_up`
+endpoint (using rank zero's configured bearer key when present), and rank zero coordinates
+peer ranks over the serving rank channel. Because `flare-agent.service` sets no `KillMode`, systemd's default `control-group`
 stops running ranks on service stop or restart (including `flare agent install`). Neither
 failed ranks nor saved groups auto-restart after failure or reboot. Run history is held in
 agent memory and lost on agent restart (including failed logs): successful runs expire after
@@ -179,13 +191,28 @@ rather than zero), falling back to `/proc/meminfo` (`MemTotal` / `MemAvailable`)
 integrated GPUs lacking NVML memory queries, and report cgroup-clamped host RAM
 (`host_memory_total`, `host_memory_free`) in `STATUS`.
 Grant members expose listed GPU UUIDs via `CUDA_VISIBLE_DEVICES` as contiguous local
-ordinals, allowing disjoint groups per host while rejecting held GPUs; empty `gpus` claims
-the entire node exclusively. Single-host TP grants set `single_host: true` (one PCIe
-process, no rendezvous); multi-host grants run one rank per node over RoCEnante. An agent
-sampler reads GPUs every 1 second and scrapes local rank zero's `/metrics?format=json` (via
-loopback for wildcard binds); `orbit dashboard` polls `METRICS` every 500 ms and displays
-estimated weight bandwidth (verification steps/s times declared decode weight bytes), not a
-hardware counter.
+ordinals, rejecting GPUs held by awake running groups or multi-host groups while permitting
+single-host sleeping standby groups on overlapping GPUs; empty `gpus` claims the entire node
+exclusively while awake. Before launching onto GPUs with a single-host sleeping standby or
+forwarding `WAKE`, the agent refreshes overlapping sleeping groups' `/metrics?format=json`
+state (failing closed to awake on scrape failure), rejects waking a group whose GPUs overlap
+another awake or waking running group, and reserves exclusivity while `/v1/wake_up` is in
+flight. Orbit rejects concurrent `WAKE` or `SLEEP` frames targeting a group whose `/v1/wake_up`
+is already in flight. Orbit's `WAKE` conflict guard covers Orbit-mediated wakes only; `--wake-on-request`
+wakes directly inside Helios without consulting Orbit, so operators sharing a GPU across Orbit
+standbys should coordinate wakes externally (for example, through a router calling `/v1/sleep`
+and `/v1/wake_up` or `flare orbit wake`). Single-host TP grants set `single_host: true` (one
+PCIe process, no rendezvous); multi-host grants run one rank per node over RoCEnante. An agent
+resolves rank zero's local HTTP base and metrics URLs from `--host`/`--port` falling back to
+`[server]` in `config.toml` (via loopback for wildcard binds, failing launch if an explicit
+`--config` or malformed `config.toml` cannot be loaded), reads GPUs every 1 second, scrapes
+`/metrics?format=json` (recording live `sleep` state alongside `SLEEP`/`WAKE` frames), and
+reports non-shareable GPU holders (`gpu.group`: awake running groups and multi-host groups,
+including sleeping multi-host groups), sleeping groups (`gpu.sleeping_groups`), and per-group
+`sleeping` / `sleep_level` in `STATUS` and `METRICS` (with `orbit status`, `orbit ls`, and
+`orbit dashboard` applying rank zero's sleep state across every rank of a multi-host group).
+`orbit dashboard` polls `METRICS` every 500 ms and displays estimated weight bandwidth
+(verification steps/s times declared decode weight bytes), not a hardware counter.
 
 ## Core caching
 
@@ -195,8 +222,11 @@ cache (`--core-cache`, then `[paths].core_cache`, then `~/.cache/flare/cores`: `
 `sources/` with `orbit:<dir>`, `<export>-complete`, `<export>-rank<R>`, and `staging/orbit/`).
 Every launched rank receives `--core-cache` pointing at that root. Both `orbit push` and
 serving bootstrap publish verified rank slices under `<export>-rank<R>` with `.verified` and
-`.flare-verified.json` markers so later launches skip re-transfer. Peers store sparse rank
-files (inspect with `du`); `NODE:PATH` sources outside cache are read in place.
+`.flare-verified.json` markers so later launches skip re-transfer; peer serving receivers also
+reuse complete pre-staged entries (`<export>-complete` and envelope-matching entries in `models/`)
+and verified `blobs/` companions directly through `helios/src/core/cache.rs` before fetching
+missing files over CX7. Peers store sparse rank files (inspect with `du`); `NODE:PATH` sources
+outside cache are read in place.
 
 Running groups and active controller sessions hold `flock` leases on published entries.
 Receiving cores never evicts published entries under `models/`; unleased abandoned
@@ -205,11 +235,18 @@ Receiving cores never evicts published entries under `models/`; unleased abandon
 unpinned files in `~/.cache/flare/bin/`. Flat rank directories directly under `<core-cache>/`
 are not auto-migrated.
 
-`flare orbit push CORE --to NODE,... [--roce-ring | --roce-chain]` stages cores without
-launching ranks or sending executables: with exact rank count `N` for an `N`-rank multi-host
-core, node 0 gets the complete core and peers get rank slices in listed order; any other node
-count (and any single-host core) stages the complete core on every node, skipping nodes that
-already hold the source outside cache.
+`flare orbit push CORE --to NODE,... [--rank RANK | --roce-ring | --roce-chain]` stages
+cores without launching ranks or sending executables: without `--rank`, exact rank count `N`
+for an `N`-rank multi-host core (preferring a deployment whose tensor-parallel size matches
+`--to` when a multi-TP core is pushed without `--deployment` or `--tensor-parallel`) stages the
+complete core on node 0 and peer rank slices in listed order, while any other node count (and
+any single-host core) stages the complete core on every node. Passing `--rank RANK` overrides the target-count rule for any target list
+(`--rank 0` stages the complete core; `--rank R` with `R > 0` stages only rank `R`'s payload
+slice; `--rank` cannot be combined with `--roce-ring` or `--roce-chain`). Nodes already
+holding the source outside cache are skipped. Before publication, Orbit and peer rank staging
+deduplicate verified companion payloads into `blobs/`. `HAVE`'s optional `envelope_digest`,
+`tensor_parallel`, and `deployment_id` fields enable canonical reuse within protocol 7 while
+remaining backward-compatible with older agents.
 
 ## Transport, grants, and security
 
@@ -221,7 +258,10 @@ frames up to hundreds of GiB, and one encryption thread per connection. Unknown 
 `PAIR`. Frame tags live in [`flare-cli/src/orbit/mod.rs`](../flare-cli/src/orbit/mod.rs).
 
 Controllers and agents must match exact protocol version `7`; `HELLO` negotiates optional
-`executable`, `download_progress`, and `roce_hairpin` flags within version 7. `roce_hairpin`
+`executable`, `download_progress`, `roce_hairpin`, and `sparse_transfer` flags within version 7.
+`sparse_transfer` advertises support for sparse byte ranges on digest-named primaries and shared
+companions (older protocol-7 agents omitting it fall back to whole-file transfer during multi-host
+staging and return an upgrade error on explicit `--rank` pushes that require sparse digest files). `roce_hairpin`
 advertises that an agent reads `Grant.roce_hairpin`, passing `--roce-hairpin` for
 hardware-hairpin ring/chain grants (so pre-hairpin `--executable` binaries fail fast rather
 than silently running CPU relay) and `--roce-proxy` when `roce_hairpin == false`; both
@@ -268,6 +308,31 @@ pair nodes, issue grants, or advance controller sets. `flare orbit forget NODE` 
 the local orbit file without revoking authorization or stopping ranks; `flare agent reset`
 clears authorized controllers and pairing codes while keeping the node key, caches, and
 running ranks. RDMA collectives and preparation TCP are unencrypted and require a trusted
-fabric. Orbit does not configure RoCE interfaces, routes, or firewalls; agent discovery,
-preflight fabric checks, agent-driven preparation, and automatic saved-group reconciliation
-are not implemented.
+fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
+
+## Phase 2 workflows: discovery, fabric check, prepare, and apply
+
+- **Agent discovery (`flare orbit discover`, `flare agent [--no-mdns]`):** When `flare agent`
+  binds a non-loopback address (including its default `0.0.0.0:29900`), it multicasts
+  `_flare-agent._tcp.local.` on the local link with live TXT fields (`v`, `fp`, `paired`,
+  `gpu`, `rails`) unless `--no-mdns` is passed. `flare orbit discover [--timeout N]` browses
+  LAN agents, and `flare orbit pair` verifies advertised fingerprints when resolving mDNS
+  targets.
+- **Fabric check (`flare orbit check`, `FABRIC_CHECK` frame 26):** Plans RoCE routes via
+  the same shape and rail count as serving. Ring and chain default to hardware hairpinning
+  (2 to 4 ranks); `--roce-proxy` selects CPU relaying (2 to 16 ranks). The check validates the
+  proposed ring or listed chain order, then exercises direct IPv4 rails with authenticated
+  TCP probes. NIC transit routes are planned but not TCP-probed. `--roce-ring --write`
+  saves only the order, not the relay mode, after whole-shape planning and direct-rail checks
+  succeed. Use the same topology and relay options when serving. TCP
+  reachability does not qualify RDMA queue pairs or hardware forwarding (see [TODO.txt](TODO.txt)).
+- **Agent-managed preparation (`flare orbit prepare`, `PREPARE` frame 27):** Verifies uniform
+  `[preparation] checkout` source identity across ranks, distributes an ephemeral `0600`
+  32-byte token passed via `--checkpoint-token-file`, streams bounded logs, and tears down
+  process groups cleanly on cancellation. Full multi-node GPU TP4 export and serving
+  qualification remains open (see [TODO.txt](TODO.txt)).
+- **Declarative reconciliation (`flare orbit apply [--dry-run]`):** Matches running groups
+  against saved `[[group]]` definitions using `GroupSpec::digest()` (`specs_match_for_digest`,
+  `STATUS` `spec_digest` / `supports_spec_digest`), refuses mixed legacy fleets before
+  stopping any group, keeps `--dry-run` strictly read-only (zero `DOWNLOAD` RPCs, trust-store
+  writes, or `CONTROLLERS` sync), and collects start errors across all planned starts.

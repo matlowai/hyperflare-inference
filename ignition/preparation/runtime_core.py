@@ -97,6 +97,75 @@ def _cuda_driver() -> _Cuda:
 
 
 
+def _graph_operation_kind_name(raw_kind) -> str | None:
+    """Resolve a GraphContract `kind` int or enum string to its lowercase GraphSignature kind."""
+    from . import runtime_core_pb2 as pb
+
+    if isinstance(raw_kind, str):
+        return raw_kind.lower()
+    if type(raw_kind) is int:
+        try:
+            return pb.GraphOperation.Name(raw_kind).lower()
+        except ValueError:
+            return None
+    return None
+
+
+def _populate_default_text_outputs(server, execution):
+    """Populate default frame-telemetry OutputBindings on text cores whose graphs declare none.
+
+    Returns a shallow copy without mutating ``server`` so recipes that predate explicit
+    ``GraphContract.outputs`` automatically emit typed ``TEXT_TOKENS``, ``LOGPROBS``, and
+    ``PROMPT_LOGPROBS`` bindings on wire.
+    """
+    from .contract import _TEXT_FORWARD_KINDS, text_outputs
+
+    if not isinstance(server, Mapping) or not isinstance(execution, Mapping):
+        return server
+    model_contract = server.get("model_contract")
+    if not isinstance(model_contract, Mapping):
+        return server
+    vocabulary = model_contract.get("vocabulary")
+    if type(vocabulary) is not int or vocabulary <= 0:
+        return server
+    graphs = model_contract.get("graphs")
+    if not isinstance(graphs, list) or not graphs:
+        return server
+    if any(
+        isinstance(graph, Mapping)
+        and _graph_operation_kind_name(graph.get("kind")) in _TEXT_FORWARD_KINDS
+        and graph.get("outputs")
+        for graph in graphs
+    ):
+        return server
+    buffers = execution.get("buffers")
+    if not isinstance(buffers, list):
+        return server
+    buffer_names = {buf.get("name") for buf in buffers if isinstance(buf, Mapping)}
+    has_logprobs = "completion_logprobs" in buffer_names
+    has_prompt_logprobs = "prompt_logprobs" in buffer_names
+    updated_graphs = []
+    changed = False
+    for graph in graphs:
+        if not isinstance(graph, Mapping):
+            updated_graphs.append(graph)
+            continue
+        kind_name = _graph_operation_kind_name(graph.get("kind"))
+        default_outputs = (
+            text_outputs(kind_name, logprobs=has_logprobs, prompt_logprobs=has_prompt_logprobs)
+            if kind_name is not None
+            else []
+        )
+        if default_outputs:
+            updated_graphs.append({**graph, "outputs": default_outputs})
+            changed = True
+        else:
+            updated_graphs.append(graph)
+    if not changed:
+        return server
+    return {**server, "model_contract": {**model_contract, "graphs": updated_graphs}}
+
+
 class RuntimeCore:
     """Metadata adapter retaining captured graph and allocation owners during native export."""
 
@@ -125,6 +194,7 @@ class RuntimeCore:
         # Absent cache configuration stays absent: the native exporter owns
         # default destination and cache selection.
         cache = _OPTIONS.get()
+        server = _populate_default_text_outputs(server, execution)
         request = dict(path=str(path), context=context, graphs=_graphs(graphs, recorder=self.recorder),
             allocations=[asdict(a) for a in self.allocations], kernels=[asdict(k) for k in self.kernels],
             modules={name: str(path) for name,path in self.modules.items()},
@@ -211,6 +281,41 @@ def _executable_instantiation_flags(graph) -> int:
     return int(flags.value)
 
 
+def _validated_executable_instantiation_flags(graph) -> int:
+    """Read and validate the CUDA instantiation bitmask on a live ``CUgraphExec`` handle."""
+    prior_flags = _executable_instantiation_flags(graph)
+    if (
+        type(prior_flags) is not int
+        or prior_flags < 0
+        or prior_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
+    ):
+        raise ValueError("captured graph executable carries unsupported CUDA instantiation flags")
+    return prior_flags
+
+
+def validate_instantiation_flags(flags: int) -> int:
+    """Validate CUDA graph instantiation flags permitted by Helios export."""
+    if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
+        raise ValueError("graph instantiation flags may only select automatic free and node priority")
+    return flags
+
+
+def validate_retained_template(graph) -> int:
+    """Verify ``graph`` retains a live CUDA graph template suitable for custom instantiation flags."""
+    if isinstance(graph, RecordedExportGraph) or getattr(graph, "_flare_graph_metadata", None) is not None:
+        raise ValueError("graph instantiation flags require a retained CUDA graph template")
+    raw_graph = getattr(graph, "raw_cuda_graph", None)
+    if not callable(raw_graph):
+        raise ValueError("graph instantiation flags require a retained CUDA graph template")
+    try:
+        template = int(raw_graph())
+    except RuntimeError as error:
+        raise ValueError("graph instantiation flags require a retained CUDA graph template") from error
+    if not template:
+        raise ValueError("graph instantiation flags require a retained CUDA graph template")
+    return template
+
+
 def record_export_graph(
     graph,
     storage,
@@ -231,21 +336,13 @@ def record_export_graph(
     live executable or recorded metadata.
     """
     if instantiation_flags is not None:
-        if (
-            type(instantiation_flags) is not int
-            or instantiation_flags < 0
-            or instantiation_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
-        ):
-            raise ValueError("graph instantiation flags may only select automatic free and node priority")
-        if getattr(graph, "_flare_graph_metadata", None) is not None:
-            raise ValueError("graph instantiation flags require a retained CUDA graph template")
-        try:
-            template = int(graph.raw_cuda_graph())
-        except RuntimeError as error:
-            raise ValueError("graph instantiation flags require a retained CUDA graph template") from error
-        if not template:
-            raise ValueError("graph instantiation flags require a retained CUDA graph template")
+        validate_instantiation_flags(instantiation_flags)
+        validate_retained_template(graph)
     pools = (storage.pool, storage.graph_pool)
+    for attr in ("_cublas_workspace_pool", "_retained_pool"):
+        extra_pool = getattr(storage, attr, None)
+        if extra_pool is not None:
+            pools = (*pools, extra_pool)
     owned = {pool.id for pool in pools}
     if not set(graph.pools()) <= owned:
         raise ValueError("export graph uses a CUDA pool without an external owner")
@@ -256,13 +353,7 @@ def record_export_graph(
     if hasattr(graph, "_flare_instantiation_flags"):
         delattr(graph, "_flare_instantiation_flags")
     if instantiation_flags is not None:
-        prior_flags = _executable_instantiation_flags(graph)
-        if (
-            type(prior_flags) is not int
-            or prior_flags < 0
-            or prior_flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS
-        ):
-            raise ValueError("captured graph executable carries unsupported CUDA instantiation flags")
+        prior_flags = _validated_executable_instantiation_flags(graph)
         graph._flare_instantiation_flags = prior_flags | instantiation_flags
     return graph
 
@@ -330,11 +421,8 @@ def _graphs(graphs, *, recorder=None):
             continue
         flags = getattr(graph, "_flare_instantiation_flags", None)
         if flags is not None:
-            if type(flags) is not int or flags < 0 or flags & ~PERMITTED_CUDA_GRAPH_INSTANTIATE_FLAGS:
-                raise ValueError("graph instantiation flags may only select automatic free and node priority")
-            template = int(graph.raw_cuda_graph())
-            if not template:
-                raise ValueError("graph instantiation flags require a retained CUDA graph template")
+            validate_instantiation_flags(flags)
+            template = validate_retained_template(graph)
             result.append(dict(name=name, graph=template, instantiate_flags=flags, **extra))
             continue
         executable = int(graph.raw_cuda_graph_exec())
@@ -377,7 +465,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     from .tensor_metadata import live_metadata
     from .core_snapshot import _OPTIONS
     from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
-    from .memory_inventory import collect_inventory, print_inventory
+    from .host_memory import release_unused
+    from .memory_inventory import collect_inventory, print_inventory, summarize_cuda_segments
 
     if storage.error is not None:
         raise RuntimeError("native core allocator failed") from storage.error
@@ -388,9 +477,35 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     dynamic = tuple(storage.dynamic_regions)
     zero_ranges = [(address, size) for address, size in prepared.export_zero_ranges
         if not any(region.address <= address < region.address + region.extent for region in dynamic)]
-    zero_ranges.extend((segment["address"], segment["total_size"])
-                       for segment in storage.graph_pool.snapshot(include_traces=False))
-    inactive = storage.unused_ranges()
+    zero_pool_ids = {tuple(storage.graph_pool.id)}
+    ws_pool = getattr(storage, "_cublas_workspace_pool", None)
+    if ws_pool is not None:
+        zero_pool_ids.add(tuple(ws_pool.id))
+    warmup_pool = getattr(storage, "_warmup_pool", None)
+    if warmup_pool is not None:
+        zero_pool_ids.add(tuple(warmup_pool.id))
+    # Filter unfiltered memory_snapshot() in Python (avoids PyTorch 2.14.1 mempool_id refcount
+    # underflow when pool_id[1] > 256) and mark live cuBLAS workspace scratch initialize="zero".
+    import torch
+
+    # Collect unreachable cycles before the single allocator snapshot so zero_ranges,
+    # inactive ranges, and segment_summary observe the same live PyTorch segments.
+    release_unused()
+    snapshot = torch.cuda.memory_snapshot(include_traces=False)
+    zero_ranges.extend(
+        (segment["address"], segment["total_size"])
+        for segment in snapshot
+        if segment.get("device") == storage.device
+        and tuple(segment.get("segment_pool_id", ())) in zero_pool_ids
+    )
+    segment_summary = summarize_cuda_segments(
+        snapshot,
+        device=storage.device,
+        graph_pool_id=storage.graph_pool.id,
+    )
+    inactive = storage.unused_ranges(snapshot=snapshot)
+    del snapshot
+    release_unused()
     zero_ranges.extend((start, end - start) for start, end in inactive)
     transports = [runtime.native_description() for runtime in storage.transports]
     for runtime in storage.transports:
@@ -411,7 +526,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     allocations.extend(Allocation(region.name, region.address, region.extent, alignment=storage.granularity,
         initialize="zero", preserve_address=True, sizing=dict(capacity=region.group,
         unit_bytes=region.unit_bytes, maximum=region.maximum,
-        minimum=getattr(region, "minimum", 0))) for region in dynamic)
+        minimum=getattr(region, "minimum", 0),
+        pin_in_device=bool(getattr(region, "pin_in_device", False)))) for region in dynamic)
     numeric_bounds = [*allocations, *(Allocation(f"recorded-{address}", address, size)
         for address, (size, kind) in images.allocations.items() if kind == "device")]
     numeric, parameter_layouts = live_metadata(
@@ -423,7 +539,15 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     # Absent cache configuration stays absent; the native exporter decides.
     cache = _OPTIONS.get()
     extra_modules = {}
+    if getattr(prepared, "async_transfers", ()) and torch.cuda.get_device_capability(storage.device) == (8, 9):
+        from .cubin import compile_cubin
+
+        source = Path(__file__).with_name("queued_upload_sm89.ptx")
+        kernel_cache = None if cache is None else cache.kernel_cache
+        extra_modules[source.stem] = str(compile_cubin(source, (8, 9), kernel_cache, "queued_upload"))
     server = None if bundle_only else {**prepared.server_config, **options}
+    if server is not None and "sampling_defaults" in server and server["sampling_defaults"] is None:
+        server = {key: value for key, value in server.items() if key != "sampling_defaults"}
     model_contract = prepared.server_config.get("model_contract")
     has_codec_layout = (
         isinstance(model_contract, dict)
@@ -446,6 +570,8 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             cache_copy["codec_layout"] = layout_copy
             contract_copy["cache"] = cache_copy
             server = {**server, "model_contract": contract_copy}
+    execution_manifest = prepared.export_manifest()
+    server = _populate_default_text_outputs(server, execution_manifest)
     request = dict(path=str(path), context=context, rank=storage.rank, granularity=storage.granularity,
         world_size=storage.world, local_ranks=storage.local_ranks,
         publisher=_publisher_metadata(publisher),
@@ -457,7 +583,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
         events=prepared.export_events, numeric=numeric, inactive=inactive,
         parameter_layouts=parameter_layouts, zero_ranges=zero_ranges, transports=transports,
         device_address_floor=storage.EXTERNAL_FLOOR if storage.integrated else 0,
-        execution=prepared.export_manifest(), server=server,
+        execution=execution_manifest, server=server,
         external_extents=[
             {
                 "channel": ch.name,
@@ -485,7 +611,27 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     core = RuntimeCore(allocations=allocations, modules={}, kernels=(), owners=(prepared, storage, images))
     core.source_path = Path(path)
     core._capture(request, core.owners, images.native)
-    core.memory_inventory = collect_inventory(prepared, storage, core, external=core.external)
+    del (
+        request,
+        numeric,
+        parameter_layouts,
+        zero_ranges,
+        allocations,
+        numeric_bounds,
+        execution_manifest,
+        server,
+        transports,
+        inactive,
+        extra_modules,
+    )
+    release_unused()
+    core.memory_inventory = collect_inventory(
+        prepared,
+        storage,
+        core,
+        external=core.external,
+        segment_summary=segment_summary,
+    )
     if publisher is not None:
         print_inventory([core.memory_inventory], console=getattr(progress, "console", None))
     return core

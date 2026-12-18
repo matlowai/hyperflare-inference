@@ -83,6 +83,7 @@ impl ExecutionWorker {
                         };
                     }
                 };
+                flare_eos::prefer_high_capacity_cpus();
                 let _ = ready_sender.send(Ok(()));
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     while let Ok(command) = receiver.recv() {

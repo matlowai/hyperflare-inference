@@ -62,7 +62,7 @@ impl PreparedTables {
         let mut events = HashSet::new();
         let mut tables = Vec::new();
         let mut total_bytes = 0usize;
-        for source in sources {
+        for (table_idx, source) in sources.iter().enumerate() {
             if source.heads == 0
                 || source.heads > 64
                 || source.event.is_empty()
@@ -117,12 +117,14 @@ impl PreparedTables {
                 .map(|(plane, _)| validate_plane(plane))
                 .transpose()?;
             tables.push(Table {
+                layer: table_idx as u32,
                 planes: Planes {
                     weights: weights_plane,
                     scales: scales_plane,
                 },
                 partition: None,
                 heads: source.heads,
+                per_rank: false,
                 weights: source.weights.clone(),
                 scales: source.scales.as_ref().map(|(_, name)| name.clone()),
                 hashes: source.hashes.clone(),
@@ -212,8 +214,16 @@ impl PreparedTables {
         self.data
             .iter()
             .flat_map(|(weights, scales)| {
-                std::iter::once(weights.descriptor())
-                    .chain(scales.as_ref().map(|plane| plane.descriptor()))
+                std::iter::once(
+                    weights
+                        .descriptor()
+                        .expect("prepared resident weights plane must be memfd-backed"),
+                )
+                .chain(scales.as_ref().map(|plane| {
+                    plane
+                        .descriptor()
+                        .expect("prepared resident scales plane must be memfd-backed")
+                }))
             })
             .collect()
     }
@@ -320,6 +330,7 @@ impl PreparedTables {
                 manifest.context,
                 manifest.device,
                 stats,
+                None,
                 false,
             )?,
             rank: 0,

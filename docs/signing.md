@@ -87,17 +87,20 @@ is needed).
 Signing verifies source signatures and stored payloads, then signs deployments
 and ranks under the production identity with a fresh core ID—preserving weight
 bytes, recorded licenses, and prepared execution contracts while keeping weight
-identities independent of executables. Executable resources are authenticated,
-decoded, and re-encoded as independent zstd level-3 frames (exact decoded bytes;
-compressed bytes may change). Output uses directory canonical form (use
-`convert --form packed` for a single-file core); logical-resource containers are
-rejected and require re-export. Invalid cores fail before publication.
+identities independent of executables. Executable resources are authenticated
+against their signed `chunk_sha256` commitments and verified for single-frame
+zstd decodability and `decoded_nbytes`, while preserving compressed executable
+companions verbatim without recompression (keeping executable `PayloadId`s
+unchanged). Output uses directory canonical form (use `convert --form packed`
+for a single-file core); logical-resource containers are rejected and require
+re-export. Invalid cores fail before publication.
 
 No checkpoint reload, compilation, graph capture, or GPU access is needed.
-Signing hashes every source payload once across up to eight concurrent workers
-(hard-linking deterministic wrappers on the same filesystem, copying otherwise),
-stages temporary decoded executables in a private sibling directory removed on
-exit (a forced kill may leave it), and leaves the source core intact.
+Signing hashes every unique source payload once across up to eight concurrent
+workers (hard-linking deterministic wrappers on the same filesystem, or
+stream-copying and hashing in one pass otherwise), reports three stderr progress
+rows (`Verify source core`, `Install and verify payloads`, and `Publish core`),
+and leaves the source core intact.
 Multi-deployment signed cores are produced directly by
 `ignition export --tp N[,N...]` (or recipe-declared multi-variant export) with
 canonical LCM weight sharing ([Ignition CLI flags](cli-design.md#31-ignition-command-line-flags));

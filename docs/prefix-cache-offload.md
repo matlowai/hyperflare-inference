@@ -73,24 +73,39 @@ Locking and routing in `gpu` mode:
   windows into maximal GPU-batched, CPU-batched, and singleton runs so
   interleaved `Literal` or CPU-routed pages do not disable GPU batching for
   following `GKV1` pages.
-- Foreground GPU restores non-blockingly try-lock the codec mutex and
-  `CopyEngineGate::try_enter_offload_batch`, falling back immediately to the CPU
-  worker pool without blocking or consuming a gate wave token when a background
-  capture or peer-copy graph holds the resource. Smaller (`< 256 KiB`)
-  non-matrix `GKV1` and all `ZKV1` restores decode on the CPU pool over async
-  H2D DMA.
+- Foreground GPU restores check `CopyEngineGate::would_wait_offload` and probe
+  `codec.try_lock()` before running CPU CRC32 verification and packet header
+  parsing (`PreparedDecodeUnit`/`PreparedDecodeBatch`) unlocked, stage packet
+  bytes and header tables into pinned host buffers under `codec.try_lock()`
+  without holding `CopyEngineGate`, and acquire
+  `CopyEngineGate::try_enter_offload_batch(OffloadPriority::Urgent)` strictly
+  around CUDA H2D upload, decode kernels, and stream synchronization. When the
+  per-rank GPU codec mutex or `CopyEngineGate` is contended at probe time,
+  restores fall back immediately to the CPU worker pool without blocking,
+  repeating CRC32 work, or consuming a gate wave token (a race that loses
+  `codec.try_lock()` or `try_enter_offload_batch` after `prepare` still falls
+  back safely to CPU decoding). Smaller (`< 256 KiB`) non-matrix `GKV1` and all
+  `ZKV1` restores decode on the CPU pool over async H2D DMA.
 
 Both `cpu` and `gpu` modes advertise `[ZKV1, GKV1]` across single-process local
-tiers, single-process pools (including single-host `TP >= 2`), and standalone
-multi-host `--rank` local disk (mismatched rank modes fail startup handshake).
-Multi-host `--rank` combined with `--prefix-cache-pool` rejects active
-compression at startup, and `selene-manager` negotiates raw-only and excludes
-packed records (including all-literal v4) for multi-process sessions. Running
+tiers, single-process pools (including single-host `TP >= 2`), standalone
+multi-host `--rank` local disk, and multi-host `--rank` + `--prefix-cache-pool`
+(both pool-only and combined with local `--prefix-cache-disk`; rank rendezvous
+and `RankAttach` handshakes reject mismatched compression modes across ranks at
+startup, and rank 0 merges per-rank v4/literal metadata into world-wide packed
+offers for pool puts and host-tier exports). Multi-process packed pool paths
+(pool-only and combined with local disk, using `ZKV1` wire envelopes over shared
+memory and per-rank TCP) are exercised in in-process CPU tests (single-process
+tests additionally cover mixed `ZKV1` and `GKV1` profiles); spawned-process
+packed pool runs and physical multi-host GPU serving (live CUDA `GKV1`
+encode/decode across distinct hosts) require separate qualification. Running
 with `off` incurs zero codec overhead, misses packed pool records, and **prunes
 v4 `.ckpt` files** during startup scan of an exclusive local
-`--prefix-cache-disk` directory. Any `selene-manager` sharing a root with codec
-writers must support v4 envelopes; a non-v4 manager deletes unrecognized v4
-files during recovery.
+`--prefix-cache-disk` directory. With compression enabled, each rank excludes
+v4 files that require a decoder outside its receive profiles. A truncated row
+requires no decoder. Any `selene-manager` sharing a root with codec writers must
+support v4 envelopes; a non-v4 manager deletes unrecognized v4 files during
+recovery.
 
 ## 1. Scope and configurations
 
@@ -138,16 +153,21 @@ record):
   host RAM while providing CPU-mapped `O_DIRECT` staging. Disk intake targets
   `2 × (WINDOW_PAGES + row_slots)` directly (never shrinks or warns); concurrent
   disk restores and stores serialize through those two streaming windows
-  (`StoreOutcome::Retry(StoreReason::Queue)` only when `RECORDS_IN_FLIGHT`
-  fills).
+  (`StoreOutcome::Retry(StoreReason::Queue)` for writes, and admission-side
+  inbound-slot waiting via `HostStore::can_fetch` for reads when
+  `RECORDS_IN_FLIGHT` fills).
 - **CPU image inputs and device page-table budget:** when a core declares image
   inputs, one eighth of the warm budget (rounded down to 4 KiB) goes to ordinary
   CPU memory for prepared inputs and the rest holds checkpoint slots (text-only
   cores give all warm bytes to checkpoints), plus a separate bounded CPU input
   serialization window even at warm `0`. Cache sizing reserves **1/512 of host
   memory mapped into each GPU** (for CUDA VMM page tables: a rank's share of a
-  split pool, or the whole registered pool including intake) plus 16 MiB for
-  transfer streams.
+  split pool, or the whole registered pool including intake) plus a per-owner
+  device margin for transfer streams and driver allocations: **6 MiB per owner**
+  for uncompressed (`off`) and CPU-compressed (`cpu`) offload, and **16 MiB per
+  owner** for GPU-compressed (`gpu`) offload—charged once for local tiers and
+  once for a remote pool (**12 MiB** total for `off`/`cpu` or **32 MiB** total
+  for `gpu` when both are enabled).
 
 ## 2. Design
 
@@ -194,26 +214,54 @@ complete page chain, tail count, bucket digest, and row slot.
   terminal skip for a disk-only store; `Oversize` covers records (with required
   ancestors) that cannot fit the disk limit.
 - `Retry` takes no copy; `Deferred` releases the pin and schedules retry after
-  store progress. Before re-submitting a deferred `StoreReason::Slabs`
-  publication, the worker checks `can_retry_slabs` (`CompositeStore` returns
+  store progress. On store progress, one resident `StoreReason::Queue` retry
+  (across `DiskStore`, `CompositeStore`, and `PooledStore`) may precede ordinary
+  publications: the worker prefers the deepest consumed prefix (FIFO on ties)
+  and resolves to its rootmost pending ancestor in the pass so a child never
+  precedes an unsubmitted parent or compaction heir. After a promoted copy
+  queues, at least one ordinary copy must queue before another promotion (reset
+  on sleep drain). Waiting holds no GPU pin and does not reserve capacity
+  against restores or admission; an evicted candidate is still abandoned. Prefix
+  depth is a scheduling heuristic, not a measured prefill-time estimate. Before
+  re-submitting a non-fresh deferred `StoreReason::Slabs` publication, the
+  worker checks `can_retry_slabs` (default `true`; `CompositeStore` returns
   `false` while disk spills sit at `MAX_SPILLS`, already cover the shortfall, or
-  wait on the 50 ms `ENOSPC` backoff; fresh publications bypass the gate).
-  Identical repeated `Retry` outcomes and `ENOSPC` write failures do not mark
-  worker progress so the worker parks instead of spinning; `CompositeStore`
-  marks progress once when the 50 ms backoff expires.
-- GPU eviction picks probationary (un-reused) checkpoints before reuse-protected
-  checkpoints (see [GPU prefix cache](gpu-prefix-cache.md)); host restores
-  promote a GPU checkpoint into the reuse-protected tier only when a live
-  fresh-admission waiter is attached (normal child inheritance from an already
-  reuse-protected GPU parent still applies on creation; preempted readmissions
-  and waiterless restores refresh demand recency only). Local stores implement
-  `reused` to refresh recency on GPU reuse or completion.
+  cannot start any parked spill due to the 50 ms `ENOSPC` backoff, pending
+  ancestor/reclaim blocks, or a latched disk-reservation stall; `MemoryStore`
+  returns `false` when free and reclaimable clean slots cannot cover the
+  checkpoint and no thinning, drain pruning, interior-row compaction, or pool
+  retirement can make progress; fresh publications bypass the gate). Identical
+  repeated `Retry` outcomes do not mark worker progress. On `ENOSPC` or quota
+  exhaustion, parked copies stay in DRAM. A capture streamed directly to disk
+  instead rolls back its reservation and releases its GPU pin. During the 50 ms backoff after a space error, `DiskStore` also defers fresh
+  and reoffered streamed disk captures with `Retry(Budget)` (without blocking
+  DRAM-fitting captures in `CompositeStore`), and the worker holds `Budget`
+  and `Queue` deferrals and parked spills until expiry, even if the rollback
+  or unrelated work advances store progress.
+  Polling signals expiry once, including when no transfers remain. A final disk
+  unpin also signals newly evictable space. `MemoryStore` advances progress on slab, unpin (with
+  final-unpin tracking on `Core::unpin_epoch`), role-promotion,
+  `prefill_saved_ns`, announcement, spill-policy, and drain transitions so
+  waiting retries resume.
+- GPU eviction orders victims by offload-aware GDSF priority with a `4x`
+  reuse multiplier for reused checkpoints (see
+  [GPU prefix cache](gpu-prefix-cache.md)); host restores mark a GPU checkpoint
+  as reused only when a live fresh-admission waiter is attached (normal child
+  inheritance from an already-reused GPU parent still applies on creation;
+  preempted readmissions and waiterless restores refresh demand recency only).
+  Completed stores, fetches, and `Present` confirmations attach host-restore
+  cost hints so already-offloaded idle checkpoints yield VRAM before
+  un-offloaded prefixes, and host eviction or expiry clears those hints. Local
+  stores implement `reused` to refresh recency on GPU reuse or completion.
 
 ### 2.3 Index and lookup
 
 Each store owns a single-writer, lock-free tree index
 (`selene/src/shared/index.rs`) keyed by exact-endpoint `PrefixKey`, indexed by a
-bucket map on aligned 64-token boundaries. Lookup walks boundaries from the
+bucket map on aligned 64-token boundaries. Because `PrefixHistory` mixes any
+non-empty request `cache_salt` into its root digest (`helios/src/cache/hash.rs`),
+host-store publications and lookups remain isolated per salt namespace while
+unsalted requests keep the exact unsalted key chain. Lookup walks boundaries from the
 request's `PrefixHistory` down to the block containing the deepest ready GPU
 checkpoint (`a`), probing buckets for row-bearing nodes with `c > a` and
 `history.key_at(c)` matching the node key. A candidate is feasible when walking
@@ -256,6 +304,10 @@ in `CompositeStore`.
   `DiskTransport` (`Staged`, or `shard::Sharded` in
   [Section 2.14](#214-ranks-on-separate-hosts)). `Staged` shares the slab pool
   with `MemoryStore` and owns an independent transfer handle and disk thread.
+  For raw device restores, `Staged` reads and verifies replicated shares at
+  stored width. Multiple pages can share one staging slot. A replicated row
+  spans the full width of separate slots. The mapped copier reads each share
+  for every rank, while `read_into` expands replicas for host promotion.
   Concurrent device `fetch` jobs targeting the same immutable segment share one
   open file handle and coalesce `WINDOW_PAGES`-aligned (64-page) windows across
   both raw v1–v3 staging slots and v4 packed `ReadPacked` buffers; windows free
@@ -288,8 +340,10 @@ in `CompositeStore`.
 
 `Transfers` (`helios/src/offload/transfer.rs`) runs one thread per rank on a
 lowest-priority stream with a blocking-sync event, expanding page/slot IDs into
-addresses off the worker thread and submitting `cuMemcpyBatchAsync` batches
-capped at **16 MiB and 4,096 entries** (driver bindings and CUDA < 13.0
+addresses off the worker thread, sorting and coalescing adjacent contiguous
+`(source, destination)` raw-path descriptors up to the active batch byte limit
+(codec jobs bypass descriptor coalescing), and submitting `cuMemcpyBatchAsync`
+batches capped at **16 MiB and 4,096 entries** (driver bindings and CUDA < 13.0
 per-entry `cuMemcpyAsync` fallback live in `helios/src/cuda.rs`). Failures
 report only after stream synchronization.
 
@@ -376,10 +430,17 @@ contiguous VMA before CUDA registration.
 - **Shutdown drain (`--prefix-cache-drain-on-shutdown[=DURATION]`).** Off by
   default. Saves parked DRAM records to local disk (recent endpoints first after
   required ancestors) or to the pool when DRAM feeds the manager directly,
-  accepting bare flag (unlimited), positive duration, or `=off`. Size container
-  stop grace as normal stop time plus `DRAM bytes / disk write rate`. On timeout
-  or write error, shutdown still drains accepted transfers before releasing
-  memory.
+  accepting bare flag (unlimited), positive duration, or `=off`. When the local
+  disk tier is full, the drain may thin redundant rows and evict committed disk
+  leaves strictly colder than the incoming DRAM record (never evicting warmer
+  committed records or records written during the same drain) only when those
+  colder records can cover the incoming record's size. Poll-time background row
+  thinning remains disabled during drain, and `close()` enforces blanket
+  preservation once the drain completes. Unreserved records that still do not
+  fit are skipped; extending the timeout does not increase the disk budget.
+  Size container stop grace as normal stop time plus `DRAM bytes / disk write rate`.
+  On timeout or write error, shutdown still drains accepted transfers before
+  releasing memory.
 - **Expiry (`--prefix-cache-max-age DURATION|off`).** Off by default; does not
   apply to the GPU tier. When enabled, publication, admission reuse, completion,
   restore, and child publication refresh last-use timestamps for the record and
@@ -418,16 +479,29 @@ and retrying capacity deferrals after progress.
 Admission prices saved prefill time via the scheduler's read-only prefill-delta
 estimator over prepared graph timings (covering terminal/scored variants,
 sliding-window tails, atomic spans, and partial fills, with a cold per-token
-fallback only before prefill graphs are measured) and fetches when effective
-transfer time is below half the saved prefill time; row-only restores
-(`pages == 0`) track setup/transfer latency separately from bulk bandwidth. If
+fallback only before prefill graphs are measured) and compares it against
+active restore transfer time (`HostHit::estimated_seconds`, priced from active
+inbound rates excluding copier queue, `CopyEngineGate`, and host poll wait so
+both sides of `worth_restore` share the same uncontended service-time basis),
+fetching when effective transfer time is below half the saved prefill time;
+row-only restores (`pages == 0`) track setup/transfer latency separately from
+bulk bandwidth. If
+a distinct restore key cannot start immediately because the store has reached
+its inbound concurrency limit (`!scheduler.has_inbound_ticket(&hit.key)` and
+`!store.can_fetch(&hit)` while `store.inbound_in_flight() > 0`), or if GPU
 capacity cannot reserve restore buffers while active work, tickets, pins, or
-retirement fences can still free them, admission waits as long as
+retirement fences can still free them, admission waits within one shared
+per-request `RestoreWait` budget as long as
 `wait + transfer < 0.5 × saved_prefill` (checking expiry even when resource
-counts stay unchanged, admitting other runnable requests meanwhile, falling back
-to recomputation on expiry, and waiting without timeout spinning if
-recomputation also lacks room). Failed restores requeue waiters at the front of
-the pending queue with host lookup disabled for that attempt.
+counts stay unchanged, keeping store-inbound waiters asleep across GPU steps
+and unrelated store events until `StoreEvent::Fetched` or expiry, admitting
+other runnable requests meanwhile, and falling back to recomputation on expiry
+as `enqueue_rejected` for busy inbound slots or `capacity_rejected` for GPU
+capacity, waiting without timeout spinning if recomputation also lacks room).
+Requests targeting a key that already has an active inbound ticket attach to
+that ticket immediately without needing another store fetch slot. Failed
+restores requeue waiters at the front of the pending queue with host lookup
+disabled for that attempt.
 
 **Pool lookup ticket ownership.** Each request owns one `LookupTicket`
 (`selene/src/pool/lookup.rs`); first lookups start even while capacity is
@@ -478,14 +552,49 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   on an offload event. When a loaded model contains CUDA graphs with in-graph
   peer-to-peer Copy Engine nodes (`Node::Copy` with `Memory::Peer`), or runs on
   a single-host PCIe multi-rank topology (lacking all-pairs NVLink) whose
-  kernels, memsets, globals, or pointer tables access `Memory::Peer`, a
-  per-model `CopyEngineGate` pauses new 16 MiB offload batches while gated
-  graphs execute (120 s graph drain bound, with fairness turns under continuous
-  pipelining); models without gated graphs stay ungated. Offload threads run at
-  `SCHED_BATCH` with positive nice on Linux (inherited by scoped hashing
-  helpers) or `THREAD_PRIORITY_BELOW_NORMAL` on Windows. Idle inbound polling
-  runs at `50 µs` (`2 ms` otherwise); idle multi-host disk peers sleep on
-  `poll(POLLIN)` on Unix (`1 ms` otherwise). Direct I/O isolates the OS page
+  kernels, memsets, batch memory operations, globals, or pointer tables access
+  `Memory::Peer`, a
+  per-model `CopyEngineGate` serializes offload Copy Engine batches against
+  gated peer-access graphs (120 s drain bound); models without gated graphs stay
+  ungated. `CopyEngineGate` separates latency-critical inbound H2D restores
+  (`OffloadPriority::Urgent`, 16 MiB batches, bounded fairness wave every 4
+  peer-copy admissions blocking new background D2H admissions while urgent
+  batches are active or waiting) from opportunistic outbound D2H checkpoint
+  captures (`OffloadPriority::Background`, 4 MiB default gated quanta,
+  configurable via `--prefix-cache-background-batch-bytes` /
+  `[prefix_cache] background_batch_bytes` across `1M..=16M` for raw transfers,
+  CPU-codec staging, and GPU-codec page batches, or one unit for GPU-codec pages
+  or rows exceeding the configured quantum, running immediately during idle gaps
+  and tracking an independent 64-credit peer streak normalized by `4 ms` nominal
+  peer steps (calibrated to SM120 Blackwell PCIe TP single-request decode step
+  latency, ~3–4 ms, so urgent restores never reset a waiting background
+  countdown, fast decode steps keep the exact 64/4 cadence, and longer
+  prefill/batched steps yield on wall time rather than waiting 64 long graphs).
+  Once a waiting background capture reaches its streak budget (or in a
+  peer-free gap), at most 2 urgent waves or unqueued urgent admissions may
+  preempt it before it earns a bounded wave; when GPU cache unpin pressure,
+  outbound store queue/slab backpressure (`StoreReason::Queue` or
+  `StoreReason::Slabs`), or a remote pool export (`ExportRequested`) is active
+  (`set_background_urgent(true)`, sustained until saturated outbound in-flight
+  captures finish draining), background captures promote to the 4-credit
+  streak, strict 1:1 wave alternation with urgent restores, and a duty-cycle
+  wave window (`1/5` of peer-active time, capped at `8 ms`, staying sub-step
+  `<= 3.2 ms` after 4 fast decode steps and bounding pause after `>= 40 ms`
+  prefill/batched steps) that allows consecutive configured quanta (and
+  immediately queued outbound windows) inside one lease while yielding at the
+  next quantum/D2H boundary (at most one configured batch quantum, plus
+  inter-chunk CPU emission on retained GPU-codec urgent waves) to waiting or
+  active urgent H2D restores or gate demotion. Non-urgent background captures
+  remain strictly single-quantum per wave to preserve low-concurrency decode
+  isolation.
+  When a gated submission fails after cross-rank commit or an executor closes
+  (including on `RankExecutor` drop) without confirming GPU drain,
+  `CopyEngineGate::poison` terminally blocks all waiting and future peer-graph
+  and offload admissions before Rust `PeerGraphGuard` leases drop. Offload
+  threads run at `SCHED_BATCH` with positive nice on Linux (inherited by scoped
+  hashing helpers) or `THREAD_PRIORITY_BELOW_NORMAL` on Windows. Idle inbound
+  polling runs at `50 µs` (`2 ms` otherwise); idle multi-host disk peers sleep
+  on `poll(POLLIN)` on Unix (`1 ms` otherwise). Direct I/O isolates the OS page
   cache from normal record writes; all queues and slab pools are fixed and
   bounded at startup. Manager write-back workers and 270 s shutdown budgeting are
   specified in
@@ -506,16 +615,31 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
 - **Strict `[prefix_cache]` schema:** unknown keys in `[prefix_cache]`,
   including `disk_transport`, are rejected at startup.
   `LoadOptions::prefix_cache` (`PrefixCacheOffload`) carries memory, disk
-  directory/limit, compression, shutdown drain, max age, and pool options.
+  directory/limit, compression, shutdown drain, max age, and pool options;
+  `LoadOptions::prefix_cache_background_batch_bytes` carries the optional
+  `1M..=16M` gated background D2H batch quantum (default 4 MiB).
 - **Startup and metric nuances:** `Prepare host prefix cache` reports slab
   size/slots, separate `allocate` or `populate`/`register` times, CPU input
   limits, directory, disk limit, scanned records, `staged` transport, and `scan`
   duration. `flare_host_cache_slots_*` counts pages, row pieces, and staging
   slots together (including intake); deferred `Slabs` retries skipped by
   `can_retry_slabs` do not increment `flare_host_cache_store_skipped_total` or
-  `store_reasons_total`; disk gauges separate ready records
-  (`disk_records`/`disk_bytes`) from uncommitted reservations
-  (`disk_reserved_*`).
+  `store_reasons_total`; lookup cost histograms
+  (`flare_host_cache_missing_tokens`, `estimated_transfer_ns`,
+  `estimated_prefill_ns`) record once per resolved admission decision rather
+  than on deferred retries, and `enqueue_rejected` counts both direct
+  `store.fetch` refusals and requests whose inbound-slot wait expired; disk
+  gauges separate ready records (`disk_records`/`disk_bytes`) from uncommitted
+  reservations (`disk_reserved_*`). Terminal `CopyEngineGate::poison` surfaces
+  as `ExecutionError::Poisoned` on failing offload or peer-copy operations.
+  Background copy-gate visibility is exposed via
+  `flare_host_cache_background_gate_wait_nanoseconds_total` (contended condvar
+  wait time), `flare_host_cache_background_gate_quanta_total` (executed gated
+  background D2H batch quanta: initial lease acquisitions plus continued
+  urgent-wave quanta), and `flare_host_cache_background_batch_bytes` (configured
+  quantum in bytes; `0` when ungated). Outbound queue retry promotion is
+  covered by the Linux-only `capture_pressure_tests` real-`DiskStore` suite and
+  `phase_tests` ancestor-ordering regressions.
 
 ### 2.12 Invariants
 
@@ -538,8 +662,14 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
   in-flight writes) and memory evicts only durable records.
 - Slab allocation never blocks; unsatisfiable allocations fail their job.
 - The model stream never waits on offload; the worker waits only for a bounded
-  16 MiB copy or GPU-codec batch drain before launching a gated peer-access
-  graph. Stalled peer sockets fail their job instead of delaying the worker.
+  in-flight offload batch (at most 16 MiB for inbound H2D restores or the
+  configured 1M..=16M quantum, default 4 MiB, for gated outbound D2H captures,
+  or one unit for GPU-codec pages or rows exceeding that quantum) to drain
+  before launching a gated peer-access graph. If a gated
+  submission fails post-commit or executor teardown does not confirm GPU drain, `CopyEngineGate` is
+  terminally poisoned so dropping Rust leases cannot admit new Copy Engine
+  batches while peer-copy graphs remain live. Stalled peer sockets fail their
+  job instead of delaying the worker.
 - A transfer whose completion cannot be reported stops the store and worker so
   IDs and pins are never reused or released.
 - Offload issues are bounded and run below serving thread priority.
@@ -585,9 +715,9 @@ skip tensor preparation and vision replay after semantic identification.
 
 For multi-host cores running one process per rank, each host stores its own
 rank's planes and row in its local record directory using the ordinary format
-(identical filenames and lengths across hosts; layout fingerprint includes rank
-and world size). Warm memory retention is refused (`--prefix-cache-memory` must
-be `0`).
+(identical filenames across hosts; packed lengths can differ). The layout
+fingerprint includes rank and world size. Warm memory retention is refused
+(`--prefix-cache-memory` must be `0`).
 
 Rank 0's `DiskStore` owns indexing, sizing (bounded by the minimum disk limit
 across ranks), eviction, and planning via `shard::Sharded`, mirroring every
@@ -609,10 +739,13 @@ peers open their own `Staged` transport before reporting scans; all ranks must
 enable or disable disk uniformly. Rank 0 listens on a wildcard address, gives
 each peer its rendezvous local address and nonce, verifies peer
 address/nonce/rank/geometry fingerprint (failing mismatched per-rank
-geometries), intersects record headers (ignoring fingerprint and row checksum),
-keeps rows only when every rank holds them, drops orphaned descendants, and
-instructs every rank to delete or truncate to agreement before building its
-index. On shutdown, peers retain transport, threads, and staging together and
+geometries). Each rank offers only locally readable records. Rank 0 intersects
+logical headers (ignoring fingerprint, row checksum, and physical packing),
+keeps rows only when every rank holds them, and drops orphaned descendants.
+Before indexing, every rank removes excluded files, truncates rows to match the
+agreement, and charges its disk budget for the surviving bytes. If rank 0's
+copier cannot read an agreed file, startup fails without deleting that file.
+On shutdown, peers retain transport, threads, and staging together and
 exit with error if drain cannot be confirmed. Event framing preserves `ENOSPC`
 deferral and prioritizes `record_read` errors across ranks; result codes and
 trailing `excluded_wait` nanoseconds require identical builds across ranks.
@@ -764,25 +897,30 @@ change of default disk transport:
 | Inbound latency | 8K, 32K, and 100K token prefixes, through each store and transport | admission to `Restore` submission | reported beside the prefill time of the same prefix |
 | Copy-out bandwidth | per rank, each transport | bytes per second from store counters | reported |
 
-**Wall-clock vs active-time rate accounting.** Across all stores, online restore
-admission and wait budgeting use **wall-clock** end-to-end transfer time
-(`StoreStats.inbound_rate`, `pool_inbound_rates`) so admission reflects live
-contention. On `DiskStore`, `bytes_in` credits restored payload bytes per
-completed fetch (raw for v1–v3, compressed for v4, including coalesced
-followers), while `inbound_rate` divides uncompressed checkpoint bytes by fetch
-wall time; coalesced followers joining an in-flight shared segment update
-`inbound_rate` only downward so pre-staged windows never inflate bandwidth while
-slowdowns still lower it (`CompositeStore` tracks `disk_inbound_rate` over
-`read_into`/`read_into_packed` completions). Write-side spill profitability uses
+**Wall-clock vs active-time rate accounting.** Across all stores, observability
+gauges (`StoreStats.inbound_rate`, `StoreStats.pool_inbound_rates`) report
+**wall-clock** end-to-end transfer throughput so operators see live contention,
+while restore admission pricing (`HostHit::estimated_seconds`, `worth_restore`,
+`RestoreWait`), GDSF offload-cost hints (`StoreStats.active_inbound_rate`),
+pool-vs-local degradation ranking, and write-side spill profitability use
 **active** transfer time (`Reply::active_elapsed`, slowest participating rank
-from worker dequeue to reply—including codec and stream sync, excluding queue
-wait, `CopyEngineGate` wait, and host poll delay; `DiskStore` and `PooledStore`
-subtract non-overlapping copier wait `excluded_wait`, with `Sharded` computing
-collective wait from the slowest rank's active duration so slow peer disks are
-never masked). In multi-process pooled deployments, `RankAgent` forwards
-inbound copier wait via the trailing `excluded_wait` ns field on
-`Msg::WindowDone` and `Msg::Done` (requiring matching builds across rank
-processes; mixed-build peers fail frame decoding and close the rank link):
+from worker dequeue to reply—including codec and stream sync, excluding copier
+queue wait, `CopyEngineGate` wait, and host poll delay). On `DiskStore`,
+`bytes_in` credits restored payload bytes per completed fetch (raw for v1–v3,
+compressed for v4, including coalesced followers), while `inbound_rate` divides
+uncompressed checkpoint bytes by fetch wall time and `active_inbound_rate`
+divides by `elapsed - excluded_wait` (tracking copier-queue backpressure once
+staging windows finish reading from disk); coalesced followers joining an
+in-flight shared segment update both rates only downward so pre-staged windows
+never inflate bandwidth while slowdowns still lower them (`CompositeStore`
+tracks `disk_inbound_rate` over `read_into`/`read_into_packed` completions and
+pairs it with `MemoryStore::active_inbound_rate`). `DiskStore` and
+`PooledStore` subtract non-overlapping copier wait `excluded_wait`, with
+`Sharded` computing collective wait from the slowest rank's active duration so
+slow peer disks are never masked. In multi-process pooled deployments,
+`RankAgent` forwards inbound copier wait via the trailing `excluded_wait` ns
+field on `Msg::WindowDone` and `Msg::Done` (requiring matching builds across
+rank processes; mixed-build peers fail frame decoding and close the rank link):
 lockstep shared-memory ranks estimate copier-busy wait by summing
 `episode_wall.saturating_sub(episode_active)` across busy episodes capped by
 reported waits, and independent data-channel peers use per-rank
@@ -790,7 +928,7 @@ reported waits, and independent data-channel peers use per-rank
 copier wait overlapping upstream source/storage/network readiness across
 pipelined windows remains in estimated excluded wait). Genuine storage,
 decode, or uncontended network slowdowns stay in active time and still
-suppress unprofitable spills.
+suppress unprofitable restores and spills.
 
 ## 5. Known limitations
 

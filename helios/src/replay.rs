@@ -170,7 +170,10 @@ impl ReplayWorker {
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("flare-cuda".into())
-            .spawn(move || run(receiver, completion_sender, ready_sender))
+            .spawn(move || {
+                flare_eos::prefer_high_capacity_cpus();
+                run(receiver, completion_sender, ready_sender)
+            })
             .map_err(|e| {
                 ExecutionError::Worker(Failure::caused_by(
                     format!("cannot start native replay worker: {e}"),

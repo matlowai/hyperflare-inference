@@ -273,6 +273,23 @@ message ModelContract {
   FrontendContract frontend = 7;
   // Generic per-request FP32 values consumed by CORE_PARAMETER graph bindings.
   repeated CoreParameter core_parameters = 8;
+  // Step bounds for iterative graph families such as diffusion; absent otherwise.
+  IterationBounds iteration_bounds = 9;
+  // Reference audio input capacity for zero-shot voice cloning; absent otherwise.
+  AudioInputCapacity audio_input = 10;
+}
+message AudioInputCapacity {
+  // Zero inherits prepared execution concurrency when max_samples is nonzero.
+  uint64 feature_slots = 1;
+  uint32 sample_rate = 2;
+  uint32 channels = 3;
+  uint64 max_samples = 4;
+  bool supports_ref_text = 5;
+}
+message IterationBounds {
+  uint32 default_steps = 1;
+  uint32 min_steps = 2;
+  uint32 max_steps = 3;
 }
 message CoreParameter {
   string name = 1;
@@ -290,6 +307,8 @@ message VisionCapacity {
   uint64 max_images = 2;
   uint64 patches_per_feature = 3;
   repeated uint64 patch_capacities = 4;
+  // Float32 elements per vision patch; zero inherits the layout's legacy width.
+  uint64 patch_features = 6;
 }
 enum HistoryKind {
   HISTORY_UNSPECIFIED = 0;
@@ -383,6 +402,24 @@ enum ValueSource {
   PROMPT_LOOKAHEAD_LENGTH = 42;
   // Named FP32 parameter declared by ModelContract.core_parameters.
   CORE_PARAMETER = 43;
+  // Zero-based denoising step index.
+  DIFFUSION_STEP_INDEX = 44;
+  // Total denoising step count for the request.
+  DIFFUSION_STEP_COUNT = 45;
+  // Target output image width in pixels.
+  IMAGE_WIDTH = 46;
+  // Target output image height in pixels.
+  IMAGE_HEIGHT = 47;
+  // Target output video frame count.
+  VIDEO_FRAMES = 48;
+  // Selected language index into SpeechFrontend.languages.
+  LANGUAGE_INDEX = 49;
+  // Reference audio PCM tensor [1, C, S_max] for AUDIO_ENCODE.
+  AUDIO_TENSOR = 50;
+  // Reference audio feature slot index written by AUDIO_ENCODE and consumed by PREFILL.
+  AUDIO_FEATURE_SLOT = 51;
+  // Valid sample count per channel in AUDIO_TENSOR.
+  AUDIO_LENGTH = 52;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -437,6 +474,28 @@ enum GraphOperation {
   reserved "PROPOSAL", "VERIFICATION", "PACKED_SPECULATIVE";
   SCORED_PREFILL = 12;
   TERMINAL_PREFILL = 14;
+  DIFFUSION_ENCODE = 15;
+  DIFFUSION_DENOISE = 16;
+  DIFFUSION_DECODE = 17;
+  AUDIO_ENCODE = 18;
+}
+enum OutputKind {
+  OUTPUT_KIND_UNSPECIFIED = 0;
+  IMAGE_RGB_U8 = 1;          // canonical Buffer.shape: [B, H, W, 3], dtype uint8
+  IMAGE_RGBA_U8 = 2;         // canonical Buffer.shape: [B, H, W, 4], dtype uint8
+  IMAGE_PREVIEW_RGB_U8 = 3;  // canonical Buffer.shape: [B, Hp, Wp, 3], dtype uint8
+  VIDEO_RGB_U8 = 4;          // canonical Buffer.shape: [B, T, H, W, 3], dtype uint8
+  AUDIO_PCM_F32 = 5;         // canonical Buffer.shape: [B, C, S], dtype float32
+  TEXT_TOKENS = 6;           // canonical Buffer.shape: [2, slots, 16 + T], dtype int64 (completion_records)
+  LOGPROBS = 7;              // canonical Buffer.shape: [2, slots, T, fields], dtype int32 (completion_logprobs)
+  PROMPT_LOGPROBS = 8;       // canonical Buffer.shape: [2, capacity, 43], dtype int32 (prompt_logprobs)
+  VIDEO_NV12_U8 = 9;         // canonical Buffer.shape: [B, T, H * 3 / 2, W], dtype uint8 (BT.709 limited NV12)
+}
+message OutputBinding {
+  string buffer = 1;
+  OutputKind kind = 2;
+  uint32 rate_hz = 3;
+  bool default_variant = 4;
 }
 message TunedBinding { string buffer = 1; string tuning_graph = 2; }
 message GraphContract {
@@ -451,6 +510,7 @@ message GraphContract {
   StateView pending_token = 7;
   GraphOperation kind = 8;
   repeated TunedBinding tuned_bindings = 9;
+  repeated OutputBinding outputs = 10;
 }
 enum ToolParserKind {
   TOOL_PARSER_UNSPECIFIED = 0;
@@ -463,6 +523,7 @@ enum ToolParserKind {
   ATEM = 7;
   TML_JSON = 8;
   TAGGED_JSON = 9;
+  DELIMITED_ARGS_JSON = 10;
 }
 enum ReasoningParserKind {
   REASONING_PARSER_UNSPECIFIED = 0;
@@ -485,6 +546,8 @@ enum ImagePreparationKind {
   GLM_IMAGE_PREPARATION = 8;
   PATCH_MERGE_IMAGE_PREPARATION = 9;
   PADDED_GRID_IMAGE_PREPARATION = 10;
+  AREA_BUDGET_IMAGE_PREPARATION = 11;
+  MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -498,6 +561,7 @@ enum ImageLayoutKind {
   GLM_IMAGE_LAYOUT = 8;
   BRACKETED_IMAGE_LAYOUT = 9;
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
+  ROW_BROKEN_IMAGE_LAYOUT = 11;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -505,6 +569,8 @@ message ToolParser {
   string tag_separator = 3;
   string open = 4;
   string close = 5;
+  string args_marker = 6;
+  string call_id_marker = 7;
 }
 message ReasoningParser {
   ReasoningParserKind kind = 1;
@@ -544,6 +610,12 @@ message FrontendContract {
   repeated string message_end_markers = 8;
   PrefixBoundary prefix_boundary = 9;
   ImageTokenLayout image_tokens = 10;
+  SpeechFrontend speech = 11;
+}
+message SpeechFrontend {
+  repeated string languages = 1;
+  string default_language = 2;
+  bool supports_instructions = 3;
 }
 message Cluster {
   uint32 world = 1;
@@ -594,6 +666,8 @@ enum PromptEncoder {
   DEEPSEEK_V41 = 2;
   // TMLv0 message frames: role and content-kind control tokens around ordinary text.
   TML_V0 = 3;
+  // Raw tokenizer encoding with add_special_tokens=false and no chat template asset.
+  PROMPT_RAW_TEXT = 4;
 }
 enum TemplateEncoding {
   TEMPLATE_TEXT = 0;
@@ -622,7 +696,19 @@ message ImageSettings {
     Empty glm = 8;
     PatchMergeImageSettings patch_merge = 9;
     Empty padded_grid = 10;
+    AreaBudgetImageSettings area_budget = 11;
+    MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
   }
+}
+message MaxSidePatchMergeImageSettings {
+  uint32 patch_size = 1;
+  uint32 spatial_merge_size = 2;
+  uint32 max_image_size = 3;
+  repeated float image_mean = 4;
+  repeated float image_std = 5;
+  string image_token = 6;
+  string image_break_token = 7;
+  string image_end_token = 8;
 }
 message PatchMergeImageSettings {
   uint32 patch_size = 1;
@@ -633,6 +719,11 @@ message PatchMergeImageSettings {
   string image_token = 6;
   string start_token = 7;
   string end_token = 8;
+}
+message AreaBudgetImageSettings {
+  uint32 patch_size = 1;
+  uint32 pooling_kernel_size = 2;
+  uint32 max_soft_tokens = 3;
 }
 message DeepseekRowMajorImageSettings {
   uint64 min_pixels = 1;
@@ -793,6 +884,9 @@ message Sizing {
   uint64 maximum = 3;
   // Minimum required units for runtime-sized allocations; zero means unspecified.
   uint64 minimum = 4;
+  // Keep all allocated units in device VRAM when host-VMM tiering splits KV planes.
+  // Valid only when capacity == KV_PAGES.
+  bool pin_in_device = 5;
 }
 message Module { string name = 1; string file = 2; repeated Global globals = 3; }
 message Global { string symbol = 1; string file = 2; uint64 nbytes = 3; repeated Relocation relocations = 4; }
@@ -840,6 +934,26 @@ message Memset {
 message Copy { Reference source = 1; Reference destination = 2; uint64 nbytes = 3; }
 message Empty {}
 message EventWait { string event = 1; }
+// Single CUDA `CUstreamBatchMemOpParams` entry within a `BatchMemOp` graph node.
+// `operation` encodes `CUstreamBatchMemOpType`:
+//   1 = WAIT_VALUE_32  (4-byte aligned `address`, `value <= u32::MAX`, `flags` in 0..=3 | (1<<30))
+//   2 = WRITE_VALUE_32 (4-byte aligned `address`, `value <= u32::MAX`, `flags` in 0..=1)
+//   3 = FLUSH_REMOTE_WRITES (no `address`, `value == 0`, `flags == 0`)
+//   4 = WAIT_VALUE_64  (8-byte aligned `address`, `flags` in 0..=3 | (1<<30))
+//   5 = WRITE_VALUE_64 (8-byte aligned `address`, `flags` in 0..=1)
+//   6 = BARRIER        (no `address`, `value == 0`, `flags` in 0..=1)
+message BatchMemOpEntry {
+  uint32 operation = 1;
+  Reference address = 2;
+  uint64 value = 3;
+  uint32 flags = 4;
+}
+// CUDA graph batch memory operation node (`CU_GRAPH_NODE_TYPE_BATCH_MEM_OP = 12`,
+// replayed via `cuGraphAddBatchMemOpNode`). `ops` must be non-empty and `flags` must be 0.
+message BatchMemOp {
+  repeated BatchMemOpEntry ops = 1;
+  uint32 flags = 2;
+}
 message Node {
   oneof operation {
     Kernel kernel = 1;
@@ -847,6 +961,7 @@ message Node {
     Copy copy = 3;
     Empty empty = 4;
     EventWait event_wait = 5;
+    BatchMemOp batch_mem_op = 6;
   }
 }
 message Edge { uint64 source = 1; uint64 destination = 2; bytes data = 3; }
@@ -864,6 +979,28 @@ message Execution {
   // Optional stateless host-driven byte-copy channels between authenticated external
   // extents, a runtime-sized host pool, and a device pool allocation.
   repeated AsyncTransfer async_transfers = 9;
+  // Optional asynchronous in-graph grammar mask delivery channel.
+  // Absent on cores using synchronous host-uploaded grammar masks.
+  GrammarDelivery grammar_delivery = 10;
+}
+message GrammarDelivery {
+  // Mapped-host proposal mailbox buffer written by captured graphs before target layers.
+  string mailbox_buffer = 1;
+  // Device buffer holding per-packed-row compact mask indices (`int32 [max_packed_rows]`,
+  // `-1` for unconstrained rows, `0..max_packed_rows-1` indexing `masks_buffer`).
+  string row_mask_index_buffer = 2;
+  // Device buffer holding compact vocabulary bitmasks (`int32 [max_packed_rows, mask_words]`).
+  string masks_buffer = 3;
+  // Named external CUDA event awaited inside captured graphs before logit masking.
+  string ready_event = 4;
+  // Maximum packed target rows serviced by one graph launch (`P_max >= 1`).
+  uint32 max_packed_rows = 5;
+  // Number of 32-bit bitmask words per vocabulary row (full vocabulary or rank shard).
+  uint32 mask_words = 6;
+  // Maximum tokens carried per slot in one commit carryover record (`>= 1`).
+  uint32 commit_token_capacity = 7;
+  // Zero-based interval index inside `readiness_timestamps`, when recorded for grammar delivery.
+  optional uint32 readiness_interval = 8;
 }
 message AsyncTransfer {
   // Channel name, nonempty and unique within the rank.
@@ -929,6 +1066,14 @@ message ExecutionGraph {
   // Number of confidence prefixes produced per request in the selected completion frame.
   uint32 confidence_width = 14;
   repeated TunedBinding tuned_bindings = 15;
+  // Registered device buffers copied back to the host after this graph completes.
+  repeated OutputReadback output_bindings = 16;
+  // True when this graph publishes grammar proposals and awaits `Execution.grammar_delivery.ready_event`.
+  bool grammar_delivery = 17;
+}
+message OutputReadback {
+  string buffer_name = 1;
+  bool rank_zero_only = 2;
 }
 // COPY_DRAFT (2) is retained to decode legacy cores; serving ignores COPY_DRAFT graphs.
 enum DraftSource { NO_DRAFT = 0; MTP = 1; COPY_DRAFT = 2; }

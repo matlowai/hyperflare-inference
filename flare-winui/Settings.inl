@@ -80,7 +80,7 @@
         else if(key==L"memory"){choice(L"RuntimeMemoryMode");slider(L"RuntimeMemoryValue");}
         else if(key==L"host"){choice(L"RuntimeHostMode");append(std::wstring(control<TextBox>(L"RuntimeHost").Text()));}
         else if(key==L"port")append(runtime_decimal(control<NumberBox>(L"RuntimePort").Value()));
-        else if(key==L"kv")choice(L"RuntimeKvLimit");
+        else if(key==L"kv"){choice(L"RuntimeKvLimit");append(std::wstring(control<TextBox>(L"RuntimeKvTokens").Text()));}
         else if(key==L"concurrency"){append(std::to_wstring(control<ToggleSwitch>(L"RuntimeConcurrencyAuto").IsOn()));append(runtime_decimal(control<NumberBox>(L"RuntimeConcurrency").Value()));}
         else if(key==L"verify")append(std::to_wstring(control<ToggleSwitch>(L"RuntimeVerify").IsOn()));
         else if(key==L"disk_enabled")append(std::to_wstring(control<ToggleSwitch>(L"RuntimePrefixDiskEnabled").IsOn()));
@@ -116,6 +116,7 @@
         clicked(L"RuntimeSettingsReload",[this]{for(auto const& model:models_)if(!model.catalog()&&(model.flags&FLARE_MODEL_ACTIVE)){activate(model.id,model.name,true);break;}});
         clicked(L"RuntimeSettingsRevert",[this]{runtime_settings_dirty_=false;runtime_settings_initialized_=false;runtime_settings_error_.clear();poll();});
         clicked(L"RuntimePrefixBrowse",[this]{choose_prefix_directory();});
+        control<TextBox>(L"RuntimeKvTokens").TextChanged([this](auto const&,auto const&){runtime_settings_changed();});
         control<TextBox>(L"RuntimeHost").TextChanged([this](auto const&,auto const&){runtime_settings_changed();});
         control<ComboBox>(L"RuntimeMemoryMode").SelectionChanged([this](auto const&,auto const&){runtime_memory_mode_changed();});
         for(auto name:{L"RuntimeHostMode",L"RuntimeKvLimit",L"RuntimePrefixMemoryMode",L"RuntimePrefixDiskLimitMode",L"RuntimePrefixMaxAge",L"RuntimePrefixDrain",L"RuntimeDraftMode",L"RuntimeAdaptiveVerification",L"RuntimeEmbeddingStorage",L"RuntimeEmbeddingCacheMode"})
@@ -139,6 +140,8 @@
         bool editing=runtime_settings_operation_==0;
         control<ComboBox>(L"RuntimeGpu").IsEnabled(editing);
         for(auto name:{L"RuntimeMemoryMode",L"RuntimeMemoryValue",L"RuntimeHost",L"RuntimeHostMode",L"RuntimeKvLimit",L"RuntimeConcurrencyAuto",L"RuntimeVerify",L"RuntimePort",L"RuntimePrefixDiskEnabled",L"RuntimePrefixMemoryMode",L"RuntimePrefixMaxAge",L"RuntimeDraftMode",L"RuntimeAdaptiveVerification",L"RuntimeEmbeddingStorage",L"RuntimeEmbeddingCacheMode"})control<Control>(name).IsEnabled(editing);
+        control<TextBox>(L"RuntimeKvTokens").Visibility(control<ComboBox>(L"RuntimeKvLimit").SelectedIndex()==3?Visibility::Visible:Visibility::Collapsed);
+        control<TextBox>(L"RuntimeKvTokens").IsEnabled(editing);
         bool disk=control<ToggleSwitch>(L"RuntimePrefixDiskEnabled").IsOn();
         for(auto name:{L"RuntimePrefixBrowse",L"RuntimePrefixDiskLimitMode",L"RuntimePrefixDrain"})control<Control>(name).IsEnabled(disk&&editing);
         int memory=control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex();
@@ -195,7 +198,12 @@
             double displayed=mode==3?std::stod(memory)*100:mode?runtime_size_gib(memory):2;
             if(mode==3)runtime_memory_percent_=displayed;else runtime_memory_gib_=displayed;
             control<ComboBox>(L"RuntimeMemoryMode").SelectedIndex(mode);runtime_memory_slider(mode,displayed);
-            auto kv=runtime_original_[L"kv"];control<ComboBox>(L"RuntimeKvLimit").SelectedIndex(kv==L"context"?1:kv==L"concurrency"?2:0);
+            auto kv=runtime_original_[L"kv"];
+            int kvMode=kv==L"context"?1:kv==L"concurrency"?2:kv==L"memory"?0:3;
+            control<ComboBox>(L"RuntimeKvLimit").SelectedIndex(kvMode);
+            auto defaultTokens=std::to_wstring(flare_default_kv_target());
+            control<TextBox>(L"RuntimeKvTokens").Text(kvMode==3?kv:defaultTokens);
+            text(L"RuntimeKvNote",L"Serving memory includes the model and runtime. Automatic expert sizing prioritizes up to "+defaultTokens+L" shared KV tokens before growing the expert pool.");
             control<ToggleSwitch>(L"RuntimeConcurrencyAuto").IsOn(!value.has_max_concurrency);
             control<NumberBox>(L"RuntimeConcurrency").Maximum(std::max(64.0,static_cast<double>(value.max_concurrency)));
             control<NumberBox>(L"RuntimeConcurrency").Value(value.has_max_concurrency?static_cast<double>(value.max_concurrency):1);
@@ -215,7 +223,7 @@
             budget(L"embedding",L"RuntimeEmbeddingCacheMode",L"RuntimeEmbeddingCacheValue",64,1);
             runtime_duration(L"RuntimePrefixMaxAge",runtime_original_[L"age"],{L"off",L"1h",L"24h",L"168h"});
             runtime_duration(L"RuntimePrefixDrain",runtime_original_[L"drain"],{L"off",L"30s",L"2m",L"on"});
-            auto storage=runtime_original_[L"storage"];control<ComboBox>(L"RuntimeEmbeddingStorage").SelectedIndex(storage==L"disk"?1:storage==L"ram"?2:0);
+            auto storage=runtime_original_[L"storage"];control<ComboBox>(L"RuntimeEmbeddingStorage").SelectedIndex(storage==L"disk"?1:storage==L"ram"?2:storage==L"hybrid"?3:0);
             control<ComboBox>(L"RuntimeDraftMode").SelectedIndex(!value.has_mtp_draft_tokens?0:value.mtp_draft_tokens==0?1:2);
             runtime_slider(L"RuntimeDraftTokens",value.has_mtp_draft_tokens&&value.mtp_draft_tokens?static_cast<double>(value.mtp_draft_tokens):1,1,64,1);
             control<ComboBox>(L"RuntimeAdaptiveVerification").SelectedIndex(value.adaptive_verification);
@@ -239,7 +247,8 @@
             auto memoryText=memory==0?L"":memory==3?runtime_decimal(amount/100):std::wstring(memory==2?L"-":L"")+runtime_decimal(amount)+L"GiB";
             value.memory_limit=store(runtime_preserve(L"memory",memoryText));
             int kv=control<ComboBox>(L"RuntimeKvLimit").SelectedIndex();
-            value.kv_cache_limit=store(runtime_preserve(L"kv",kv==1?L"context":kv==2?L"concurrency":L"memory"));
+            auto kvLimit=kv==3?std::wstring(control<TextBox>(L"RuntimeKvTokens").Text()):kv==1?L"context":kv==2?L"concurrency":L"memory";
+            value.kv_cache_limit=store(runtime_preserve(L"kv",kvLimit));
             int host=control<ComboBox>(L"RuntimeHostMode").SelectedIndex();
             value.host=store(runtime_preserve(L"host",host==2?std::wstring(control<TextBox>(L"RuntimeHost").Text()):host==1?L"0.0.0.0":L"127.0.0.1"));
             auto port=control<NumberBox>(L"RuntimePort").Value();
@@ -264,7 +273,7 @@
             std::vector<std::wstring> drains{L"off",L"30s",L"2m",L"on"};
             value.prefix_cache_drain_on_shutdown=store(runtime_preserve(L"drain",drain>=0&&drain<4?drains[drain]:runtime_original_[L"drain"]));
             int storage=control<ComboBox>(L"RuntimeEmbeddingStorage").SelectedIndex();
-            value.embedding_table_storage=store(runtime_preserve(L"storage",storage==1?L"disk":storage==2?L"ram":L"auto"));
+            value.embedding_table_storage=store(runtime_preserve(L"storage",storage==1?L"disk":storage==2?L"ram":storage==3?L"hybrid":L"auto"));
             value.embedding_table_cache_size=store(runtime_preserve(L"embedding",runtime_budget_value(L"RuntimeEmbeddingCacheMode",L"RuntimeEmbeddingCacheValue")));
             value.adaptive_verification=control<ComboBox>(L"RuntimeAdaptiveVerification").SelectedIndex();
             runtime_settings_operation_=flare_app_set_runtime_settings(app_,&value);

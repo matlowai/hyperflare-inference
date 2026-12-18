@@ -11,16 +11,16 @@ const INCOME_RATE: f64 = 0.002 / 0.998;
 const ACCEPTANCE_INCOME_RATE: f64 = 0.01 / 0.99;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum PlanOrigin {
+pub(super) enum PlanOrigin<K = cost::Key> {
     #[default]
     Ordinary,
     Discovery,
-    RefreshStart(cost::Key),
+    RefreshStart(K),
     /// Funded acceptance probe carrying the displaced ordinary candidate's measured duration (ns).
     AcceptanceStart(u64),
 }
 
-impl PlanOrigin {
+impl<K: Copy> PlanOrigin<K> {
     pub fn is_probe(self) -> bool {
         !matches!(self, Self::Ordinary | Self::Discovery)
     }
@@ -49,7 +49,7 @@ impl RefreshState {
         !self.active && self.acceptance_credit_ns >= CREDIT_CAP_NS
     }
 
-    pub fn validate(&self, origin: PlanOrigin) -> Result<()> {
+    pub fn validate<K: Copy>(&self, origin: PlanOrigin<K>) -> Result<()> {
         match origin {
             PlanOrigin::RefreshStart(_) if !self.ready() => Err("refresh requires full credit and no active episode".into()),
             PlanOrigin::AcceptanceStart(_) if !self.acceptance_ready() => Err("acceptance learning requires full credit and no active episode".into()),
@@ -57,19 +57,36 @@ impl RefreshState {
         }
     }
 
-    pub fn commit(&mut self, origin: PlanOrigin, _fence: Fence, _step: &ScheduledStep) {
+    pub fn commit_origin<K: Copy>(&mut self, origin: PlanOrigin<K>) {
         if origin.is_probe() { self.active = true; }
     }
 
-    pub fn validate_completion(&self, origin: PlanOrigin, timing: ExecutionTiming) -> Result<()> {
-        if origin.is_probe()
-            && (timing.queued || (cost::observed_duration_ns(timing).is_none() && timing.wall_ns == 0)) {
+    pub fn commit(&mut self, origin: PlanOrigin, _fence: Fence, _step: &ScheduledStep) {
+        self.commit_origin(origin);
+    }
+
+    pub fn validate_completion<K: Copy>(&self, origin: PlanOrigin<K>, timing: ExecutionTiming) -> Result<()> {
+        self.validate_completion_for(origin, timing, false)
+    }
+
+    /// When `allow_queued_gpu` is true (pipelined `Speculative` probes), accept
+    /// `timing.queued == true` provided per-frame CUDA event timing (`gpu_ns > 0`) is present;
+    /// reject queued wall-only intervals that lack isolated GPU event measurements.
+    pub fn validate_completion_for<K: Copy>(
+        &self,
+        origin: PlanOrigin<K>,
+        timing: ExecutionTiming,
+        allow_queued_gpu: bool,
+    ) -> Result<()> {
+        let has_gpu_timing = cost::observed_duration_ns(timing).is_some();
+        let queued_disallowed = timing.queued && !(allow_queued_gpu && has_gpu_timing);
+        if origin.is_probe() && (queued_disallowed || (!has_gpu_timing && timing.wall_ns == 0)) {
             return Err("probe completion requires an isolated measured interval".into());
         }
         Ok(())
     }
 
-    pub fn complete(&mut self, origin: PlanOrigin, timing: ExecutionTiming) {
+    pub fn complete<K: Copy>(&mut self, origin: PlanOrigin<K>, timing: ExecutionTiming) {
         match origin {
             PlanOrigin::Ordinary => {
                 if let Some(duration) = cost::observed_duration_ns(timing) {

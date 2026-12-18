@@ -74,37 +74,44 @@ message LocationSet {
   repeated ExternalRepositoryHint external_repositories = 4;
 }
 
-// Unsigned acquisition hints for signed targets. Every completed output must match the signed
-// target length and digest before installation.
-message DerivationSet { uint32 version = 1; repeated Derivation derivations = 2; }
+// Deprecated: payload derivation hints are no longer produced or materialized.
+message DerivationSet {
+  option deprecated = true;
+  uint32 version = 1 [deprecated = true];
+  repeated Derivation derivations = 2 [deprecated = true];
+}
 
 message Derivation {
-  bytes target_payload_id = 1;
-  repeated DerivationOperation operations = 2;
+  option deprecated = true;
+  bytes target_payload_id = 1 [deprecated = true];
+  repeated DerivationOperation operations = 2 [deprecated = true];
 }
 
 message DerivationOperation {
+  option deprecated = true;
   oneof operation {
-    DerivationCopy copy = 1;
-    DerivationFill fill = 2;
+    DerivationCopy copy = 1 [deprecated = true];
+    DerivationFill fill = 2 [deprecated = true];
   }
 }
 
-// A contiguous run repeated over up to two strided outer axes: three dimensions in total.
+// Deprecated: strided copy operation for payload derivation.
 message DerivationCopy {
-  bytes source_payload_id = 1;
-  uint64 source_offset = 2;
-  uint64 destination_offset = 3;
-  uint64 contiguous_bytes = 4;
-  repeated uint64 extents = 5;
-  repeated uint64 source_strides = 6;
-  repeated uint64 destination_strides = 7;
+  option deprecated = true;
+  bytes source_payload_id = 1 [deprecated = true];
+  uint64 source_offset = 2 [deprecated = true];
+  uint64 destination_offset = 3 [deprecated = true];
+  uint64 contiguous_bytes = 4 [deprecated = true];
+  repeated uint64 extents = 5 [deprecated = true];
+  repeated uint64 source_strides = 6 [deprecated = true];
+  repeated uint64 destination_strides = 7 [deprecated = true];
 }
 
 message DerivationFill {
-  uint64 destination_offset = 1;
-  uint64 byte_length = 2;
-  bytes pattern = 3;
+  option deprecated = true;
+  uint64 destination_offset = 1 [deprecated = true];
+  uint64 byte_length = 2 [deprecated = true];
+  bytes pattern = 3 [deprecated = true];
 }
 
 // ---------------------------------------------------------------- signed bodies

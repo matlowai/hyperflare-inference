@@ -5,8 +5,9 @@
 """Agree and retain compiled Inductor kernel selections before graph capture."""
 
 import copy
-import inspect
 import hashlib
+import inspect
+import os
 import pickle
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
@@ -78,16 +79,48 @@ def _selected(tuner):
     return result
 
 
+def _cubin_location(result):
+    from torch._inductor.runtime.triton_heuristics import (
+        GPU_KERNEL_BIN_EXTS,
+        StaticTritonCompileResult,
+        _resolve_load_device,
+        triton_cache_dir,
+        triton_hash_to_path_key,
+    )
+
+    kernel = result.kernel
+    if isinstance(result, StaticTritonCompileResult):
+        compile_meta = result.compile_meta or {}
+        device_type = (
+            "hip" if torch.version.hip else compile_meta.get("device_type", "cuda")
+        )
+        if device_type not in GPU_KERNEL_BIN_EXTS:
+            raise ValueError(f"unsupported static Triton kernel device_type {device_type!r}")
+        binary_ext = GPU_KERNEL_BIN_EXTS[device_type]
+        return os.path.join(
+            triton_cache_dir(
+                _resolve_load_device(compile_meta.get("device"), device_type)
+            ),
+            triton_hash_to_path_key(kernel.hash),
+            f"{kernel.name[:150]}{binary_ext}",
+        )
+    path = getattr(kernel, "cubin_path", None)
+    if not path:
+        raise ValueError("selected Inductor kernel lacks its cubin path")
+    return path
+
+
 def _materialize_selected_cubin(result):
-    from torch._inductor.codecache import write_atomic
+    from ignition.runtime_patches.static_triton import write_cubin_atomic
 
     raw = result.kernel.cubin_raw
     if raw is None:
-        raise ValueError('selected Inductor kernel lacks its compiled cubin bytes')
-    result.reload_cubin_path()
-    path = result.kernel.cubin_path
-    if Path(path).read_bytes() != raw:
-        write_atomic(path, raw)
+        raise ValueError("selected Inductor kernel lacks its compiled cubin bytes")
+    # Compute the cache path directly and publish atomically so sibling ranks sharing
+    # TRITON_CACHE_DIR never run reload_cubin_from_raw's non-atomic open("wb").
+    target = Path(_cubin_location(result))
+    write_cubin_atomic(target, raw)
+    result.kernel.cubin_path = str(target)
 
 
 def _tuner_matches_winner(tuner, winner_key):

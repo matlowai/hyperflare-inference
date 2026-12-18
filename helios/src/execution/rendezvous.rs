@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use super::RankStream;
 use crate::{Error, ExecutionError, Result};
 
-// Version 3 negotiates capacity before loading and exchanges discovered fabric endpoints.
-const MAGIC: &[u8; 8] = b"FLARERV3";
+// Version 4 negotiates capacity, device-tier boundary, and discovered fabric endpoints.
+const MAGIC: &[u8; 8] = b"FLARERV4";
 const ADMITTED: u8 = 0;
 const REFUSED: u8 = 1;
 const CONNECTED: &[u8] = b"connected";
@@ -319,6 +319,33 @@ pub fn propose_device_pools(stream: &mut RankStream, local: &[u64]) -> Result<Ve
     Ok(agreed)
 }
 
+/// Rank zero: agree on the cluster-wide minimum device-VRAM KV page boundary
+/// (`0..device_pages` in device memory) across all ranks, then broadcast the agreed count.
+pub fn agree_device_pages(peers: &mut [RankStream], local: u64) -> Result<u64> {
+    let mut agreed = local;
+    for peer in peers.iter_mut() {
+        let remote = decode_device_pools(&read_frame(peer)?, 1)?[0];
+        agreed = agreed.min(remote);
+    }
+    let encoded = encode_device_pools(&[agreed]);
+    for peer in peers.iter_mut() {
+        write_frame(peer, &encoded)?;
+    }
+    Ok(agreed)
+}
+
+/// A peer: propose this rank's local device-VRAM KV page count and receive the cluster-wide minimum.
+pub fn propose_device_pages(stream: &mut RankStream, local: u64) -> Result<u64> {
+    write_frame(stream, &encode_device_pools(&[local]))?;
+    let agreed = decode_device_pools(&read_frame(stream)?, 1)?[0];
+    if agreed > local {
+        return Err(failure(
+            "rank zero agreed on more device KV pages than this rank can back",
+        ));
+    }
+    Ok(agreed)
+}
+
 /// Rank zero: collect every peer's transport record and send all of them, in rank order, to each.
 pub fn share_records(peers: &mut [RankStream], local: Vec<u8>) -> Result<Vec<Vec<u8>>> {
     let mut records = vec![local];
@@ -513,7 +540,7 @@ mod tests {
             parse_hello(&hello(1, 2, "export-a")),
             Some((1, 2, "export-a"))
         );
-        for version in [b"FLARERV1", b"FLARERV2"] {
+        for version in [b"FLARERV1", b"FLARERV2", b"FLARERV3"] {
             let mut old = hello(1, 2, "export-a");
             old[..8].copy_from_slice(version);
             assert!(parse_hello(&old).is_none());
@@ -587,6 +614,30 @@ mod tests {
         });
         let err = agree_device_pools(std::slice::from_mut(&mut root), &[16 << 30]).unwrap_err();
         assert!(err.to_string().contains("malformed"), "{err}");
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn device_pages_agree_on_cluster_minimum_and_reject_oversize() {
+        use super::super::rank_stream::test_pair;
+
+        let (r0_p1, mut p1) = test_pair().unwrap();
+        let (r0_p2, mut p2) = test_pair().unwrap();
+        let mut peers = vec![r0_p1, r0_p2];
+        let zero = std::thread::spawn(move || agree_device_pages(&mut peers, 1024).unwrap());
+        let h1 = std::thread::spawn(move || propose_device_pages(&mut p1, 640).unwrap());
+        let h2 = std::thread::spawn(move || propose_device_pages(&mut p2, 896).unwrap());
+        assert_eq!(zero.join().unwrap(), 640);
+        assert_eq!(h1.join().unwrap(), 640);
+        assert_eq!(h2.join().unwrap(), 640);
+
+        let (mut root, mut peer) = test_pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            let _ = read_frame(&mut root).unwrap();
+            write_frame(&mut root, &encode_device_pools(&[900])).unwrap();
+        });
+        let err = propose_device_pages(&mut peer, 640).unwrap_err();
+        assert!(err.to_string().contains("more device KV pages"), "{err}");
         sender.join().unwrap();
     }
 }

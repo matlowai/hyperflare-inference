@@ -176,7 +176,7 @@ pub struct Win {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportState {
-    /// The claim has no source export (a refusal before any request).
+    /// Manager-store claims and immediate refusals have no peer export.
     None,
     Requested,
     Pinned,
@@ -885,9 +885,11 @@ impl Core {
         ) else {
             return refuse(self, v2::ClaimReason::ChainGap);
         };
-        let source_mp = matches!(source, SourceId::Instance(_))
-            && self.sessions[&source_sid].ranks.is_some();
-        let packed_caps = super::core::packed_caps(&self.sessions, sid, source_mp);
+        let packed_caps = super::core::packed_caps(
+            &self.sessions,
+            sid,
+            matches!(source, SourceId::Instance(_)).then_some(source_sid),
+        );
         if walk.nodes.iter().any(|n| {
             !flare_selene::shared::packed::permits_holding(
                 packed_caps,
@@ -1167,11 +1169,7 @@ impl Core {
             Ok(GetAnswer::Leased {
                 windows, packed, ..
             }) => {
-                let caps = super::core::packed_caps(
-                    &self.sessions,
-                    claim.requester_sid,
-                    claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1,
-                );
+                let caps = super::core::packed_caps(&self.sessions, claim.requester_sid, None);
                 if packed.iter().flatten().any(|offer| {
                     !flare_selene::shared::packed::permits_offer(caps, offer)
                 }) {
@@ -1423,9 +1421,6 @@ impl Core {
             return bad(self, v2::ClaimReason::RequesterLost);
         };
         let any_packed = ack.records.iter().any(|record| record.packed.is_some());
-        if any_packed && (claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1) {
-            return bad(self, v2::ClaimReason::CopyError);
-        }
         if !any_packed && claim.retained {
             let Some(raw_total) = pages
                 .checked_mul(claim.page_bytes)
@@ -1445,7 +1440,11 @@ impl Core {
             let Some(session) = self.sessions.get(&claim.requester_sid) else {
                 return bad(self, v2::ClaimReason::RequesterLost);
             };
-            let caps = session.codec.as_ref();
+            let caps = super::core::packed_caps(
+                &self.sessions,
+                claim.requester_sid,
+                Some(claim.source_sid),
+            );
             let Some(descriptor) = self
                 .scopes
                 .get(&session.scope)
@@ -1687,13 +1686,18 @@ impl Core {
                     else {
                         continue;
                     };
+                    let Ok(shape) = shape_for(spec, layout, *rank as usize, true) else {
+                        hub.stop(*transfer);
+                        continue;
+                    };
                     hub.push_grant(
                         *transfer,
                         channel::GrantOut {
-                            shape: shape_for(spec, layout, *rank as usize),
+                            shape,
                             region,
                             offset: spec.offset,
-                            packed: spec.packed.is_some(),
+                            window_len: spec.length,
+                            packed: spec.packed.clone(),
                         },
                     );
                 }
@@ -1746,18 +1750,27 @@ impl Core {
                 self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
                 return Ok(());
             }
-            self.window_parts(
-                ChanOwner::Source(key),
-                m.index,
-                vec![(
-                    0,
-                    SliceSums {
-                        pages: Vec::new(),
-                        row: None,
-                    },
-                )],
-                0,
-            );
+            let parts: Vec<_> = std::iter::once(0usize)
+                .chain(
+                    claim
+                        .mp
+                        .src
+                        .peers
+                        .iter()
+                        .filter(|peer| peer.shared)
+                        .map(|peer| peer.rank as usize),
+                )
+                .map(|rank| {
+                    (
+                        rank,
+                        SliceSums {
+                            pages: Vec::new(),
+                            row: None,
+                        },
+                    )
+                })
+                .collect();
+            self.window_parts(ChanOwner::Source(key), m.index, parts, 0);
             return Ok(());
         }
         if claim.mp.src.layout.world() > 1 && (!m.page_xxh3.is_empty() || m.rank_sums.is_empty()) {
@@ -1958,10 +1971,11 @@ impl Core {
                 return Err(Violation::new("ExportEnd without a fence"));
             }
         };
-        match claim.export {
-            ExportState::Requested | ExportState::Pinned => {}
+        let was_pinned = match claim.export {
+            ExportState::Requested => false,
+            ExportState::Pinned => true,
             _ => return Ok(()),
-        }
+        };
         claim.export = ExportState::Ended;
         attest(&mut claim.parties, Owner::Proc(sender), party, false);
         if party == Party::Quarantined {
@@ -1978,7 +1992,8 @@ impl Core {
             // windows of a multi-process source's channel ranks: rank 0 ends the export once
             // every rank has finished, and a leg's bytes can still be in the manager's
             // handler. The leg's close fails the claim if any window never arrived.
-            let finished = status == v2::ExportEndStatus::ExportComplete
+            let finished = was_pinned
+                && status == v2::ExportEndStatus::ExportComplete
                 && (claim.source_channel().is_some()
                     || claim.legs.iter().filter(|leg| leg.rank != 0).any(|leg| {
                         leg.source
@@ -2438,7 +2453,7 @@ impl Core {
             }
             if now >= claim.deadline {
                 expire.push((*key, v2::ClaimReason::Deadline));
-            } else if claim.state == v2::ClaimState::Requested && now >= claim.pin_deadline {
+            } else if claim.export == ExportState::Requested && now >= claim.pin_deadline {
                 expire.push((*key, v2::ClaimReason::SourceTimeout));
             } else if matches!(claim.state, v2::ClaimState::Granted)
                 && now.duration_since(claim.last_progress) >= progress
@@ -2551,7 +2566,12 @@ impl Core {
             if claim.source_proc == Some(process)
                 && matches!(claim.export, ExportState::Requested | ExportState::Pinned)
             {
+                let unanswered = claim.export == ExportState::Requested;
                 claim.export = ExportState::Ended;
+                if unanswered && !claim.is_terminal() {
+                    self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::SourceLost);
+                    continue;
+                }
             }
             self.reclaim(key);
         }
@@ -2637,18 +2657,27 @@ pub(super) fn shape_for(
     spec: &v2::WindowSpec,
     layout: &flare_selene::shared::SliceLayout,
     rank: usize,
-) -> Shape {
-    Shape {
+    outbound: bool,
+) -> flare_selene::Result<Shape> {
+    let length = match &spec.packed {
+        Some(manifest) if layout.world() > 1 => {
+            if outbound {
+                flare_selene::shared::packed::owner_leg_bytes(manifest, Some(rank as u32))?
+            } else {
+                flare_selene::shared::packed::leg_bytes(manifest, Some(rank as u32))?
+            }
+        }
+        Some(_) => spec.length,
+        None => layout.slice_bytes(rank, spec.page_count, spec.row),
+    };
+    Ok(Shape {
         index: spec.index,
         record: spec.record,
         first_page: spec.first_page,
         page_count: spec.page_count,
         row: spec.row,
-        length: spec.packed.as_ref().map_or_else(
-            || layout.slice_bytes(rank, spec.page_count, spec.row),
-            |_| spec.length,
-        ),
-    }
+        length,
+    })
 }
 
 /// Record shapes for the index's view of a chain.
@@ -2858,6 +2887,7 @@ mod tests {
         let link = Link {
             connection: 7,
             namespace: [0; 32],
+            holder_recorded: true,
         };
         let put = (INSTANCE, NONCE, 2);
         core.puts.insert(
@@ -2931,6 +2961,75 @@ mod tests {
         core.tick();
         assert!(!core.procs.contains_key(&process));
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn only_peer_exports_time_out_waiting_for_a_pin_ack() {
+        let key = (INSTANCE, NONCE, 1);
+        let layout = rank_layout(1);
+        let endpoint = key_to(Key {
+            consumed_tokens: 64,
+            digest: [7; 16],
+        });
+        for peer in [true, false] {
+            let (mut core, mut out) = core();
+            let request = v2::Claim {
+                claim_id: key.2,
+                source: peer.then(|| v2::SourceRef {
+                    instance_id: vec![3; 16],
+                    session_incarnation: 2,
+                }),
+                key: Some(endpoint.clone()),
+                tier: v2::Tier::Dram as i32,
+                mode: v2::CopyMode::SharedWindows as i32,
+                want_row: true,
+                ..Default::default()
+            };
+            let mp = MpState::new(MpSide::whole(&layout), MpSide::whole(&layout));
+            let mut claim = Claim::new(key, 1, &request, mp, &core.cfg.limits, 8192);
+            if peer {
+                claim.source_proc = Some(([3; 16], [4; 16]));
+                claim.source_sid = 2;
+                claim.export = ExportState::Requested;
+            } else {
+                claim.manager = Some(ManagerGet {
+                    transfer: 1,
+                    checks: Default::default(),
+                    remaining: 0,
+                    pending: 0,
+                    starts: vec![0],
+                });
+                claim.records.push(v2::Record {
+                    key: request.key,
+                    pages: 1,
+                    row: true,
+                    ..Default::default()
+                });
+                claim.total_pages = 1;
+                claim.row = true;
+            }
+            core.bind_claim_legs(&mut claim);
+            let (pin, deadline) = (claim.pin_deadline, claim.deadline);
+            core.claims.insert(key, claim);
+
+            core.claim_timers(pin);
+            if peer {
+                assert_eq!(core.claims[&key].reason, v2::ClaimReason::SourceTimeout);
+                continue;
+            }
+            core.get_answer(
+                key,
+                Ok(GetAnswer::Leased {
+                    transfer: 1,
+                    windows: 1,
+                    packed: vec![None],
+                }),
+            );
+            let reply = out.try_recv().unwrap().m.unwrap();
+            assert!(matches!(reply, M::ClaimGranted(_)), "{reply:?}");
+            core.claim_timers(deadline);
+            assert_eq!(core.claims[&key].reason, v2::ClaimReason::Deadline);
+        }
     }
 
     fn copy_ok() -> v2::CopyResult {
@@ -3177,6 +3276,7 @@ mod tests {
                 crate::pool::core::Proc {
                     pid: None,
                     pidfd: None,
+                    start_time: None,
                     exited: false,
                     claim_hw: 0,
                     put_hw: 0,
@@ -3383,6 +3483,75 @@ mod tests {
         }
     }
 
+    fn awaiting_pin(core: &mut Core) -> ClaimKey {
+        let key = (INSTANCE, NONCE, 1);
+        let layout = rank_layout(1);
+        let mp = MpState::new(MpSide::whole(&layout), MpSide::whole(&layout));
+        let mut claim = Claim::new_for_test(key, 1, mp, &core.cfg.limits);
+        core.next_session = 1; // The requester already occupies session 1.
+        claim.source_sid = open_test_session(core, [3; 16], [4; 16], 1);
+        claim.source_proc = core.session_key(claim.source_sid);
+        claim.export_id = complete_export().export_id;
+        claim.export = ExportState::Requested;
+        claim.retained = true;
+        claim.reserved_bytes = 4096;
+        claim.block = Some(core.staging.allocate(4096).unwrap());
+        core.bind_claim_legs(&mut claim);
+        core.exports.insert(claim.export_id, key);
+        core.claims.insert(key, claim);
+        key
+    }
+
+    #[test]
+    fn export_complete_before_pin_ack_fails_the_claim_and_counts_the_fence() {
+        for fence in [v2::FenceOutcome::Drained, v2::FenceOutcome::Quarantined] {
+            let (mut core, mut out) = core();
+            let key = awaiting_pin(&mut core);
+            let sid = core.claims[&key].source_sid;
+            let source = core.claims[&key].source_proc.unwrap();
+            let mut end = complete_export();
+            end.fence = fence as i32;
+            core.export_end(sid, end).unwrap();
+
+            assert_eq!(core.claims[&key].reason, v2::ClaimReason::CopyError);
+            assert_eq!(core.staging.used(), 0);
+            assert_eq!(
+                core.exports_outstanding(source.0),
+                usize::from(fence == v2::FenceOutcome::Quarantined)
+            );
+            core.export_end(sid, complete_export()).unwrap();
+            let Some(M::ClaimTerminal(reply)) = out.try_recv().unwrap().m else {
+                panic!("expected a terminal reply");
+            };
+            assert_eq!(reply.state(), v2::ClaimState::Failed);
+            assert_eq!(reply.reason(), v2::ClaimReason::CopyError);
+            assert!(!reply.fence_required);
+            assert!(out.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn source_exit_before_pin_ack_fails_the_claim_before_session_close() {
+        let (mut core, mut out) = core();
+        let key = awaiting_pin(&mut core);
+        let sid = core.claims[&key].source_sid;
+        let source = core.claims[&key].source_proc.unwrap();
+        core.procs.get_mut(&source).unwrap().exited = true;
+        core.proc_exited(source);
+
+        assert_eq!(core.claims[&key].reason, v2::ClaimReason::SourceLost);
+        assert_eq!(core.staging.used(), 0);
+        assert_eq!(core.exports_outstanding(source.0), 0);
+        let Some(M::ClaimTerminal(reply)) = out.try_recv().unwrap().m else {
+            panic!("expected a terminal reply");
+        };
+        assert_eq!(reply.state(), v2::ClaimState::Failed);
+        assert_eq!(reply.reason(), v2::ClaimReason::SourceLost);
+        assert!(!reply.fence_required);
+        core.session_lost(sid);
+        assert!(out.try_recv().is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_export_that_ends_before_a_rank_legs_last_bytes_are_handled_does_not_fail_the_claim()
     {
@@ -3582,6 +3751,7 @@ mod tests {
             super::super::core::Proc {
                 pid,
                 pidfd: None,
+                start_time: None,
                 exited: false,
                 claim_hw: 0,
                 put_hw: 0,
@@ -3601,6 +3771,7 @@ mod tests {
             link: Link {
                 connection: 1,
                 namespace: [0; 32],
+                holder_recorded: true,
             },
             transfer: 1,
             pending_windows: 0,
@@ -3950,6 +4121,7 @@ mod tests {
             super::super::core::Proc {
                 pid: None,
                 pidfd: None,
+                start_time: None,
                 exited: true,
                 claim_hw: 0,
                 put_hw: 0,
@@ -4073,6 +4245,7 @@ mod tests {
             super::super::core::Proc {
                 pid: None,
                 pidfd: Some(pidfd),
+                start_time: None,
                 exited: false,
                 claim_hw: 0,
                 put_hw: 0,

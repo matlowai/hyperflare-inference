@@ -21,6 +21,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::fabric::{self, Failure, Topology};
+use flare_helios::execution::roce_fabric::Selection;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize)]
@@ -32,6 +33,17 @@ struct Config {
     chain: bool,
     streams: usize,
     source_port: u16,
+}
+
+/// The helper's first input line: its relay configuration and the RoCE devices that the preparing
+/// host's `[roce] devices` setting admits, empty for every eligible device, so that transfers use
+/// the devices that carry the host's RDMA rails.
+#[derive(Deserialize)]
+struct Request {
+    #[serde(flatten)]
+    config: Config,
+    #[serde(default)]
+    devices: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -301,7 +313,7 @@ fn local(
 
 pub fn run(path: &Path) -> Result<(), Failure> {
     let mut input = io::BufReader::new(io::stdin());
-    let config: Config = read_json(&mut input)?;
+    let Request { config, devices } = read_json(&mut input)?;
     if !(2..=16).contains(&config.world)
         || config.rank >= config.world
         || !(1..=64).contains(&config.streams)
@@ -309,7 +321,10 @@ pub fn run(path: &Path) -> Result<(), Failure> {
     {
         return Err("invalid preparation transport rank or capacity".into());
     }
-    let record = fabric::discover()?;
+    let record = fabric::discover(&Selection {
+        devices,
+        ..Selection::default()
+    })?;
     let network = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     let local_listener = UnixListener::bind(path)?;
     reply(Endpoint {
@@ -430,6 +445,19 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_carries_the_preparing_host_device_selection_when_it_names_one() {
+        let line = b"{\"rank\":1,\"world\":4,\"ring\":true,\"chain\":false,\"streams\":8,\
+            \"source_port\":0,\"devices\":[\"rocep1s0f1\",\"roceP2p1s0f1\"]}\n";
+        let Request { config, devices } = read_json(&mut &line[..]).unwrap();
+        assert_eq!((config.rank, config.world, config.ring, config.streams), (1, 4, true, 8));
+        assert_eq!(devices, ["rocep1s0f1", "roceP2p1s0f1"]);
+        let line = b"{\"rank\":0,\"world\":2,\"ring\":false,\"streams\":1,\"source_port\":9}\n";
+        let Request { config, devices } = read_json(&mut &line[..]).unwrap();
+        assert_eq!((config.source_port, config.chain), (9, false));
+        assert!(devices.is_empty());
+    }
 
     #[test]
     fn accepted_relay_socket_disables_nagle_for_small_responses() {

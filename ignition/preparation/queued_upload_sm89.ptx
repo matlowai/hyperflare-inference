@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+.version 8.0
+.target sm_89
+.address_size 64
+
+// The host publishes mapped staging bytes before submitting this grid-stride copy.
+.visible .entry copy_mapped_bytes(.param .u64 dst, .param .u64 src, .param .u64 count)
+{
+    .reg .u64 dst_base, src_base, size, offset, stride, dst_addr, src_addr;
+    .reg .u32 block, threads, lane, blocks;
+    .reg .u16 value;
+    .reg .pred done;
+
+    ld.param.u64 dst_base, [dst];
+    ld.param.u64 src_base, [src];
+    ld.param.u64 size, [count];
+    mov.u32 block, %ctaid.x;
+    mov.u32 threads, %ntid.x;
+    mov.u32 lane, %tid.x;
+    mov.u32 blocks, %nctaid.x;
+    cvt.u64.u32 offset, lane;
+    mad.wide.u32 offset, block, threads, offset;
+    mul.wide.u32 stride, blocks, threads;
+copy_next:
+    setp.ge.u64 done, offset, size;
+    @done ret;
+    add.u64 src_addr, src_base, offset;
+    add.u64 dst_addr, dst_base, offset;
+    ld.global.u8 value, [src_addr];
+    st.global.u8 [dst_addr], value;
+    add.u64 offset, offset, stride;
+    bra copy_next;
+}
+
+// A single thread waits for the current generation while the copy engine serves experts.
+.visible .entry wait_embedding_generation(.param .u64 flag, .param .u32 expected)
+{
+    .reg .u64 address;
+    .reg .u32 generation, observed;
+    .reg .pred ready;
+
+    ld.param.u64 address, [flag];
+    ld.param.u32 generation, [expected];
+poll:
+    ld.acquire.sys.global.u32 observed, [address];
+    setp.eq.u32 ready, observed, generation;
+    @ready ret;
+    nanosleep.u32 256;
+    bra poll;
+}

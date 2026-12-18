@@ -63,10 +63,41 @@ impl Outbound {
         self.jobs_outstanding += 1;
         self.host_filling.insert(spec.index);
         let scatter = ranks.filter(|_| slot.is_none()).map(|r| r.layout.clone());
+        let packed_manifest = spec.packed.clone();
         FillJob {
             owner,
             window: spec.index,
             work: Box::new(move || {
+                if let (Some(_), Some(manifest)) = (&scatter, &packed_manifest) {
+                    let mine_len =
+                        crate::shared::packed::owner_leg_bytes(manifest, Some(0))? as usize;
+                    if mine_len == 0 {
+                        return Ok(Checksums {
+                            pages: Vec::new(),
+                            row: None,
+                        });
+                    }
+                    let mut local = vec![0u8; mine_len];
+                    let sums = work(&mut local)?;
+                    // SAFETY: the transfer retains the shared window until fenced and rank 0
+                    // writes only its disjoint owned units.
+                    unsafe {
+                        crate::shared::packed::scatter_leg_disjoint(
+                            manifest,
+                            0,
+                            address as *mut u8,
+                            spec.length as usize,
+                            &local,
+                        )?;
+                    }
+                    return Ok(sums);
+                }
+                if packed_manifest.is_some() && spec.length == 0 {
+                    return Ok(Checksums {
+                        pages: Vec::new(),
+                        row: None,
+                    });
+                }
                 // The transfer keeps the mapped window until this completion is collected.
                 let dst = unsafe {
                     std::slice::from_raw_parts_mut(address as *mut u8, spec.length as usize)
@@ -147,6 +178,20 @@ impl Outbound {
         let mut rank_sums = Vec::new();
         if ranked {
             let peers = self.peers.windows.remove(&spec.index);
+            if spec.packed.is_some() {
+                if peers.as_ref().is_some_and(|p| !p.left.is_empty()) {
+                    return Err(Error::new(
+                        "packed shared window completed before every peer rank reported done",
+                    ));
+                }
+                return Ok(Some((
+                    Checksums {
+                        pages: Vec::new(),
+                        row: None,
+                    },
+                    Vec::new(),
+                )));
+            }
             for (rank, sums) in
                 std::iter::once((0, sums)).chain(peers.into_iter().flat_map(|p| p.sums))
             {
@@ -271,5 +316,115 @@ impl Engine {
             }
             XferOwner::Claim(_) => unreachable!(),
         }
+    }
+}
+
+/// Shared packed-query bookkeeping and per-record world offer assembly used by both
+/// puts (`writer.rs`) and host-tier exports (`source.rs`).
+pub(super) struct PackedGather {
+    pub query: u64,
+    pub rank0_entries: Vec<(bool, Option<wire::PackedOffer>)>,
+    pub pending: std::collections::BTreeSet<usize>,
+    pub peer_replies: HashMap<usize, Vec<(bool, Option<wire::PackedOffer>)>>,
+    pub local_pending: bool,
+}
+
+impl PackedGather {
+    pub fn new(
+        query: u64,
+        world: usize,
+        rank0_entries: Vec<(bool, Option<wire::PackedOffer>)>,
+    ) -> Self {
+        Self {
+            query,
+            rank0_entries,
+            pending: (1..world).collect(),
+            peer_replies: HashMap::new(),
+            local_pending: false,
+        }
+    }
+
+    /// Record one peer rank's reply. Returns `None` for stale/duplicate replies,
+    /// `Some(Ok(all_peers_done))` on valid replies, or `Some(Err(reason))` on error.
+    pub fn record_peer_reply(
+        &mut self,
+        rank: usize,
+        query: u64,
+        result: std::result::Result<Vec<(bool, Option<wire::PackedOffer>)>, String>,
+    ) -> Option<std::result::Result<bool, String>> {
+        if self.query != query || !self.pending.remove(&rank) {
+            return None;
+        }
+        let expected_len = self.rank0_entries.len();
+        match result {
+            Ok(entries) if entries.len() == expected_len => {
+                self.peer_replies.insert(rank, entries);
+                Some(Ok(self.pending.is_empty()))
+            }
+            Ok(_) => Some(Err(format!("rank {rank} sent a malformed packed reply"))),
+            Err(why) => Some(Err(format!("rank {rank}: {why}"))),
+        }
+    }
+
+    pub fn record_is_packed(&self, index: usize, world: usize) -> bool {
+        self.rank0_entries[index].0 || (1..world).any(|r| self.peer_replies[&r][index].0)
+    }
+
+    pub fn any_packed(&self, world: usize) -> bool {
+        (0..self.rank0_entries.len()).any(|i| self.record_is_packed(i, world))
+    }
+
+    /// Record indices that need rank 0's local raw v3 literal offer synthesized off-loop.
+    pub fn missing_rank0_indices(&self, world: usize, all_if_any: bool) -> Vec<usize> {
+        if all_if_any {
+            if !self.any_packed(world) {
+                return Vec::new();
+            }
+            (0..self.rank0_entries.len())
+                .filter(|&i| self.rank0_entries[i].1.is_none())
+                .collect()
+        } else {
+            (0..self.rank0_entries.len())
+                .filter(|&i| self.record_is_packed(i, world) && self.rank0_entries[i].1.is_none())
+                .collect()
+        }
+    }
+
+    pub fn apply_rank0_literals(&mut self, offers: Vec<(usize, wire::PackedOffer)>) {
+        for (i, offer) in offers {
+            if let Some(slot) = self.rank0_entries.get_mut(i) {
+                slot.1 = Some(offer);
+            }
+        }
+    }
+
+    pub fn merge_record(
+        &self,
+        index: usize,
+        world_ranks: &[crate::record::RankSizes],
+        first_page: u64,
+        pages: u32,
+        row: bool,
+    ) -> Result<wire::PackedOffer> {
+        let world = world_ranks.len();
+        if !crate::shared::packed::fits_units(pages as usize, row, world) {
+            return Err(Error::new("merged packed offer exceeds MAX_UNITS"));
+        }
+        let mut per_rank: Vec<&wire::PackedOffer> = Vec::with_capacity(world);
+        let r0 = self.rank0_entries[index]
+            .1
+            .as_ref()
+            .ok_or_else(|| Error::new("missing rank 0 packed offer"))?;
+        per_rank.push(r0);
+        for r in 1..world {
+            let offer = self
+                .peer_replies
+                .get(&r)
+                .and_then(|v| v.get(index))
+                .and_then(|e| e.1.as_ref())
+                .ok_or_else(|| Error::new(format!("rank {r} omitted a packed offer")))?;
+            per_rank.push(offer);
+        }
+        crate::shared::packed::merge_rank_offers(&per_rank, world_ranks, first_page, pages, row)
     }
 }

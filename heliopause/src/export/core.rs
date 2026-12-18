@@ -760,18 +760,11 @@ fn publish_payload_with_fd_limits(
             .deployment_id
             .clone()
             .filter(|id| !id.is_empty())
-            .or_else(|| {
-                cluster
-                    .as_ref()
-                    .map(|c| c.export_id.clone())
-                    .filter(|id| !id.is_empty())
-            })
-            .unwrap_or_else(|| {
-                if has_dynamic_extents {
-                    format!("{hardware_identity}-tp{rank_count}-pool")
-                } else {
-                    format!("{hardware_identity}-tp{rank_count}")
-                }
+            .unwrap_or_else(|| match (cluster.is_some(), has_dynamic_extents) {
+                (true, true) => format!("{hardware_identity}-tp{rank_count}-cluster-pool"),
+                (true, false) => format!("{hardware_identity}-tp{rank_count}-cluster"),
+                (false, true) => format!("{hardware_identity}-tp{rank_count}-pool"),
+                (false, false) => format!("{hardware_identity}-tp{rank_count}"),
             });
         let mut core_payloads = Vec::new();
         let mut assets = Vec::new();
@@ -6359,6 +6352,152 @@ mod payload_export_tests {
     }
 
     #[test]
+    fn default_deployment_id_uses_human_readable_names_for_cluster_and_pool() {
+        use helios_core::core::schema::wire as pwire;
+        let base = std::env::temp_dir()
+            .join(format!("flare-deployment-id-naming-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let sources = base.join("sources");
+        std::fs::create_dir_all(&sources).unwrap();
+
+        let inspect_deployment = |output: &std::path::Path| -> pwire::DeploymentBody {
+            let metadata = Metadata::open(output).unwrap();
+            let envelope = helios_core::core::protection::envelope(&metadata.envelope).unwrap();
+            let raw = helios_core::core::protection::read_deployment_body(
+                &envelope.deployments[0],
+                Some(metadata.body_store().as_ref()),
+            )
+            .unwrap();
+            pwire::DeploymentBody::decode(raw.as_ref()).unwrap()
+        };
+
+        let make_pooled_rank = |dir: &std::path::Path| {
+            let mut rank = staged_rank(dir);
+            rank.index.ranks[0].allocations.push(wire::Allocation {
+                name: "tiered_moe_device_pool".into(),
+                address: Some(0x2001_0000),
+                nbytes: 0,
+                alignment: 4096,
+                memory: wire::Memory::Device as i32,
+                sizing: Some(wire::Sizing {
+                    capacity: wire::Capacity::DevicePool as i32,
+                    unit_bytes: 4096,
+                    maximum: 4,
+                    minimum: 1,
+                    pin_in_device: false,
+                }),
+                ..Default::default()
+            });
+            rank
+        };
+
+        let uuid_export_id = "ba7bd45f3f5840548fe2833b0c678cbc";
+
+        let single_res = base.join("single-res");
+        publish_payload(
+            &single_res,
+            &[staged_rank(&sources)],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap();
+        let dep = inspect_deployment(&single_res);
+        assert_eq!(dep.deployment_id, "gb202-tp1");
+        assert!(dep.cluster.is_none());
+
+        let single_pool = base.join("single-pool");
+        publish_payload(
+            &single_pool,
+            &[make_pooled_rank(&sources)],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap();
+        let dep = inspect_deployment(&single_pool);
+        assert_eq!(dep.deployment_id, "gb202-tp1-pool");
+        assert!(dep.cluster.is_none());
+
+        let cluster_res = base.join("cluster-res");
+        publish_payload(
+            &cluster_res,
+            &[staged_rank(&sources)],
+            vec![],
+            Some(wire::Cluster {
+                world: 1,
+                export_id: uuid_export_id.into(),
+            }),
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap();
+        let dep = inspect_deployment(&cluster_res);
+        assert_eq!(dep.deployment_id, "gb202-tp1-cluster");
+        assert_eq!(
+            dep.cluster.as_ref().map(|c| c.export_id.as_str()),
+            Some(uuid_export_id)
+        );
+
+        let cluster_pool = base.join("cluster-pool");
+        publish_payload(
+            &cluster_pool,
+            &[make_pooled_rank(&sources)],
+            vec![],
+            Some(wire::Cluster {
+                world: 1,
+                export_id: uuid_export_id.into(),
+            }),
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap();
+        let dep = inspect_deployment(&cluster_pool);
+        assert_eq!(dep.deployment_id, "gb202-tp1-cluster-pool");
+        assert_eq!(
+            dep.cluster.as_ref().map(|c| c.export_id.as_str()),
+            Some(uuid_export_id)
+        );
+
+        let explicit_cluster = base.join("explicit-cluster");
+        let mut custom_rank = staged_rank(&sources);
+        custom_rank.deployment_id = Some("custom-deployment".into());
+        publish_payload(
+            &explicit_cluster,
+            &[custom_rank],
+            vec![],
+            Some(wire::Cluster {
+                world: 1,
+                export_id: uuid_export_id.into(),
+            }),
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap();
+        let dep = inspect_deployment(&explicit_cluster);
+        assert_eq!(dep.deployment_id, "custom-deployment");
+        assert_eq!(
+            dep.cluster.as_ref().map(|c| c.export_id.as_str()),
+            Some(uuid_export_id)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn cached_state_and_staged_globals_use_unique_payload_names() {
         use crate::export::{WeightPayloadGroup, WeightPayloadSourceSpan, WeightPayloadSources};
         use helios_core::core::PayloadId;
@@ -7973,7 +8112,6 @@ mod lcm_pipeline_tests {
         assert!(report.divergences.is_empty());
 
         let meta = Metadata::open(&assembled)?;
-        assert!(meta.derivations.is_none());
         let slab_id = PayloadId::of(&slab_bytes);
         #[cfg(unix)]
         {

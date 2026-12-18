@@ -30,14 +30,22 @@ use super::{
     },
     Engine, Owner,
     coverage::Coverage,
-    hostfill::FillOwner,
-    outbound::Outbound,
+    hostfill::{FillOwner, MetaJob, MetaOwner},
+    outbound::{Outbound, PackedGather},
     requester::ExpectedRecord,
 };
+
+struct GatherExport {
+    core: PackedGather,
+    expected: Vec<ExpectedRecord>,
+    row: bool,
+}
 
 enum Phase {
     /// Delivered to the model worker, which has not answered.
     AtWorker,
+    /// Host pin obtained on rank 0; waiting for peer ranks' packed offers before PinAck.
+    GatheringPacked(GatherExport),
     Pinned,
 }
 
@@ -85,7 +93,10 @@ impl State {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        self.exports.values().any(|e| e.out.jobs_outstanding > 0)
+        self.exports.values().any(|e| {
+            e.out.jobs_outstanding > 0
+                || matches!(&e.phase, Phase::GatheringPacked(g) if g.core.local_pending)
+        })
     }
 }
 
@@ -198,7 +209,7 @@ impl Engine {
         let packed: Vec<Option<wire::PackedOffer>> = (0..chain.records.len())
             .map(|i| pin.packed_offer_for(i))
             .collect();
-        let records = chain
+        let records: Vec<ExpectedRecord> = chain
             .records
             .iter()
             .map(|r| ExpectedRecord {
@@ -208,6 +219,79 @@ impl Engine {
                 row: r.row,
             })
             .collect();
+        let any_packed = packed.iter().any(Option::is_some);
+        let session_codec = self.sess.as_ref().is_some_and(|s| s.codec.is_some());
+        if any_packed && !session_codec {
+            let id = export.0;
+            if let Some(run) = self.source.exports.remove(&id)
+                && !run.answered
+            {
+                self.pin_refused(id, wire::ClaimReason::ChainGap);
+            }
+            return;
+        }
+        let want_peer_query = self.ranks.is_some() && !records.is_empty() && session_codec;
+        if want_peer_query {
+            let id = export.0;
+            let Some(run) = self.source.exports.get(&id) else {
+                return;
+            };
+            if !matches!(run.phase, Phase::AtWorker) {
+                return;
+            }
+            if run.cancelled || run.lost || run.answered {
+                let (answered, cancelled) = (run.answered, run.cancelled);
+                self.source.exports.remove(&id);
+                if !answered {
+                    self.pin_refused(
+                        id,
+                        if cancelled {
+                            wire::ClaimReason::Cancelled
+                        } else {
+                            wire::ClaimReason::ChainGap
+                        },
+                    );
+                }
+                return;
+            }
+            let rank0_entries: Vec<(bool, Option<wire::PackedOffer>)> = packed
+                .into_iter()
+                .map(|offer| (offer.is_some(), offer))
+                .collect();
+            let query_records: Vec<wire::Record> = records
+                .iter()
+                .map(|r| wire::Record {
+                    packed: None,
+                    key: Some(codec::key_to(r.key)),
+                    first_page: r.first_page,
+                    pages: r.pages,
+                    row: r.row,
+                })
+                .collect();
+            let world = self.ranks.as_ref().unwrap().world();
+            match self
+                .ranks
+                .as_mut()
+                .unwrap()
+                .send_packed_query(super::ranks::XferOwner::Export(id), query_records)
+            {
+                Ok(query) => {
+                    let run = self.source.exports.get_mut(&id).expect("present");
+                    run.pin = Some(Pin::Host(Arc::new(Mutex::new(pin))));
+                    run.phase = Phase::GatheringPacked(GatherExport {
+                        core: PackedGather::new(query, world, rank0_entries),
+                        expected: records,
+                        row: chain.row,
+                    });
+                    return;
+                }
+                Err(_) => {
+                    self.source.exports.remove(&id);
+                    self.pin_refused(id, wire::ClaimReason::ChainGap);
+                    return;
+                }
+            }
+        }
         self.pinned(
             export,
             records,
@@ -215,6 +299,162 @@ impl Engine {
             chain.row,
             Pin::Host(Arc::new(Mutex::new(pin))),
         );
+    }
+
+    fn fail_export_gather(&mut self, id: u64, query: u64) {
+        if let Some(ranks) = &mut self.ranks {
+            ranks.finish_query(query);
+        }
+        if let Some(run) = self.source.exports.remove(&id)
+            && !run.answered
+        {
+            self.pin_refused(id, wire::ClaimReason::ChainGap);
+        }
+    }
+
+    pub(crate) fn on_export_packed_reply(
+        &mut self,
+        id: u64,
+        rank: usize,
+        query: u64,
+        result: std::result::Result<Vec<(bool, Option<wire::PackedOffer>)>, String>,
+    ) {
+        let Some(run) = self.source.exports.get_mut(&id) else {
+            return;
+        };
+        let Phase::GatheringPacked(gather) = &mut run.phase else {
+            return;
+        };
+        let Some(step) = gather.core.record_peer_reply(rank, query, result) else {
+            return;
+        };
+        match step {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(_) => return self.fail_export_gather(id, query),
+        }
+        if let Some(ranks) = &mut self.ranks {
+            ranks.finish_query(query);
+        }
+        let world = self.st.scope.geometry.ranks.len();
+        let run = self.source.exports.get_mut(&id).expect("present");
+        let Phase::GatheringPacked(gather) = &mut run.phase else {
+            return;
+        };
+        let missing = gather.core.missing_rank0_indices(world, false);
+        if !missing.is_empty() {
+            let Some(Pin::Host(host_pin)) = run.pin.as_ref() else {
+                return self.fail_export_gather(id, query);
+            };
+            let host_pin = host_pin.clone();
+            gather.core.local_pending = true;
+            let job = MetaJob {
+                owner: MetaOwner::Export(id),
+                query,
+                work: Box::new(move || {
+                    let mut guard = host_pin.lock().unwrap();
+                    let mut offers = Vec::with_capacity(missing.len());
+                    for i in missing {
+                        let offer = guard
+                            .literal_packed_offer_for(i)?
+                            .ok_or_else(|| {
+                                crate::Error::new("missing local literal packed offer for export")
+                            })?;
+                        offers.push((i, offer));
+                    }
+                    Ok(offers)
+                }),
+            };
+            if !self.submit_meta_job(job) {
+                return self.fail_export_gather(id, query);
+            }
+            return;
+        }
+        self.finish_export_gather(id);
+    }
+
+    pub(super) fn on_export_meta_done(
+        &mut self,
+        id: u64,
+        query: u64,
+        result: crate::Result<Vec<(usize, wire::PackedOffer)>>,
+    ) {
+        let Some(run) = self.source.exports.get_mut(&id) else {
+            return;
+        };
+        if run.cancelled || run.lost || run.answered {
+            return;
+        }
+        let Phase::GatheringPacked(gather) = &mut run.phase else {
+            return;
+        };
+        if gather.core.query != query || !gather.core.local_pending {
+            return;
+        }
+        gather.core.local_pending = false;
+        match result {
+            Ok(offers) => gather.core.apply_rank0_literals(offers),
+            Err(_) => return self.fail_export_gather(id, query),
+        }
+        self.finish_export_gather(id);
+    }
+
+    fn finish_export_gather(&mut self, id: u64) {
+        let run = self.source.exports.get_mut(&id).expect("present");
+        let Phase::GatheringPacked(gather) =
+            std::mem::replace(&mut run.phase, Phase::AtWorker)
+        else {
+            unreachable!();
+        };
+        let query = gather.core.query;
+        let Some(pin) = run.pin.take() else {
+            return self.fail_export_gather(id, query);
+        };
+        let geometry = &self.st.scope.geometry;
+        let world_ranks: Vec<_> = geometry
+            .ranks
+            .iter()
+            .map(|r| crate::record::RankSizes {
+                planes: r.plane_bytes.clone(),
+                row_bytes: r.row_bytes,
+            })
+            .collect();
+        let world = world_ranks.len();
+        let mut merged = Vec::with_capacity(gather.expected.len());
+        for (i, rec) in gather.expected.iter().enumerate() {
+            if !gather.core.record_is_packed(i, world) {
+                merged.push(None);
+                continue;
+            }
+            let Some(first_page) = (rec.key.consumed_tokens / geometry.page_tokens)
+                .checked_sub(u64::from(rec.pages))
+            else {
+                return self.fail_export_gather(id, query);
+            };
+            match gather
+                .core
+                .merge_record(i, &world_ranks, first_page, rec.pages, rec.row)
+            {
+                Ok(offer) => merged.push(Some(offer)),
+                Err(_) => return self.fail_export_gather(id, query),
+            }
+        }
+        self.pinned(ExportId(id), gather.expected, merged, gather.row, pin);
+    }
+
+    pub(crate) fn abort_gathering_exports(&mut self) {
+        let gathering: Vec<(u64, u64)> = self
+            .source
+            .exports
+            .iter()
+            .filter_map(|(&id, run)| match &run.phase {
+                Phase::GatheringPacked(g) => Some((id, g.core.query)),
+                _ => None,
+            })
+            .collect();
+        for (id, query) in gathering {
+            self.fail_export_gather(id, query);
+        }
     }
 
     /// Answer an export request with the chain that was pinned for it, or
@@ -252,11 +492,6 @@ impl Engine {
                 None => u64::from(r.pages) * page_bytes + if r.row { row_bytes } else { 0 },
             })
             .sum();
-        // Multi-process rank agents (`self.ranks.is_some()`) hold single-rank packed records
-        // rather than world-wide offers; CLI startup rejects `--rank` + `--prefix-cache-pool` +
-        // compression in `PrefixCacheOffload::validate_topology`, and direct `PoolClient` callers
-        // are still guarded below by `shared::packed::Layout::new`'s world-wide rank-coverage
-        // check (`ClaimReason::ChainGap`).
         let valid = !expected.is_empty() && row == run.want_row;
         // A GPU export always has its staging reserved; a host export with none
         // reserved streams.
@@ -281,6 +516,8 @@ impl Engine {
             return release(self, pin);
         }
         let mut coverage = Coverage::new(expected.clone());
+        coverage.outbound = true;
+        coverage.channel_rank = (run.reference.is_some() && self.ranks.is_some()).then_some(0);
         if any_packed {
             let geometry = &self.st.scope.geometry;
             let ranks: Vec<_> = geometry
@@ -424,6 +661,17 @@ impl Engine {
                     self.pin_refused(id, wire::ClaimReason::Cancelled);
                 }
             }
+            Phase::GatheringPacked(ref gather) => {
+                let query = gather.core.query;
+                if let Some(ranks) = &mut self.ranks {
+                    ranks.finish_query(query);
+                }
+                if let Some(run) = self.source.exports.remove(&id)
+                    && !run.answered
+                {
+                    self.pin_refused(id, wire::ClaimReason::Cancelled);
+                }
+            }
             Phase::Pinned => self.drive_export(id),
         }
     }
@@ -500,6 +748,10 @@ impl Engine {
         }
         let coverage = run.coverage.as_mut().expect("pinned has coverage");
         let ok = coverage.accept(&spec, page_bytes, row_bytes);
+        let record_end = coverage
+            .expected
+            .get(spec.record as usize)
+            .map(|rec| rec.first_page.saturating_add(rec.pages));
         let address = memory
             .as_ref()
             .and_then(|m| m.region(spec.region()))
@@ -545,11 +797,15 @@ impl Engine {
             Pin::Host(pin) => {
                 let pin = pin.clone();
                 let is_packed = spec.packed.is_some();
-                let expected_len = spec.length as usize;
                 run.windows.insert(spec.index, spec.clone());
+                let first_page = if spec.page_count == 0 && spec.row {
+                    record_end.unwrap_or(spec.first_page)
+                } else {
+                    spec.first_page
+                };
                 let span = HostWindow {
                     record: spec.record,
-                    first_page: spec.first_page,
+                    first_page,
                     page_count: spec.page_count,
                     row: spec.row,
                 };
@@ -562,9 +818,10 @@ impl Engine {
                     Box::new(move |dst| {
                         if is_packed {
                             let written = pin.lock().unwrap().read_packed(&span, dst)?;
-                            if written != expected_len {
+                            if written != dst.len() {
                                 return Err(crate::Error::new(format!(
-                                    "packed export wrote {written} bytes, expected {expected_len}"
+                                    "packed export wrote {written} bytes, expected {}",
+                                    dst.len()
                                 )));
                             }
                             Ok(Checksums {
@@ -803,17 +1060,32 @@ impl Engine {
     /// missed the deadline on.
     pub(crate) fn source_tick(&mut self, now: Instant) {
         self.collect_outbound_fills();
-        let late: Vec<u64> = self
+        let late: Vec<(u64, Option<u64>)> = self
             .source
             .exports
             .iter()
-            .filter(|(_, r)| matches!(r.phase, Phase::AtWorker) && !r.answered && now >= r.deadline)
-            .map(|(id, _)| *id)
+            .filter(|(_, r)| {
+                matches!(r.phase, Phase::AtWorker | Phase::GatheringPacked(_))
+                    && !r.answered
+                    && now >= r.deadline
+            })
+            .map(|(id, r)| {
+                let query = match &r.phase {
+                    Phase::GatheringPacked(g) => Some(g.core.query),
+                    _ => None,
+                };
+                (*id, query)
+            })
             .collect();
-        for id in late {
+        for (id, query) in late {
             // The manager has given up; the worker's late answer is discarded
             // and its pin, if any, released.
-            if let Some(run) = self.source.exports.get_mut(&id) {
+            if let Some(query) = query {
+                if let Some(ranks) = &mut self.ranks {
+                    ranks.finish_query(query);
+                }
+                self.source.exports.remove(&id);
+            } else if let Some(run) = self.source.exports.get_mut(&id) {
                 run.answered = true;
             }
             self.pin_refused(id, wire::ClaimReason::SourceBusy);
@@ -830,11 +1102,21 @@ impl Engine {
                 continue;
             };
             run.lost = true;
-            if matches!(run.phase, Phase::AtWorker) {
-                self.shared.withdraw_export(ExportId(id));
-                self.source.exports.remove(&id);
-            } else {
-                self.drive_export(id);
+            match &run.phase {
+                Phase::AtWorker => {
+                    self.shared.withdraw_export(ExportId(id));
+                    self.source.exports.remove(&id);
+                }
+                Phase::GatheringPacked(gather) => {
+                    let query = gather.core.query;
+                    if let Some(ranks) = &mut self.ranks {
+                        ranks.finish_query(query);
+                    }
+                    self.source.exports.remove(&id);
+                }
+                Phase::Pinned => {
+                    self.drive_export(id);
+                }
             }
         }
     }

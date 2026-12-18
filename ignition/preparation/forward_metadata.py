@@ -219,7 +219,7 @@ class _ForwardPickler(pickle.Pickler):
         from .aot import StageTensorSpec, _StageCompilePayload
         from .device_binding import restore_device, restore_prepared_device
         from .core_storage import CoreStorage
-        from .peer_storage import PeerStorage
+        from .peer_storage import PeerSlab, PeerSlabSlice, PeerStorage
 
         if isinstance(value, _StageCompilePayload):
             encoded_args = None if value.example_args is None else tuple(
@@ -293,7 +293,7 @@ class _ForwardPickler(pickle.Pickler):
                               ctypes._CFuncPtr, ctypes.Structure, ctypes.Array, ctypes._SimpleCData,
                               CompiledKernel, JitCompiledFunction, CompiledCuTeProgram, CuTeRuntimeTensor, local,
                               DeferredCuTeKernel, DeferredTritonKernel, PreparationSession, CoreStorage,
-                              PeerStorage, *_LOCK_TYPES)):
+                              PeerStorage, PeerSlab, PeerSlabSlice, *_LOCK_TYPES)):
             # Preparation sessions, allocators and peer storage retain process-local contexts, not forward
             # metadata; collective runtimes keep peer storage for teardown. CuTe runtime tensors describe
             # device pointers, and their __class__ is not their type, so default pickling rejects them.

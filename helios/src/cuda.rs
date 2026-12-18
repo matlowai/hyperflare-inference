@@ -30,6 +30,7 @@ type EventRecord = unsafe extern "C" fn(Handle, Handle) -> c_int;
 type EventElapsed = unsafe extern "C" fn(*mut f32, Handle, Handle) -> c_int;
 type StreamWait = unsafe extern "C" fn(Handle, Handle, c_uint) -> c_int;
 type WaitValue = unsafe extern "C" fn(Handle, u64, u32, c_uint) -> c_int;
+type BatchMemOp = unsafe extern "C" fn(Handle, c_uint, *mut StreamBatchMemOpParams, c_uint) -> c_int;
 type HostPointer = unsafe extern "C" fn(*mut u64, Handle, c_uint) -> c_int;
 type PointerAttribute = unsafe extern "C" fn(*mut c_void, c_int, u64) -> c_int;
 type StreamCreatePriority = unsafe extern "C" fn(*mut Handle, c_uint, c_int) -> c_int;
@@ -48,7 +49,8 @@ type MemoryMap = unsafe extern "C" fn(u64, usize, usize, u64, u64) -> c_int;
 type MemoryUnmap = unsafe extern "C" fn(u64, usize) -> c_int;
 type MemoryAccess = unsafe extern "C" fn(u64, usize, *const AccessDescriptor, usize) -> c_int;
 type Granularity = unsafe extern "C" fn(*mut usize, *const AllocationProperties, c_int) -> c_int;
-type MemcpyBatch = unsafe extern "C" fn(
+/// `cuMemcpyBatchAsync_v2` entry point, shared with the `AsyncTransfer` worker.
+pub(crate) type MemcpyBatch = unsafe extern "C" fn(
     *const u64,
     *const u64,
     *const usize,
@@ -87,11 +89,11 @@ const FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 /// `CUmemcpyAttributes`: source access order, source and destination location
 /// hints as `CUmemLocation {type, id}`, and flags.
 #[repr(C)]
-struct CopyAttributes {
-    source_order: c_int,
-    source_location: [c_int; 2],
-    destination_location: [c_int; 2],
-    flags: c_uint,
+pub(crate) struct CopyAttributes {
+    pub(crate) source_order: c_int,
+    pub(crate) source_location: [c_int; 2],
+    pub(crate) destination_location: [c_int; 2],
+    pub(crate) flags: c_uint,
 }
 
 /// `CUDA_MEMCPY2D`.
@@ -141,9 +143,82 @@ struct AccessDescriptor {
 }
 
 /// `CU_MEMCPY_SRC_ACCESS_ORDER_STREAM`: the source is read in stream order.
-const SOURCE_ORDER_STREAM: c_int = 1;
+pub(crate) const SOURCE_ORDER_STREAM: c_int = 1;
 /// `CU_MEMHOSTREGISTER_PORTABLE`: the registration is visible to every context.
 const HOST_REGISTER_PORTABLE: c_uint = 0x1;
+
+const CU_STREAM_MEM_OP_WAIT_VALUE_32: c_uint = 1;
+const CU_STREAM_MEM_OP_WRITE_VALUE_32: c_uint = 2;
+const CU_STREAM_WAIT_VALUE_EQ: c_uint = 0x1;
+const CU_STREAM_WRITE_VALUE_DEFAULT: c_uint = 0;
+const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
+
+/// `CUstreamMemOpWaitValueParams_st` / `CUstreamMemOpWriteValueParams_st` inside
+/// `CUstreamBatchMemOpParams_v1`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StreamBatchMemOpWaitWrite {
+    operation: c_uint,
+    _pad0: c_uint,
+    address: u64,
+    value: u64,
+    flags: c_uint,
+    _pad1: c_uint,
+    alias: u64,
+}
+
+/// `CUstreamBatchMemOpParams_v1` (`cuda.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+union StreamBatchMemOpParams {
+    wait_write: StreamBatchMemOpWaitWrite,
+    pad: [u64; 6],
+}
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<StreamBatchMemOpWaitWrite>() == 40);
+    assert!(align_of::<StreamBatchMemOpWaitWrite>() == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, operation) == 0);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, address) == 8);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, value) == 16);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, flags) == 24);
+    assert!(offset_of!(StreamBatchMemOpWaitWrite, alias) == 32);
+    assert!(size_of::<StreamBatchMemOpParams>() == 48);
+    assert!(align_of::<StreamBatchMemOpParams>() == 8);
+};
+
+fn build_write_then_wait_batch(
+    write_word: usize,
+    write_value: u32,
+    wait_flag: usize,
+    wait_generation: u32,
+) -> [StreamBatchMemOpParams; 2] {
+    [
+        StreamBatchMemOpParams {
+            wait_write: StreamBatchMemOpWaitWrite {
+                operation: CU_STREAM_MEM_OP_WRITE_VALUE_32,
+                _pad0: 0,
+                address: write_word as u64,
+                value: u64::from(write_value),
+                flags: CU_STREAM_WRITE_VALUE_DEFAULT,
+                _pad1: 0,
+                alias: 0,
+            },
+        },
+        StreamBatchMemOpParams {
+            wait_write: StreamBatchMemOpWaitWrite {
+                operation: CU_STREAM_MEM_OP_WAIT_VALUE_32,
+                _pad0: 0,
+                address: wait_flag as u64,
+                value: u64::from(wait_generation),
+                flags: CU_STREAM_WAIT_VALUE_EQ,
+                _pad1: 0,
+                alias: 0,
+            },
+        },
+    ]
+}
 /// `CU_DEVICE_ATTRIBUTE_INTEGRATED`: 1 when the GPU shares host memory and SoC power.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const ATTRIBUTE_INTEGRATED: c_int = 18;
@@ -172,7 +247,7 @@ pub const BATCH_BYTES: usize = 16 << 20;
 pub const BATCH_ENTRIES: usize = 4096;
 
 struct Driver {
-    _library: Library,
+    _library: &'static Library,
     get_context: GetContext,
     set_context: SetContext,
     get_device: GetDevice,
@@ -195,6 +270,7 @@ struct Driver {
     stream_wait: StreamWait,
     wait_value: WaitValue,
     write_value: WaitValue,
+    batch_mem_op: Option<BatchMemOp>,
     host_pointer: HostPointer,
     pointer_attribute: PointerAttribute,
     stream_create_priority: StreamCreatePriority,
@@ -227,11 +303,24 @@ struct Driver {
     copy_async: CopyAsync,
 }
 
+static CUDA_DRIVER: crate::os::RetryableOnce<Arc<Driver>> = crate::os::RetryableOnce::new();
+
 impl Driver {
+    fn module_function(&self, module: Handle, name: &CStr) -> Result<usize> {
+        let mut func: Handle = std::ptr::null_mut();
+        self.check("cuModuleGetFunction", unsafe {
+            (self.module_get_function)(&mut func, module, name.as_ptr())
+        })?;
+        Ok(func as usize)
+    }
+
     fn load() -> Result<Arc<Self>> {
-        // SAFETY: The CUDA driver exports these ABI signatures. The retained
-        // Library keeps every resolved function pointer valid for this Driver.
-        unsafe {
+        CUDA_DRIVER
+            .get_or_try_init(|| {
+                // SAFETY: The CUDA driver exports these ABI signatures. The process-pinned
+                // `'static Library` keeps every resolved function pointer valid for process
+                // lifetime.
+                unsafe {
             let library = crate::os::cuda_library().map_err(|e| {
                 ExecutionError::State(Failure::caused_by(
                     format!("cannot load NVIDIA CUDA driver: {e}"),
@@ -248,7 +337,7 @@ impl Driver {
                     })?
                 };
             }
-            Ok(Arc::new(Self {
+            Ok::<Arc<Self>, Error>(Arc::new(Self {
                 get_context: symbol!("cuCtxGetCurrent"),
                 set_context: symbol!("cuCtxSetCurrent"),
                 get_device: symbol!("cuCtxGetDevice"),
@@ -271,6 +360,10 @@ impl Driver {
                 stream_wait: symbol!("cuStreamWaitEvent"),
                 wait_value: symbol!("cuStreamWaitValue32_v2"),
                 write_value: symbol!("cuStreamWriteValue32_v2"),
+                batch_mem_op: library
+                    .get::<BatchMemOp>(b"cuStreamBatchMemOp_v2\0")
+                    .ok()
+                    .map(|f| *f),
                 host_pointer: symbol!("cuMemHostGetDevicePointer_v2"),
                 pointer_attribute: symbol!("cuPointerGetAttribute"),
                 stream_create_priority: symbol!("cuStreamCreateWithPriority"),
@@ -309,7 +402,9 @@ impl Driver {
                 copy_async: symbol!("cuMemcpyAsync"),
                 _library: library,
             }))
-        }
+                }
+            })
+            .map(Arc::clone)
     }
 
     fn check(&self, operation: &str, status: c_int) -> Result<()> {
@@ -390,6 +485,21 @@ pub(crate) fn device_uuid(device: i32) -> Result<[u8; 16]> {
         (driver.device_uuid)(&mut uuid, device)
     })?;
     Ok(uuid)
+}
+
+/// CUDA driver API version used for graph timing cache compatibility.
+#[cfg(all(feature = "server", feature = "runtime-core", target_os = "linux"))]
+pub(crate) fn driver_version() -> Result<i32> {
+    let driver = Driver::load()?;
+    // SAFETY: CUDA exports this signature and Driver retains the library.
+    let version: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_int) -> c_int> = unsafe {
+        driver._library.get(b"cuDriverGetVersion\0")
+    }
+    .map_err(|_| Error::from("cannot resolve cuDriverGetVersion"))?;
+    let mut value = 0;
+    // SAFETY: value is a valid writable int.
+    driver.check("cuDriverGetVersion", unsafe { version(&mut value) })?;
+    Ok(value)
 }
 
 /// Page-locked registration of process memory, released on drop.
@@ -777,6 +887,17 @@ impl Stream {
         self.is_green_ctx
     }
 
+    /// The raw `CUstream`, for tests that issue driver calls `Stream` does not wrap.
+    #[cfg(all(
+        test,
+        feature = "runtime-core",
+        target_arch = "aarch64",
+        target_os = "linux"
+    ))]
+    pub(crate) fn raw_handle(&self) -> usize {
+        self.handle
+    }
+
     pub(crate) fn open(context: usize, expected_device: i32) -> Result<Self> {
         let driver = Self::bind(context, expected_device)?;
         let mut handle = std::ptr::null_mut();
@@ -802,6 +923,26 @@ impl Stream {
             (self.driver.device_attribute)(&mut integrated, ATTRIBUTE_INTEGRATED, device)
         })?;
         Ok(integrated != 0)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn is_single_engine_wddm_sm89(&self, device: i32) -> Result<bool> {
+        const CU_DEVICE_ATTRIBUTE_TCC_DRIVER: i32 = 35;
+        const CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT: i32 = 40;
+        const COMPUTE_CAPABILITY_MAJOR: i32 = 75;
+        const COMPUTE_CAPABILITY_MINOR: i32 = 76;
+        let attribute = |id, name| -> Result<i32> {
+            let mut value = 0;
+            // SAFETY: The ordinal belongs to the bound context and the output is live.
+            self.driver.check(name, unsafe {
+                (self.driver.device_attribute)(&mut value, id, device)
+            })?;
+            Ok(value)
+        };
+        Ok(attribute(CU_DEVICE_ATTRIBUTE_TCC_DRIVER, "cuDeviceGetAttribute(TCC_DRIVER)")? == 0
+            && attribute(CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT, "cuDeviceGetAttribute(ASYNC_ENGINE_COUNT)")? == 1
+            && attribute(COMPUTE_CAPABILITY_MAJOR, "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR)")? == 8
+            && attribute(COMPUTE_CAPABILITY_MINOR, "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MINOR)")? == 9)
     }
 
     /// A stream at the lowest priority the context supports, for copies that
@@ -990,6 +1131,36 @@ impl Stream {
         })
     }
 
+    /// Coalesce a stream-ordered 32-bit write followed by a 32-bit `EQ` wait into one
+    /// `cuStreamBatchMemOp_v2` submission when supported, falling back to sequential
+    /// `write_value` + `wait_value` with identical stream ordering.
+    /// Both mapped addresses must remain allocated until this stream drains.
+    pub(crate) unsafe fn write_then_wait_value(
+        &self,
+        write_word: usize,
+        write_value: u32,
+        wait_flag: usize,
+        wait_generation: u32,
+    ) -> Result<()> {
+        if let Some(batch) = self.driver.batch_mem_op {
+            let mut ops =
+                build_write_then_wait_batch(write_word, write_value, wait_flag, wait_generation);
+            // SAFETY: `ops` matches `CUstreamBatchMemOpParams_v1`, `count = 2 < 256`,
+            // `flags = 0`, and both addresses remain mapped until this stream drains.
+            let status = unsafe { batch(self.handle as Handle, 2, ops.as_mut_ptr(), 0) };
+            if status == 0 {
+                return Ok(());
+            }
+            if status != CUDA_ERROR_NOT_SUPPORTED {
+                return self.driver.check("cuStreamBatchMemOp_v2", status);
+            }
+        }
+        unsafe {
+            self.write_value(write_word, write_value)?;
+            self.wait_value(wait_flag, wait_generation)
+        }
+    }
+
     pub(crate) fn mapped_address(&self, host: &PinnedHost) -> Result<usize> {
         let mut address = 0;
         self.driver.check("cuMemHostGetDevicePointer", unsafe {
@@ -1125,6 +1296,10 @@ impl Stream {
         })
     }
 
+    pub(crate) fn raw_handle(&self) -> *mut c_void {
+        self.handle as *mut c_void
+    }
+
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.driver.check("cuStreamSynchronize", unsafe {
             (self.driver.stream_synchronize)(self.handle as Handle)
@@ -1166,6 +1341,12 @@ impl Stream {
             ptr,
             bytes: size,
         })
+    }
+
+    /// The caller owns a live module loaded in the stream's current CUDA context.
+    #[cfg(windows)]
+    pub(crate) unsafe fn module_function(&self, module: usize, name: &CStr) -> Result<usize> {
+        self.driver.module_function(module as Handle, name)
     }
 
     pub(crate) fn load_module(&self, image: &[u8]) -> Result<LoadedModule> {
@@ -1268,7 +1449,6 @@ pub(crate) struct DeviceBuffer {
     driver: Arc<Driver>,
     context: usize,
     ptr: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
     bytes: usize,
 }
 
@@ -1278,8 +1458,77 @@ impl DeviceBuffer {
     }
 
     #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        if self.ptr == 0 { 0 } else { self.bytes }
+    }
+
+    fn with_context<T>(&self, f: impl FnOnce(&Driver) -> Result<T>) -> Result<T> {
+        let mut previous: Handle = std::ptr::null_mut();
+        let had_previous = unsafe { (self.driver.get_context)(&mut previous) == 0 };
+        let set_result = self
+            .driver
+            .check("cuCtxSetCurrent", unsafe {
+                (self.driver.set_context)(self.context as Handle)
+            });
+        let outcome = set_result.and_then(|()| f(&self.driver));
+        if had_previous && previous != self.context as Handle {
+            let _ = unsafe { (self.driver.set_context)(previous) };
+        }
+        outcome
+    }
+
+    /// Free the underlying CUDA device allocation while retaining its size and context for
+    /// a later [`Self::reallocate`] call. Returns the freed byte count (0 if already released).
+    pub(crate) fn release(&mut self) -> Result<u64> {
+        if self.ptr == 0 {
+            return Ok(0);
+        }
+        let ptr = self.ptr;
+        self.with_context(|driver| {
+            driver.check("cuMemFree_v2", unsafe { (driver.mem_free)(ptr) })
+        })?;
+        self.ptr = 0;
+        Ok(self.bytes as u64)
+    }
+
+    /// Re-allocate a previously released device buffer on its original CUDA context.
+    /// Returns the newly allocated byte count (0 if already allocated).
+    pub(crate) fn reallocate(&mut self) -> Result<u64> {
+        if self.ptr != 0 || self.bytes == 0 {
+            return Ok(0);
+        }
+        let size = self.bytes;
+        let ptr = self.with_context(|driver| {
+            let mut ptr = 0u64;
+            driver.check("cuMemAlloc_v2", unsafe {
+                (driver.mem_alloc)(&mut ptr, size)
+            })?;
+            Ok(ptr)
+        })?;
+        self.ptr = ptr;
+        Ok(size as u64)
+    }
+
+    /// Synchronously copy `src` into this device buffer on its owning CUDA context.
+    pub(crate) fn upload_from_host(&self, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if self.ptr == 0 || src.len() > self.bytes {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "device buffer is unallocated or smaller than upload payload",
+            ));
+        }
+        let dst = self.ptr;
+        self.with_context(|driver| {
+            driver.check("cuMemcpyHtoDAsync_v2", unsafe {
+                (driver.upload)(dst, src.as_ptr().cast(), src.len(), std::ptr::null_mut())
+            })?;
+            driver.check("cuStreamSynchronize", unsafe {
+                (driver.stream_synchronize)(std::ptr::null_mut())
+            })
+        })
     }
 }
 
@@ -1288,22 +1537,7 @@ impl Drop for DeviceBuffer {
         if self.ptr == 0 {
             return;
         }
-        let result = unsafe {
-            let mut previous: Handle = std::ptr::null_mut();
-            let had_previous = (self.driver.get_context)(&mut previous) == 0;
-            let outcome = self
-                .driver
-                .check("cuCtxSetCurrent", (self.driver.set_context)(self.context as Handle))
-                .and_then(|()| {
-                    self.driver
-                        .check("cuMemFree_v2", (self.driver.mem_free)(self.ptr))
-                });
-            if had_previous && previous != self.context as Handle {
-                let _ = (self.driver.set_context)(previous);
-            }
-            outcome
-        };
-        if let Err(error) = result {
+        if let Err(error) = self.release() {
             eprintln!(
                 "warning: cannot free device buffer at {:#x}: {error}",
                 self.ptr
@@ -1322,11 +1556,7 @@ unsafe impl Send for LoadedModule {}
 
 impl LoadedModule {
     pub(crate) fn function(&self, name: &CStr) -> Result<usize> {
-        let mut func: Handle = std::ptr::null_mut();
-        self.driver.check("cuModuleGetFunction", unsafe {
-            (self.driver.module_get_function)(&mut func, self.handle, name.as_ptr())
-        })?;
-        Ok(func as usize)
+        self.driver.module_function(self.handle, name)
     }
 
     pub(crate) fn set_max_dynamic_shared_bytes(&self, func: usize, bytes: i32) -> Result<()> {
@@ -1492,6 +1722,13 @@ mod tests {
     fn copy_attributes_match_the_driver_layout() {
         assert_eq!(std::mem::size_of::<CopyAttributes>(), 24);
         assert_eq!(std::mem::align_of::<CopyAttributes>(), 4);
+        assert_eq!(std::mem::offset_of!(CopyAttributes, source_order), 0);
+        assert_eq!(std::mem::offset_of!(CopyAttributes, source_location), 4);
+        assert_eq!(
+            std::mem::offset_of!(CopyAttributes, destination_location),
+            12
+        );
+        assert_eq!(std::mem::offset_of!(CopyAttributes, flags), 20);
     }
 
     #[test]
@@ -1899,6 +2136,99 @@ mod tests {
         })
         .join()
         .unwrap();
+        unsafe {
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn batch_memop_write_then_wait_matches_cuda_driver_abi() {
+        let ops = build_write_then_wait_batch(0x1122_3344_5566_7780, 42, 0x8899_aabb_ccdd_ee00, 9);
+        // SAFETY: `build_write_then_wait_batch` initializes the `wait_write` union variant.
+        unsafe {
+            let write = ops[0].wait_write;
+            assert_eq!(write.operation, CU_STREAM_MEM_OP_WRITE_VALUE_32);
+            assert_eq!(write.address, 0x1122_3344_5566_7780);
+            assert_eq!(write.value, 42);
+            assert_eq!(write.flags, CU_STREAM_WRITE_VALUE_DEFAULT);
+            assert_eq!(write.alias, 0);
+
+            let wait = ops[1].wait_write;
+            assert_eq!(wait.operation, CU_STREAM_MEM_OP_WAIT_VALUE_32);
+            assert_eq!(wait.address, 0x8899_aabb_ccdd_ee00);
+            assert_eq!(wait.value, 9);
+            assert_eq!(wait.flags, CU_STREAM_WAIT_VALUE_EQ);
+            assert_eq!(wait.alias, 0);
+        }
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn write_then_wait_value_round_trips_on_gpu() {
+        use crate::runtime_core::driver::Driver as Loader;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        // SAFETY: Driver signatures match cuda.h and pointers are valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        let stream = Stream::open(context as usize, 0).unwrap();
+        let mut write_slot = stream.mapped_host_buffer(4).unwrap();
+        let mut wait_slot = stream.mapped_host_buffer(4).unwrap();
+        write_slot.bytes_mut().fill(0);
+        wait_slot.bytes_mut().fill(0);
+        let write_gpu = stream.mapped_address(&write_slot).unwrap();
+        let wait_gpu = stream.mapped_address(&wait_slot).unwrap();
+
+        let write_ptr = write_slot.address();
+        let wait_ptr = wait_slot.address();
+        let handshaker = std::thread::spawn(move || {
+            let free_word = unsafe { &*(write_ptr as *const AtomicU32) };
+            let ready_word = unsafe { &*(wait_ptr as *const AtomicU32) };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while free_word.load(Ordering::Acquire) != 7 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for GPU write_then_wait_value free_word"
+                );
+                std::hint::spin_loop();
+            }
+            ready_word.store(11, Ordering::Release);
+        });
+
+        unsafe {
+            stream
+                .write_then_wait_value(write_gpu, 7, wait_gpu, 11)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        handshaker.join().unwrap();
+
+        assert_eq!(
+            unsafe { &*(write_slot.address() as *const AtomicU32) }.load(Ordering::Acquire),
+            7
+        );
+        assert_eq!(
+            unsafe { &*(wait_slot.address() as *const AtomicU32) }.load(Ordering::Acquire),
+            11
+        );
+        drop(wait_slot);
+        drop(write_slot);
+        drop(stream);
         unsafe {
             loader
                 .check("cuCtxDestroy_v2", (loader.context_destroy)(context))

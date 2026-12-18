@@ -19,9 +19,9 @@ TEST = "scheduler::lifecycle_tests::"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
-CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 16),
+CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("RankProtocol", RANK_TEST, "RANK_EDGE ", 15),
-          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 18),
+          ("DispatchRing", DISPATCH_RING_TEST, "DISPATCH_RING_EDGE ", 23),
           ("OffloadTransfer", "offload::transfer::lifecycle_tests::offload_transfers_match_model",
            "OFFLOAD_EDGE ", 16),
           ("CacheOwnership", "cache::lifecycle_tests::bounded_cache_ownership_matches_tla",
@@ -33,10 +33,105 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 16),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 20),
+           "ASYNC_TRANSFER_EDGE ", 23),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
-           "COPY_ENGINE_GATE_EDGE ", 7)]
+           "COPY_ENGINE_GATE_EDGE ", 14),
+          ("KvMigration", "scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model",
+           "KV_MIGRATION_EDGE ", 10),
+          ("ReclaimedPageMasking",
+           "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
+           "RECLAIMED_PAGE_MASKING_EDGE ", 10),
+          ("DiffusionLifecycle",
+           "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
+           "DIFFUSION_LIFECYCLE_EDGE ", 37),
+          ("GrammarDelivery",
+           "grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model",
+           "GRAMMAR_DELIVERY_EDGE ", 20)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
+
+OBSERVED_BRIDGES = {
+    "DiffusionLifecycle": (
+        "Mask(members) == (IF 0 \\in members THEN 1 ELSE 0)\n"
+        "               + (IF 1 \\in members THEN 2 ELSE 0)\n"
+        "QField(st, i, f) == IF i <= Len(st.queue) THEN st.queue[i][f] ELSE 0\n"
+        "QMask(st, i) == IF i <= Len(st.queue) THEN Mask(st.queue[i].members) ELSE 0\n"
+        "QStep(st, i, s) == IF i <= Len(st.queue) /\\ s \\in st.queue[i].members\n"
+        "                   THEN st.queue[i].stepIndex[s] ELSE 0\n"
+        "QGpuDone(st, i) == IF i <= Len(st.queue) /\\ st.queue[i].gpuDone THEN 1 ELSE 0\n"
+        "Projection(st) == <<st.submitted, st.completed,\n"
+        "                    st.phase[0], st.phase[1],\n"
+        "                    st.generation[0], st.generation[1],\n"
+        "                    st.lastUse[0], st.lastUse[1],\n"
+        "                    st.stage[0], st.stage[1],\n"
+        "                    st.completedSteps[0], st.completedSteps[1],\n"
+        "                    st.scheduledSteps[0], st.scheduledSteps[1],\n"
+        "                    st.totalSteps[0], st.totalSteps[1],\n"
+        "                    st.frameOwner[0], st.frameOwner[1],\n"
+        "                    st.rgbBufOwner, st.rgbBufFence, st.rgbBufGen,\n"
+        "                    QField(st, 1, \"fence\"), QField(st, 1, \"kind\"), QMask(st, 1),\n"
+        "                    QField(st, 1, \"barrier\"), QField(st, 1, \"frame\"),\n"
+        "                    QStep(st, 1, 0), QStep(st, 1, 1), QGpuDone(st, 1),\n"
+        "                    QField(st, 2, \"fence\"), QField(st, 2, \"kind\"), QMask(st, 2),\n"
+        "                    QField(st, 2, \"barrier\"), QField(st, 2, \"frame\"),\n"
+        "                    QStep(st, 2, 0), QStep(st, 2, 1), QGpuDone(st, 2)>>\n"
+        "Decode(v) ==\n"
+        "    LET gen == [s \\in Slots |-> v[5 + s]]\n"
+        "        entry(base) ==\n"
+        "            LET m == Members(v[base + 2])\n"
+        "            IN [fence |-> v[base],\n"
+        "                kind |-> v[base + 1],\n"
+        "                members |-> m,\n"
+        "                generation |-> [s \\in m |-> gen[s]],\n"
+        "                barrier |-> v[base + 3],\n"
+        "                frame |-> v[base + 4],\n"
+        "                stepIndex |-> [s \\in m |-> IF s = 0 THEN v[base + 5] ELSE v[base + 6]],\n"
+        "                gpuDone |-> (v[base + 7] = 1)]\n"
+        "    IN [submitted |-> v[1], completed |-> v[2],\n"
+        "        phase |-> [s \\in Slots |-> v[3 + s]],\n"
+        "        generation |-> gen,\n"
+        "        lastUse |-> [s \\in Slots |-> v[7 + s]],\n"
+        "        stage |-> [s \\in Slots |-> v[9 + s]],\n"
+        "        completedSteps |-> [s \\in Slots |-> v[11 + s]],\n"
+        "        scheduledSteps |-> [s \\in Slots |-> v[13 + s]],\n"
+        "        totalSteps |-> [s \\in Slots |-> v[15 + s]],\n"
+        "        frameOwner |-> [p \\in FrameParities |-> v[17 + p]],\n"
+        "        rgbBufOwner |-> v[19],\n"
+        "        rgbBufFence |-> v[20],\n"
+        "        rgbBufGen |-> v[21],\n"
+        "        queue |-> IF v[22] = 0 THEN <<>>\n"
+        "                  ELSE IF v[30] = 0 THEN <<entry(22)>>\n"
+        "                  ELSE <<entry(22), entry(30)>>]\n"
+        "ObservedSafe(st) ==\n"
+        "    /\\ WellTyped(st)\n"
+        "    /\\ OrderedCompletionsAt(st)\n"
+        "    /\\ QueuedReferencesRetainOwnershipAt(st)\n"
+        "    /\\ RetirementWaitsForCompletionAt(st)\n"
+        "    /\\ FeedbackIsExclusiveAt(st)\n"
+        "    /\\ FrameParityDisjointAt(st)\n"
+        "    /\\ RgbBufferExclusiveAt(st)\n"
+        "    /\\ NoSlotReuseBeforeDecodeCompleteAt(st)\n"
+        "    /\\ ScheduledStepConsistencyAt(st)\n"
+        "ObservedState(v) == Decode(v)\n"
+        "AllowedEdge(edge) ==\n"
+        "    LET before == Decode(edge[1])\n"
+        "        action == edge[2]\n"
+        "        after == Decode(edge[3])\n"
+        "    IN /\\ Projection(before) = edge[1]\n"
+        "       /\\ Projection(after) = edge[3]\n"
+        "       /\\ ObservedSafe(before)\n"
+        "       /\\ ObservedSafe(after)\n"
+        "       /\\ CASE action[1] = 1 -> Admit(before, after, action[2], action[3])\n"
+        "         [] action[1] = 2 -> CommitEncode(before, after, action[2])\n"
+        "         [] action[1] = 3 -> CommitDenoise(before, after, action[2])\n"
+        "         [] action[1] = 4 -> CommitDecode(before, after, action[2])\n"
+        "         [] action[1] = 5 -> GpuProduce(before, after)\n"
+        "         [] action[1] = 6 -> Complete(before, after)\n"
+        "         [] action[1] = 7 -> Cancel(before, after, action[2])\n"
+        "         [] action[1] = 8 -> UnconfirmedDrain(before, after)\n"
+        "         [] action[1] = 9 -> ConfirmedDrain(before, after)\n"
+        "         [] OTHER -> FALSE\n"
+    ),
+}
 
 
 def emit(lines):
@@ -110,9 +205,11 @@ def run_observed_batch(batch_dir, module_tla, observed_cfg, chunk, java, jar, mo
     try:
         link_or_copy(module_tla, batch_dir / f"{module}.tla")
         cases = ",\n".join(tla(edge) for edge in chunk)
+        bridge = OBSERVED_BRIDGES.get(module, "")
         (batch_dir / "Observed.tla").write_text(
             "---------------- MODULE Observed ----------------\n"
             f"EXTENDS {module}\nVARIABLE edgeIndex, observed, side\n"
+            f"{bridge}"
             f"Edges == <<\n{cases}\n>>\n"
             "ObservedInit == /\\ edgeIndex = 1\n"
             "                /\\ observed = Edges[1]\n"
@@ -360,28 +457,84 @@ def main():
                  "ToggleGrammar(before, after, slot) ==\n"
                  "    /\\ before.phase[slot] = Live",
                  "GrammarRequiresFeedbackBarrier"),
+                ("Lifecycle",
+                 "       /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
+                 "          \\/ (prefill = 1 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "                 before.queue[i].prefill = 1 /\\ before.queue[i].barrier = 0)\n"
+                 "          \\/ (prefill = 0 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "                 before.queue[i].barrier = 0 /\\ selected \\cap before.queue[i].members = {})",
+                 "       /\\ TRUE",
+                 "FeedbackIsExclusive"),
+                ("Lifecycle",
+                 "                 before.queue[i].barrier = 0 /\\ selected \\cap before.queue[i].members = {})",
+                 "                 before.queue[i].barrier = 0)",
+                 "FeedbackIsExclusive"),
                 ("CopyEngineGate",
-                 "PeerNeedsWait(st) ==\n    \\/ st.offloadActive > 0",
+                 "PeerNeedsWait(st) ==\n    \\/ OffloadActive(st) > 0",
                  "PeerNeedsWait(st) ==\n    \\/ FALSE",
                  "MutualExclusion"),
                 ("CopyEngineGate",
-                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
-                 "                    !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE OffloadTurn,\n"
-                 "                    !.offloadActive = @ + 1]",
-                 "    THEN [st EXCEPT !.waveRemaining = @ - 1,\n"
-                 "                    !.offloadActive = @ + 1]",
+                 "            IF consumesWave THEN\n"
+                 "                [st EXCEPT !.waveRemaining = @ - 1,\n"
+                 "                           !.turn = IF st.waveRemaining = 1 THEN PeerTurn ELSE st.turn]",
+                 "            IF consumesWave THEN\n"
+                 "                [st EXCEPT !.waveRemaining = @ - 1]",
                  "OffloadWaveDrainable"),
                 ("CopyEngineGate",
-                 "    \\/ /\\ st.peerWaiting > 0\n"
-                 "       /\\ ~(st.turn = OffloadTurn /\\ st.waveRemaining > 0)",
-                 "    \\/ st.peerWaiting > 0",
+                 "        (st.turn = BackgroundTurn /\\ st.waveRemaining > 0)\n"
+                 "        \\/ (st.peerWaiting > 0 /\\ ~(st.turn = UrgentTurn /\\ st.waveRemaining > 0))",
+                 "        (st.turn = BackgroundTurn /\\ st.waveRemaining > 0)\n"
+                 "        \\/ st.peerWaiting > 0",
                  "ProgressAvailable"),
+                ("CopyEngineGate",
+                 "OffloadWakeAndEnter(before, after, prio) ==\n"
+                 "    /\\ ~before.poisoned",
+                 "OffloadWakeAndEnter(before, after, prio) ==\n"
+                 "    /\\ TRUE",
+                 "UnconfirmedPeerExcludesOffload"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
                  "0 \\in Head(before.queue).done", "RemovalRequiresEveryRank"),
+                ("RankProtocol",
+                 "    /\\ barrier = 0 \\/ Len(before.queue) = 0\n"
+                 "       \\/ (graph \\in {1, 2} /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "              before.queue[i].graph = 1 /\\ before.queue[i].barrier = 0)\n"
+                 "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "              before.queue[i].graph = 3 /\\ before.queue[i].barrier = 0)\n"
+                 "       \\/ (graph = 5 /\\ \\A i \\in 1..Len(before.queue) :\n"
+                 "              before.queue[i].graph \\in {0, 1} /\\ before.queue[i].barrier = 0)",
+                 "    /\\ TRUE", "FeedbackIsExclusive"),
+                ("RankProtocol",
+                 "       \\/ (graph = 3 /\\ \\A i \\in 1..Len(before.queue) :",
+                 "       \\/ (graph \\in {3, 4} /\\ \\A i \\in 1..Len(before.queue) :",
+                 "FeedbackIsExclusive"),
+                ("RankProtocol",
+                 "    /\\ graph \\in {2, 4, 5} => barrier = 1",
+                 "    /\\ graph \\in {2, 5} => barrier = 1",
+                 "FeedbackIsExclusive"),
                 ("RankDispatch", "!.failed = TRUE]", "!.failed = TRUE, !.released = TRUE]",
                  "FailureRetainsOwnership"),
+                ("DiffusionLifecycle",
+                 "waiting == before.lastUse[slot] > before.completed",
+                 "waiting == FALSE",
+                 "QueuedReferencesRetainOwnership"),
+                ("DiffusionLifecycle",
+                 "       /\\ \\A i \\in 1..Len(before.queue) : before.queue[i].barrier = 0",
+                 "       /\\ TRUE",
+                 "FeedbackIsExclusive"),
+                ("DiffusionLifecycle",
+                 "nextRgbBufOwner == IF isDecode THEN NoSlot ELSE before.rgbBufOwner",
+                 "nextRgbBufOwner == before.rgbBufOwner",
+                 "RgbBufferExclusive"),
+                ("DiffusionLifecycle",
+                 "       /\\ Len(before.queue) = 0\n"
+                 "       /\\ before.frameOwner[parity] = 0\n"
+                 "       /\\ before.phase[slot] = Live",
+                 "       /\\ Len(before.queue) < 2\n"
+                 "       /\\ before.frameOwner[parity] = 0\n"
+                 "       /\\ before.phase[slot] = Live",
+                 "FeedbackIsExclusive"),
                 ("DispatchRing",
                  "    IF s.decisionEpoch >= e THEN (IF s.decisionCommit THEN \"Commit\" ELSE \"Cancel\")\n"
                  "    ELSE IF s.drain THEN \"Drain\"",
@@ -413,6 +566,71 @@ def main():
                  "        !.decisionCommit = before.decisionCommit,\n"
                  "        !.coordPhase = \"LaunchingLocal\",",
                  "CommitBeforeLocalLaunch"),
+                ("DispatchRing",
+                 "CoordPublishMigration(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"Idle\"\n"
+                 "    /\\ ~before.drain\n"
+                 "    /\\ ~before.peerExited\n"
+                 "    /\\ before.pending = {}",
+                 "CoordPublishMigration(before, after) ==\n"
+                 "    /\\ before.coordPhase = \"Idle\"\n"
+                 "    /\\ ~before.drain\n"
+                 "    /\\ ~before.peerExited",
+                 "MigrationRequiresIdle"),
+                ("ReclaimedPageMasking",
+                 "    /\\ readExtent \\in 1..before.reqValid",
+                 "    /\\ readExtent \\in ValidCounts",
+                 "ReaderMaskingSafe"),
+                ("ReclaimedPageMasking",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.junkMask = Mask(Bits(before.junkMask) \\ {before.migDst}),",
+                 "CommitDemote(before, after) ==\n"
+                 "    /\\ before.migDir = 1\n"
+                 "    /\\ before.migDst \\in HostPages\n"
+                 "    /\\ after = [before EXCEPT\n"
+                 "           !.cpPage = before.migDst,\n"
+                 "           !.freeMask = Mask(Bits(before.freeMask) \\cup {before.cpPage}),\n"
+                 "           !.junkMask = before.junkMask,",
+                 "ReaderMaskingSafe"),
+                ("ReclaimedPageMasking",
+                 "CommitReuse(before, after, p, valid) ==\n"
+                 "    /\\ before.reqPage = NonePage\n"
+                 "    /\\ p \\in Bits(before.freeMask)",
+                 "CommitReuse(before, after, p, valid) ==\n"
+                 "    /\\ before.reqPage = NonePage\n"
+                 "    /\\ p \\in Pages",
+                 "PagePartition"),
+                ("ReclaimedPageMasking",
+                 "ReserveSnapshot(before, after, p) ==\n"
+                 "    /\\ p \\in SnapPages\n"
+                 "    /\\ p \\in Bits(before.freeMask)",
+                 "ReserveSnapshot(before, after, p) ==\n"
+                 "    /\\ p \\in SnapPages",
+                 "PagePartition"),
+                ("ReclaimedPageMasking",
+                 "    /\\ dst \\in (Bits(before.freeMask) \\cap HostPages)",
+                 "    /\\ dst \\in Bits(before.freeMask)",
+                 "MigrationAndRestoreConsistency"),
+                ("GrammarDelivery",
+                 "    /\\ before.frameStage[p] = StageQueued\n"
+                 "    /\\ EarlierFrameFinished(before, p)\n"
+                 "    /\\ after = [before EXCEPT !.mailboxSeq = before.frameSeq[p],",
+                 "    /\\ before.frameStage[p] = StageQueued\n"
+                 "    /\\ after = [before EXCEPT !.mailboxSeq = before.frameSeq[p],",
+                 "MailboxNoOverwriteWhileRead"),
+                ("GrammarDelivery",
+                 "    /\\ before.slotRegistered[s]\n"
+                 "    /\\ seq <= before.completed\n"
+                 "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
+                 "    /\\ before.slotRegistered[s]\n"
+                 "    /\\ seq <= before.submitted\n"
+                 "    /\\ after = IF ~before.slotError[s] /\\ seq > before.slotAppliedSeq[s]",
+                 "CommitSeqMonotonic"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("Speculation", "Advance(st, ceiling) == Min(ceiling, Geometry(st)[7])",
@@ -436,6 +654,15 @@ def main():
                  "    /\\ before.phase = DRAINING",
                  "StoppedHasZeroInflight"),
                 ("AsyncTransfer",
+                 "FinishPauseOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING\n"
+                 "    /\\ before.inDemIo = 0 /\\ before.inBgIo = 0\n"
+                 "    /\\ before.inDemDma = 0 /\\ before.inBgDma = 0\n"
+                 "    /\\ before.inD2h = 0",
+                 "FinishPauseOk(before, after) ==\n"
+                 "    /\\ before.phase = DRAINING",
+                 "IdleHasZeroInflight"),
+                ("AsyncTransfer",
                  "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
                  "          /\\ (~isBg \\/ before.inBgDma < MaxBgDma)",
                  "    /\\ \\E isBg \\in BOOLEAN, hasBounce \\in 0..1 :\n"
@@ -443,10 +670,16 @@ def main():
                  "BoundedHardwareDepth"),
                 ("AsyncTransfer",
                  "             !.bQDma = 0,\n"
+                 "             !.bgBQDma = 0,\n"
                  "             !.freeBounce = @ + before.bQDma])",
                  "             !.bQDma = 0,\n"
+                 "             !.bgBQDma = 0,\n"
                  "             !.freeBounce = @])",
                  "BounceSlotConservation"),
+                ("AsyncTransfer",
+                 "          /\\ (~isBg \\/ takeBounce = 0 \\/ (before.bgBInIo + before.bgBQDma + before.bgBInDma) < MaxBgBounce)",
+                 "          /\\ TRUE",
+                 "BgBounceBounded"),
                 ("AsyncTransfer",
                  "MarkDmaFaulted(before, after) ==\n"
                  "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
@@ -498,6 +731,14 @@ def main():
                  "                !.hwSignaledFaultedD2h = @ + hwSignaled,\n"
                  "                !.inD2h = 0])",
                  "FaultedDmaRetainsOwnership"),
+                ("KvMigration",
+                 "    /\\ before.lastUse <= before.done\n    /\\ before.cpPage \\in DevicePages",
+                 "    /\\ TRUE\n    /\\ before.cpPage \\in DevicePages",
+                 "MigrationRequiresQuiescence"),
+                ("KvMigration",
+                 "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @ + 1,",
+                 "              !.migDir = 1,\n              !.migSrc = before.cpPage,\n              !.migDst = dst,\n              !.cpPins = @,",
+                 "MigrationHoldsPinAndTier"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -526,52 +767,43 @@ def main():
                 ("unconfirmed drain", "if !shutdown.drained {", "if false {",
                  "unconfirmed drain accepted resource release"),
                 ("grammar toggle with pending work",
-                 "        if request.pending != 0\n"
-                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
-                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)\n"
-                 "            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())",
+                 "        if request.pending != 0 || phase_blocked {\n"
+                 "            return Err(message.into());",
+                 "        if phase_blocked {\n"
+                 "            return Err(message.into());",
                  "set_grammar_constrained accepted a request with pending GPU work"),
-                ("pause_for_park without pending work",
-                 "        if request.pending == 0\n"
-                 "            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
-                 "        if matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)",
-                 "pause_for_park accepted a request with no pending work"),
                 ("finish_for_park with pending work",
                  "        if request.pending != 0 || request.phase == RequestPhase::Inbound {",
                  "        if request.phase == RequestPhase::Inbound {",
                  "finish_for_park accepted a request with pending GPU work"),
+                ("prefill tail chains behind decode",
+                 ".is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)",
+                 ".is_some_and(|_step| !sub.blocks_following)",
+                 "prefill tail must require empty queue behind in-flight Decode"),
             ])
-            check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
-                ("paused_for_park scheduling bypass",
-                 "        if request.paused_for_park\n            || request.window_snapshot_ready",
-                 "        if request.window_snapshot_ready",
-                 "paused_for_park request was scheduled into a new plan"),
-            ])
-            check_mutations(
-                cargo,
-                ROOT / "helios/src/server/runtime.rs",
-                "server::runtime::phase_tests::preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reasoning_budget",
-                [
-                    ("preemption clobbers pending_grammar_park",
-                     "                    && !live.paused_for_park()\n"
-                     "                    && let Some(park) = request.pending_grammar_park.take()",
-                     "                    && false\n"
-                     "                    && let Some(park) = request.pending_grammar_park.take()",
-                     "publish must apply pending_grammar_park before park_if_preempted"),
-                ],
-            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/offload/copy_gate.rs",
                 "offload::copy_gate::tests::try_enter_offload_batch_returns_none_without_blocking_or_burning_wave_tokens",
                 [
                     ("try_enter_offload_batch ignores peer gate",
-                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
-                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
-                     "        if Self::offload_must_wait(&state) {",
-                     "    pub fn try_enter_offload_batch(&self) -> Option<OffloadBatchGuard<'_>> {\n"
-                     "        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "    pub fn try_enter_offload_batch(\n"
+                     "        &self,\n"
+                     "        priority: OffloadPriority,\n"
+                     "    ) -> Result<Option<OffloadBatchGuard<'_>>> {\n"
+                     "        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if inner.state.poisoned {\n"
+                     "            return Err(Self::poisoned_error(&inner));\n"
+                     "        }\n"
+                     "        if inner.state.offload_must_wait(priority) {",
+                     "    pub fn try_enter_offload_batch(\n"
+                     "        &self,\n"
+                     "        priority: OffloadPriority,\n"
+                     "    ) -> Result<Option<OffloadBatchGuard<'_>>> {\n"
+                     "        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());\n"
+                     "        if inner.state.poisoned {\n"
+                     "            return Err(Self::poisoned_error(&inner));\n"
+                     "        }\n"
                      "        if false {",
                      "try_enter_offload_batch must return None while peer-copy graphs block entry"),
                 ],
@@ -589,6 +821,64 @@ def main():
                  "    dispatch_commit(peers, send)?;\n    local_submit()",
                  "    local_submit()?;\n    dispatch_commit(peers, send)",
                  "parallel commit must be dispatched to every peer before local CUDA submission"),
+                ("executor chains blocking prefill behind decode",
+                 "    let can_chain = (kind.pipelines() && !blocks_following)\n"
+                 "        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);",
+                 "    let can_chain = kind.pipelines()\n"
+                 "        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);",
+                 "Decode must not chain a blocking Prefill or TerminalPrefill step"),
+                ("trailing barrier ignores predecessor kind",
+                 "        || (allows_trailing_barrier_chain(kind) && pending_matches_predecessor);",
+                 "        || allows_trailing_barrier_chain(kind);",
+                 "DiffusionDenoise must not chain a blocking Prefill step"),
+                ("output_bindings graph chains behind denoise",
+                 "    let requires_empty_queue = requires_empty_queue || !descriptor.output_bindings.is_empty();",
+                 "    let requires_empty_queue = requires_empty_queue;",
+                 "DiffusionDenoise must not chain an output_bindings graph"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::rank_outputs_agree_only_when_every_all_rank_copy_is_identical", [
+                ("differing all-rank output bytes agree",
+                 "            || copy.bytes != output.bytes\n", "",
+                 "output readback \"rgb\" differs between rank zero and the peer"),
+                ("differing all-rank output layout agrees",
+                 "            || copy.dtype != output.dtype\n"
+                 "            || copy.shape != output.shape\n",
+                 "            || false\n",
+                 "output readback \"rgb\" differs between rank zero and the peer"),
+                ("absent peer output copy agrees",
+                 "    if peer.outputs.len() != all_rank_copies().count() {", "    if false {",
+                 "peer output readback count differs from the graph bindings"),
+                ("mismatched rank-zero outputs agree",
+                 "    if root.outputs.len() != host_count\n", "    if false\n",
+                 "rank-zero output readbacks differ from the graph bindings"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::rank_outputs_agree_for_nvenc_video_only_video_audio_and_video_before_all_rank", [
+                ("mismatched rank-zero video outputs agree",
+                 "    if root.video_outputs.len() != video_bindings().count()\n", "    if false\n",
+                 "rank-zero video outputs differ from the graph bindings"),
+                ("peer video outputs agree",
+                 "    if !peer.video_outputs.is_empty() {", "    if false {",
+                 "peer reported video outputs for a rank-zero-only binding"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/threaded/protocol.rs",
+                "execution::threaded::protocol_tests::rank_output_digests_agree_only_when_length_and_blake2b_match", [
+                ("differing peer output digest agrees",
+                 "            || actual.digest != expected.digest\n", "",
+                 "output readback \"rgb\" differs between rank zero and the peer"),
+                ("differing peer output digest nbytes agrees",
+                 "            || actual.nbytes != expected.nbytes\n", "",
+                 "output readback \"audio\" differs between rank zero and the peer"),
+                ("absent peer output digest agrees",
+                 "    if peer_digests.len() != root_digests.len() {", "    if false {",
+                 "peer output readback count differs from the graph bindings"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/execution/manifest.rs", RANK_TEST, [
+                ("output_bindings graph pipelines",
+                 "        self.kind.pipelines() && self.output_bindings.is_empty()",
+                 "        self.kind.pipelines()",
+                 "graph with output_bindings must not pipeline"),
             ])
             check_mutations(cargo, ROOT / "helios/src/execution/threaded.rs", DISPATCH_RING_SUITE, [
                 ("drain before commit decision",
@@ -688,30 +978,72 @@ def main():
                 [
                     ("unconsumed checkpoint capture leaks copy_ns",
                      "            let release = self.request_mut(lane.request).ok().and_then(|request| {\n"
-                     "                let capture = request.checkpoint_capture.take()?;\n"
+                     "                let capture = request.checkpoint_capture?;\n"
+                     "                if capture.fence > fence {\n"
+                     "                    return None;\n"
+                     "                }\n"
+                     "                request.checkpoint_capture = None;\n"
                      "                request.checkpoints.refund_copy(capture.copy_ns);\n"
                      "                Some(capture)\n"
                      "            });",
-                     "            let release = self.request_mut(lane.request).ok().and_then(|request| request.checkpoint_capture.take());",
+                     "            let release = self.request_mut(lane.request).ok().and_then(|request| {\n"
+                     "                let capture = request.checkpoint_capture?;\n"
+                     "                if capture.fence > fence {\n"
+                     "                    return None;\n"
+                     "                }\n"
+                     "                request.checkpoint_capture = None;\n"
+                     "                Some(capture)\n"
+                     "            });",
                      "dropping an unconsumed checkpoint_capture must refund its reserved copy_ns"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                CHECKS[7][1],
+                [
+                    ("chained prefill completion drops future armed capture",
+                     "                if capture.fence > fence {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "armed checkpoint capture must survive predecessor completion"),
                 ],
             )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[4][1], [
                 ("lost inherited fence", "child.last_use = child.last_use.max(node.last_use).max(node.ready_after);",
                  "child.last_use = child.last_use;", "compaction lost inherited last-use fence"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[10][1], [
+                ("remap_tail_pages ignores last_use quiescence",
+                 "        if !node.ready || node.pins != 0 || node.last_use > self.completed {",
+                 "        if !node.ready || node.pins != 0 {",
+                 "remap_tail_pages accepted pinned or non-quiescent checkpoint"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[10][1], [
+                ("unconfirmed abort returns destination page",
+                 "        if drained {\n            self.release_unaliased_destinations(&plan.pairs);",
+                 "        if true {\n            self.release_unaliased_destinations(&plan.pairs);",
+                 "unconfirmed-drain abort must not return destination page to free_pages"),
+                ("demotion leaves destination in free_pages",
+                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            self.remove_free_page(dst);\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
+                 "        self.cache.pin(checkpoint)?;\n        let count = destinations.len();\n        for &dst in &destinations {\n            let _ = dst;\n        }\n        let pairs = sources\n            .into_iter()\n            .take(count)\n            .zip(destinations)\n            .collect();\n        Ok(Some(KvPageMigrationPlan { checkpoint, pairs }))\n    }\n    /// Completes a device-VRAM-to-host-VMM",
+                 "reserved destination still in free_pages"),
+            ])
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
                 ("unbounded endpoint leaf eviction",
-                 """                        let tokens = if role_preserving
+                 """                        let cost_ns = if role_preserving
                             || (node.child_count == 0
                                 && node.role == RetentionRole::Endpoint
                                 && node.parent.is_some())
                         {
                             0
                         } else {
-                            self.age_discounted_protected_tokens(node, rank)
+                            self.age_discounted_protected_cost_ns(node, rank)
                         };""",
-                 "                        let tokens = 0;",
+                 "                        let cost_ns = 0;",
                  "short terminal endpoint must not evict a larger protected anchor leaf"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/checkpoints.rs", CHECKS[7][1], [
@@ -811,8 +1143,9 @@ def main():
                      "            return Ok(None);\n"
                      "        };\n"
                      "        Ok(self\n"
-                     "            .apply_snapshot_quote(&quote)?\n"
-                     "            .and_then(|rows| rows.first().copied()))",
+                     "            .apply_fresh_snapshot_quote(&quote)?\n"
+                     "            .first()\n"
+                     "            .copied())",
                      "        loop {\n"
                      "            if let Some(id) = self.reserve_snapshot(0) {\n"
                      "                return Ok(Some(id));\n"
@@ -830,12 +1163,12 @@ def main():
             # Confirm Observed.tla + AllowedEdge reject a DispatchRing edge that trips a sticky safety flag.
             bad_edge = (
                 "DISPATCH_RING_EDGE "
-                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0], "
+                "[[2, 1, 1, 0, 0, 0, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 0, 0, 1, 0, 1, 0], "
                 "[1, 3, 0], "
-                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1]]\n"
+                "[3, 1, 1, 0, 0, 1, 3, 1, 1, 3, 1, 2, 0, 0, 2, 2, 1, 1, 0, 1, 0, 1, 0]]\n"
             )
             try:
-                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 18)
+                check_observations(bad_edge, directory, args.java, jar, "DispatchRing", "DISPATCH_RING_EDGE ", 23)
             except subprocess.CalledProcessError as failure:
                 if "Invariant SlotReuseSafe is violated" not in failure.output and "Invariant Corresponds is violated" not in failure.output:
                     raise RuntimeError("observed-edge safety check failed for an unexpected reason") from failure
@@ -846,6 +1179,61 @@ def main():
                 ("premature transfer aggregation", "if pending.remaining > 0 {", "if pending.remaining > 1 {",
                  "accepted rank replies must retain pending ownership until the final reply"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::sparse_urgent_restores_do_not_reset_background_peer_streak",
+                [
+                    ("urgent wave resets background peer streak",
+                     "        self.urgent_peer_streak = 0;\n"
+                     "        if bg_ready {",
+                     "        self.urgent_peer_streak = 0;\n"
+                     "        self.background_peer_streak = 0;\n"
+                     "        if bg_ready {",
+                     "arming UrgentOffload must not reset background_peer_streak"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::sustained_urgent_restores_do_not_starve_background_or_emergency_unpin",
+                [
+                    ("background wave blocked by urgent waiters despite aging",
+                     "            if bg_ready && bg_aged_out {\n"
+                     "                self.arm_background_wave();",
+                     "            if false {\n"
+                     "                self.arm_background_wave();",
+                     "background must earn a bounded wave under sustained urgent waiters"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "execution::threaded::coordinator_tests::copy_engine_gate_poisons_on_post_commit_local_submit_failure_and_undrained_close",
+                [
+                    ("skip poison on post-commit submit error",
+                     "                if poison_on_error(target) && (guard.is_some() || !self.guards.is_empty()) {\n"
+                     "                    self.poison(error.to_string());\n"
+                     "                }",
+                     "                let _ = poison_on_error(target);",
+                     "CopyEngineGate must be terminally poisoned before PeerGraphGuard drops on post-commit error"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "execution::threaded::coordinator_tests::undrained_coordinator_close_poisons_copy_engine_gate_instead_of_clearing",
+                [
+                    ("clear leases without poisoning on undrained close",
+                     "        if shutdown.drained {\n"
+                     "            self.clear();\n"
+                     "        } else {",
+                     "        if true {\n"
+                     "            self.clear();\n"
+                     "        } else {",
+                     "waiting offload must fail with poisoned error on undrained close"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/server/runtime.rs", CHECKS[6][1], [
                 ("unread response admission", "_capacity: Some(capacity.clone()),\n                admission: admitted,",
                  "_capacity: None,\n                admission: admitted,",
@@ -858,6 +1246,21 @@ def main():
                 ("undersized response queue", "async_mpsc::channel(event_capacity);",
                  "async_mpsc::channel(2);", "response queue must cover its complete output allowance"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::tml_frame_guard_preemption_coincident_with_one_shot_mask_does_not_crash_worker",
+                [
+                    (
+                        "unguarded one-shot mask clear on preemption",
+                        "                    let skip_clear = live.error_code.is_some()\n"
+                        "                        || live.preempted()\n"
+                        "                        || matches!(live.phase, RequestPhase::Finishing);",
+                        "                    let skip_clear = false;",
+                        "preempted one-shot mask request must not schedule a one-shot park",
+                    ),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/scheduler.rs", CHECKS[5][1], [
                 ("physical pending capacity", "lane.tokens.min(self.packed_token_capacity)", "lane.tokens",
                  "pending speculative advance must use physical capacity"),
@@ -873,13 +1276,21 @@ def main():
             ])
             check_mutations(cargo, ROOT / "helios/src/async_transfer/scheduler.rs", CHECKS[8][1], [
                 ("unconfirmed async transfer drain",
-                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
-                 "if true",
+                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
+                 "if true\n                {\n                    self.state = ChannelState::Stopped;",
                  "unconfirmed drain must not complete into Stopped"),
+                ("unconfirmed async transfer pause",
+                 "if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Idle;",
+                 "if true\n                {\n                    self.state = ChannelState::Idle;",
+                 "unconfirmed pause drain must not return to Idle"),
                 ("exceeded background DMA cap",
                  "if prio.is_background() && (dem_active || bg_used >= self.max_bg_dma) {",
                  "if false {",
                  "background DMA depth exceeded cap"),
+                ("ignored queued background bounce residency",
+                 "let bg_bounce_used = self.bg_bounce_held();",
+                 "let bg_bounce_used = self.bg_bounce_in_io();",
+                 "background bounce residency exceeded cap"),
                 ("leaked bounce slot on drain",
                  "if let Some(slot) = op.bounce_slot() {\n                            self.free_bounce_slots.push(slot);\n                        }",
                  "let _ = op.bounce_slot();",
@@ -909,14 +1320,76 @@ def main():
                  "        let op = self.inflight_dma.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
                  "hardware-signaled faulted DMA must not overwrite live/reused completion slot"),
                 ("inflight d2h allowed stopped drain",
-                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()",
-                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                    && self.inflight_d2h.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
+                 "                if stream_drained\n                    && self.inflight_io.is_empty()\n                    && self.inflight_dma.is_empty()\n                {\n                    self.state = ChannelState::Stopped;",
                  "unconfirmed drain must not complete into Stopped"),
                 ("hardware-signaled faulted d2h clobbered completion slot",
                  "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = if hardware_signaled {\n            None\n        } else {\n            op.completion_slot\n        };",
                  "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
                  "hardware-signaled faulted D2H must not overwrite live/reused completion slot"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_complete_and_health_fail_active_request_on_faulted_async_transfer",
+                [
+                    ("worker complete skipped async transfer health check",
+                     "        // Reject completions if an async weight-transfer channel faulted during or before replay\n"
+                     "        // so outputs computed over stale or invalidated VRAM weights are never published.\n"
+                     "        self.check_async_transfers()?;",
+                     "        let _ = &self.metrics;",
+                     "Worker::complete must fail when an async transfer channel faulted"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/manifest.rs",
+                "execution::parallel::socket_tests::peer_rank_async_transfer_fault_aborts_before_sending_complete",
+                [
+                    ("manifest skipped per-rank async transfer health check",
+                     "    pub fn check_async_transfers(&self) -> Result<()> {\n"
+                     "        if let Some(health) = &self.async_transfers {\n"
+                     "            health.check()?;\n"
+                     "        }\n"
+                     "        Ok(())\n"
+                     "    }",
+                     "    pub fn check_async_transfers(&self) -> Result<()> {\n"
+                     "        let _ = &self.async_transfers;\n"
+                     "        Ok(())\n"
+                     "    }",
+                     "expected coordinator error, got completion"),
+                ],
+            )
+            cargo_rc = ["cargo", "test", "--locked", "--manifest-path", "helios/Cargo.toml", "--lib",
+                        "--features", "runtime-core,server"]
+            if args.target_dir:
+                cargo_rc.extend(["--target-dir", str(args.target_dir.resolve())])
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/async_transfer/worker.rs",
+                "async_transfer::worker::unit_tests::worker_main_cpu_tests::worker_main_fail_stop_drain_broadcasts_sentinels_for_queued_inflight_and_dma_ops",
+                [
+                    ("fail-stop drain skipped fatal sentinel broadcast",
+                     "    if let Some(code) = latched_fatal_error() {\n"
+                     "        let _ = broadcast_fatal_sentinel(code, &pending_d2h_events, &mut fatal_sentinel_broadcast);\n"
+                     "    }",
+                     "    if let Some(_code) = latched_fatal_error() {\n"
+                     "        fatal_sentinel_broadcast = true;\n"
+                     "    }",
+                     "device completion slot"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/async_transfer/worker.rs",
+                "async_transfer::worker::unit_tests::worker_main_cpu_tests::async_transfer_runtime_pause_and_resume_uses_finish_pause_without_stopped_glitch",
+                [
+                    ("worker pause fell back to finish_drain",
+                     "    let pause = args.drain_mode.load(Ordering::Acquire) == DRAIN_PAUSE && !has_fatal_error();",
+                     "    let pause = false;",
+                     "Stopped"),
+                ],
+            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/model/packing.rs",
@@ -930,6 +1403,71 @@ def main():
                      "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
                      "                }",
                      "packed prefill must reject image-conditioned lanes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/model/packing.rs",
+                "model::tests::audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data",
+                [
+                    ("packed prefill audio lane bypass",
+                     "                if live.audio_slot.is_some() {\n"
+                     "                    return Err(\"packed prefill graph does not support audio-conditioned lanes\".into());\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(\"packed prefill graph does not support audio-conditioned lanes\".into());\n"
+                     "                }",
+                     "packed prefill must reject audio-conditioned lanes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
+                [
+                    ("assign_audio_input once-only guard bypass",
+                     "        if request.last_use != Fence(0)\n"
+                     "            || request.audio_encode_pending\n"
+                     "            || request.audio_slot.is_some()\n"
+                     "        {",
+                     "        if false {",
+                     "assign_audio_input must enforce its once-only guard"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/policy.rs",
+                "scheduler::policy_tests::audio_encode_lifecycle_guards_ttft_and_packed_prefill_exclusion",
+                [
+                    ("following_kind audio_encode_pending guard bypass",
+                     "                if r.audio_encode_pending && kind != GraphKind::AudioEncode {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return None;\n"
+                     "                }",
+                     "following_kind must withhold Prefill while audio_encode_pending is true"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/transport.rs",
+                "execution::tests::decode_records_scopes_nonzero_reserved_to_active_audio_lanes_and_validates_sample_bounds",
+                [
+                    ("validate_audio_output_samples upper bound bypass",
+                     "        if count > max_samples {\n"
+                     "            return Err(Error::execution(\n"
+                     "                ExecutionError::Completion,\n"
+                     "                \"audio output_samples exceeds declared AUDIO_PCM_F32 capacity\",\n"
+                     "            ));\n"
+                     "        }",
+                     "        if false {\n"
+                     "            return Err(Error::execution(\n"
+                     "                ExecutionError::Completion,\n"
+                     "                \"audio output_samples exceeds declared AUDIO_PCM_F32 capacity\",\n"
+                     "            ));\n"
+                     "        }",
+                     "validate_audio_output_samples must enforce max_samples"),
                 ],
             )
             check_mutations(
@@ -1008,6 +1546,53 @@ def main():
                      "                    }",
                      "                    let _ = page;",
                      "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/diffusion.rs",
+                "scheduler::diffusion::lifecycle_tests::diffusion_scheduler_matches_lifecycle_model",
+                [
+                    ("diffusion out-of-order completion guard bypass",
+                     "        if self.submissions.first_key_value().map(|(next, _)| *next) != Some(fence) {\n"
+                     "            return Err(\"completion fence must match the oldest submitted step\".into());\n"
+                     "        }",
+                     "        if !self.submissions.contains_key(&fence) {\n"
+                     "            return Err(\"completion fence must match the oldest submitted step\".into());\n"
+                     "        }",
+                     "out-of-order completion accepted"),
+                    ("diffusion stale generation completion guard bypass",
+                     "                || record.generation != lane.generation as i64\n"
+                     "                || record.submission_sequence != fence.0 as i64",
+                     "                || record.submission_sequence != fence.0 as i64",
+                     "stale generation completion accepted"),
+                    ("diffusion retirement last_use fence guard bypass",
+                     "        let waiting = req.last_use > completed || rgb_owner_matches;",
+                     "        let waiting = false;",
+                     "queued lane lost slot ownership before completion"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::reclaimed_masking_lifecycle_tests::reclaimed_page_masking_matches_model",
+                [
+                    ("released aliased page omitted from free_pages",
+                     "                if *count == 0 {\n"
+                     "                    self.stats.snapshot_backing_pages -= 1;\n"
+                     "                    assert!(self.insert_free_page(PageId(page)));\n"
+                     "                }",
+                     "                if *count == 0 {\n"
+                     "                    self.stats.snapshot_backing_pages -= 1;\n"
+                     "                    let _ = page;\n"
+                     "                }",
+                     "released snapshot-aliased page must return directly to free_pages"),
+                    ("reserved aliased page retained in free_pages",
+                     "                self.remove_free_page(PageId(page));\n"
+                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "                let _ = page;\n"
+                     "                if self.page_snapshot_refs[page as usize] == 0 {",
+                     "snapshot-aliased page must be removed from free_pages"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

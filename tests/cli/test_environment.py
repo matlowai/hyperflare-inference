@@ -30,6 +30,8 @@ _ENV_KEYS = (
     "TRITON_PTXAS_PATH",
     "TRITON_PTXAS.EXE_PATH",
     "CPATH",
+    "B12X_ROCE_TRAFFIC_CLASS",
+    "NCCL_IB_TC",
 )
 
 
@@ -40,16 +42,18 @@ def _make_toolkit(root: Path) -> Path:
     return root
 
 
-def _load_config(tmp_path: Path, cuda: Path | None = None) -> Configuration:
+def _load_config(tmp_path: Path, cuda: Path | None = None, extra: str = "") -> Configuration:
     path = tmp_path / "config.toml"
     text = f'[paths]\ncuda = "{cuda.as_posix()}"\n' if cuda is not None else ""
-    path.write_text(text)
+    path.write_text(text + extra)
     return Configuration.load(path)
 
 
 @pytest.fixture
 def clean_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(environment.runtime_patches, "apply", lambda: None)
+    monkeypatch.setattr(environment, "_roce_devices", ())
+    monkeypatch.setattr(environment, "_roce_traffic_class", 0)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     # Register an undo entry for every managed variable, including keys absent
@@ -173,3 +177,42 @@ def test_cuda_home_stays_unset_when_no_toolkit_source_exists(clean_environment, 
     assert "CUDA_HOME" not in os.environ
     assert "TRITON_PTXAS_PATH" not in os.environ
     assert "CPATH" not in os.environ
+
+
+def test_roce_configuration_sets_b12x_traffic_class_and_records_devices(clean_environment, monkeypatch):
+    monkeypatch.setattr(environment, "_DEFAULT_LINUX_CUDA", clean_environment / "missing-cuda")
+    monkeypatch.setenv("NCCL_IB_TC", "106")
+    monkeypatch.setenv("B12X_ROCE_TRAFFIC_CLASS", "106")
+
+    # Without `[roce] traffic_class` the recipe's declaration wins over the inherited value,
+    # as it did before the section existed.
+    environment.apply(_load_config(clean_environment), (), {"B12X_ROCE_TRAFFIC_CLASS": "26"})
+
+    assert os.environ["B12X_ROCE_TRAFFIC_CLASS"] == "26"
+    assert os.environ["NCCL_IB_TC"] == "106"
+    assert environment.roce_devices() == ()
+    assert environment.roce_traffic_class() == 0
+
+    # Without either, the inherited value stays.
+    monkeypatch.setenv("B12X_ROCE_TRAFFIC_CLASS", "106")
+    environment.apply(_load_config(clean_environment), ())
+
+    assert os.environ["B12X_ROCE_TRAFFIC_CLASS"] == "106"
+    assert environment.roce_traffic_class() == 0
+
+    # The host's class replaces both, so preparation sends what serving on this host sends.
+    selected = _load_config(clean_environment, extra='[roce]\ndevices = ["rocep1s0f1", "roceP2p1s0f1"]\n'
+                                                     "traffic_class = 106\n")
+    environment.apply(selected, (), {"B12X_ROCE_TRAFFIC_CLASS": "26"})
+
+    assert os.environ["B12X_ROCE_TRAFFIC_CLASS"] == "106"
+    assert environment.roce_devices() == ("rocep1s0f1", "roceP2p1s0f1")
+    assert environment.roce_traffic_class() == 106
+
+    # An explicit class 0 is a setting too: it replaces the recipe's and the inherited value.
+    explicit_zero = _load_config(clean_environment, extra="[roce]\ntraffic_class = 0\n")
+    environment.apply(explicit_zero, (), {"B12X_ROCE_TRAFFIC_CLASS": "26"})
+
+    assert os.environ["B12X_ROCE_TRAFFIC_CLASS"] == "0"
+    assert environment.roce_devices() == ()
+    assert environment.roce_traffic_class() == 0

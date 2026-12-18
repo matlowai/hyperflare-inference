@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -15,6 +15,77 @@ from ignition.components.capacity import MAX_CONCURRENCY, request_capacity
 from ignition.components.completion import validate_completion_buffers
 
 from .graphs import PreparedGraphBundle
+
+
+_DIFFUSION_KINDS = ("diffusion_encode", "diffusion_denoise", "diffusion_decode")
+_RESERVED_OUTPUT_BUFFERS = frozenset({
+    "frame_index",
+    "submission_sequence",
+    "completion_records",
+    "completion_logprobs",
+    "prompt_logprobs",
+    "proposal_confidence",
+    "completion_speculative_survival",
+    "readiness_timestamps",
+})
+
+
+@dataclass(frozen=True)
+class OutputReadback:
+    """Registered device buffer copied back to the host when a graph completes."""
+
+    buffer_name: str
+    rank_zero_only: bool = True
+
+    def __post_init__(self):
+        if not isinstance(self.buffer_name, str) or not self.buffer_name.strip():
+            raise ValueError("output readback requires a nonempty buffer_name")
+        if type(self.rank_zero_only) is not bool:
+            raise TypeError("output readback rank_zero_only must be a bool")
+
+
+@dataclass(frozen=True)
+class GrammarDeliverySpec:
+    """Asynchronous mid-graph grammar proposal mailbox and compact mask channel."""
+
+    mailbox_buffer: str
+    row_mask_index_buffer: str
+    masks_buffer: str
+    ready_event: str
+    max_packed_rows: int
+    mask_words: int
+    commit_token_capacity: int = 8
+    readiness_interval: int | None = None
+
+    def __post_init__(self):
+        for name in ("mailbox_buffer", "row_mask_index_buffer", "masks_buffer", "ready_event"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"grammar delivery requires a nonempty {name}")
+        if len({self.mailbox_buffer, self.row_mask_index_buffer, self.masks_buffer}) != 3:
+            raise ValueError("grammar delivery buffers must be distinct")
+        for name in ("max_packed_rows", "mask_words", "commit_token_capacity"):
+            value = getattr(self, name)
+            if type(value) is not int or not 0 < value < (1 << 32):
+                raise ValueError(f"grammar delivery {name} must be a positive uint32")
+        if self.readiness_interval is not None and (
+            type(self.readiness_interval) is not int or not 0 <= self.readiness_interval < 64
+        ):
+            raise ValueError("grammar delivery readiness_interval must be in [0, 63]")
+
+    def to_manifest_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "mailbox_buffer": self.mailbox_buffer,
+            "row_mask_index_buffer": self.row_mask_index_buffer,
+            "masks_buffer": self.masks_buffer,
+            "ready_event": self.ready_event,
+            "max_packed_rows": self.max_packed_rows,
+            "mask_words": self.mask_words,
+            "commit_token_capacity": self.commit_token_capacity,
+        }
+        if self.readiness_interval is not None:
+            result["readiness_interval"] = self.readiness_interval
+        return result
 
 
 @dataclass(frozen=True)
@@ -29,10 +100,12 @@ class GraphSignature:
     packed_token_capacity: int = 0
     draft_tokens: int | None = None
     confidence_width: int = 0
+    output_bindings: tuple[OutputReadback, ...] = ()
+    grammar_delivery: bool = False
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
-                             "decode", "resume", "vision", "speculative", "mixed"):
+                             "decode", "resume", "vision", "audio_encode", "speculative", "mixed", *_DIFFUSION_KINDS):
             raise ValueError("unknown prepared graph operation")
         if self.kind == "scored_prefill" and (self.batch_capacity != 1
                 or self.token_capacity < 64 or self.token_capacity % 64
@@ -48,8 +121,32 @@ class GraphSignature:
             raise ValueError("speculative graphs require speculation")
         if self.kind == "decode" and self.speculation_enabled is True:
             raise ValueError("ordinary decode graphs require disabled speculation")
+        if self.kind in _DIFFUSION_KINDS and self.speculation_enabled is True:
+            raise ValueError("diffusion graphs cannot enable speculation")
+        if type(self.grammar_delivery) is not bool:
+            raise TypeError("graph grammar_delivery must be a bool")
+        if self.grammar_delivery and self.kind not in (
+            "prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed"
+        ):
+            raise ValueError("only text-forward graphs may declare grammar_delivery")
         if any(type(value) is not int or value <= 0 for value in (self.batch_capacity, self.token_capacity)):
             raise ValueError("graph capacities must be positive integers")
+        if self.kind in _DIFFUSION_KINDS and not 1 <= self.batch_capacity <= MAX_CONCURRENCY:
+            raise ValueError(f"diffusion graphs require batch capacities in [1, {MAX_CONCURRENCY}]")
+        if not isinstance(self.output_bindings, tuple) or any(
+            not isinstance(binding, OutputReadback) for binding in self.output_bindings
+        ):
+            raise TypeError("output_bindings must be a tuple of OutputReadback objects")
+        output_names = [binding.buffer_name for binding in self.output_bindings]
+        if len(set(output_names)) != len(output_names):
+            raise ValueError("graph output_bindings buffer names must be unique")
+        for output_name in output_names:
+            if output_name in _RESERVED_OUTPUT_BUFFERS:
+                raise ValueError(f"output_binding cannot alias reserved buffer {output_name!r}")
+            if output_name in self.inputs:
+                raise ValueError(f"output_binding {output_name!r} cannot be listed in graph inputs")
+        if self.kind == "diffusion_decode" and not self.output_bindings:
+            raise ValueError("diffusion_decode graphs require at least one output_binding")
         if self.kind == "speculative" and (
                 not 1 <= self.batch_capacity <= MAX_CONCURRENCY or not 1 <= self.token_capacity < 1 << 31):
             raise ValueError(f"speculative graphs require batch capacities in [1, {MAX_CONCURRENCY}] and positive Int32 verification widths")
@@ -166,6 +263,48 @@ class PersistentWorker:
             raise ValueError("persistent worker requires a stop_flag_buffer name")
         if type(self.stop_flag_offset) is not int or self.stop_flag_offset < 0 or self.stop_flag_offset % 4:
             raise ValueError("persistent worker stop_flag_offset must be a nonnegative 4-byte-aligned integer")
+
+
+def set_graph_instantiation_flags(graph, flags: int | None) -> int | None:
+    """Attach or clear validated CUDA graph instantiation flags on a recorded retained graph.
+
+    Must be called after ``record_export_graph`` / ``capture_forwards`` (which resets prior
+    overrides before recording). When ``flags`` is an integer bitmask, validates that ``graph``
+    retains a live CUDA graph template (rejecting ``RecordedExportGraph`` and post-release
+    metadata wrappers) and ORs ``flags`` with any permitted flags already on the instantiated
+    executable so flags such as ``AUTO_FREE_ON_LAUNCH`` are preserved. Passing ``None`` clears
+    any explicit override.
+    """
+    from .runtime_core import (
+        _validated_executable_instantiation_flags,
+        validate_instantiation_flags,
+        validate_retained_template,
+    )
+
+    if flags is None:
+        if hasattr(graph, "_flare_instantiation_flags"):
+            delattr(graph, "_flare_instantiation_flags")
+        return None
+    validate_instantiation_flags(flags)
+    validate_retained_template(graph)
+    prior_flags = 0
+    raw_exec = getattr(graph, "raw_cuda_graph_exec", None)
+    if callable(raw_exec):
+        try:
+            has_exec = bool(int(raw_exec()))
+        except RuntimeError:
+            has_exec = False
+        if has_exec:
+            prior_flags = _validated_executable_instantiation_flags(graph)
+    combined = prior_flags | flags
+    graph._flare_instantiation_flags = combined
+    return combined
+
+
+def graph_instantiation_flags(graph) -> int | None:
+    """Return the CUDA graph instantiation flags override recorded on ``graph``, or ``None`` when unset."""
+    flags = getattr(graph, "_flare_instantiation_flags", None)
+    return None if flags is None else int(flags)
 
 
 def reject_in_process_async_transfers(channels) -> None:
@@ -354,8 +493,43 @@ class PreparedExecution(PreparedGraphBundle):
     def __init__(self, *, signatures: Mapping[str, GraphSignature], max_active: int = 4,
                  estimated_durations_ns=None, export_zero_ranges=(), export_events=None,
                  tuning_graphs=None, tuned_bindings=None, persistent_workers=(),
-                 async_transfers=(), strided_initializers=(), deployment_id: str | None = None,
+                 async_transfers=(), grammar_delivery: object | None = None,
+                 strided_initializers=(), deployment_id: str | None = None,
                  **kwargs):
+        from ignition.components.grammar_delivery import GrammarDeliveryState
+
+        gd_state = None
+        if isinstance(grammar_delivery, GrammarDeliveryState):
+            gd_state = grammar_delivery
+            buffers = dict(kwargs.pop("buffers"))
+            for buf_name, buf_tensor in gd_state.buffers().items():
+                existing = buffers.get(buf_name)
+                if existing is None:
+                    buffers[buf_name] = buf_tensor
+                elif existing.data_ptr() != buf_tensor.data_ptr() or tuple(existing.shape) != tuple(buf_tensor.shape):
+                    raise ValueError(
+                        f"grammar delivery buffer {buf_name!r} conflicts with existing execution buffer"
+                    )
+            kwargs["buffers"] = buffers
+            existing_resources = tuple(kwargs.get("resources", ()))
+            if all(item is not gd_state for item in existing_resources):
+                kwargs["resources"] = (*existing_resources, gd_state)
+            merged_events = dict(export_events or {})
+            for ev_name, ev_handle in gd_state.events().items():
+                existing_ev = merged_events.get(ev_name)
+                if existing_ev is None:
+                    merged_events[ev_name] = ev_handle
+                elif int(existing_ev) != int(ev_handle):
+                    raise ValueError(
+                        f"grammar delivery event {ev_name!r} conflicts with existing export event"
+                    )
+            export_events = merged_events
+            existing_zero = tuple(export_zero_ranges)
+            seen_zero = set(existing_zero)
+            extra_zero = tuple(span for span in gd_state.zero_ranges() if span not in seen_zero)
+            export_zero_ranges = existing_zero + extra_zero
+            grammar_delivery = GrammarDeliverySpec(**gd_state.descriptor())
+        self._grammar_delivery_state = gd_state
         serving = dict(kwargs.pop("graphs"))
         tuners = dict(tuning_graphs or {})
         if set(serving).intersection(tuners):
@@ -395,6 +569,9 @@ class PreparedExecution(PreparedGraphBundle):
         if len({ch.name for ch in channels}) != len(channels):
             raise ValueError("async transfer channel names must be unique")
         self.async_transfers = channels
+        if grammar_delivery is not None and not isinstance(grammar_delivery, GrammarDeliverySpec):
+            raise TypeError("grammar_delivery must be a GrammarDeliverySpec or None")
+        self.grammar_delivery = grammar_delivery
         bindings = {name: tuple(values) for name, values in (tuned_bindings or {}).items()}
         if not bindings.keys() <= serving.keys():
             raise ValueError("tuned bindings must name serving graphs")
@@ -418,6 +595,32 @@ class PreparedExecution(PreparedGraphBundle):
                 raise ValueError("graph width, draft depth, or confidence exceeds completion token capacity")
         uploads = {"frame_index", "submission_sequence", "logprob_requested", "logprob_token_ids", "logprob_token_id_counts"}
         uploads.update(field for signature in signatures.values() for field in signature.inputs)
+        all_outputs = set()
+        for name, signature in signatures.items():
+            for binding in signature.output_bindings:
+                if binding.buffer_name not in self.buffers:
+                    raise ValueError(
+                        f"graph {name!r} output_binding references unregistered buffer {binding.buffer_name!r}"
+                    )
+                out_tensor = self.buffers[binding.buffer_name]
+                if not out_tensor.is_contiguous():
+                    raise ValueError(
+                        f"output_binding {binding.buffer_name!r} in graph {name!r} must be contiguous"
+                    )
+                nbytes = out_tensor.numel() * out_tensor.element_size()
+                if (
+                    out_tensor.ndim < 1
+                    or out_tensor.shape[0] != signature.batch_capacity
+                    or nbytes <= 0
+                    or nbytes % signature.batch_capacity != 0
+                ):
+                    raise ValueError(
+                        f"output_binding {binding.buffer_name!r} in graph {name!r} must have shape[0] == "
+                        f"{signature.batch_capacity} with positive byte extent divisible by batch_capacity"
+                    )
+                all_outputs.add(binding.buffer_name)
+        if uploads.intersection(all_outputs):
+            raise ValueError("graph output_bindings cannot receive host uploads")
         for name, tuner in tuners.items():
             if not {*tuner.outputs, tuner.status_buffer} <= self.buffers.keys():
                 raise ValueError("tuning graphs reference unregistered persistent buffers")
@@ -426,6 +629,8 @@ class PreparedExecution(PreparedGraphBundle):
                 raise ValueError("tuning graph status must be int32[1]")
             if uploads.intersection((*tuner.outputs, tuner.status_buffer)):
                 raise ValueError("tuning outputs and status cannot receive host uploads")
+            if all_outputs.intersection((*tuner.outputs, tuner.status_buffer)):
+                raise ValueError("tuning storage cannot overlap graph output_bindings")
         for values in bindings.values():
             if any(not isinstance(value, TunedBinding) for value in values):
                 raise TypeError("serving tuning dependencies must be TunedBinding objects")
@@ -463,7 +668,82 @@ class PreparedExecution(PreparedGraphBundle):
                 comp_buf_bytes = comp_tensor.numel() * comp_tensor.element_size()
                 if ch.device_completions_offset + ch.completion_slots * 8 > comp_buf_bytes:
                     raise ValueError("async transfer device_completions exceeds its registered buffer")
-        self.signatures = MappingProxyType(dict(signatures))
+        resolved_signatures = dict(signatures)
+        events_map = dict(export_events or {})
+        if self.grammar_delivery is not None:
+            from ignition.components.grammar_delivery import mailbox_words
+
+            gd = self.grammar_delivery
+            for name in (gd.mailbox_buffer, gd.row_mask_index_buffer, gd.masks_buffer):
+                if name not in self.buffers:
+                    raise ValueError(f"grammar delivery buffer {name!r} is not registered")
+                if name in uploads:
+                    raise ValueError(f"grammar delivery buffer {name!r} cannot receive host uploads")
+            req_slots = request_capacity(max_active)
+            expected_mailbox = mailbox_words(req_slots, gd.commit_token_capacity)
+            mb = self.buffers[gd.mailbox_buffer]
+            if str(mb.dtype) != "torch.int64" or mb.numel() < expected_mailbox:
+                raise ValueError("grammar delivery mailbox_buffer must be int64 covering request capacity")
+            rmi = self.buffers[gd.row_mask_index_buffer]
+            if str(rmi.dtype) != "torch.int32" or tuple(rmi.shape) != (gd.max_packed_rows,):
+                raise ValueError("grammar delivery row_mask_index_buffer must be int32[max_packed_rows]")
+            masks_t = self.buffers[gd.masks_buffer]
+            if str(masks_t.dtype) != "torch.int32" or tuple(masks_t.shape) != (gd.max_packed_rows, gd.mask_words):
+                raise ValueError("grammar delivery masks_buffer must be int32[max_packed_rows, mask_words]")
+            if gd.commit_token_capacity < self.completion_token_capacity:
+                raise ValueError("grammar delivery commit_token_capacity must cover completion_token_capacity")
+            mb_ptr = int(mb.data_ptr())
+            ev_handle = events_map.get(gd.ready_event)
+            for name, sig in list(resolved_signatures.items()):
+                trace = getattr(serving[name], "_flare_grammar_trace", None)
+                if trace is None:
+                    continue
+                published = mb_ptr in trace.published_mailboxes
+                waited = ev_handle is not None and int(ev_handle) in trace.waited_events
+                if waited and not published:
+                    raise ValueError(
+                        f"graph {name!r} waited on grammar readiness event {gd.ready_event!r} "
+                        "without publishing grammar proposals"
+                    )
+                if published and not waited:
+                    raise ValueError(
+                        f"graph {name!r} published grammar proposals without waiting on "
+                        f"grammar readiness event {gd.ready_event!r}"
+                    )
+                if waited and (mb_ptr, int(ev_handle)) not in trace.published_before_wait:
+                    raise ValueError(
+                        f"graph {name!r} waited on grammar readiness event {gd.ready_event!r} "
+                        "before publishing grammar proposals"
+                    )
+                if sig.grammar_delivery and not waited:
+                    raise ValueError(
+                        f"graph {name!r} declared grammar_delivery=True without waiting on {gd.ready_event!r}"
+                    )
+                if waited and not sig.grammar_delivery:
+                    if sig.kind not in (
+                        "prefill",
+                        "terminal_prefill",
+                        "scored_prefill",
+                        "decode",
+                        "resume",
+                        "speculative",
+                        "mixed",
+                    ):
+                        raise ValueError(
+                            f"non-text-forward graph {name!r} ({sig.kind}) cannot wait on "
+                            f"grammar readiness event {gd.ready_event!r}"
+                        )
+                    resolved_signatures[name] = replace(sig, grammar_delivery=True)
+        else:
+            if any(sig.grammar_delivery for sig in resolved_signatures.values()):
+                raise ValueError("graphs declaring grammar_delivery require PreparedExecution.grammar_delivery")
+            for name in resolved_signatures:
+                trace = getattr(serving[name], "_flare_grammar_trace", None)
+                if trace is not None and (trace.published_mailboxes or trace.waited_events):
+                    raise ValueError(
+                        f"graph {name!r} executed grammar delivery operations without PreparedExecution.grammar_delivery"
+                    )
+        self.signatures = MappingProxyType(resolved_signatures)
         durations = dict.fromkeys(self.serving_graphs, 0) if estimated_durations_ns is None else dict(estimated_durations_ns)
         if durations.keys() != self.serving_graphs.keys() or any(
                 type(value) is not int or not 0 <= value < 1 << 64 for value in durations.values()):
@@ -471,7 +751,7 @@ class PreparedExecution(PreparedGraphBundle):
         self.estimated_durations_ns = MappingProxyType(durations)
         self.max_active = max_active
         self.export_zero_ranges = tuple(export_zero_ranges)
-        self.export_events = dict(export_events or {})
+        self.export_events = events_map
         self.strided_initializers = tuple(strided_initializers or ())
         if any(not isinstance(s, StridedInitializerSpec) for s in self.strided_initializers):
             raise TypeError("strided_initializers entries must be StridedInitializerSpec objects")
@@ -534,6 +814,13 @@ class PreparedExecution(PreparedGraphBundle):
             if signature.draft_tokens is not None:
                 graphs[-1].update(draft_tokens=signature.draft_tokens,
                                   verify_tokens=signature.token_capacity, draft_source=1)
+            if signature.output_bindings:
+                graphs[-1]["output_bindings"] = [
+                    {"buffer_name": binding.buffer_name, "rank_zero_only": binding.rank_zero_only}
+                    for binding in signature.output_bindings
+                ]
+            if signature.grammar_delivery:
+                graphs[-1]["grammar_delivery"] = True
         abi_version = 6
         return {"abi_version": abi_version, "completion_token_capacity": self.completion_token_capacity,
                 "context": context, "device": self.device,
@@ -584,9 +871,28 @@ class PreparedExecution(PreparedGraphBundle):
                         "alignment": ch.alignment,
                     }
                     for ch in self.async_transfers
-                ]}
+                ],
+                **(
+                    {}
+                    if self.grammar_delivery is None
+                    else {
+                        "grammar_delivery": {
+                            **self.grammar_delivery.to_manifest_dict(),
+                            **(
+                                {}
+                                if export_graphs
+                                or self.grammar_delivery.ready_event not in self.export_events
+                                else {
+                                    "ready_event_handle": int(
+                                        self.export_events[self.grammar_delivery.ready_event]
+                                    )
+                                }
+                            ),
+                        }
+                    }
+                )}
 
-    def start_executor(self, *, peers=None):
+    def start_executor(self, *, peers=None, contract_json=None):
         """Synchronize preparation and consume the bundle into the native executor."""
         if self.persistent_workers:
             raise ValueError(
@@ -602,11 +908,13 @@ class PreparedExecution(PreparedGraphBundle):
             manifest = self.manifest()
             torch.cuda.synchronize(self.device)
             arguments = {} if peers is None else {"peer_fds": [peer.fileno() for peer in peers]}
+            if contract_json is not None:
+                arguments["contract_json"] = contract_json
             executor = flare_heliopause.GraphExecutor(self, manifest, **arguments)
             self._consumed = True
             return executor
 
-    def serve_rank(self, socket, *, rank, world):
+    def serve_rank(self, socket, *, rank, world, contract_json=None):
         """Hand a peer to Rust until every rank drains; Python does no step work."""
         if self.persistent_workers:
             raise ValueError(
@@ -622,4 +930,7 @@ class PreparedExecution(PreparedGraphBundle):
             manifest = self.manifest()
             torch.cuda.synchronize(self.device)
             self._consumed = True
-        flare_heliopause.serve_tensor_parallel_rank(self, manifest, socket.fileno(), rank, world)
+        arguments = {} if contract_json is None else {"contract_json": contract_json}
+        flare_heliopause.serve_tensor_parallel_rank(
+            self, manifest, socket.fileno(), rank, world, **arguments
+        )

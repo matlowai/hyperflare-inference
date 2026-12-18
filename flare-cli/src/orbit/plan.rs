@@ -745,6 +745,7 @@ mod tests {
             memory_free: free_gib * GIBIBYTE,
             integrated: None,
             group: holder.map(Into::into),
+            sleeping_groups: Vec::new(),
         }
     }
 
@@ -779,6 +780,7 @@ mod tests {
             address_toward: None,
             host_memory_total: None,
             host_memory_free: None,
+            supports_spec_digest: true,
         };
         (name.into(), status)
     }

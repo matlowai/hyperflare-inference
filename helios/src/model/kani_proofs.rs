@@ -39,6 +39,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
         embedding_tables: Vec::new(),
         pending_token: None,
         tuned_bindings: Vec::new(),
+        outputs: Vec::new(),
     };
     let len = usize::from(kani::any::<u8>());
     kani::assume(len <= 16);
@@ -78,8 +79,11 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
                 message_end_markers: Vec::new(),
                 prefix_boundary: None,
                 image_tokens: None,
+                speech: None,
             },
             core_parameters: Vec::new(),
+            iteration_bounds: None,
+            audio_input: Default::default(),
         },
         identity: [0; 32],
         model_id: String::new(),
@@ -99,6 +103,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
         speculative_fixed_width: None,
         speculative_token_capacity: 1,
         decode_weight_bytes: 0,
+        device_pages: None,
     };
     let vector = TokenVector {
         tokens,
@@ -179,4 +184,161 @@ fn completions_meeting_token_and_cursor_requirements_are_accepted() {
         }
     }
     assert!(validate_completion(&fixture.config, &fixture.graph, fixture.kind, record).is_ok());
+}
+
+#[kani::proof]
+fn output_readback_bytes_matches_wide_arithmetic_and_rejects_overflow() {
+    let per_item_bytes: usize = kani::any();
+    let batch_capacity: usize = kani::any();
+    let wide = (per_item_bytes as u128) * (batch_capacity as u128);
+    let expected = (per_item_bytes > 0 && batch_capacity > 0 && wide <= usize::MAX as u128)
+        .then_some(wide as usize);
+    assert_eq!(
+        crate::execution::checked_output_readback_bytes(per_item_bytes, batch_capacity),
+        expected
+    );
+}
+
+#[kani::proof]
+fn output_kind_canonical_layout_matches_wide_byte_arithmetic() {
+    use crate::execution::Dtype;
+
+    let kind = match kani::any::<u8>() % 9 {
+        0 => OutputKind::ImageRgbU8,
+        1 => OutputKind::ImageRgbaU8,
+        2 => OutputKind::ImagePreviewRgbU8,
+        3 => OutputKind::VideoRgbU8,
+        4 => OutputKind::AudioPcmF32,
+        5 => OutputKind::TextTokens,
+        6 => OutputKind::Logprobs,
+        7 => OutputKind::PromptLogprobs,
+        _ => OutputKind::VideoNv12U8,
+    };
+    let dtype = match kani::any::<u8>() % 8 {
+        0 => Dtype::Bool,
+        1 => Dtype::Uint8,
+        2 => Dtype::Float8E4m3fn,
+        3 => Dtype::Int32,
+        4 => Dtype::Int64,
+        5 => Dtype::Float32,
+        6 => Dtype::Float16,
+        _ => Dtype::Bfloat16,
+    };
+    let batch_capacity = usize::from(kani::any::<u8>());
+    let rate_hz: u32 = kani::any();
+    let nbytes: usize = kani::any();
+    let raw_shape: [usize; 5] = [
+        usize::from(kani::any::<u8>()),
+        usize::from(kani::any::<u16>()),
+        usize::from(kani::any::<u16>()),
+        usize::from(kani::any::<u8>()),
+        usize::from(kani::any::<u8>()),
+    ];
+    let rank = usize::from(kani::any::<u8>() % 6);
+    let shape = &raw_shape[..rank];
+
+    let result = kind.validate_buffer_layout_inner(batch_capacity, dtype, shape, nbytes, rate_hz);
+    let expected_per_item: Option<u128> =
+        if batch_capacity == 0 || shape.first() != Some(&batch_capacity) {
+            None
+        } else {
+            match kind {
+                OutputKind::ImageRgbU8 | OutputKind::ImagePreviewRgbU8
+                    if dtype == Dtype::Uint8
+                        && rate_hz == 0
+                        && shape.len() == 4
+                        && shape[1] > 0
+                        && shape[2] > 0
+                        && shape[3] == 3 =>
+                {
+                    Some((shape[1] as u128) * (shape[2] as u128) * 3)
+                }
+                OutputKind::ImageRgbaU8
+                    if dtype == Dtype::Uint8
+                        && rate_hz == 0
+                        && shape.len() == 4
+                        && shape[1] > 0
+                        && shape[2] > 0
+                        && shape[3] == 4 =>
+                {
+                    Some((shape[1] as u128) * (shape[2] as u128) * 4)
+                }
+                OutputKind::VideoRgbU8
+                    if dtype == Dtype::Uint8
+                        && rate_hz > 0
+                        && shape.len() == 5
+                        && shape[1] > 0
+                        && shape[2] > 0
+                        && shape[3] > 0
+                        && shape[4] == 3 =>
+                {
+                    Some((shape[1] as u128) * (shape[2] as u128) * (shape[3] as u128) * 3)
+                }
+                OutputKind::VideoNv12U8
+                    if dtype == Dtype::Uint8
+                        && rate_hz > 0
+                        && shape.len() == 4
+                        && shape[1] > 0
+                        && shape[2] > 0
+                        && shape[2] % 3 == 0
+                        && shape[3] > 0
+                        && shape[3] % 2 == 0 =>
+                {
+                    Some((shape[1] as u128) * (shape[2] as u128) * (shape[3] as u128))
+                }
+                OutputKind::AudioPcmF32
+                    if dtype == Dtype::Float32
+                        && rate_hz > 0
+                        && shape.len() == 3
+                        && shape[1] > 0
+                        && shape[2] > 0 =>
+                {
+                    Some((shape[1] as u128) * (shape[2] as u128))
+                }
+                _ => None,
+            }
+        };
+    let expected = expected_per_item
+        .map(|elements| elements * (dtype.size() as u128) * (batch_capacity as u128))
+        .filter(|&wide| wide <= usize::MAX as u128 && wide as usize == nbytes)
+        .map(|wide| wide as usize);
+    assert_eq!(result.ok(), expected);
+    if result.is_ok() {
+        assert!(!kind.uses_frame_telemetry());
+        match kind {
+            OutputKind::ImageRgbU8 | OutputKind::ImageRgbaU8 | OutputKind::ImagePreviewRgbU8 => {
+                assert_eq!(
+                    kind.image_dimensions(shape),
+                    Some((shape[2] as u32, shape[1] as u32))
+                );
+            }
+            OutputKind::VideoRgbU8 | OutputKind::AudioPcmF32 => {
+                assert_eq!(kind.image_dimensions(shape), None);
+                assert_eq!(kind.video_nv12_dimensions(shape), None);
+            }
+            OutputKind::VideoNv12U8 => {
+                assert_eq!(kind.image_dimensions(shape), None);
+                assert_eq!(
+                    kind.video_nv12_dimensions(shape),
+                    Some((shape[3] as u32, ((shape[2] / 3) * 2) as u32, shape[1] as u32))
+                );
+            }
+            OutputKind::TextTokens | OutputKind::Logprobs | OutputKind::PromptLogprobs => {
+                unreachable!();
+            }
+        }
+    }
+}
+
+#[kani::proof]
+fn iteration_bounds_validation_enforces_ordered_positive_step_range() {
+    let bounds = IterationBounds {
+        default_steps: kani::any(),
+        min_steps: kani::any(),
+        max_steps: kani::any(),
+    };
+    let expected = bounds.min_steps >= 1
+        && bounds.min_steps <= bounds.default_steps
+        && bounds.default_steps <= bounds.max_steps;
+    assert_eq!(bounds.validate().is_ok(), expected);
 }

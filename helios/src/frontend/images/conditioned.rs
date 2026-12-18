@@ -193,18 +193,7 @@ impl PreparedImageInput {
 
     fn valid_processed(&self, images: &ProcessedImages) -> bool {
         use super::Profile;
-        let pixel_width = match &self.processor.profile {
-            Profile::Qwen(profile) => profile.patches.pixel_width(),
-            Profile::MiMo(profile) => profile.pixel_width(),
-            Profile::PatchMerge(profile) => profile.patches.pixel_width(),
-            Profile::Radio => 768,
-            Profile::Glm => 1176,
-            Profile::PaddedGrid => super::padded_grid::FEATURES,
-            Profile::DeepSeek4
-            | Profile::DeepseekRowMajor(_)
-            | Profile::Moonvit
-            | Profile::Step => 588,
-        };
+        let pixel_width = self.processor.patch_features();
         let patches = self.geometry.patches;
         let interpolation = matches!(
             self.processor.profile,
@@ -382,16 +371,28 @@ mod tests {
             ImageSettings::Radio {},
             ImageSettings::Glm {},
             ImageSettings::PaddedGrid {},
+            ImageSettings::AreaBudget(crate::frontend::images::AreaBudgetImageSettings {
+                patch_size: 16,
+                pooling_kernel_size: 3,
+                max_soft_tokens: 280,
+            }),
         ]
     }
 
     fn processor(settings: ImageSettings) -> Arc<ImageProcessor> {
+        let patches_per_feature = match &settings {
+            ImageSettings::AreaBudget(area_budget) => {
+                area_budget.pooling_kernel_size * area_budget.pooling_kernel_size
+            }
+            _ => 1,
+        };
         Arc::new(
             ImageProcessor::load(
                 settings,
                 ImageLimits {
                     max_patches_per_image: 65536,
                     max_total_patches: 65536,
+                    patches_per_feature,
                     ..Default::default()
                 },
             )

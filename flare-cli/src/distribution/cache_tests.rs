@@ -1222,7 +1222,12 @@ fn cold_receive_records_a_verified_marker_that_tracks_every_file() {
     assert_eq!(marker.export, plan.export);
     assert_eq!(marker.envelope, hex_bytes(&plan.expected_envelope));
     assert_eq!(marker.files.len(), plan.files.len());
-    assert!(verified_marker_matches(entry.directory(), &plan, plan.rank));
+    assert!(verified_marker_matches(
+        entry.directory(),
+        &plan,
+        plan.rank,
+        None
+    ));
 
     // Rewriting any recorded file invalidates the marker, even at the same size.
     let companion = entry.directory().join("weights/tp2/rank1.safetensors");
@@ -1234,13 +1239,19 @@ fn cold_receive_records_a_verified_marker_that_tracks_every_file() {
     assert!(!verified_marker_matches(
         entry.directory(),
         &plan,
-        plan.rank
+        plan.rank,
+        None
     ));
 
     // A warm launch rehashes the entry once and records a fresh marker.
     let warm = run(&files, &specs, plan_like(&plan, &plan.export), &model_root).unwrap();
     assert_eq!(warm.id(), entry.id());
-    assert!(verified_marker_matches(warm.directory(), &plan, plan.rank));
+    assert!(verified_marker_matches(
+        warm.directory(),
+        &plan,
+        plan.rank,
+        None
+    ));
 }
 
 #[test]
@@ -1394,4 +1405,53 @@ fn export_signed_payload_distribution_fixture() {
         serde_json::to_vec(&[plan.publisher]).unwrap(),
     )
     .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn receive_rank_deduplicates_received_payloads_into_blobs() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let model_root = temp.path().join("flare");
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    let (files_a, specs_a, plan_a) = fixture(&a, "export-dedup-a");
+    let (files_b, specs_b, plan_b) = fixture(&b, "export-dedup-b");
+
+    let plan_a_check = plan_like(&plan_a, &plan_a.export);
+    let entry_a = run(&files_a, &specs_a, plan_a, &model_root).unwrap();
+    assert!(verified_marker_matches(
+        entry_a.directory(),
+        &plan_a_check,
+        plan_a_check.rank,
+        None
+    ));
+    let entry_b = run(&files_b, &specs_b, plan_b, &model_root).unwrap();
+
+    let weight_a = entry_a.directory().join("weights/tp2/rank1.safetensors");
+    let weight_b = entry_b.directory().join("weights/tp2/rank1.safetensors");
+    let meta_a = fs::metadata(&weight_a).unwrap();
+    let meta_b = fs::metadata(&weight_b).unwrap();
+    assert!(
+        meta_a.nlink() >= 3,
+        "first received rank weight must be hardlinked into blobs/ and shared with second entry, got nlink={}",
+        meta_a.nlink()
+    );
+    assert_eq!(
+        (meta_a.dev(), meta_a.ino()),
+        (meta_b.dev(), meta_b.ino()),
+        "two received rank entries with identical weights must share the blobs/ inode"
+    );
+    // Full ctime enforcement stays intact: after a sibling link bumps ctime, a warm relaunch
+    // re-verifies entry_a in place, refreshes its marker, and reuses the entry cleanly.
+    let warm_a = run(&files_a, &specs_a, plan_like(&plan_a_check, &plan_a_check.export), &model_root)
+        .unwrap();
+    assert_eq!(warm_a.id(), entry_a.id());
+    assert!(verified_marker_matches(
+        warm_a.directory(),
+        &plan_a_check,
+        plan_a_check.rank,
+        None
+    ));
 }

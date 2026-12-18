@@ -5,15 +5,19 @@
 
 //! User limits select physical backing, independently of the prepared graph catalog.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, num::NonZeroU64, str::FromStr};
 
 /// The history capacity to retain in the shared physical page pool.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvCacheLimit {
+    /// Automatic policy: `memory` on discrete GPUs, `concurrency` ceiling with the
+    /// `8,192`-token/request floor on unified-memory GPUs, and a no-op on `zero_kv` cores.
     #[default]
+    Auto,
     Memory,
     Context,
     Concurrency,
+    Tokens(NonZeroU64),
 }
 
 impl FromStr for KvCacheLimit {
@@ -21,10 +25,18 @@ impl FromStr for KvCacheLimit {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
+            "auto" => Ok(Self::Auto),
             "memory" => Ok(Self::Memory),
             "context" => Ok(Self::Context),
             "concurrency" => Ok(Self::Concurrency),
-            _ => Err("KV cache limit must be memory, context, or concurrency".into()),
+            digits if digits.bytes().all(|b| b.is_ascii_digit()) => digits
+                .parse::<NonZeroU64>()
+                .map(Self::Tokens)
+                .map_err(|_| "KV token count must be a positive 64-bit integer".into()),
+            _ => Err(
+                "KV cache limit must be auto, memory, context, concurrency, or a positive token count"
+                    .into(),
+            ),
         }
     }
 }
@@ -32,10 +44,86 @@ impl FromStr for KvCacheLimit {
 impl fmt::Display for KvCacheLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Auto => "auto",
             Self::Memory => "memory",
             Self::Context => "context",
             Self::Concurrency => "concurrency",
+            Self::Tokens(tokens) => return write!(f, "{tokens}"),
         })
+    }
+}
+
+/// Online KV cache extension beyond device VRAM via host-backed CUDA VMM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvCacheExtend {
+    /// Keep all online KV pages in device memory (VRAM).
+    Off,
+    /// Guarded automatic extension into host-backed CUDA VMM RAM on discrete GPUs when
+    /// device VRAM KV falls below the KV floor (`max(128K, 1 * max_sequence_tokens + draft)`),
+    /// leaving VRAM-sufficient, integrated, and unsupported devices untouched.
+    #[default]
+    Auto,
+    /// Explicitly extend online KV into available host-backed CUDA VMM RAM; fails
+    /// startup when host-backed VMM is unavailable or on integrated devices.
+    Ram,
+    /// Target total online KV token capacity across device L0 and host L1
+    /// (for example `512k`, `2M`, `4M`). Fails startup if the prepared virtual
+    /// extent, `--kv-cache-limit`, or available host RAM cannot satisfy the target.
+    Tokens(NonZeroU64),
+}
+
+impl FromStr for KvCacheExtend {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let trimmed = value.trim();
+        let invalid = || {
+            "KV cache extend must be off, auto, ram, or a positive token count (512k, 2M)"
+                .to_owned()
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "off" => return Ok(Self::Off),
+            "auto" => return Ok(Self::Auto),
+            "ram" => return Ok(Self::Ram),
+            "" => return Err(invalid()),
+            _ => {}
+        }
+        let (digits, multiplier) = match trimmed.as_bytes().last().copied() {
+            Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 1_000u64),
+            Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 1_000_000u64),
+            Some(b'0'..=b'9') => (trimmed, 1u64),
+            _ => return Err(invalid()),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let count = digits
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(multiplier))
+            .and_then(NonZeroU64::new)
+            .ok_or_else(invalid)?;
+        Ok(Self::Tokens(count))
+    }
+}
+
+impl fmt::Display for KvCacheExtend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Off => f.write_str("off"),
+            Self::Auto => f.write_str("auto"),
+            Self::Ram => f.write_str("ram"),
+            Self::Tokens(tokens) => {
+                let n = tokens.get();
+                if n.is_multiple_of(1_000_000) {
+                    write!(f, "{}M", n / 1_000_000)
+                } else if n.is_multiple_of(1_000) {
+                    write!(f, "{}k", n / 1_000)
+                } else {
+                    write!(f, "{n}")
+                }
+            }
+        }
     }
 }
 
@@ -256,5 +344,26 @@ mod tests {
         assert_eq!(PoolMemoryLimit(MemoryLimit::Fraction(0.25)).cap_bytes(100, 200), 50);
         assert!("-0.5".parse::<PoolMemoryLimit>().is_err());
         assert!("1.1".parse::<PoolMemoryLimit>().is_err());
+    }
+
+    #[test]
+    fn kv_cache_extend_parses_and_round_trips() {
+        for (text, expected) in [
+            ("off", KvCacheExtend::Off),
+            ("OFF", KvCacheExtend::Off),
+            ("auto", KvCacheExtend::Auto),
+            ("ram", KvCacheExtend::Ram),
+            ("512k", KvCacheExtend::Tokens(NonZeroU64::new(512_000).unwrap())),
+            ("2M", KvCacheExtend::Tokens(NonZeroU64::new(2_000_000).unwrap())),
+            ("250000", KvCacheExtend::Tokens(NonZeroU64::new(250_000).unwrap())),
+            ("131072", KvCacheExtend::Tokens(NonZeroU64::new(131_072).unwrap())),
+        ] {
+            let parsed: KvCacheExtend = text.parse().unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.to_string().parse::<KvCacheExtend>().unwrap(), parsed);
+        }
+        for invalid in ["", "0", "0k", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M"] {
+            assert!(invalid.parse::<KvCacheExtend>().is_err(), "{invalid}");
+        }
     }
 }

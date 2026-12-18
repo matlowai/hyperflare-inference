@@ -72,20 +72,32 @@ struct GpuView {
 struct NodeView {
     error: Option<String>,
     gpus: Vec<GpuView>,
-    /// Groups the node reported in its latest poll: (id, name, rank, running, gpu indices).
-    groups: Vec<(String, String, usize, bool, Vec<u64>)>,
+    /// Groups the node reported in its latest poll: (id, name, rank, running, sleeping, sleep_level, gpu indices).
+    groups: Vec<(String, String, usize, bool, bool, Option<u8>, Vec<u64>)>,
 }
 
-/// A group's name, its members as (node index, rank, GPU indices), and whether any rank runs.
-type SeenGroup = (String, Vec<(usize, usize, Vec<u64>)>, bool);
+/// A group's name, its members as (node index, rank, GPU indices), whether any rank runs, and sleep state.
+type SeenGroup = (String, Vec<(usize, usize, Vec<u64>)>, bool, bool, Option<u8>);
 
 struct GroupView {
     name: String,
     /// (node index, rank, GPU indices on that node), in rank order.
     members: Vec<(usize, usize, Vec<u64>)>,
     running: bool,
+    sleeping: bool,
+    sleep_level: Option<u8>,
     history: Option<History>,
     metrics_at: Option<u64>,
+}
+
+impl GroupView {
+    /// Node index holding rank zero for this group, if rank zero is currently reporting.
+    fn rank_zero_node(&self) -> Option<usize> {
+        match self.members.first() {
+            Some((node, 0, _)) => Some(*node),
+            _ => None,
+        }
+    }
 }
 
 struct OrbitView {
@@ -143,6 +155,10 @@ impl OrbitView {
             let name = g["name"].as_str().unwrap_or_default().to_owned();
             let rank = g["rank"].as_u64().unwrap_or(0) as usize;
             let running = g["running"].as_bool().unwrap_or(false);
+            let sleeping = g["sleeping"].as_bool().unwrap_or(false);
+            let sleep_level = g["sleep_level"]
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok());
             let gpus: Vec<u64> = g["gpus"]
                 .as_array()
                 .into_iter()
@@ -150,7 +166,7 @@ impl OrbitView {
                 .filter_map(|u| u.as_str().and_then(gpu_index))
                 .collect();
             view.groups
-                .push((id.clone(), name.clone(), rank, running, gpus));
+                .push((id.clone(), name.clone(), rank, running, sleeping, sleep_level, gpus));
             if rank == 0
                 && let Some(at) = g["metrics_at"].as_u64()
             {
@@ -158,6 +174,8 @@ impl OrbitView {
                     name,
                     members: Vec::new(),
                     running,
+                    sleeping,
+                    sleep_level,
                     history: None,
                     metrics_at: None,
                 });
@@ -180,27 +198,35 @@ impl OrbitView {
     fn rebuild_groups(&mut self) {
         let mut seen: BTreeMap<String, SeenGroup> = BTreeMap::new();
         for (node, view) in self.views.iter().enumerate() {
-            for (id, name, rank, running, gpus) in &view.groups {
+            for (id, name, rank, running, sleeping, sleep_level, gpus) in &view.groups {
                 let entry = seen
                     .entry(id.clone())
-                    .or_insert_with(|| (name.clone(), Vec::new(), false));
+                    .or_insert_with(|| (name.clone(), Vec::new(), false, false, None));
                 entry.1.push((node, *rank, gpus.clone()));
                 entry.2 |= *running;
+                if *rank == 0 {
+                    entry.3 = *sleeping;
+                    entry.4 = *sleep_level;
+                }
             }
         }
         self.groups.retain(|id, _| seen.contains_key(id));
-        for (id, (name, mut members, running)) in seen {
+        for (id, (name, mut members, running, sleeping, sleep_level)) in seen {
             members.sort_by_key(|(_, rank, _)| *rank);
             let entry = self.groups.entry(id).or_insert_with(|| GroupView {
                 name: name.clone(),
                 members: Vec::new(),
                 running,
+                sleeping,
+                sleep_level,
                 history: None,
                 metrics_at: None,
             });
             entry.name = name;
             entry.members = members;
             entry.running = running;
+            entry.sleeping = sleeping;
+            entry.sleep_level = sleep_level;
         }
         if self.selected >= self.groups.len() {
             self.selected = self.groups.len().saturating_sub(1);
@@ -433,12 +459,24 @@ fn render_groups(frame: &mut Frame, orbit: &OrbitView, area: Rect) {
         lines.push(Line::from(" no groups on this cluster").style(Style::default().fg(MUTED)));
     }
     for (index, (_, group)) in orbit.groups.iter().enumerate() {
-        let rank_zero = group
-            .members
-            .first()
-            .map_or("-", |(node, _, _)| orbit.nodes[*node].name.as_str());
-        let (prefill, generation, active, queued, accept, weights, kv) = match &group.history {
-            Some(history) => {
+        let rank_zero = group.rank_zero_node();
+        let (prefill, generation, active, queued, accept, weights, kv) = if group.running && group.sleeping {
+            let label = match group.sleep_level {
+                Some(level) => format!("sleeping (L{level})"),
+                None => "sleeping".into(),
+            };
+            (
+                "—".into(),
+                "—".into(),
+                "—".into(),
+                "—".into(),
+                "—".into(),
+                "—".into(),
+                label,
+            )
+        } else {
+            match (&group.history, group.running && rank_zero.is_none()) {
+            (Some(history), false) => {
                 let r = history.rates();
                 let s = history.snapshot();
                 (
@@ -456,20 +494,24 @@ fn render_groups(frame: &mut Frame, orbit: &OrbitView, area: Rect) {
                     ),
                 )
             }
-            None => (
+            (_, true) | (None, false) => (
                 "—".into(),
                 "—".into(),
                 "—".into(),
                 "—".into(),
                 "—".into(),
                 "—".into(),
-                if group.running {
-                    "loading".into()
-                } else {
+                if !group.running {
                     "exited".into()
+                } else if rank_zero.is_none() {
+                    "unavailable".into()
+                } else {
+                    "loading".into()
                 },
             ),
+        }
         };
+        let rank_zero = rank_zero.map_or("-", |node| orbit.nodes[node].name.as_str());
         let marker = if index == orbit.selected { "▸" } else { " " };
         let style = if index == orbit.selected {
             Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
@@ -493,6 +535,22 @@ fn render_plots(frame: &mut Frame, orbit: &OrbitView, area: Rect) {
     let Some((_, group)) = orbit.selected_group() else {
         return;
     };
+    if group.running && group.rank_zero_node().is_none() {
+        let state = if group.history.is_some() {
+            "metrics unavailable"
+        } else {
+            "no metrics yet"
+        };
+        frame.render_widget(
+            Paragraph::new(format!(
+                " {}: {state}; rank zero not reported",
+                group.name
+            ))
+            .style(Style::default().fg(MUTED)),
+            area,
+        );
+        return;
+    }
     let Some(history) = &group.history else {
         frame.render_widget(
             Paragraph::new(format!(
@@ -762,6 +820,115 @@ mod tests {
         assert!(!orbit.groups["g-2"].running);
         assert_eq!(orbit.views[1].error.as_deref(), Some("cannot reach"));
         assert_eq!(orbit.selected, 0);
+    }
+
+    #[test]
+    fn dashboard_does_not_identify_a_peer_as_rank_zero() {
+        use ratatui::backend::TestBackend;
+
+        let mut orbit = orbit(&["peer", "leader"]);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let draw = |terminal: &mut Terminal<TestBackend>, orbit: &OrbitView| -> String {
+            terminal.draw(|frame| render(frame, orbit)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+
+        // Peer-only before rank zero has reported: show "-", "unavailable", and no loading label.
+        orbit.apply(Update {
+            node: 0,
+            result: Ok(report("g-1", 1, true, Value::Null, 0)),
+        });
+        let text = draw(&mut terminal, &orbit);
+        let row = text
+            .split_once("ds41")
+            .unwrap()
+            .1
+            .split_once("ds41:")
+            .unwrap()
+            .0;
+        assert_eq!(row.split_whitespace().next(), Some("-"));
+        assert!(row.contains("unavailable"), "row was: {row}");
+        assert!(text.contains("no metrics yet; rank zero not reported"));
+        assert!(!text.contains("rank zero is loading"));
+
+        // Leader arrives without a valid metrics snapshot yet: show "leader" and "loading".
+        orbit.apply(Update {
+            node: 1,
+            result: Ok(report("g-1", 0, true, Value::Null, 0)),
+        });
+        let text = draw(&mut terminal, &orbit);
+        let row = text
+            .split_once("ds41")
+            .unwrap()
+            .1
+            .split_once("ds41:")
+            .unwrap()
+            .0;
+        assert_eq!(row.split_whitespace().next(), Some("leader"));
+        assert!(row.contains("loading"), "row was: {row}");
+        assert!(text.contains("rank zero is loading"));
+        assert!(!text.contains("rank zero not reported"));
+
+        // Leader reports a valid Snapshot, populating group.history with live metrics.
+        let snapshot = json!({
+            "generated_tokens": 100,
+            "active": 1,
+            "total_pages": 4,
+            "page_tokens": 128
+        });
+        orbit.apply(Update {
+            node: 1,
+            result: Ok(report("g-1", 0, true, snapshot, 1000)),
+        });
+        let text = draw(&mut terminal, &orbit);
+        let row = text.split_once("ds41").unwrap().1;
+        assert_eq!(row.split_whitespace().next(), Some("leader"));
+        assert!(row.contains("0 / 512"), "row was: {row}");
+        assert!(!row.contains("unavailable"));
+        assert!(!text.contains("rank zero not reported"));
+
+        // Steady-state leader loss after history is populated: replace stale metrics and plots.
+        orbit.apply(Update {
+            node: 1,
+            result: Err("unreachable".into()),
+        });
+        let text = draw(&mut terminal, &orbit);
+        let row = text
+            .split_once("ds41")
+            .unwrap()
+            .1
+            .split_once("ds41:")
+            .unwrap()
+            .0;
+        assert_eq!(row.split_whitespace().next(), Some("-"));
+        assert!(row.contains("unavailable"), "row was: {row}");
+        assert!(!row.contains("0 / 512"), "stale KV metrics leaked: {row}");
+        assert!(text.contains("metrics unavailable; rank zero not reported"));
+        assert!(!text.contains("rank zero is loading"));
+
+        // Leader reconnects cleanly and resumes rendering from preserved history.
+        let resumed = json!({
+            "generated_tokens": 140,
+            "active": 2,
+            "total_pages": 4,
+            "page_tokens": 128
+        });
+        orbit.apply(Update {
+            node: 1,
+            result: Ok(report("g-1", 0, true, resumed, 2000)),
+        });
+        let text = draw(&mut terminal, &orbit);
+        let row = text.split_once("ds41").unwrap().1;
+        assert_eq!(row.split_whitespace().next(), Some("leader"));
+        assert!(row.contains("0 / 512"), "row was: {row}");
+        assert!(!row.contains("unavailable"));
+        assert!(!text.contains("rank zero not reported"));
     }
 
     #[test]

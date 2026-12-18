@@ -2012,7 +2012,9 @@ async fn single_host_tp2_peer_dram_packed_export_succeeds_over_shm_and_tcp() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
+async fn multi_process_tp2_negotiates_packed_puts_claims_exports_and_isolates_raw_peers() {
+    use flare_selene::shared::frame::ToManager;
+    use tokio::io::AsyncWriteExt;
     let base = support::base("packed-tp2-mp");
     let mut config = selene_manager::store::Config::new(
         base.join("records"),
@@ -2027,6 +2029,15 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
     host.run();
 
     let mut pool = Pool::connect(&host.config.socket).await;
+    let tcp_ch = tonic::transport::Endpoint::from_shared(format!(
+        "http://{}",
+        host.config.listen.unwrap()
+    ))
+    .unwrap()
+    .connect()
+    .await
+    .unwrap();
+    let mut tcp_pool = Pool::over(tcp_ch, &host.config.socket).await;
     let desc = tp2_descriptor();
     let mut sp_writer = pool.open(&tp2_ident("sp-writer", true, None)).await;
     let mut sp_reader = pool.open(&tp2_ident("sp-reader", true, None)).await;
@@ -2036,8 +2047,17 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
     // 1. Store one compressed TP2 v4 record (128 tokens), one all-literal TP2 v4 record
     //    (192 tokens, empty required_profiles), and one raw v3 record (64 tokens).
     let (tp2_offer, tp2_payload) = tp2_offer_and_payload(0, &[0, 1], true);
-    put_packed_with_descriptor(&mut sp_writer, &desc, 1, 128, 2, 2, tp2_offer.clone(), &tp2_payload)
-        .await;
+    put_packed_with_descriptor(
+        &mut sp_writer,
+        &desc,
+        1,
+        128,
+        2,
+        2,
+        tp2_offer.clone(),
+        &tp2_payload,
+    )
+    .await;
 
     let lit_page = vec![0x3Cu8; 4096];
     let lit_row = vec![0x7Au8; 4096];
@@ -2097,16 +2117,52 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
     assert!(matches!(raw_outcome, support::put::Outcome::Stored { .. }));
     support::put::fence(&mut sp_writer, 3).await;
 
-    // 2. Open a multi-process TP2 session that even advertises codec capabilities:
-    //    manager must negotiate raw-only (codec == None) on SessionOpened and RankAttached.
+    // 2. Codec-capable multi-process TP2 session over Unix (SharedWindows):
+    //    must negotiate matching codec on SessionOpened and RankAttached, while
+    //    refusing mismatched RankAttach.codec.
     let secret = [0xABu8; 32];
-    let mp_ident = tp2_ident("mp-tp2", true, Some(secret));
+    let mp_ident = tp2_ident("mp-tp2-shm", true, Some(secret));
     let mut mp = pool.open(&mp_ident).await;
-    assert!(
-        mp.opened.codec.is_none(),
-        "multi-process session must negotiate raw-only"
+    assert_eq!(
+        mp.opened.codec, mp_ident.codec,
+        "codec-capable MP session must negotiate codec"
     );
     mp.snapshot(vec![]).await;
+
+    // Mismatched RankAttach codec (None vs Some) must be refused.
+    let (bad_tx, bad_rx) = tokio::sync::mpsc::channel(4);
+    bad_tx
+        .send(v2::RankClientMessage {
+            m: Some(v2::rank_client_message::M::Attach(v2::RankAttach {
+                manager_incarnation: pool.hello.manager_incarnation,
+                instance_id: mp_ident.instance_id.to_vec(),
+                rank0_nonce: mp_ident.nonce.to_vec(),
+                agent_nonce: vec![0xCE; 16],
+                rank: 1,
+                rank_secret: secret.to_vec(),
+                codec: None,
+            })),
+        })
+        .await
+        .unwrap();
+    let mut bad_stream = pool
+        .client
+        .rank(tonic::Request::new(
+            tokio_stream::wrappers::ReceiverStream::new(bad_rx),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let bad_reply = tokio::time::timeout(std::time::Duration::from_secs(5), bad_stream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Some(v2::rank_server_message::M::Attached(bad_attached)) = bad_reply.m else {
+        panic!("expected RankAttached refusal");
+    };
+    assert_eq!(bad_attached.status, v2::RankAttachStatus::RankBadRank as i32);
+    drop((bad_tx, bad_stream));
 
     let (rtx, rrx) = tokio::sync::mpsc::channel(16);
     rtx.send(v2::RankClientMessage {
@@ -2128,7 +2184,7 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
             tokio_stream::wrappers::ReceiverStream::new(rrx),
         ))
         .await
-        .expect("rank attach")
+        .unwrap()
         .into_inner();
     let attached = tokio::time::timeout(std::time::Duration::from_secs(5), rstream.message())
         .await
@@ -2139,43 +2195,12 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
         panic!("expected RankAttached");
     };
     assert_eq!(attached.status, v2::RankAttachStatus::RankOk as i32);
-    assert!(
-        attached.codec.is_none(),
-        "multi-process RankAttached must negotiate raw-only"
+    assert_eq!(
+        attached.codec, mp_ident.codec,
+        "codec-capable MP RankAttached must negotiate matching codec"
     );
 
-    // 3. Multi-process packed PutBegin must be refused.
-    mp.send(v2::client_message::M::PutBegin(v2::PutBegin {
-        ancestor_keys: Vec::new(),
-        put_id: 99,
-        key: Some(v2::PrefixKey {
-            consumed_tokens: 256,
-            digest: key(256).digest.to_vec(),
-        }),
-        chain_pages: 2,
-        capture_role: flare_selene::CaptureRole::Endpoint as i32,
-        child_paths: 0,
-        descendant_row: false,
-        next_child: None,
-        row: true,
-        has_published_parent: false,
-        published_parent: None,
-        bucket: vec![4; 16],
-        published_tail_pages: 2,
-        mode: v2::CopyMode::SharedWindows as i32,
-        packed: Some(tp2_offer.clone()),
-    }))
-    .await;
-    let refusal = mp
-        .take(|m| match m {
-            v2::server_message::M::PutRefused(r) if r.put_id == 99 => Some(r.clone()),
-            _ => None,
-        })
-        .await;
-    assert_eq!(refusal.reason, v2::Reason::Invalid as i32);
-
-    // 4. Multi-process lookup sees only the raw record (64 tokens), never compressed (128)
-    //    or all-literal (192) packed v4 records.
+    // 3. Codec-capable MP lookup sees raw (64), compressed v4 (128), and all-literal v4 (192).
     let reply = mp
         .lookup_request(v2::LookupRequest {
             lookup_id: 1,
@@ -2193,41 +2218,526 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
             ..Default::default()
         })
         .await;
-    let tokens: Vec<u64> = reply
+    let mut tokens: Vec<u64> = reply
         .candidates
         .iter()
         .map(|c| c.key.as_ref().unwrap().consumed_tokens)
         .collect();
-    assert_eq!(tokens, vec![64], "MP lookup must exclude all packed records");
+    tokens.sort_unstable();
+    assert_eq!(tokens, vec![64, 128, 192]);
 
-    // 5. Direct claims from MP on packed compressed (128) and packed all-literal (192) fail.
+    // 4. Multi-process SharedWindows packed Put (256 tokens, 2 pages + row) stores cleanly,
+    //    and both sp_reader and mp can claim it back with exact compressed bytes.
+    let (mp_shm_offer, mp_shm_payload) = tp2_offer_and_payload(0, &[1, 0, 1, 0], true);
+    put_packed_with_descriptor(
+        &mut mp,
+        &desc,
+        99,
+        256,
+        4,
+        4,
+        mp_shm_offer.clone(),
+        &mp_shm_payload,
+    )
+    .await;
+    rtx.send(v2::RankClientMessage {
+        m: Some(v2::rank_client_message::M::Fence(v2::RankFence {
+            kind: v2::rank_fence::Kind::Put as i32,
+            id: 99,
+            outcome: v2::FenceOutcome::Drained as i32,
+        })),
+    })
+    .await
+    .unwrap();
+
+    let cand = sp_reader.manager_candidate(20, 256).await;
+    sp_reader.claim(sp_reader.claim_for(20, &cand, 0, true)).await;
+    let granted = sp_reader.claim_granted(20).await;
+    assert_eq!(granted.records[0].packed.as_ref(), Some(&mp_shm_offer));
+    let mut got = Vec::new();
+    while got.len() < mp_shm_payload.len() {
+        let w = sp_reader.window_ready(20).await.window.unwrap();
+        let data = sp_reader.shm.as_ref().unwrap().read(&w);
+        packed::verify_units(&w.packed.as_ref().unwrap().units, &data).unwrap();
+        got.extend_from_slice(&data);
+        sp_reader.released(20, w.index).await;
+    }
+    assert_eq!(got, mp_shm_payload);
+    sp_reader.copy_result(20, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(sp_reader.claim_terminal(20).await.state, v2::ClaimState::Copied as i32);
+    sp_reader.fence(20, v2::FenceOutcome::Drained).await;
+
+    // 5. Multi-process DataChannel (TCP) packed Put (320 tokens) + multi-process DataChannel Claim:
+    //    each rank sends only its own units over its own TCP leg, and each rank receives its
+    //    selected leg_units back on claim.
+    let tcp_secret = [0xBCu8; 32];
+    let tcp_ident = tp2_ident("mp-tp2-tcp", true, Some(tcp_secret));
+    let mut mp_tcp = tcp_pool.open(&tcp_ident).await;
+    assert_eq!(mp_tcp.opened.codec, tcp_ident.codec);
+    mp_tcp.snapshot(vec![]).await;
+    let (rtx_tcp, rrx_tcp) = tokio::sync::mpsc::channel(16);
+    rtx_tcp
+        .send(v2::RankClientMessage {
+            m: Some(v2::rank_client_message::M::Attach(v2::RankAttach {
+                manager_incarnation: tcp_pool.hello.manager_incarnation,
+                instance_id: tcp_ident.instance_id.to_vec(),
+                rank0_nonce: tcp_ident.nonce.to_vec(),
+                agent_nonce: vec![0xDE; 16],
+                rank: 1,
+                rank_secret: tcp_secret.to_vec(),
+                codec: tcp_ident.codec.clone(),
+            })),
+        })
+        .await
+        .unwrap();
+    let mut rstream_tcp = tcp_pool
+        .client
+        .rank(tonic::Request::new(
+            tokio_stream::wrappers::ReceiverStream::new(rrx_tcp),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let attached_tcp = tokio::time::timeout(std::time::Duration::from_secs(5), rstream_tcp.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Some(v2::rank_server_message::M::Attached(attached_tcp)) = attached_tcp.m else {
+        panic!("expected TCP RankAttached");
+    };
+    assert_eq!(attached_tcp.status, v2::RankAttachStatus::RankOk as i32);
+    assert_eq!(attached_tcp.mode, v2::RankMode::RankChannel as i32);
+    assert_eq!(attached_tcp.codec, tcp_ident.codec);
+
+    let (tcp_offer, tcp_payload) = tp2_offer_and_payload(0, &[0, 1, 0, 1, 0], true);
+    let tcp_put_id = 100u64;
+    mp_tcp
+        .send(v2::client_message::M::PutBegin(v2::PutBegin {
+            ancestor_keys: Vec::new(),
+            put_id: tcp_put_id,
+            key: Some(v2::PrefixKey {
+                consumed_tokens: 320,
+                digest: key(320).digest.to_vec(),
+            }),
+            chain_pages: 5,
+            capture_role: flare_selene::CaptureRole::Endpoint as i32,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            has_published_parent: false,
+            published_parent: None,
+            bucket: vec![4; 16],
+            published_tail_pages: 5,
+            mode: v2::CopyMode::DataChannel as i32,
+            packed: Some(tcp_offer.clone()),
+        }))
+        .await;
+    let tcp_accept = mp_tcp
+        .take(|m| match m {
+            v2::server_message::M::PutAccept(a) if a.put_id == tcp_put_id => Some(a.clone()),
+            _ => None,
+        })
+        .await;
+    assert!(tcp_accept.packed);
+    assert_eq!(tcp_accept.rank_channels.len(), 1);
+    let tcp_header = selene_manager::record::new_header(&desc, key(320), None, [4; 16], 5)
+        .unwrap()
+        .with_capture_role(flare_selene::CaptureRole::Endpoint)
+        .with_packed(tcp_offer.clone())
+        .unwrap();
+    let mut leg0 = channel::dial(tcp_accept.channel.as_ref().unwrap(), &Security::Plain).await;
+    let mut leg1 = channel::dial(
+        tcp_accept.rank_channels[0].channel.as_ref().unwrap(),
+        &Security::Plain,
+    )
+    .await;
+    let layout = tcp_header.packed.as_ref().unwrap();
+    let mut page_cursor = 0usize;
+    let mut payload_cursor = 0usize;
+    loop {
+        let ToInstance::Grant(g0) = ToInstance::read(&mut leg0, 64).await.unwrap() else {
+            break;
+        };
+        let ToInstance::Grant(g1) = ToInstance::read(&mut leg1, 64).await.unwrap() else {
+            panic!("missing rank 1 grant");
+        };
+        let units = layout
+            .units(page_cursor, g0.page_count as usize, g0.row)
+            .unwrap()
+            .to_vec();
+        let win = v2::PackedWindow { units };
+        let win_len = packed::owner_leg_bytes(&win, None).unwrap() as usize;
+        let win_bytes = &tcp_payload[payload_cursor..payload_cursor + win_len];
+        for (rank, (leg, g)) in [(&mut leg0, g0), (&mut leg1, g1)].into_iter().enumerate() {
+            let mut rank_bytes = Vec::new();
+            for (at, u) in packed::owner_leg_units(&win, Some(rank as u32)) {
+                rank_bytes.extend_from_slice(&win_bytes[at as usize..(at + u.stored_length) as usize]);
+            }
+            assert_eq!(g.length as usize, rank_bytes.len());
+            ToManager::Filled {
+                index: g.index,
+                row_xxh3: None,
+                page_xxh3: Vec::new(),
+            }
+            .write(leg)
+            .await
+            .unwrap();
+            leg.write_all(&rank_bytes).await.unwrap();
+            leg.flush().await.unwrap();
+        }
+        page_cursor += g0.page_count as usize;
+        payload_cursor += win_len;
+        if payload_cursor >= tcp_payload.len() {
+            break;
+        }
+    }
+    drop((leg0, leg1));
+    mp_tcp
+        .send(v2::client_message::M::PutCommit(v2::PutCommit {
+            put_id: tcp_put_id,
+            metadata_offset: 0,
+            metadata: tcp_header.packed_metadata().unwrap(),
+        }))
+        .await;
+    let stored_tcp = mp_tcp
+        .take(|m| match m {
+            v2::server_message::M::Stored(s) if s.put_id == tcp_put_id => Some(s.bytes),
+            _ => None,
+        })
+        .await;
+    assert_eq!(stored_tcp, tcp_header.length(true));
+    support::put::fence(&mut mp_tcp, tcp_put_id).await;
+    rtx_tcp
+        .send(v2::RankClientMessage {
+            m: Some(v2::rank_client_message::M::Fence(v2::RankFence {
+                kind: v2::rank_fence::Kind::Put as i32,
+                id: tcp_put_id,
+                outcome: v2::FenceOutcome::Drained as i32,
+            })),
+        })
+        .await
+        .unwrap();
+
+    // Claim the 320-token packed record back over multi-process TCP DataChannel legs!
+    let cand_tcp = mp_tcp.manager_candidate(21, 320).await;
+    let mut claim_tcp = mp_tcp.claim_for(21, &cand_tcp, 0, true);
+    claim_tcp.mode = v2::CopyMode::DataChannel as i32;
+    mp_tcp.claim(claim_tcp).await;
+    let granted_tcp = mp_tcp.claim_granted(21).await;
+    assert_eq!(granted_tcp.records[0].packed.as_ref(), Some(&tcp_offer));
+    assert_eq!(granted_tcp.rank_channels.len(), 1);
+    let mut c_leg0 = channel::dial(granted_tcp.channel.as_ref().unwrap(), &Security::Plain).await;
+    let mut c_leg1 = channel::dial(
+        granted_tcp.rank_channels[0].channel.as_ref().unwrap(),
+        &Security::Plain,
+    )
+    .await;
+    let mut got_r0 = Vec::new();
+    let mut got_r1 = Vec::new();
+    for (leg, out_buf, rank) in [(&mut c_leg0, &mut got_r0, 0u32), (&mut c_leg1, &mut got_r1, 1u32)] {
+        loop {
+            match ToInstance::read(leg, 64).await.unwrap() {
+                ToInstance::Window(window) => {
+                    let mut data = vec![0; window.shape.length as usize];
+                    leg.read_exact(&mut data).await.unwrap();
+                    let units = window.packed.unwrap().units;
+                    assert!(units.iter().all(|u| u.stored_rank == rank || u.replicas.contains(&rank)));
+                    packed::verify_units(&units, &data).unwrap();
+                    out_buf.extend_from_slice(&data);
+                }
+                ToInstance::End => break,
+                other => panic!("unexpected frame on MP TCP claim: {other:?}"),
+            }
+        }
+    }
+    let whole_win = v2::PackedWindow {
+        units: tcp_offer.units.clone(),
+    };
+    let expected_r0: Vec<u8> = packed::leg_units(&whole_win, Some(0))
+        .flat_map(|(at, u)| tcp_payload[at as usize..(at + u.stored_length) as usize].iter().copied())
+        .collect();
+    let expected_r1: Vec<u8> = packed::leg_units(&whole_win, Some(1))
+        .flat_map(|(at, u)| tcp_payload[at as usize..(at + u.stored_length) as usize].iter().copied())
+        .collect();
+    assert_eq!(got_r0, expected_r0);
+    assert_eq!(got_r1, expected_r1);
+    drop((c_leg0, c_leg1));
+    mp_tcp.copy_result(21, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(mp_tcp.claim_terminal(21).await.state, v2::ClaimState::Copied as i32);
+    mp_tcp.fence(21, v2::FenceOutcome::Drained).await;
+    rtx_tcp
+        .send(v2::RankClientMessage {
+            m: Some(v2::rank_client_message::M::Fence(v2::RankFence {
+                kind: v2::rank_fence::Kind::Claim as i32,
+                id: 21,
+                outcome: v2::FenceOutcome::Drained as i32,
+            })),
+        })
+        .await
+        .unwrap();
+
+    // 6. Multi-process peer host-tier packed export (384 tokens) is visible to and claimable
+    //    by a single-process codec-capable reader.
+    let (exp_offer, exp_payload) = tp2_offer_and_payload(0, &[0, 1, 0, 1, 0, 1], true);
+    let mut mp_entry = support::pool::entry(384, None, v2::Tier::Nvme);
+    mp_entry.key = Some(v2::PrefixKey {
+        consumed_tokens: 384,
+        digest: key(384).digest.to_vec(),
+    });
+    mp_entry.bucket = vec![4; 16];
+    mp_entry.bytes = exp_payload.len() as u64;
+    mp_entry.tail_pages = 6;
+    mp_entry.packed = true;
+    mp_entry.required_profiles = vec![exp_offer.units[0].profile.clone()];
+    mp.send(v2::client_message::M::Notices(v2::NoticeBatch {
+        notices: vec![support::pool::saved(mp_entry)],
+    }))
+    .await;
+    let mut peer_lookup_id = 40u64;
+    let peer_cand = loop {
+        peer_lookup_id += 1;
+        let reply = sp_reader
+            .lookup_request(v2::LookupRequest {
+                lookup_id: peer_lookup_id,
+                boundaries: vec![v2::PrefixKey {
+                    consumed_tokens: 0,
+                    digest: vec![4; 16],
+                }],
+                before_tokens: 385,
+                ..Default::default()
+            })
+            .await;
+        if let Some(c) = reply
+            .candidates
+            .into_iter()
+            .find(|c| c.key.as_ref().unwrap().consumed_tokens == 384)
+        {
+            break c;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    sp_reader.claim(sp_reader.claim_for(41, &peer_cand, 0, true)).await;
+    let req = mp
+        .take(|m| match m {
+            v2::server_message::M::ExportRequest(r) => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    mp.send(v2::client_message::M::PinAck(v2::PinAck {
+        export_id: req.export_id,
+        result: v2::PinResult::Pinned as i32,
+        refusal: v2::ClaimReason::Unspecified as i32,
+        records: vec![v2::Record {
+            key: Some(v2::PrefixKey {
+                consumed_tokens: 384,
+                digest: key(384).digest.to_vec(),
+            }),
+            first_page: 0,
+            pages: 6,
+            row: true,
+            packed: Some(exp_offer.clone()),
+        }],
+        total_pages: 6,
+        row: true,
+    }))
+    .await;
+    let exp_granted = sp_reader.claim_granted(41).await;
+    assert_eq!(exp_granted.records[0].packed.as_ref(), Some(&exp_offer));
+    let mut exp_filled = 0usize;
+    let mut exp_got = Vec::new();
+    while exp_got.len() < exp_payload.len() {
+        let fill = mp
+            .take(|m| match m {
+                v2::server_message::M::ExportFill(f) if f.export_id == req.export_id => {
+                    Some(f.clone())
+                }
+                _ => None,
+            })
+            .await;
+        for w in fill.windows {
+            let len = w.length as usize;
+            mp.shm
+                .as_ref()
+                .unwrap()
+                .write(&w, &exp_payload[exp_filled..exp_filled + len]);
+            exp_filled += len;
+            mp.send(v2::client_message::M::WindowFilled(v2::WindowFilled {
+                export_id: req.export_id,
+                index: w.index,
+                status: v2::FillStatus::FillOk as i32,
+                row_xxh3: 0,
+                page_xxh3: Vec::new(),
+                has_row: false,
+                rank_sums: Vec::new(),
+            }))
+            .await;
+            let ready = sp_reader.window_ready(41).await.window.unwrap();
+            let data = sp_reader.shm.as_ref().unwrap().read(&ready);
+            packed::verify_units(&ready.packed.as_ref().unwrap().units, &data).unwrap();
+            exp_got.extend_from_slice(&data);
+            sp_reader.released(41, ready.index).await;
+        }
+    }
+    assert_eq!(exp_got, exp_payload);
+    sp_reader.copy_result(41, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(sp_reader.claim_terminal(41).await.state, v2::ClaimState::Copied as i32);
+    sp_reader.fence(41, v2::FenceOutcome::Drained).await;
+    mp.send(v2::client_message::M::ExportEnd(v2::ExportEnd {
+        export_id: req.export_id,
+        status: v2::ExportEndStatus::ExportComplete as i32,
+        fence: v2::FenceOutcome::Drained as i32,
+    }))
+    .await;
+    rtx.send(v2::RankClientMessage {
+        m: Some(v2::rank_client_message::M::Fence(v2::RankFence {
+            kind: v2::rank_fence::Kind::Export as i32,
+            id: req.export_id,
+            outcome: v2::FenceOutcome::Drained as i32,
+        })),
+    })
+    .await
+    .unwrap();
+
+    // 7. A raw-only multi-process TP2 session (codec == None) still negotiates raw-only
+    //    and excludes compressed and all-literal packed records during lookup & claim.
+    let raw_secret = [0xCDu8; 32];
+    let raw_mp_ident = tp2_ident("mp-tp2-raw", false, Some(raw_secret));
+    let mut raw_mp = pool.open(&raw_mp_ident).await;
+    assert!(raw_mp.opened.codec.is_none());
+    raw_mp.snapshot(vec![]).await;
+    let (rtx_raw, rrx_raw) = tokio::sync::mpsc::channel(8);
+    rtx_raw
+        .send(v2::RankClientMessage {
+            m: Some(v2::rank_client_message::M::Attach(v2::RankAttach {
+                manager_incarnation: pool.hello.manager_incarnation,
+                instance_id: raw_mp_ident.instance_id.to_vec(),
+                rank0_nonce: raw_mp_ident.nonce.to_vec(),
+                agent_nonce: vec![0xEF; 16],
+                rank: 1,
+                rank_secret: raw_secret.to_vec(),
+                codec: None,
+            })),
+        })
+        .await
+        .unwrap();
+    let mut rstream_raw = pool
+        .client
+        .rank(tonic::Request::new(
+            tokio_stream::wrappers::ReceiverStream::new(rrx_raw),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let attached_raw =
+        tokio::time::timeout(std::time::Duration::from_secs(5), rstream_raw.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    let Some(v2::rank_server_message::M::Attached(attached_raw)) = attached_raw.m else {
+        panic!("expected raw RankAttached");
+    };
+    assert_eq!(attached_raw.status, v2::RankAttachStatus::RankOk as i32);
+    assert!(attached_raw.codec.is_none());
+
+    let raw_reply = raw_mp
+        .lookup_request(v2::LookupRequest {
+            lookup_id: 2,
+            boundaries: vec![
+                v2::PrefixKey {
+                    consumed_tokens: 0,
+                    digest: vec![4; 16],
+                },
+                v2::PrefixKey {
+                    consumed_tokens: 64,
+                    digest: support::BUCKET.to_vec(),
+                },
+            ],
+            before_tokens: 200,
+            ..Default::default()
+        })
+        .await;
+    let raw_tokens: Vec<u64> = raw_reply
+        .candidates
+        .iter()
+        .map(|c| c.key.as_ref().unwrap().consumed_tokens)
+        .collect();
+    assert_eq!(raw_tokens, vec![64], "raw-only MP lookup must exclude all packed records");
+
     for (claim_id, target_tokens) in [(30u64, 128u64), (31u64, 192u64)] {
         let sp_cand = sp_reader.manager_candidate(claim_id, target_tokens).await;
-        mp.claim(mp.claim_for(claim_id, &sp_cand, 0, true)).await;
-        let refused = mp.claim_terminal(claim_id).await;
+        raw_mp.claim(raw_mp.claim_for(claim_id, &sp_cand, 0, true)).await;
+        let refused = raw_mp.claim_terminal(claim_id).await;
         assert_eq!(refused.state, v2::ClaimState::Failed as i32);
         assert_eq!(refused.reason, v2::ClaimReason::ChainGap as i32);
     }
 
-    // 6. Even if a multi-process peer erroneously announces a packed DRAM holding,
-    //    a single-host codec-capable peer must not see it in lookup or claim it.
-    let mut bad_mp_entry = support::pool::entry(256, None, v2::Tier::Dram);
-    bad_mp_entry.bucket = vec![4; 16];
-    bad_mp_entry.packed = true;
-    bad_mp_entry.required_profiles = vec![tp2_offer.units[0].profile.clone()];
-    mp.send(v2::client_message::M::Notices(v2::NoticeBatch {
-        notices: vec![support::pool::saved(bad_mp_entry)],
-    }))
-    .await;
-    // Sync with a lookup from sp_reader covering 256 tokens.
-    let sp_reply = sp_reader
+    // Raw-only MP session must have PutBegin.packed refused with Invalid.
+    let (raw_bad_offer, _) = tp2_offer_and_payload(0, &[0, 1], true);
+    raw_mp
+        .send(v2::client_message::M::PutBegin(v2::PutBegin {
+            ancestor_keys: Vec::new(),
+            put_id: 909,
+            key: Some(v2::PrefixKey {
+                consumed_tokens: 448,
+                digest: key(448).digest.to_vec(),
+            }),
+            chain_pages: 2,
+            capture_role: flare_selene::CaptureRole::Endpoint as i32,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            has_published_parent: false,
+            published_parent: None,
+            published_tail_pages: 0,
+            bucket: vec![4; 16],
+            mode: v2::CopyMode::SharedWindows as i32,
+            packed: Some(raw_bad_offer.clone()),
+        }))
+        .await;
+    let put_refused = raw_mp
+        .take(|m| match m {
+            v2::server_message::M::PutRefused(r) if r.put_id == 909 => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(put_refused.reason, v2::Reason::Invalid as i32);
+
+    // Even if a raw-only MP source announces a packed holding, codec-capable requesters
+    // must not see it in lookup because the source did not negotiate codec capabilities.
+    let mut bad_entry = support::pool::entry(448, None, v2::Tier::Dram);
+    bad_entry.bucket = vec![4; 16];
+    bad_entry.bytes = raw_bad_offer.units.iter().map(|u| u.stored_length).sum();
+    bad_entry.packed = true;
+    bad_entry.required_profiles = vec![raw_bad_offer.units[0].profile.clone()];
+    raw_mp
+        .send(v2::client_message::M::Notices(v2::NoticeBatch {
+            notices: vec![support::pool::saved(bad_entry)],
+        }))
+        .await;
+    // Sync round-trip on raw_mp before querying from sp_reader so the notice is applied.
+    let _ = raw_mp
         .lookup_request(v2::LookupRequest {
-            lookup_id: 40,
+            lookup_id: 99,
             boundaries: vec![v2::PrefixKey {
                 consumed_tokens: 0,
                 digest: vec![4; 16],
             }],
-            before_tokens: 257,
+            before_tokens: 460,
+            ..Default::default()
+        })
+        .await;
+    let sp_reply = sp_reader
+        .lookup_request(v2::LookupRequest {
+            lookup_id: 100,
+            boundaries: vec![v2::PrefixKey {
+                consumed_tokens: 0,
+                digest: vec![4; 16],
+            }],
+            before_tokens: 460,
             ..Default::default()
         })
         .await;
@@ -2235,10 +2745,477 @@ async fn multi_process_tp2_stays_raw_only_and_excludes_packed_records() {
         sp_reply
             .candidates
             .iter()
-            .all(|c| c.key.as_ref().unwrap().consumed_tokens != 256),
-        "single-host lookup must exclude packed holdings advertised by a multi-process peer"
+            .all(|c| c.key.as_ref().unwrap().consumed_tokens != 448),
+        "codec-capable lookup must ignore packed holdings from raw-only peer sources"
     );
 
-    drop((rtx, rstream, mp, sp_writer, sp_reader, pool));
+    drop((
+        rtx,
+        rstream,
+        mp,
+        rtx_tcp,
+        rstream_tcp,
+        mp_tcp,
+        rtx_raw,
+        rstream_raw,
+        raw_mp,
+        sp_writer,
+        sp_reader,
+        pool,
+        tcp_pool,
+    ));
+    host.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mp_mixed_raw_and_packed_claim_preserves_window_order_in_both_directions() {
+    let base = support::base("packed-mp-mixed-order");
+    let mut config = selene_manager::store::Config::new(
+        base.join("records"),
+        base.join("run/m.sock"),
+        1 << 20,
+        64 << 20,
+    );
+    config.name = support::instance_name("packed-mp-mixed-order");
+    let mut host = Host::open_config(config);
+    host.run();
+
+    let mut pool = Pool::connect(&host.config.socket).await;
+
+    // Peer source (world=2, SHM): exports both mixed chains!
+    let src_secret = [0x41; 32];
+    let src_ident = tp2_ident("mp-mixed-src", true, Some(src_secret));
+    let mut src = pool.open(&src_ident).await;
+    src.snapshot(vec![]).await;
+    let (src_rtx, src_rrx) = tokio::sync::mpsc::channel(16);
+    src_rtx
+        .send(v2::RankClientMessage {
+            m: Some(v2::rank_client_message::M::Attach(v2::RankAttach {
+                manager_incarnation: pool.hello.manager_incarnation,
+                instance_id: src_ident.instance_id.to_vec(),
+                rank0_nonce: src_ident.nonce.to_vec(),
+                agent_nonce: vec![0x42; 16],
+                rank: 1,
+                rank_secret: src_secret.to_vec(),
+                codec: src_ident.codec.clone(),
+            })),
+        })
+        .await
+        .unwrap();
+    let mut src_rstream = pool
+        .client
+        .rank(tonic::Request::new(
+            tokio_stream::wrappers::ReceiverStream::new(src_rrx),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let src_att = tokio::time::timeout(std::time::Duration::from_secs(5), src_rstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        src_att.m,
+        Some(v2::rank_server_message::M::Attached(a))
+            if a.status == v2::RankAttachStatus::RankOk as i32
+    ));
+
+    // Multi-process requester (world=2, SHM).
+    let req_secret = [0x51; 32];
+    let req_ident = tp2_ident("mp-mixed-req", true, Some(req_secret));
+    let mut req = pool.open(&req_ident).await;
+    req.snapshot(vec![]).await;
+    let (req_rtx, req_rrx) = tokio::sync::mpsc::channel(16);
+    req_rtx
+        .send(v2::RankClientMessage {
+            m: Some(v2::rank_client_message::M::Attach(v2::RankAttach {
+                manager_incarnation: pool.hello.manager_incarnation,
+                instance_id: req_ident.instance_id.to_vec(),
+                rank0_nonce: req_ident.nonce.to_vec(),
+                agent_nonce: vec![0x52; 16],
+                rank: 1,
+                rank_secret: req_secret.to_vec(),
+                codec: req_ident.codec.clone(),
+            })),
+        })
+        .await
+        .unwrap();
+    let mut req_rstream = pool
+        .client
+        .rank(tonic::Request::new(
+            tokio_stream::wrappers::ReceiverStream::new(req_rrx),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let req_att = tokio::time::timeout(std::time::Duration::from_secs(5), req_rstream.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        req_att.m,
+        Some(v2::rank_server_message::M::Attached(a))
+            if a.status == v2::RankAttachStatus::RankOk as i32
+    ));
+
+    // Announce two 2-record chains on `src`:
+    //   Chain A (bucket [0xA1; 16]): packed parent (64) -> raw child (128)
+    //   Chain B (bucket [0xB1; 16]): raw parent (192)   -> packed child (256)
+    let (a_parent_offer, a_parent_payload) = tp2_offer_and_payload(0, &[0], false);
+    let (b_child_offer, b_child_payload) = tp2_offer_and_payload(1, &[1], true);
+    let profile = a_parent_offer.units[0].profile.clone();
+
+    let mut a_parent_entry = support::pool::entry(64, None, v2::Tier::Nvme);
+    a_parent_entry.bucket = vec![0xA1; 16];
+    a_parent_entry.tail_pages = 1;
+    a_parent_entry.row = false;
+    a_parent_entry.bytes = a_parent_payload.len() as u64;
+    a_parent_entry.packed = true;
+    a_parent_entry.required_profiles = vec![profile.clone()];
+
+    let mut a_child_entry = support::pool::entry(128, Some(64), v2::Tier::Nvme);
+    a_child_entry.bucket = vec![0xA1; 16];
+    a_child_entry.tail_pages = 1;
+    a_child_entry.row = true;
+    a_child_entry.bytes = 16384;
+    a_child_entry.packed = false;
+
+    let b_parent_key = v2::PrefixKey {
+        consumed_tokens: 64,
+        digest: vec![0xB1; 16],
+    };
+    let b_child_key = v2::PrefixKey {
+        consumed_tokens: 128,
+        digest: vec![0xB2; 16],
+    };
+    let mut b_parent_entry = support::pool::entry(64, None, v2::Tier::Nvme);
+    b_parent_entry.key = Some(b_parent_key.clone());
+    b_parent_entry.bucket = vec![0xB1; 16];
+    b_parent_entry.tail_pages = 1;
+    b_parent_entry.row = false;
+    b_parent_entry.bytes = 8192;
+    b_parent_entry.packed = false;
+
+    let mut b_child_entry = support::pool::entry(128, Some(64), v2::Tier::Nvme);
+    b_child_entry.key = Some(b_child_key.clone());
+    b_child_entry.parent = Some(b_parent_key.clone());
+    b_child_entry.bucket = vec![0xB1; 16];
+    b_child_entry.tail_pages = 1;
+    b_child_entry.row = true;
+    b_child_entry.bytes = b_child_payload.len() as u64;
+    b_child_entry.packed = true;
+    b_child_entry.required_profiles = vec![profile];
+
+    src.send(v2::client_message::M::Notices(v2::NoticeBatch {
+        notices: vec![
+            support::pool::saved(a_parent_entry),
+            support::pool::saved(a_child_entry),
+            support::pool::saved(b_parent_entry),
+            support::pool::saved(b_child_entry),
+        ],
+    }))
+    .await;
+
+    // Wait until both endpoints are visible in lookup.
+    async fn lookup_endpoint(
+        client: &mut support::pool::Session,
+        bucket: u8,
+        before: u64,
+        mut id: u64,
+    ) -> v2::Candidate {
+        loop {
+            id += 1;
+            let reply = client
+                .lookup_request(v2::LookupRequest {
+                    lookup_id: id,
+                    boundaries: vec![v2::PrefixKey {
+                        consumed_tokens: 0,
+                        digest: vec![bucket; 16],
+                    }],
+                    before_tokens: before,
+                    ..Default::default()
+                })
+                .await;
+            if let Some(c) = reply.candidates.into_iter().next() {
+                return c;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+    let cand_a = lookup_endpoint(&mut req, 0xA1, 130, 100).await;
+    let cand_b = lookup_endpoint(&mut req, 0xB1, 260, 200).await;
+
+    // --- Case A: packed ancestor (window 0) + raw child (window 1) ---
+    req.claim(req.claim_for(1, &cand_a, 0, true)).await;
+    let exp_a = src
+        .take(|m| match m {
+            v2::server_message::M::ExportRequest(r) => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    src.send(v2::client_message::M::PinAck(v2::PinAck {
+        export_id: exp_a.export_id,
+        result: v2::PinResult::Pinned as i32,
+        refusal: 0,
+        records: vec![
+            v2::Record {
+                key: Some(support::pool::pkey(64)),
+                first_page: 0,
+                pages: 1,
+                row: false,
+                packed: Some(a_parent_offer.clone()),
+            },
+            v2::Record {
+                key: Some(support::pool::pkey(128)),
+                first_page: 0,
+                pages: 1,
+                row: true,
+                packed: None,
+            },
+        ],
+        total_pages: 2,
+        row: true,
+    }))
+    .await;
+    let _granted_a = req.claim_granted(1).await;
+    let fill_a = src
+        .take(|m| match m {
+            v2::server_message::M::ExportFill(f) if f.export_id == exp_a.export_id => {
+                Some(f.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(fill_a.windows.len(), 2, "expected 2 windows for Case A");
+    assert!(fill_a.windows[0].packed.is_some());
+    assert!(fill_a.windows[1].packed.is_none());
+
+    // Fill window 0 (packed) and window 1 (raw, 1 page + 1 row across 2 ranks = 16384 B).
+    src.shm
+        .as_ref()
+        .unwrap()
+        .write(&fill_a.windows[0], &a_parent_payload);
+    src.send(v2::client_message::M::WindowFilled(v2::WindowFilled {
+        export_id: exp_a.export_id,
+        index: fill_a.windows[0].index,
+        status: v2::FillStatus::FillOk as i32,
+        row_xxh3: 0,
+        page_xxh3: Vec::new(),
+        has_row: false,
+        rank_sums: Vec::new(),
+    }))
+    .await;
+    let raw_child_page_r0 = vec![0x11u8; 4096];
+    let raw_child_page_r1 = vec![0x22u8; 4096];
+    let raw_child_row_r0 = vec![0x33u8; 4096];
+    let raw_child_row_r1 = vec![0x44u8; 4096];
+    let raw_child_bytes = [
+        raw_child_page_r0.as_slice(),
+        raw_child_page_r1.as_slice(),
+        raw_child_row_r0.as_slice(),
+        raw_child_row_r1.as_slice(),
+    ]
+    .concat();
+    src.shm
+        .as_ref()
+        .unwrap()
+        .write(&fill_a.windows[1], &raw_child_bytes);
+    src.send(v2::client_message::M::WindowFilled(v2::WindowFilled {
+        export_id: exp_a.export_id,
+        index: fill_a.windows[1].index,
+        status: v2::FillStatus::FillOk as i32,
+        row_xxh3: 0,
+        page_xxh3: Vec::new(),
+        has_row: false,
+        rank_sums: vec![
+            v2::RankSums {
+                rank: 0,
+                page_xxh3: vec![support::pool::xxh3(&raw_child_page_r0)],
+                row_xxh3: support::pool::xxh3(&raw_child_row_r0),
+                has_row: true,
+            },
+            v2::RankSums {
+                rank: 1,
+                page_xxh3: vec![support::pool::xxh3(&raw_child_page_r1)],
+                row_xxh3: support::pool::xxh3(&raw_child_row_r1),
+                has_row: true,
+            },
+        ],
+    }))
+    .await;
+
+    let wa0 = req.window_ready(1).await.window.unwrap();
+    assert_eq!(wa0.index, 0, "Case A window 0 (packed) must arrive first");
+    assert!(wa0.packed.is_some());
+    packed::verify_units(
+        &wa0.packed.as_ref().unwrap().units,
+        &req.shm.as_ref().unwrap().read(&wa0),
+    )
+    .unwrap();
+    req.released(1, 0).await;
+
+    let wa1 = req.window_ready(1).await.window.unwrap();
+    assert_eq!(wa1.index, 1, "Case A window 1 (raw) must arrive second");
+    assert!(wa1.packed.is_none());
+    assert_eq!(req.shm.as_ref().unwrap().read(&wa1), raw_child_bytes);
+    req.released(1, 1).await;
+
+    req.copy_result(1, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(
+        req.claim_terminal(1).await.state,
+        v2::ClaimState::Copied as i32
+    );
+    req.fence(1, v2::FenceOutcome::Drained).await;
+    src.send(v2::client_message::M::ExportEnd(v2::ExportEnd {
+        export_id: exp_a.export_id,
+        status: v2::ExportEndStatus::ExportComplete as i32,
+        fence: v2::FenceOutcome::Drained as i32,
+    }))
+    .await;
+
+    // --- Case B: raw ancestor (window 0) + packed child (window 1), with window 1 filled FIRST! ---
+    req.claim(req.claim_for(2, &cand_b, 0, true)).await;
+    let exp_b = src
+        .take(|m| match m {
+            v2::server_message::M::ExportRequest(r) => Some(r.clone()),
+            _ => None,
+        })
+        .await;
+    src.send(v2::client_message::M::PinAck(v2::PinAck {
+        export_id: exp_b.export_id,
+        result: v2::PinResult::Pinned as i32,
+        refusal: 0,
+        records: vec![
+            v2::Record {
+                key: Some(b_parent_key.clone()),
+                first_page: 0,
+                pages: 1,
+                row: false,
+                packed: None,
+            },
+            v2::Record {
+                key: Some(b_child_key.clone()),
+                first_page: 0,
+                pages: 1,
+                row: true,
+                packed: Some(b_child_offer.clone()),
+            },
+        ],
+        total_pages: 2,
+        row: true,
+    }))
+    .await;
+    let _granted_b = req.claim_granted(2).await;
+    let fill_b = src
+        .take(|m| match m {
+            v2::server_message::M::ExportFill(f) if f.export_id == exp_b.export_id => {
+                Some(f.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(
+        fill_b.windows.len() >= 2,
+        "expected >= 2 windows for Case B, got {}",
+        fill_b.windows.len()
+    );
+    assert!(fill_b.windows[0].packed.is_none());
+    assert!(fill_b.windows[1..].iter().all(|w| w.packed.is_some()));
+
+    // Fill ALL packed child windows (1..) BEFORE raw ancestor window 0! The manager MUST
+    // buffer them behind deliver.next = 0 and emit strictly in index order after window 0.
+    let mut offset = 0usize;
+    for w in &fill_b.windows[1..] {
+        let len = w.length as usize;
+        src.shm
+            .as_ref()
+            .unwrap()
+            .write(w, &b_child_payload[offset..offset + len]);
+        offset += len;
+        src.send(v2::client_message::M::WindowFilled(v2::WindowFilled {
+            export_id: exp_b.export_id,
+            index: w.index,
+            status: v2::FillStatus::FillOk as i32,
+            row_xxh3: 0,
+            page_xxh3: Vec::new(),
+            has_row: false,
+            rank_sums: Vec::new(),
+        }))
+        .await;
+    }
+    assert_eq!(offset, b_child_payload.len());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let raw_parent_r0 = vec![0x55u8; 4096];
+    let raw_parent_r1 = vec![0x66u8; 4096];
+    let raw_parent_bytes = [raw_parent_r0.as_slice(), raw_parent_r1.as_slice()].concat();
+    src.shm
+        .as_ref()
+        .unwrap()
+        .write(&fill_b.windows[0], &raw_parent_bytes);
+    src.send(v2::client_message::M::WindowFilled(v2::WindowFilled {
+        export_id: exp_b.export_id,
+        index: fill_b.windows[0].index,
+        status: v2::FillStatus::FillOk as i32,
+        row_xxh3: 0,
+        page_xxh3: Vec::new(),
+        has_row: false,
+        rank_sums: vec![
+            v2::RankSums {
+                rank: 0,
+                page_xxh3: vec![support::pool::xxh3(&raw_parent_r0)],
+                row_xxh3: 0,
+                has_row: false,
+            },
+            v2::RankSums {
+                rank: 1,
+                page_xxh3: vec![support::pool::xxh3(&raw_parent_r1)],
+                row_xxh3: 0,
+                has_row: false,
+            },
+        ],
+    }))
+    .await;
+
+    let wb0 = req.window_ready(2).await.window.unwrap();
+    assert_eq!(
+        wb0.index, 0,
+        "Case B window 0 (raw) MUST be delivered before buffered packed windows"
+    );
+    assert!(wb0.packed.is_none());
+    assert_eq!(req.shm.as_ref().unwrap().read(&wb0), raw_parent_bytes);
+    req.released(2, 0).await;
+
+    let mut got_packed = Vec::new();
+    for expected_idx in 1..fill_b.windows.len() as u32 {
+        let w = req.window_ready(2).await.window.unwrap();
+        assert_eq!(
+            w.index, expected_idx,
+            "Case B buffered packed window {expected_idx} MUST arrive in strict order"
+        );
+        assert!(w.packed.is_some());
+        let data = req.shm.as_ref().unwrap().read(&w);
+        packed::verify_units(&w.packed.as_ref().unwrap().units, &data).unwrap();
+        got_packed.extend_from_slice(&data);
+        req.released(2, expected_idx).await;
+    }
+    assert_eq!(got_packed, b_child_payload);
+
+    req.copy_result(2, v2::CopyOutcome::CopyOk).await;
+    assert_eq!(
+        req.claim_terminal(2).await.state,
+        v2::ClaimState::Copied as i32
+    );
+    req.fence(2, v2::FenceOutcome::Drained).await;
+    src.send(v2::client_message::M::ExportEnd(v2::ExportEnd {
+        export_id: exp_b.export_id,
+        status: v2::ExportEndStatus::ExportComplete as i32,
+        fence: v2::FenceOutcome::Drained as i32,
+    }))
+    .await;
+
+    drop((src_rtx, src_rstream, src, req_rtx, req_rstream, req, pool));
     host.stop();
 }

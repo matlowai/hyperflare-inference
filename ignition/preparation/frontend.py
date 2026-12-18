@@ -19,6 +19,17 @@ class PromptEncoder(IntEnum):
     DEEPSEEK_V4 = 1
     DEEPSEEK_V41 = 2
     TML_V0 = 3
+    PROMPT_RAW_TEXT = 4
+
+
+def _resolve_prompt_encoder(prompt_encoder: PromptEncoder | str) -> PromptEncoder:
+    if isinstance(prompt_encoder, PromptEncoder):
+        return prompt_encoder
+    if isinstance(prompt_encoder, str):
+        member = PromptEncoder.__members__.get(prompt_encoder)
+        if member is not None:
+            return member
+    raise ValueError("prompt_encoder must be a PromptEncoder")
 
 
 TOKEN_FIELDS = ("bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token")
@@ -32,6 +43,8 @@ IMAGE_PROFILES = frozenset({
     "deepseek4",
     "qwen",
     "mimo",
+    "area_budget",
+    "max_side_patch_merge",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -65,6 +78,24 @@ class ImageProcessorSpec:
             raise TypeError("image_processor_key must be a string or None")
         if any(not isinstance(item, str) or not item for item in self.model_types):
             raise ValueError("model_types must contain nonempty strings")
+
+
+def verified_file_asset(path: str | Path) -> dict[str, str]:
+    """Describe a frontend asset file with its absolute path and SHA-256."""
+    if isinstance(path, str) and not path:
+        raise ValueError("frontend asset path must be nonempty")
+    candidate = Path(path)
+    absolute = candidate if candidate.is_absolute() else candidate.absolute()
+    with absolute.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    return {"path": str(absolute), "sha256": digest}
+
+
+def verified_text_asset(text: str) -> dict[str, str]:
+    """Describe an inline UTF-8 frontend asset with its SHA-256."""
+    if not isinstance(text, str):
+        raise TypeError("frontend asset text must be a string")
+    return {"text": text, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
 
 
 def annotated_template_asset(source: bytes, patch_path: Path):
@@ -114,10 +145,10 @@ def _token(value):
     return value
 
 
-def tokenizer_settings(config):
+def tokenizer_settings(config, *, encode_only: bool = False):
     if not isinstance(config, dict):
         raise ValueError("tokenizer configuration must be an object")
-    if config.get("clean_up_tokenization_spaces") is True:
+    if not encode_only and config.get("clean_up_tokenization_spaces") is True:
         raise ValueError("frontend requires tokenizer clean_up_tokenization_spaces=false")
     result = {name: _token(config[name]) for name in TOKEN_FIELDS if config.get(name) is not None}
     additional = config.get("additional_special_tokens")
@@ -199,6 +230,69 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
                 raise ValueError(f"unsupported image processor {key}")
             result[key] = [float(v) for v in values]
         return result
+    if profile == "area_budget":
+        expected_keys = {"patch_size", "pooling_kernel_size", "max_soft_tokens"}
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported area_budget image payload fields")
+        patch_size = payload["patch_size"]
+        if type(patch_size) is not int or not 1 <= patch_size <= 64:
+            raise ValueError("unsupported image processor patch_size")
+        pooling_kernel_size = payload["pooling_kernel_size"]
+        if type(pooling_kernel_size) is not int or not 1 <= pooling_kernel_size <= 16:
+            raise ValueError("unsupported image processor pooling_kernel_size")
+        max_soft_tokens = payload["max_soft_tokens"]
+        if type(max_soft_tokens) is not int or not 1 <= max_soft_tokens < 2**32:
+            raise ValueError("unsupported image processor max_soft_tokens")
+        return {
+            "patch_size": patch_size,
+            "pooling_kernel_size": pooling_kernel_size,
+            "max_soft_tokens": max_soft_tokens,
+        }
+    if profile == "max_side_patch_merge":
+        expected_keys = {
+            "patch_size",
+            "spatial_merge_size",
+            "max_image_size",
+            "image_mean",
+            "image_std",
+            "image_token",
+            "image_break_token",
+            "image_end_token",
+        }
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported max_side_patch_merge image payload fields")
+        patch_size = payload["patch_size"]
+        if type(patch_size) is not int or not 1 <= patch_size <= 64:
+            raise ValueError("unsupported image processor patch_size")
+        spatial_merge_size = payload["spatial_merge_size"]
+        if type(spatial_merge_size) is not int or not 1 <= spatial_merge_size <= 16:
+            raise ValueError("unsupported image processor spatial_merge_size")
+        max_image_size = payload["max_image_size"]
+        if (type(max_image_size) is not int
+                or not patch_size * spatial_merge_size <= max_image_size < 2**32):
+            raise ValueError("unsupported image processor max_image_size")
+        result = {
+            "patch_size": patch_size,
+            "spatial_merge_size": spatial_merge_size,
+            "max_image_size": max_image_size,
+        }
+        for key in ("image_mean", "image_std"):
+            values = payload[key]
+            if (not isinstance(values, (list, tuple)) or len(values) != 3
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
+                    or (key == "image_std" and any(v <= 0 for v in values))):
+                raise ValueError(f"unsupported image processor {key}")
+            result[key] = [float(v) for v in values]
+        tokens: dict[str, str] = {}
+        for key in ("image_token", "image_break_token", "image_end_token"):
+            value = payload[key]
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"unsupported image processor {key}")
+            tokens[key] = value
+        if len(set(tokens.values())) != 3:
+            raise ValueError("max_side_patch_merge image tokens must be distinct")
+        result.update(tokens)
+        return result
     raise ValueError("unsupported image preprocessing profile")
 
 
@@ -260,11 +354,47 @@ def _native_image_placeholder(snapshot, model, encoder):
     return token_id
 
 
-def prepare_frontend(snapshot, *, eos_token_ids, image_spec: ImageProcessorSpec | None = None,
-                     preprocessor=None, prompt_encoder=PromptEncoder.PROMPT_JINJA, overlay=None):
+def frontend_assets(snapshot, *, prompt_encoder: PromptEncoder | str = PromptEncoder.PROMPT_JINJA,
+                    chat_template=None, overlay=None) -> dict[str, dict[str, str]]:
+    """Collect verified frontend assets matching the prompt encoder.
+
+    ``PROMPT_JINJA`` requires both ``tokenizer.json`` and a chat template (from
+    ``chat_template`` or ``chat_template.jinja``). ``PROMPT_RAW_TEXT`` and native
+    encoders require only ``tokenizer.json`` and reject chat template assets.
+    """
+    encoder = _resolve_prompt_encoder(prompt_encoder)
+    if overlay is not None:
+        from ignition.declaration import CheckpointOverlay
+        from .checkpoint import checkpoint_assets_root
+
+        if not isinstance(overlay, CheckpointOverlay):
+            raise TypeError("overlay must be a CheckpointOverlay")
+        snapshot = checkpoint_assets_root(snapshot, overlay)
+    snapshot = Path(snapshot)
+    assets = {"tokenizer": verified_file_asset(snapshot / "tokenizer.json")}
+    if encoder == PromptEncoder.PROMPT_JINJA:
+        if chat_template is None:
+            assets["chat_template"] = verified_file_asset(snapshot / "chat_template.jinja")
+        elif isinstance(chat_template, (str, Path)):
+            assets["chat_template"] = verified_file_asset(chat_template)
+        elif isinstance(chat_template, Mapping):
+            assets["chat_template"] = dict(chat_template)
+        else:
+            raise TypeError("chat_template must be a path, asset mapping, or None")
+    elif chat_template is not None:
+        raise ValueError(f"prompt_encoder {encoder.name} does not accept a chat_template asset")
+    return assets
+
+
+def prepare_frontend(snapshot, *, eos_token_ids=(), image_spec: ImageProcessorSpec | None = None,
+                     preprocessor=None, prompt_encoder: PromptEncoder | str = PromptEncoder.PROMPT_JINJA,
+                     overlay=None, encode_only: bool | None = None):
     """Resolve checkpoint structure during preparation; sampling and image specs are recipe-owned."""
-    if not isinstance(prompt_encoder, PromptEncoder):
-        raise ValueError("prompt_encoder must be a PromptEncoder")
+    prompt_encoder = _resolve_prompt_encoder(prompt_encoder)
+    if encode_only is not None and type(encode_only) is not bool:
+        raise TypeError("encode_only must be a bool or None")
+    raw_text = prompt_encoder == PromptEncoder.PROMPT_RAW_TEXT
+    effective_encode_only = raw_text if encode_only is None else encode_only
     if image_spec is not None and not isinstance(image_spec, ImageProcessorSpec):
         raise TypeError("image_spec must be an ImageProcessorSpec")
     if overlay is not None:
@@ -278,15 +408,34 @@ def prepare_frontend(snapshot, *, eos_token_ids, image_spec: ImageProcessorSpec 
     if type(eos_token_ids) is int:
         eos_token_ids = [eos_token_ids]
     eos_token_ids = list(eos_token_ids)
-    if (not eos_token_ids or len(eos_token_ids) > 8 or len(set(eos_token_ids)) != len(eos_token_ids)
+    allow_empty_eos = raw_text or effective_encode_only
+    if (not allow_empty_eos and not eos_token_ids) or len(eos_token_ids) > 8 or (
+            len(set(eos_token_ids)) != len(eos_token_ids)
             or any(type(value) is not int or not 0 <= value < 2**32 for value in eos_token_ids)):
-        raise ValueError("EOS token IDs must be one through eight distinct uint32 values")
-    result = {"tokenizer": tokenizer_settings(json.loads((snapshot / "tokenizer_config.json").read_text())),
+        raise ValueError(
+            "EOS token IDs must be at most eight distinct uint32 values"
+            if allow_empty_eos
+            else "EOS token IDs must be one through eight distinct uint32 values"
+        )
+    tokenizer_config_path = snapshot / "tokenizer_config.json"
+    if tokenizer_config_path.is_file():
+        tokenizer_config = json.loads(tokenizer_config_path.read_text())
+    elif raw_text and (snapshot / "tokenizer.json").is_file():
+        tokenizer_config = {}
+    else:
+        tokenizer_config = json.loads(tokenizer_config_path.read_text())
+    result = {"tokenizer": tokenizer_settings(tokenizer_config, encode_only=effective_encode_only),
               "eos_token_ids": eos_token_ids}
     if prompt_encoder != PromptEncoder.PROMPT_JINJA:
         result["prompt_encoder"] = int(prompt_encoder)
     if image_spec is not None:
-        model = json.loads((snapshot / "config.json").read_text())
+        config_path = snapshot / "config.json"
+        if config_path.is_file():
+            model = json.loads(config_path.read_text())
+        elif (snapshot / "params.json").is_file():
+            model = json.loads((snapshot / "params.json").read_text())
+        else:
+            model = json.loads(config_path.read_text())
         expected_profile = {PromptEncoder.DEEPSEEK_V4: "deepseek4",
                             PromptEncoder.DEEPSEEK_V41: "deepseek_row_major"}.get(prompt_encoder)
         if expected_profile is not None:

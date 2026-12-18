@@ -75,12 +75,15 @@ pub struct WindowOut {
 }
 
 /// A put's window, granted by the store for the instance to fill.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct GrantOut {
     pub shape: Shape,
     pub region: Region,
     pub offset: u64,
-    pub packed: bool,
+    /// Full leased window length in `region` (equals `shape.length` for single-process puts
+    /// and the full multi-rank window extent for per-rank legs).
+    pub window_len: u64,
+    pub packed: Option<flare_selene::shared::wire::PackedWindow>,
 }
 
 /// What a handler reports. `Closed` is always last, unless `Quarantined` withholds it.
@@ -674,7 +677,8 @@ async fn send_windows(
                 .map(|(_, r)| *r as u32);
             let parts: Vec<_> = flare_selene::shared::packed::leg_units(manifest, rank).collect();
             let mut shape = window.shape;
-            shape.length = parts.iter().map(|(_, u)| u.stored_length).sum();
+            shape.length = flare_selene::shared::packed::leg_bytes(manifest, rank)
+                .map_err(|error| invalid(error.to_string()))?;
             let units = flare_selene::shared::wire::PackedWindow {
                 units: parts.iter().map(|(_, u)| (*u).clone()).collect(),
             };
@@ -880,9 +884,10 @@ async fn receive_windows(
             }
             for grant in grants {
                 // Tell the reader first: the instance may answer before this write returns.
+                let shape = grant.shape;
                 let _ = expect.send(grant);
                 within(IO_TIMEOUT, "the instance stopped reading", async {
-                    ToInstance::Grant(grant.shape).write(&mut writer).await?;
+                    ToInstance::Grant(shape).write(&mut writer).await?;
                     writer.flush().await
                 })
                 .await?;
@@ -905,7 +910,7 @@ async fn receive_windows(
             else {
                 return Err(invalid("the instance sent a frame a put does not take"));
             };
-            let sums_ok = if grant.packed {
+            let sums_ok = if grant.packed.is_some() {
                 page_xxh3.is_empty() && row_xxh3.is_none()
             } else {
                 page_xxh3.len() == grant.shape.page_count as usize
@@ -914,9 +919,49 @@ async fn receive_windows(
             if index != grant.shape.index || !sums_ok {
                 return Err(invalid("a filled window does not match its grant"));
             }
-            // SAFETY: the handler owns this window until `Closed`; the store leased this window to the put.
-            match entry.slicing.as_ref().filter(|_| !grant.packed) {
-                None => {
+            match (&grant.packed, entry.slicing.as_ref()) {
+                (Some(manifest), Some((layout, rank))) if layout.world() > 1 => {
+                    let expected = flare_selene::shared::packed::owner_leg_bytes(
+                        manifest,
+                        Some(*rank as u32),
+                    )
+                    .map_err(|error| invalid(error.to_string()))?;
+                    if grant.shape.length != expected {
+                        return Err(invalid("a packed rank window's length is not its slice's"));
+                    }
+                    let leg_len = usize::try_from(grant.shape.length)
+                        .map_err(|_| invalid("packed rank window length exceeds usize"))?;
+                    let mut buf = vec![0u8; leg_len];
+                    within(
+                        IO_TIMEOUT,
+                        "the instance stopped writing",
+                        reader.read_exact(&mut buf),
+                    )
+                    .await?;
+                    let total_len = flare_selene::shared::packed::owner_leg_bytes(manifest, None)
+                        .map_err(|error| invalid(error.to_string()))?;
+                    if total_len != grant.window_len {
+                        return Err(invalid(
+                            "a packed rank window manifest disagrees with its leased window length",
+                        ));
+                    }
+                    let (base, len) =
+                        inner.regions.ptr_mut(grant.region, grant.offset, total_len)?;
+                    // SAFETY: the put owns the granted window until fenced, and each rank
+                    // writes only its own disjoint owned units within `base..base + len`.
+                    unsafe {
+                        flare_selene::shared::packed::scatter_leg_disjoint(
+                            manifest,
+                            *rank as u32,
+                            base,
+                            len,
+                            &buf,
+                        )
+                    }
+                    .map_err(|error| invalid(error.to_string()))?;
+                }
+                (Some(_), _) | (None, None) => {
+                    // SAFETY: the handler owns this window until `Closed`; the store leased this window to the put.
                     let payload = unsafe {
                         inner
                             .regions
@@ -929,7 +974,7 @@ async fn receive_windows(
                     )
                     .await?;
                 }
-                Some((layout, rank)) => {
+                (None, Some((layout, rank))) => {
                     let (pages, row) = (grant.shape.page_count, grant.shape.row);
                     if grant.shape.length != layout.slice_bytes(*rank, pages, row) {
                         return Err(invalid("a rank window's length is not its slice's"));
@@ -1282,7 +1327,8 @@ mod tests {
                     shape: shape(0, 2, true),
                     region: Region::Staging,
                     offset: 4096,
-                    packed: false,
+                    window_len: shape(0, 2, true).length,
+                    packed: None,
                 },
             );
             let ToInstance::Grant(granted) = ToInstance::read(&mut conn, 64).await.unwrap() else {
@@ -1323,7 +1369,8 @@ mod tests {
                     shape: shape(1, 1, false),
                     region: Region::Staging,
                     offset: 65536,
-                    packed: false,
+                    window_len: shape(1, 1, false).length,
+                    packed: None,
                 },
             );
             assert!(matches!(
@@ -1429,7 +1476,8 @@ mod tests {
                         shape: rank_shape(&layout, rank, 0, 2, true),
                         region: Region::Staging,
                         offset: 16384,
-                        packed: false,
+                        window_len: layout.window_bytes(2, true),
+                        packed: None,
                     },
                 );
                 let ToInstance::Grant(granted) = ToInstance::read(&mut conn, 64).await.unwrap()
@@ -1471,7 +1519,8 @@ mod tests {
                     shape: shape(0, 2, true),
                     region: Region::Staging,
                     offset: 16384,
-                    packed: false,
+                    window_len: shape(0, 2, true).length,
+                    packed: None,
                 },
             );
             let ToInstance::Grant(_) = ToInstance::read(&mut conn, 64).await.unwrap() else {
@@ -1499,6 +1548,154 @@ mod tests {
     }
 
     #[test]
+    fn packed_rank_legs_of_a_put_assemble_one_window_and_a_wrong_length_ends_the_leg() {
+        use flare_selene::shared::{
+            packed::{crc32, owner_leg_bytes},
+            wire::{
+                PackedUnit, PackedWindow,
+                packed_unit::{Kind as UnitKind, Representation},
+            },
+        };
+        bounded(async {
+            let regions = regions();
+            let (hub, mut events, address) = start(regions.clone(), None);
+            let layout = rank_layout(2);
+            let p0_r0 = b"r0-page0-compressed";
+            let p0_r1 = b"rank1-p0-cmp";
+            let p1_r0 = b"r0-p1";
+            let p1_r1 = b"r1-page1-longer-packet";
+            let row_r0 = b"row-owner-rank0";
+            let row_r1 = b"row-r1";
+            let make = |kind: UnitKind, logical_index: u64, rank: u32, data: &[u8]| PackedUnit {
+                kind: kind as i32,
+                logical_index,
+                stored_rank: rank,
+                representation: Representation::Packet as i32,
+                profile: vec![0x42; 32],
+                original_length: 4096,
+                stored_length: data.len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(data),
+                original_crc: 7,
+                raw_xxh3: 0,
+            };
+            let manifest = PackedWindow {
+                units: vec![
+                    make(UnitKind::Page, 0, 0, p0_r0),
+                    make(UnitKind::Page, 0, 1, p0_r1),
+                    make(UnitKind::Page, 1, 0, p1_r0),
+                    make(UnitKind::Page, 1, 1, p1_r1),
+                    make(UnitKind::Row, 0, 0, row_r0),
+                    make(UnitKind::Row, 0, 1, row_r1),
+                ],
+            };
+            let mut truth = Vec::new();
+            for chunk in [p0_r0.as_slice(), p0_r1, p1_r0, p1_r1, row_r0, row_r1] {
+                truth.extend_from_slice(chunk);
+            }
+            let rank_payloads = [
+                [p0_r0.as_slice(), p1_r0, row_r0].concat(),
+                [p0_r1.as_slice(), p1_r1, row_r1].concat(),
+            ];
+            for rank in [1usize, 0] {
+                let (transfer, token) = hub.open_rank(Kind::Put, layout.clone(), rank).unwrap();
+                let mut conn = connect(&address, &token).await;
+                let expected_shape = Shape {
+                    index: 0,
+                    record: 0,
+                    first_page: 0,
+                    page_count: 2,
+                    row: true,
+                    length: owner_leg_bytes(&manifest, Some(rank as u32)).unwrap(),
+                };
+                hub.push_grant(
+                    transfer,
+                    GrantOut {
+                        shape: expected_shape,
+                        region: Region::Staging,
+                        offset: 24576,
+                        window_len: truth.len() as u64,
+                        packed: Some(manifest.clone()),
+                    },
+                );
+                let ToInstance::Grant(granted) = ToInstance::read(&mut conn, 64).await.unwrap()
+                else {
+                    panic!("expected packed grant");
+                };
+                assert_eq!(granted, expected_shape);
+                ToManager::Filled {
+                    index: 0,
+                    row_xxh3: None,
+                    page_xxh3: Vec::new(),
+                }
+                .write(&mut conn)
+                .await
+                .unwrap();
+                conn.write_all(&rank_payloads[rank]).await.unwrap();
+                conn.flush().await.unwrap();
+                assert!(matches!(
+                    next(&mut events).await,
+                    Event::Filled {
+                        transfer: t,
+                        index: 0,
+                        row_xxh3: None,
+                        ref page_xxh3,
+                    } if t == transfer && page_xxh3.is_empty()
+                ));
+                hub.stop(transfer);
+                assert!(matches!(next(&mut events).await, Event::Closed { .. }));
+            }
+            unsafe {
+                let window = regions
+                    .bytes(Region::Staging, 24576, truth.len() as u64)
+                    .unwrap();
+                assert_eq!(window, truth.as_slice());
+            }
+            // A packed rank grant whose length disagrees with the rank's owned units fails the leg.
+            let (transfer, token) = hub.open_rank(Kind::Put, layout.clone(), 0).unwrap();
+            let mut conn = connect(&address, &token).await;
+            hub.push_grant(
+                transfer,
+                GrantOut {
+                    shape: Shape {
+                        index: 0,
+                        record: 0,
+                        first_page: 0,
+                        page_count: 2,
+                        row: true,
+                        length: truth.len() as u64,
+                    },
+                    region: Region::Staging,
+                    offset: 24576,
+                    window_len: truth.len() as u64,
+                    packed: Some(manifest),
+                },
+            );
+            let ToInstance::Grant(_) = ToInstance::read(&mut conn, 64).await.unwrap() else {
+                panic!("expected packed grant");
+            };
+            ToManager::Filled {
+                index: 0,
+                row_xxh3: None,
+                page_xxh3: Vec::new(),
+            }
+            .write(&mut conn)
+            .await
+            .unwrap();
+            conn.flush().await.unwrap();
+            let mut failed = false;
+            loop {
+                match next(&mut events).await {
+                    Event::Failed { transfer: t, .. } if t == transfer => failed = true,
+                    Event::Closed { transfer: t } if t == transfer => break,
+                    _ => {}
+                }
+            }
+            assert!(failed);
+        })
+    }
+
+    #[test]
     fn a_filled_window_that_disagrees_with_its_grant_fails_the_put_without_writing() {
         bounded(async {
             let regions = regions();
@@ -1511,7 +1708,8 @@ mod tests {
                     shape: shape(0, 2, false),
                     region: Region::Staging,
                     offset: 0,
-                    packed: false,
+                    window_len: shape(0, 2, false).length,
+                    packed: None,
                 },
             );
             let _ = ToInstance::read(&mut conn, 64).await.unwrap();

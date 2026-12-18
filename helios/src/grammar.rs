@@ -31,9 +31,22 @@ pub struct RecipientEnvelope {
     pub tools: Vec<String>,
 }
 
+/// Token-delimited tool-call framing (`<call_open><name>[<call_id_marker><id>]<args_marker>{...}`)
+/// with optional think-tag reasoning delimiters, read from the prepared contract.
+pub struct DelimitedArgsEnvelope {
+    pub start: crate::output::tagged::OutputStart,
+    pub call_open: String,
+    pub args_marker: String,
+    pub call_id_marker: Option<String>,
+    pub reasoning_open: Option<String>,
+    pub reasoning_close: Option<String>,
+    pub tools: Vec<String>,
+}
+
 /// Delimiters supplied by the same protocol that parses generated output.
 pub struct OutputEnvelope {
     pub recipient: Option<RecipientEnvelope>,
+    pub delimited_args: Option<DelimitedArgsEnvelope>,
     pub reasoning_end: Option<Cow<'static, str>>,
     pub tool: Option<(Cow<'static, str>, Cow<'static, str>)>,
     pub function: Option<(&'static str, &'static str)>,
@@ -239,11 +252,15 @@ impl GrammarCompiler {
         let Some(envelope) = envelope else {
             return self.compile(grammar);
         };
+        if let Some(delimited) = &envelope.delimited_args {
+            return self.compile_delimited_args(grammar, delimited);
+        }
         if let Some(recipient) = &envelope.recipient {
-            return if recipient.syntax == crate::model::contract::ToolParserKind::TmlJson {
-                self.compile_content_headers(grammar, recipient)
-            } else {
-                self.compile_recipient(grammar, recipient)
+            return match recipient.syntax {
+                crate::model::contract::ToolParserKind::TmlJson => {
+                    self.compile_content_headers(grammar, recipient)
+                }
+                _ => self.compile_recipient(grammar, recipient),
             };
         }
         if envelope.reasoning_end.is_none()
@@ -411,6 +428,80 @@ impl GrammarCompiler {
         self.compile(grammar)
     }
 
+    fn compile_delimited_args(
+        &self,
+        mut grammar: TopLevelGrammar,
+        env: &DelimitedArgsEnvelope,
+    ) -> Result<RequestGrammar> {
+        use crate::output::tagged::OutputStart;
+        let reasoning = env
+            .reasoning_open
+            .as_deref()
+            .zip(env.reasoning_close.as_deref());
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        if let Some((open, close)) = reasoning {
+            rules.push_str(&self.delimited_region(
+                "thinking_body",
+                close,
+                &[close, env.call_open.as_str()],
+            ));
+            rules.push_str(&format!(
+                "thinking: {} thinking_body\n",
+                self.marker(open)
+            ));
+        }
+        grammar.grammars[0].name = Some("answer".into());
+        let ending = if env.tools.is_empty() {
+            "@answer".to_owned()
+        } else {
+            let mut obj = TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"}))
+                .grammars
+                .remove(0);
+            obj.name = Some("tool_args".into());
+            grammar.grammars.push(obj);
+            let call_open = self.marker(&env.call_open);
+            let args_tok = self.marker(&env.args_marker);
+            let call_id_part = if let Some(id_marker) = env.call_id_marker.as_deref() {
+                let call_id_tok = self.marker(id_marker);
+                rules.push_str(&format!("call_id: {call_id_tok} /[A-Za-z0-9_-]{{1,64}}/\n"));
+                "(call_id)? "
+            } else {
+                ""
+            };
+            let mut tools = Vec::with_capacity(env.tools.len());
+            for (index, name) in env.tools.iter().enumerate() {
+                rules.push_str(&format!(
+                    "tool_{index}: {call_open} {} {call_id_part}{args_tok} ws @tool_args\n",
+                    serde_json::to_string(name).unwrap()
+                ));
+                tools.push(format!("tool_{index}"));
+            }
+            rules.push_str(&format!(
+                "tool: {}\ntools: tool (ws tool)*\n",
+                tools.join(" | ")
+            ));
+            "(@answer | tools)".to_owned()
+        };
+        match env.start {
+            OutputStart::Reasoning => {
+                if reasoning.is_none() {
+                    return Err("reasoning output start requires reasoning syntax".into());
+                }
+                rules.push_str(&format!("start: thinking_body ws {ending} ws\n"));
+            }
+            OutputStart::Content => {
+                if reasoning.is_some() {
+                    rules.push_str(&format!("start: ws (thinking ws)? {ending} ws\n"));
+                } else {
+                    rules.push_str(&format!("start: ws {ending} ws\n"));
+                }
+            }
+            _ => return Err("unsupported delimited-args grammar output start".into()),
+        }
+        grammar.grammars.insert(0, GrammarWithLexer::from_lark(rules));
+        self.compile(grammar)
+    }
+
     fn marker(&self, text: &str) -> String {
         if text.is_empty() {
             String::new()
@@ -544,7 +635,10 @@ impl GrammarCompiler {
         let grammar = match syntax {
             "lark" => {
                 validate_lark(source)?;
-                TopLevelGrammar::from_lark(source.to_owned())
+                let mut g = GrammarWithLexer::from_lark(source.to_owned());
+                // Clear the default name so standalone validation rejects any @subgrammar reference.
+                g.name = None;
+                TopLevelGrammar::from_grammar(g)
             }
             "regex" if !source.is_empty() && source.len() <= MAX_GRAMMAR_BYTES => {
                 TopLevelGrammar::from_regex(source)
@@ -665,6 +759,7 @@ impl TextGrammar {
 
 /// Per-generation parser. Advance once per sampled completion before uploading
 /// the following mask; prompt tokens and consumed pending tokens do not advance it.
+#[derive(Clone)]
 pub struct RequestGrammar {
     matcher: Matcher,
     mask: Vec<i32>,
@@ -872,6 +967,140 @@ impl RequestGrammar {
         self.error = Some(error.clone());
         Err(error)
     }
+
+    fn copy_clamped_vob_slice(
+        &self,
+        vob_words: &[u32],
+        word_offset: usize,
+        word_count: usize,
+        destination: &mut [i32],
+    ) -> bool {
+        destination.fill(0);
+        let tail_word = self.tokenizer_vocab / 32;
+        let tail_bits = self.tokenizer_vocab % 32;
+        let mut any_allowed = false;
+        for (idx, dst) in destination.iter_mut().enumerate().take(word_count) {
+            let global_word = word_offset + idx;
+            let mut word = if global_word < vob_words.len() {
+                vob_words[global_word]
+            } else {
+                0
+            };
+            if global_word > tail_word {
+                word = 0;
+            } else if global_word == tail_word {
+                word &= if tail_bits == 0 {
+                    0
+                } else {
+                    (1u32 << tail_bits) - 1
+                };
+            }
+            *dst = word as i32;
+            if word != 0 {
+                any_allowed = true;
+            }
+        }
+        any_allowed
+    }
+}
+
+impl crate::grammar_delivery::GrammarEvaluator for RequestGrammar {
+    fn advance_committed(&mut self, tokens: &[u32]) -> Result<()> {
+        for &token in tokens {
+            let allowed = self.try_advance_unmasked(token)?;
+            if !allowed {
+                return self.fail(Error::admission(
+                    AdmissionError::Grammar,
+                    format!("committed token {token} is forbidden by the grammar"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_speculative_masks(
+        &mut self,
+        proposed: &[u32],
+        row_count: usize,
+        word_offset: usize,
+        word_count: usize,
+        output: &mut [i32],
+    ) -> Result<usize> {
+        output.fill(0);
+        if row_count == 0 || word_count == 0 {
+            return Ok(0);
+        }
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.stopped {
+            return Ok(0);
+        }
+        // Row 0: compute directly into output when mask_dirty is set to avoid double-copying
+        // through `self.mask`; `sync_mask()` still lazily refreshes `self.mask` if reclaimed.
+        if self.mask_dirty {
+            if !self.matcher.stop_reason().is_ok() {
+                return self.fail(Error::admission(
+                    AdmissionError::Grammar,
+                    format!("grammar stopped with {:?}", self.matcher.stop_reason()),
+                ));
+            }
+            let vob = match self.matcher.compute_mask_or_eos() {
+                Ok(mask) => mask,
+                Err(error) => {
+                    return self.fail(Error::Admission(AdmissionError::Grammar(Failure::boxed(
+                        format!("speculative grammar mask computation failed: {error:#}"),
+                        error.into_boxed_dyn_error(),
+                    ))));
+                }
+            };
+            let _ = self.copy_clamped_vob_slice(
+                vob.as_slice(),
+                word_offset,
+                word_count,
+                &mut output[..word_count],
+            );
+        } else {
+            let row0 = &mut output[..word_count];
+            for (idx, dst) in row0.iter_mut().enumerate() {
+                let global = word_offset + idx;
+                *dst = self.mask.get(global).copied().unwrap_or(0);
+            }
+        }
+        let mut reachable = 1usize;
+        let drafts = row_count.saturating_sub(1).min(proposed.len());
+        if drafts > 0 {
+            // Walk speculative draft tokens on an ephemeral clone rather than mutating
+            // `self.matcher` and calling `rollback()`, avoiding stale Earley rows from
+            // `llguidance 1.9.1`'s rollback truncation order and keeping uncommitted
+            // draft failures from poisoning the committed parser state.
+            let mut spec = self.matcher.clone();
+            for (k, &token) in proposed.iter().take(drafts).enumerate() {
+                if (token as usize) >= self.tokenizer_vocab || self.eos_ids.contains(&token) {
+                    break;
+                }
+                let Ok(consumed) = spec.try_consume_tokens(&[token]) else {
+                    break;
+                };
+                if consumed == 0 || !spec.stop_reason().is_ok() {
+                    // Draft `k` is forbidden by row `k`'s mask or stops the grammar;
+                    // verification rejects it deterministically and later rows are unreachable.
+                    break;
+                }
+                let Ok(vob) = spec.compute_mask_or_eos() else {
+                    break;
+                };
+                let dst = &mut output[(k + 1) * word_count..(k + 2) * word_count];
+                let _ = self.copy_clamped_vob_slice(vob.as_slice(), word_offset, word_count, dst);
+                reachable = k + 2;
+            }
+        }
+        Ok(reachable)
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send> {
+        self
+    }
 }
 
 fn validate_schema_nodes(
@@ -968,6 +1197,15 @@ pub(crate) mod tests {
 
     /// Adds non-special tokens from 258, as checkpoints declare reasoning delimiters.
     pub(crate) fn byte_tokenizer_with(added: &[&str]) -> Tokenizer {
+        byte_tokenizer_with_added(added, false)
+    }
+
+    /// Adds special tokens from 258, as checkpoints that reserve their delimiters declare them.
+    pub(crate) fn byte_tokenizer_with_special(added: &[&str]) -> Tokenizer {
+        byte_tokenizer_with_added(added, true)
+    }
+
+    fn byte_tokenizer_with_added(added: &[&str], special: bool) -> Tokenizer {
         let mut vocab = serde_json::Map::new();
         let mut extra = 256;
         for byte in 0..=255_u32 {
@@ -984,7 +1222,7 @@ pub(crate) mod tests {
             json!({"id":257,"content":"<end>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}),
         ];
         for (id, content) in (258..).zip(added) {
-            added_tokens.push(json!({"id":id,"content":content,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":false}));
+            added_tokens.push(json!({"id":id,"content":content,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":special}));
         }
         let tokenizer = json!({
             "version": "1.0", "truncation": null, "padding": null,
@@ -1082,6 +1320,7 @@ pub(crate) mod tests {
         let schema = json!({"const":{"ok":true}});
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
                 reasoning_end: reasoning.then_some("</think>".into()),
                 tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -1129,6 +1368,7 @@ pub(crate) mod tests {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
                 reasoning_end: reasoning.then_some("<|close|>think<|sep|><|open|>response<|sep|>".into()),
                 tool: Some(("<|open|>tools<|sep|>".into(), "<|close|>tools<|sep|>".into())),
@@ -1222,6 +1462,8 @@ pub(crate) mod tests {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         for start in [OutputStart::Content, OutputStart::Reasoning] {
             for tools in [
@@ -1280,6 +1522,7 @@ pub(crate) mod tests {
     fn qwen_envelope_preserves_implicit_reasoning_and_function_boundaries() {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let envelope = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: Some("</think>".into()),
             tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -1340,6 +1583,7 @@ pub(crate) mod tests {
         };
         for tool_ends_reasoning in [false, true] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
             reasoning_end: Some("</think>".into()),
                 tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -1417,6 +1661,7 @@ pub(crate) mod tests {
         let literal = r#"{"literal":"<think>東京</think><tool_call>literal</tool_call>"}"#;
         for reasoning in [false, true] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
                 reasoning_end: reasoning.then_some("</think>".into()),
                 tool: Some(("<tool_call>".into(), "</tool_call>".into())),
@@ -1824,6 +2069,7 @@ pub(crate) mod tests {
             ("<｜DSML｜ calls>", "</｜DSML｜ calls>", " "),
         ] {
             let envelope = OutputEnvelope {
+                delimited_args: None,
                 recipient: None,
                 reasoning_end: None,
                 tool: Some((open.into(), close.into())),
@@ -1877,6 +2123,7 @@ pub(crate) mod tests {
             GrammarCompiler::new(&tokenizer, model_vocab, &[256, 257], &[(think_end, "</think>".into())])
                 .unwrap();
         let envelope = OutputEnvelope {
+            delimited_args: None,
             recipient: None,
             reasoning_end: Some("</think>".into()),
             tool: None,
@@ -1930,6 +2177,418 @@ pub(crate) mod tests {
         assert!(unmasked.is_stopped());
         assert!(!unmasked.try_advance_unmasked(u32::from(b'a')).unwrap());
     }
+
+    #[test]
+    fn speculative_masks_match_sequential_advance_and_preserve_parser_state_across_w8() {
+        use crate::grammar_delivery::GrammarEvaluator;
+
+        let tokenizer = byte_tokenizer();
+        let tokenizer_vocab = tokenizer.get_vocab_size(true);
+        let model_vocab = tokenizer_vocab + 47;
+        let word_count = model_vocab.div_ceil(32);
+        let compiler = GrammarCompiler::new(&tokenizer, model_vocab, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {"const": 12},
+                "b": {"const": true}
+            },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        });
+        let mut spec = compiler.compile_json_schema(&schema).unwrap();
+        let mut reference = compiler.compile_json_schema(&schema).unwrap();
+
+        let burst: Vec<u32> = br#"{"a":12"#.iter().map(|&b| u32::from(b)).collect();
+        assert_eq!(burst.len(), 7);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(reference.mask());
+        for &tok in &burst {
+            reference.advance(tok).unwrap();
+            expected.extend_from_slice(reference.mask());
+        }
+
+        let mut actual = vec![-1i32; 8 * word_count];
+        let reachable = spec
+            .compute_speculative_masks(&burst, 8, 0, word_count, &mut actual)
+            .unwrap();
+        assert_eq!(reachable, 8);
+        assert_eq!(actual, expected);
+
+        // Verify padded tail bits beyond tokenizer_vocab are zero in every speculative row.
+        for row in 0..8 {
+            let row_slice = &actual[row * word_count..(row + 1) * word_count];
+            for token in tokenizer_vocab..model_vocab {
+                let bit = (row_slice[token / 32] as u32 >> (token % 32)) & 1;
+                assert_eq!(bit, 0, "padded token {token} allowed in row {row}");
+            }
+        }
+
+        // Rollback left `spec` at its exact initial pre-speculation state.
+        let mut fresh = compiler.compile_json_schema(&schema).unwrap();
+        assert_eq!(spec.mask(), fresh.mask());
+        assert_eq!(spec.is_accepting(), fresh.is_accepting());
+        for &tok in br#"{"a":12,"b":true}"#.iter().map(|b| u32::from(*b)).collect::<Vec<_>>().iter() {
+            spec.advance(tok).unwrap();
+            fresh.advance(tok).unwrap();
+            assert_eq!(spec.mask(), fresh.mask());
+        }
+        assert!(spec.is_accepting());
+    }
+
+    #[test]
+    fn speculative_masks_stop_on_illegal_draft_zero_unreachable_rows_and_rollback() {
+        use crate::grammar_delivery::GrammarEvaluator;
+
+        let tokenizer = byte_tokenizer();
+        let model_vocab = tokenizer.get_vocab_size(true) + 16;
+        let word_count = model_vocab.div_ceil(32);
+        let compiler = GrammarCompiler::new(&tokenizer, model_vocab, &[256], &[]).unwrap();
+        let schema = json!({"const": {"ok": true}});
+        let mut spec = compiler.compile_json_schema(&schema).unwrap();
+        let mut reference = compiler.compile_json_schema(&schema).unwrap();
+
+        // First two drafts `{` and `"` are legal; third draft `Z` is forbidden by `"ok"`.
+        let proposed: Vec<u32> = b"{\"Z\":true}".iter().map(|&b| u32::from(b)).collect();
+        let mut out = vec![-1i32; 8 * word_count];
+        let reachable = spec
+            .compute_speculative_masks(&proposed[..7], 8, 0, word_count, &mut out)
+            .unwrap();
+        assert_eq!(reachable, 3);
+
+        // Rows 0, 1, 2 match sequential advance; rows 3..8 are all zero.
+        for (row, opt_tok) in [None, Some(u32::from(b'{')), Some(u32::from(b'"'))]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(tok) = opt_tok {
+                reference.advance(tok).unwrap();
+            }
+            assert_eq!(
+                &out[row * word_count..(row + 1) * word_count],
+                reference.mask()
+            );
+        }
+        for row in 3..8 {
+            assert!(
+                out[row * word_count..(row + 1) * word_count]
+                    .iter()
+                    .all(|&w| w == 0),
+                "unreachable row {row} must be zeroed"
+            );
+        }
+        // Parser rolled back cleanly and accepts the legal JSON via advance_committed.
+        spec.advance_committed(&[u32::from(b'{'), u32::from(b'"')]).unwrap();
+        spec.sync_mask().unwrap();
+        assert_eq!(spec.mask(), reference.mask());
+    }
+
+    #[test]
+    fn speculative_masks_cross_reasoning_close_boundary_in_single_burst() {
+        use crate::grammar_delivery::GrammarEvaluator;
+
+        let mut tokenizer = byte_tokenizer();
+        tokenizer
+            .add_special_tokens([tokenizers::AddedToken::from("</think>", true)])
+            .unwrap();
+        let think_end = tokenizer.token_to_id("</think>").unwrap();
+        let model_vocab = tokenizer.get_vocab_size(true) + 16;
+        let word_count = model_vocab.div_ceil(32);
+        let compiler = GrammarCompiler::new(
+            &tokenizer,
+            model_vocab,
+            &[256],
+            &[(think_end, "</think>".into())],
+        )
+        .unwrap();
+        let envelope = OutputEnvelope {
+            delimited_args: None,
+            recipient: None,
+            reasoning_end: Some("</think>".into()),
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let schema = json!({"const": {"k": 1}});
+        let mut grammar = compiler
+            .compile_json_schema_in(&schema, Some(&envelope))
+            .unwrap();
+
+        // Single speculative burst crosses from free reasoning through `</think>` into JSON.
+        let legal_burst = [
+            u32::from(b'o'),
+            u32::from(b'k'),
+            think_end,
+            u32::from(b'{'),
+            u32::from(b'"'),
+            u32::from(b'k'),
+            u32::from(b'"'),
+        ];
+        let mut out = vec![0i32; 8 * word_count];
+        let reachable = grammar
+            .compute_speculative_masks(&legal_burst, 8, 0, word_count, &mut out)
+            .unwrap();
+        assert_eq!(reachable, 8);
+        // Row 3 (immediately after `</think>`) allows `{` and forbids arbitrary prose `x`.
+        let row3 = &out[3 * word_count..4 * word_count];
+        let bit_at = |row: &[i32], tok: u32| ((row[tok as usize / 32] as u32) >> (tok % 32)) & 1;
+        assert_eq!(bit_at(row3, u32::from(b'{')), 1);
+        assert_eq!(bit_at(row3, u32::from(b'x')), 0);
+
+        // An illegal post-`</think>` draft `x` stops reachability at row 4 without rollback corruption.
+        let bad_burst = [
+            u32::from(b'o'),
+            u32::from(b'k'),
+            think_end,
+            u32::from(b'x'),
+            u32::from(b'{'),
+        ];
+        let mut out_bad = vec![-1i32; 6 * word_count];
+        let reachable_bad = grammar
+            .compute_speculative_masks(&bad_burst, 6, 0, word_count, &mut out_bad)
+            .unwrap();
+        assert_eq!(reachable_bad, 4);
+        assert!(out_bad[4 * word_count..].iter().all(|&w| w == 0));
+
+        // Grammar remains intact at the beginning of reasoning.
+        grammar.advance_committed(&legal_burst).unwrap();
+        grammar.sync_mask().unwrap();
+        assert!(grammar.allows(u32::from(b':')));
+        assert!(!grammar.allows(u32::from(b'x')));
+    }
+
+    #[test]
+    fn speculative_masks_support_vocab_parallel_shard_slicing_across_empty_local_row() {
+        use crate::grammar_delivery::GrammarEvaluator;
+
+        let tokenizer = byte_tokenizer();
+        let model_vocab = tokenizer.get_vocab_size(true) + 32;
+        let full_words = model_vocab.div_ceil(32);
+        let compiler = GrammarCompiler::new(&tokenizer, model_vocab, &[256], &[]).unwrap();
+        // Token '!' (33) is in word 1; token 'a' (97) is in word 3; token '!' again is in word 1.
+        // Shard starting at word_offset=3 has NO allowed tokens for row 0 ('!') or row 2 ('!'),
+        // but DOES have token 'a' allowed for row 1!
+        let mut full = compiler.compile_lark(r#"start: "!a!""#).unwrap();
+        let mut shard = compiler.compile_lark(r#"start: "!a!""#).unwrap();
+
+        let proposed = [u32::from(b'!'), u32::from(b'a'), u32::from(b'!')];
+        let mut full_out = vec![0i32; 4 * full_words];
+        let full_reach = full
+            .compute_speculative_masks(&proposed, 4, 0, full_words, &mut full_out)
+            .unwrap();
+        assert_eq!(full_reach, 4);
+
+        let shard_offset = 3usize;
+        let shard_words = full_words - shard_offset;
+        let mut shard_out = vec![0i32; 4 * shard_words];
+        let shard_reach = shard
+            .compute_speculative_masks(&proposed, 4, shard_offset, shard_words, &mut shard_out)
+            .unwrap();
+        assert_eq!(shard_reach, 4);
+        for row in 0..4 {
+            assert_eq!(
+                &shard_out[row * shard_words..(row + 1) * shard_words],
+                &full_out[row * full_words + shard_offset..(row + 1) * full_words],
+                "vocab-parallel shard mismatch at row {row}"
+            );
+        }
+        // Confirm row 0 had zero local bits in shard, yet row 1 still populated 'a' (97 = word 3, bit 1).
+        assert!(shard_out[..shard_words].iter().all(|&w| w == 0));
+        assert_eq!((shard_out[shard_words] as u32 >> (97 % 32)) & 1, 1);
+    }
+
+    #[test]
+    fn speculative_masks_preserve_committed_parser_across_branching_lookahead_and_terminal_drafts() {
+        use crate::grammar_delivery::GrammarEvaluator;
+
+        let tokenizer = byte_tokenizer();
+        let vocab = tokenizer.get_vocab_size(true);
+        let word_count = vocab.div_ceil(32);
+        let compiler = GrammarCompiler::new(&tokenizer, vocab, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "a": { "type": "string" },
+                "b": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["a"]
+        });
+
+        let mut grammar = compiler.compile_json_schema(&schema).unwrap();
+        let mut reference = compiler.compile_json_schema(&schema).unwrap();
+
+        // Advance committed state into a key prefix `{"a` then speculate into a string value
+        // branch (`":"hello"}`) and a rejected/terminal branch across multiple rounds.
+        let prefix: Vec<u32> = b"{\"a".iter().map(|&b| u32::from(b)).collect();
+        grammar.advance_committed(&prefix).unwrap();
+        reference.advance_committed(&prefix).unwrap();
+
+        let spec_branch_1: Vec<u32> = b"\":\"x\",\"b\":[\"z\"]}"
+            .iter()
+            .map(|&b| u32::from(b))
+            .collect();
+        let mut out1 = vec![0i32; 8 * word_count];
+        let reach1 = grammar
+            .compute_speculative_masks(&spec_branch_1, 8, 0, word_count, &mut out1)
+            .unwrap();
+        assert_eq!(reach1, 8);
+
+        // Speculating past object completion into invalid trailing tokens must stop cleanly
+        // without poisoning `grammar.error` or mutating the committed matcher state.
+        let spec_branch_2: Vec<u32> = b"\":\"\"}EXTRA"
+            .iter()
+            .map(|&b| u32::from(b))
+            .collect();
+        let mut out2 = vec![0i32; 8 * word_count];
+        let reach2 = grammar
+            .compute_speculative_masks(&spec_branch_2, 8, 0, word_count, &mut out2)
+            .unwrap();
+        assert!(reach2 >= 1 && reach2 < 8);
+
+        // Next round row-0 mask must match an untouched reference matcher bit-for-bit.
+        let mut row0_actual = vec![0i32; word_count];
+        let mut row0_expected = vec![0i32; word_count];
+        assert_eq!(
+            grammar
+                .compute_speculative_masks(&[], 1, 0, word_count, &mut row0_actual)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            reference
+                .compute_speculative_masks(&[], 1, 0, word_count, &mut row0_expected)
+                .unwrap(),
+            1
+        );
+        assert_eq!(row0_actual, row0_expected);
+
+        // Committing `":"v"}` and EOS succeeds cleanly.
+        let rest: Vec<u32> = b"\":\"v\"}".iter().map(|&b| u32::from(b)).collect();
+        grammar.advance_committed(&rest).unwrap();
+        grammar.sync_mask().unwrap();
+        assert!(grammar.allows(256));
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn delimited_args_envelope_constrains_reasoning_json_answers_and_tool_calls() {
+        use crate::output::tagged::OutputStart;
+        let mut tokenizer = byte_tokenizer();
+        let specials = ["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "<call>", "<args>"];
+        tokenizer
+            .add_special_tokens(specials.map(|t| tokenizers::AddedToken::from(t, true)))
+            .unwrap();
+        // Register non-control added reasoning delimiters to match tokenizers whose reasoning
+        // tags are non-control single tokens.
+        tokenizer
+            .add_tokens(["[THINK]", "[/THINK]"].map(|t| tokenizers::AddedToken::from(t, false)))
+            .unwrap();
+        let tok = |s: &str| tokenizer.token_to_id(s).unwrap();
+        let think_open = tok("[THINK]");
+        let think_close = tok("[/THINK]");
+        let tool_calls = tok("[TOOL_CALLS]");
+        let args = tok("[ARGS]");
+        let call_id = tok("[CALL_ID]");
+        let custom_open = tok("<call>");
+        let custom_args = tok("<args>");
+        let delimiters = vec![
+            (think_open, "[THINK]".to_owned()),
+            (think_close, "[/THINK]".to_owned()),
+        ];
+        let vocab = tokenizer.get_vocab_size(true);
+        let compiler = GrammarCompiler::new(&tokenizer, vocab, &[256], &delimiters).unwrap();
+        let envelope = |start, tools: Vec<String>| OutputEnvelope {
+            recipient: None,
+            delimited_args: Some(DelimitedArgsEnvelope {
+                start,
+                call_open: "[TOOL_CALLS]".into(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: Some("[CALL_ID]".into()),
+                reasoning_open: Some("[THINK]".into()),
+                reasoning_close: Some("[/THINK]".into()),
+                tools,
+            }),
+            reasoning_end: Some("[/THINK]".into()),
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let schema = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": false});
+
+        let accepts = |env: &OutputEnvelope, tokens: &[u32]| {
+            let mut g = compiler
+                .compile_json_schema_in(&schema, Some(env))
+                .unwrap();
+            tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+        };
+        let bytes = |s: &str| s.bytes().map(u32::from).collect::<Vec<_>>();
+
+        // 1. Optional [THINK]...[/THINK] then JSON answer.
+        let mut seq = vec![think_open];
+        seq.extend(bytes("step 1"));
+        seq.push(think_close);
+        seq.extend(bytes("{\"ok\":true}"));
+        assert!(accepts(&envelope(OutputStart::Content, vec![]), &seq));
+
+        // 2. Invalid JSON answer rejected.
+        let bad = bytes("{\"ok\":\"no\"}");
+        assert!(!accepts(&envelope(OutputStart::Content, vec![]), &bad));
+
+        // 3. Tool call with [TOOL_CALLS]name[ARGS]{...} and parallel call with [CALL_ID].
+        let mut parallel = vec![tool_calls];
+        parallel.extend(bytes("lookup"));
+        parallel.push(args);
+        parallel.extend(bytes("{\"q\":\"rust\"}"));
+        parallel.push(tool_calls);
+        parallel.extend(bytes("lookup"));
+        parallel.push(call_id);
+        parallel.extend(bytes("id_9"));
+        parallel.push(args);
+        parallel.extend(bytes("{\"q\":\"cuda\"}"));
+        assert!(accepts(&envelope(OutputStart::Content, vec!["lookup".into()]), &parallel));
+
+        // 4. Spoofed literal "[TOOL_CALLS]lookup[ARGS]{}" as ordinary bytes is rejected.
+        let spoofed = bytes("[TOOL_CALLS]lookup[ARGS]{\"q\":\"x\"}");
+        assert!(!accepts(&envelope(OutputStart::Content, vec!["lookup".into()]), &spoofed));
+
+        // 5. Reasoning continuation starts directly inside thinking_body.
+        let mut cont = bytes("more thinking");
+        cont.push(think_close);
+        cont.extend(bytes("{\"ok\":false}"));
+        assert!(accepts(&envelope(OutputStart::Reasoning, vec![]), &cont));
+
+        // 6. Custom markers without call_id_marker or reasoning work purely from declared markers.
+        let custom_env = OutputEnvelope {
+            recipient: None,
+            delimited_args: Some(DelimitedArgsEnvelope {
+                start: OutputStart::Content,
+                call_open: "<call>".into(),
+                args_marker: "<args>".into(),
+                call_id_marker: None,
+                reasoning_open: None,
+                reasoning_close: None,
+                tools: vec!["lookup".into()],
+            }),
+            reasoning_end: None,
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let mut custom_seq = vec![custom_open];
+        custom_seq.extend(bytes("lookup"));
+        custom_seq.push(custom_args);
+        custom_seq.extend(bytes("{\"q\":\"ok\"}"));
+        assert!(accepts(&custom_env, &custom_seq));
+    }
 }
 
 #[cfg(all(test,feature="server"))]
@@ -1946,6 +2605,7 @@ mod recipient_tests {
         let controls=["<|start|>","<|message|>","<|eom|>","<|eot|>"].map(|s|(tokenizer.token_to_id(s).unwrap(),s.to_owned()));
         let compiler=GrammarCompiler::new(&tokenizer,tokenizer.get_vocab_size(true),&[200001,200008],&controls).unwrap();
         let envelope=|start,tools:Vec<String>| OutputEnvelope {
+            delimited_args: None,
             recipient:Some(RecipientEnvelope{syntax:crate::model::contract::ToolParserKind::Atem,start,tools}),reasoning_end:None,tool:None,function:None,
             tool_ends_reasoning:false,tool_body_start:false,response:None,message_close:None,
         };

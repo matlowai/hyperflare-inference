@@ -110,7 +110,8 @@ struct SlotUpload {
 struct StepSlot {
     fence: Fence,
     graph: usize,
-    grammar: bool,
+    requires_empty_queue: bool,
+    blocks_following: bool,
     names: String,
     payload: Vec<u8>,
     uploads: Vec<SlotUpload>,
@@ -121,17 +122,26 @@ impl StepSlot {
         Self {
             fence: Fence(0),
             graph: 0,
-            grammar: false,
+            requires_empty_queue: false,
+            blocks_following: false,
             names: String::with_capacity(upload_count.saturating_mul(24)),
             payload: Vec::with_capacity(payload_bytes),
             uploads: Vec::with_capacity(upload_count),
         }
     }
 
-    fn write(&mut self, fence: Fence, graph: usize, grammar: bool, uploads: &[Upload<'_>]) {
+    fn write(
+        &mut self,
+        fence: Fence,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+        uploads: &[Upload<'_>],
+    ) {
         self.fence = fence;
         self.graph = graph;
-        self.grammar = grammar;
+        self.requires_empty_queue = requires_empty_queue;
+        self.blocks_following = blocks_following;
         self.names.clear();
         self.payload.clear();
         self.uploads.clear();
@@ -179,9 +189,17 @@ impl StepSlot {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DispatchEvent {
     Step,
+    Drain,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoopEvent {
+    Step,
+    MigrateKvPages,
     Drain,
 }
 
@@ -227,6 +245,8 @@ struct DispatchRing {
     drain: CacheAligned<AtomicBool>,
     peer_exited: CacheAligned<AtomicBool>,
     parked: CacheAligned<AtomicUsize>,
+    migration_epoch: CacheAligned<AtomicU64>,
+    migration_pairs: Mutex<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
     idle_lock: Mutex<()>,
     idle_wake: Condvar,
 }
@@ -256,6 +276,8 @@ impl DispatchRing {
             drain: CacheAligned(AtomicBool::new(false)),
             peer_exited: CacheAligned(AtomicBool::new(false)),
             parked: CacheAligned(AtomicUsize::new(0)),
+            migration_epoch: CacheAligned(AtomicU64::new(0)),
+            migration_pairs: Mutex::new(Vec::new()),
             idle_lock: Mutex::new(()),
             idle_wake: Condvar::new(),
         }
@@ -266,6 +288,7 @@ impl DispatchRing {
     /// # Safety
     /// Caller must be the sole producer and guarantee no peer still holds `&StepSlot` for
     /// `slots[epoch & 1]` (satisfied for `epoch <= 2` or after `wait_peer_acks((epoch - 1) << 1)`).
+    #[cfg(test)]
     unsafe fn prepare(
         &self,
         epoch: u64,
@@ -274,9 +297,23 @@ impl DispatchRing {
         grammar: bool,
         uploads: &[Upload<'_>],
     ) {
+        unsafe { self.prepare_step(epoch, fence, graph, grammar, grammar, uploads) }
+    }
+
+    unsafe fn prepare_step(
+        &self,
+        epoch: u64,
+        fence: Fence,
+        graph: usize,
+        requires_empty_queue: bool,
+        grammar: bool,
+        uploads: &[Upload<'_>],
+    ) {
         let slot = (epoch as usize) & 1;
         // SAFETY: Exclusive write access to this parity slot is guaranteed by the caller.
-        unsafe { (*self.slots[slot].0.get()).write(fence, graph, grammar, uploads) };
+        unsafe {
+            (*self.slots[slot].0.get()).write(fence, graph, requires_empty_queue, grammar, uploads)
+        };
         self.prepare_epoch.0.store(epoch, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) != 0 {
             let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -385,6 +422,71 @@ impl DispatchRing {
         self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch
     }
 
+    fn publish_migration(&self, pairs: &[(crate::cache::PageId, crate::cache::PageId)]) {
+        {
+            let mut slot = self
+                .migration_pairs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.clear();
+            slot.extend_from_slice(pairs);
+        }
+        self.migration_epoch.0.fetch_add(1, Ordering::SeqCst);
+        if self.parked.0.load(Ordering::SeqCst) != 0 {
+            let _guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.idle_wake.notify_all();
+        }
+    }
+
+    fn migration_pairs(&self) -> Vec<(crate::cache::PageId, crate::cache::PageId)> {
+        self.migration_pairs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn poll_loop_event(&self, next_epoch: u64, next_migration: u64) -> Option<LoopEvent> {
+        if self.drain.0.load(Ordering::Acquire) {
+            return Some(LoopEvent::Drain);
+        }
+        if self.prepare_epoch.0.load(Ordering::Acquire) >= next_epoch {
+            return Some(LoopEvent::Step);
+        }
+        if self.migration_epoch.0.load(Ordering::Acquire) >= next_migration {
+            return Some(LoopEvent::MigrateKvPages);
+        }
+        None
+    }
+
+    fn wait_loop_event(&self, next_epoch: u64, next_migration: u64) -> LoopEvent {
+        if let Some(event) =
+            spin_wait_until(HANDOFF_POLL, || self.poll_loop_event(next_epoch, next_migration))
+        {
+            return event;
+        }
+        let mut guard = self.idle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.parked.0.fetch_add(1, Ordering::SeqCst);
+        loop {
+            if self.drain.0.load(Ordering::SeqCst) {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return LoopEvent::Drain;
+            }
+            if self.prepare_epoch.0.load(Ordering::SeqCst) >= next_epoch {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return LoopEvent::Step;
+            }
+            if self.migration_epoch.0.load(Ordering::SeqCst) >= next_migration {
+                self.parked.0.fetch_sub(1, Ordering::Release);
+                return LoopEvent::MigrateKvPages;
+            }
+            guard = self
+                .idle_wake
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
     fn poll_next(&self, next_epoch: u64) -> Option<DispatchEvent> {
         // Safe to check `drain` first here: rank zero cannot commit `next_epoch` until
         // every peer has already observed `prepare_epoch >= next_epoch` and signalled ready.
@@ -397,6 +499,7 @@ impl DispatchRing {
         None
     }
 
+    #[cfg(test)]
     fn wait_next(&self, next_epoch: u64) -> DispatchEvent {
         if let Some(event) = spin_wait_until(HANDOFF_POLL, || self.poll_next(next_epoch)) {
             return event;
@@ -436,6 +539,7 @@ impl DispatchRing {
 ///
 /// # Safety
 /// Caller must be the sole producer and guarantee no peer still reads `ring.slots[*next_epoch & 1]`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn coordinate_step<L, V, S>(
     ring: &DispatchRing,
@@ -455,10 +559,54 @@ where
     V: FnOnce(&mut L) -> Result<Option<Fence>>,
     S: FnOnce(&mut L) -> Result<Option<Fence>>,
 {
+    unsafe {
+        coordinate_step_with_barrier(
+            ring,
+            peer_count,
+            next_epoch,
+            fence,
+            graph,
+            grammar,
+            grammar,
+            uploads,
+            timeout,
+            on_peer_exit,
+            local,
+            local_validate,
+            local_submit,
+        )
+    }
+}
+
+/// Coordinate peer pre-launch validation, commit publication, and rank-zero submission over `ring`
+/// with separate queue-drain (`requires_empty_queue`) and post-frame (`grammar`) barrier flags.
+///
+/// # Safety
+/// Caller must be the sole producer and guarantee no peer still reads `ring.slots[*next_epoch & 1]`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn coordinate_step_with_barrier<L, V, S>(
+    ring: &DispatchRing,
+    peer_count: usize,
+    next_epoch: &mut u64,
+    fence: Fence,
+    graph: usize,
+    requires_empty_queue: bool,
+    grammar: bool,
+    uploads: &[Upload<'_>],
+    timeout: Duration,
+    on_peer_exit: impl FnOnce() -> Error,
+    local: &mut L,
+    local_validate: V,
+    local_submit: S,
+) -> Result<Option<Fence>>
+where
+    V: FnOnce(&mut L) -> Result<Option<Fence>>,
+    S: FnOnce(&mut L) -> Result<Option<Fence>>,
+{
     let epoch = *next_epoch;
     // SAFETY: Caller guarantees exclusive write access to `slots[epoch & 1]`.
     unsafe {
-        ring.prepare(epoch, fence, graph, grammar, uploads);
+        ring.prepare_step(epoch, fence, graph, requires_empty_queue, grammar, uploads);
     }
     match ring.wait_peer_acks(peer_count, epoch << 1, timeout) {
         Ok(()) => {}
@@ -570,6 +718,7 @@ enum Reply {
     Tuned(usize, Result<()>),
     Started(Result<()>),
     Complete(FrameCompletion),
+    MigratedKv(Result<()>),
     Drained,
 }
 struct Peer {
@@ -592,7 +741,7 @@ impl Peer {
 struct InFlightFrame {
     fence: Fence,
     graph: usize,
-    grammar: bool,
+    blocks_following: bool,
     dispatched: Instant,
     queued: bool,
     world_size: usize,
@@ -606,8 +755,8 @@ impl protocol::PendingFrame for InFlightFrame {
     fn graph(&self) -> usize {
         self.graph
     }
-    fn grammar(&self) -> bool {
-        self.grammar
+    fn blocks_following(&self) -> bool {
+        self.blocks_following
     }
     fn committed(&self) -> bool {
         true
@@ -630,6 +779,14 @@ trait ThreadedRankEngine {
     fn manifest(&self) -> &ExecutionManifest;
     fn outstanding(&self) -> usize;
     fn can_submit(&self, grammar: bool) -> bool;
+    fn can_submit_step(
+        &self,
+        _graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        self.can_submit(requires_empty_queue || blocks_following)
+    }
     fn next_fence(&self) -> Result<Fence>;
     fn validate_submission(
         &mut self,
@@ -637,15 +794,39 @@ trait ThreadedRankEngine {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>>;
+    fn validate_submission_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.validate_submission(graph, uploads, requires_empty_queue || blocks_following)
+    }
     fn submit(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>>;
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.submit(graph, uploads, requires_empty_queue || blocks_following)
+    }
     fn poll(&mut self) -> Result<Option<FrameCompletion>>;
     fn run_tuning_graph(&mut self, index: usize) -> Result<()>;
     fn finish_startup(&mut self) -> Result<()>;
+    fn migrate_kv_pages(
+        &mut self,
+        _pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        Ok(())
+    }
     fn close(&mut self) -> Shutdown;
     fn abandon(&mut self, error: Error) -> Shutdown;
 }
@@ -660,6 +841,14 @@ impl ThreadedRankEngine for GraphExecutor {
     fn can_submit(&self, grammar: bool) -> bool {
         GraphExecutor::can_submit(self, grammar)
     }
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        GraphExecutor::can_submit_step(self, graph, requires_empty_queue, blocks_following)
+    }
     fn next_fence(&self) -> Result<Fence> {
         GraphExecutor::next_fence(self)
     }
@@ -671,6 +860,21 @@ impl ThreadedRankEngine for GraphExecutor {
     ) -> Result<Option<Fence>> {
         GraphExecutor::validate_submission(self, graph, uploads, grammar)
     }
+    fn validate_submission_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        GraphExecutor::validate_submission_step(
+            self,
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+        )
+    }
     fn submit(
         &mut self,
         graph: usize,
@@ -678,6 +882,21 @@ impl ThreadedRankEngine for GraphExecutor {
         grammar: bool,
     ) -> Result<Option<Fence>> {
         GraphExecutor::submit(self, graph, uploads, grammar)
+    }
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        GraphExecutor::submit_step(
+            self,
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+        )
     }
     fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         GraphExecutor::poll(self)
@@ -687,6 +906,12 @@ impl ThreadedRankEngine for GraphExecutor {
     }
     fn finish_startup(&mut self) -> Result<()> {
         GraphExecutor::finish_startup(self)
+    }
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        GraphExecutor::migrate_kv_pages(self, pairs)
     }
     fn close(&mut self) -> Shutdown {
         GraphExecutor::close(self)
@@ -725,6 +950,13 @@ impl ThreadedExecutor {
         {
             return Err(invalid(
                 "persistent workers are only supported on single-rank cores",
+            ));
+        }
+        if manifest.grammar_delivery.is_some()
+            || ranks.iter().any(|rank| rank.grammar_delivery.is_some())
+        {
+            return Err(invalid(
+                "grammar_delivery is only supported on single-rank cores",
             ));
         }
         for rank in &ranks {
@@ -767,8 +999,7 @@ impl ThreadedExecutor {
                     run_peer_thread(
                         index,
                         || {
-                            let mut executor = unsafe { GraphExecutor::new_unstarted(manifest)? };
-                            executor.copy_logprobs = false;
+                            let executor = unsafe { GraphExecutor::new_unstarted_peer(manifest)? };
                             Ok(executor)
                         },
                         commands,
@@ -899,10 +1130,21 @@ impl ThreadedExecutor {
     pub fn outstanding(&self) -> usize {
         self.0.outstanding()
     }
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[cfg(test)]
     #[inline]
     pub fn can_submit(&self, grammar: bool) -> bool {
         self.0.can_submit(grammar)
+    }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        self.0
+            .can_submit_step(graph, requires_empty_queue, blocks_following)
     }
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     #[inline]
@@ -918,9 +1160,42 @@ impl ThreadedExecutor {
     ) -> Result<Option<Fence>> {
         self.0.submit(graph, uploads, grammar)
     }
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        self.0
+            .submit_step(graph, uploads, requires_empty_queue, blocks_following)
+    }
     #[inline]
     pub fn poll(&mut self) -> Result<Option<FrameCompletion>> {
         self.0.poll()
+    }
+    #[cfg(feature = "server")]
+    #[inline]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        self.0.migrate_kv_pages(pairs)
+    }
+    #[inline]
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.0.is_poisoned()
+    }
+    #[inline]
+    pub(crate) fn synchronize_idle(&self) -> Result<()> {
+        if !self.0.pending.is_empty() || self.0.local.outstanding() != 0 {
+            return Err(invalid(
+                "cannot synchronize threaded executor while frames are outstanding",
+            ));
+        }
+        self.0.local.synchronize_idle()
     }
     #[inline]
     pub fn close(&mut self) -> Shutdown {
@@ -933,14 +1208,37 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     fn manifest(&self) -> &ExecutionManifest {
         self.local.manifest()
     }
+    fn is_poisoned(&self) -> bool {
+        self.poison.is_some()
+    }
     fn outstanding(&self) -> usize {
         self.pending.len()
     }
+    #[cfg(test)]
     fn can_submit(&self, grammar: bool) -> bool {
         self.poison.is_none()
             && self.shutdown.is_none()
             && protocol::can_submit_pending(&self.pending, grammar, self.local.manifest())
             && self.local.can_submit(grammar)
+    }
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        self.poison.is_none()
+            && self.shutdown.is_none()
+            && protocol::can_submit_pending_step(
+                &self.pending,
+                graph,
+                requires_empty_queue,
+                blocks_following,
+                self.local.manifest(),
+            )
+            && self
+                .local
+                .can_submit_step(graph, requires_empty_queue, blocks_following)
     }
     fn next_fence(&self) -> Result<Fence> {
         if let Some(error) = &self.poison {
@@ -961,11 +1259,82 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         }
         invalid("rank thread disconnected")
     }
+    #[cfg(any(feature = "server", test))]
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if self.shutdown.is_some() {
+            return Err(invalid("rank executor is closed"));
+        }
+        if !self.pending.is_empty() || self.local.outstanding() != 0 {
+            return Err(invalid("cannot migrate KV pages while frames are outstanding"));
+        }
+        if self.ring.peer_exited() {
+            let error = Self::surface_peer_error(&self.peers);
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let _wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, false);
+        self.ring.publish_migration(pairs);
+        let local_result = self.local.migrate_kv_pages(pairs);
+        let mut first_error = local_result.err();
+        for (index, peer) in self.peers.iter().enumerate() {
+            match receive(&peer.receiver, Some(self.timeout)) {
+                Ok(Ok(Reply::MigratedKv(Ok(())))) => {}
+                Ok(Ok(Reply::MigratedKv(Err(error)))) => {
+                    first_error.get_or_insert(error);
+                }
+                Ok(Ok(_)) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "rank {} sent unexpected reply during KV migration",
+                            index + 1
+                        ))
+                    });
+                }
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    first_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "rank {} KV migration response deadline expired",
+                            index + 1
+                        ))
+                    });
+                }
+            }
+        }
+        self.watchdog_state.record_progress();
+        if let Some(error) = first_error {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
     fn submit(
         &mut self,
         graph: usize,
         uploads: &[Upload<'_>],
         grammar: bool,
+    ) -> Result<Option<Fence>> {
+        let (requires_empty_queue, blocks_following) =
+            protocol::single_flag_step_barriers(self.local.manifest(), graph, grammar);
+        self.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+    }
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
     ) -> Result<Option<Fence>> {
         let mut wd_guard = WatchdogCallGuard::enter(&self.watchdog_state, !self.pending.is_empty());
         self.next_fence()?;
@@ -974,17 +1343,30 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             self.poison = Some(error.clone());
             return Err(error);
         }
-        let barrier = grammar
-            || !self
-                .local
-                .manifest()
-                .graphs
-                .get(graph)
-                .is_some_and(|g| g.kind.pipelines());
-        if !self.can_submit(barrier) {
+        let Some(descriptor) = self.local.manifest().graphs.get(graph) else {
+            return Ok(None);
+        };
+        let (requires_empty_queue, blocks_following) =
+            protocol::effective_step_barriers(descriptor, requires_empty_queue, blocks_following);
+        if self.poison.is_some()
+            || self.shutdown.is_some()
+            || !protocol::can_submit_pending_step(
+                &self.pending,
+                graph,
+                requires_empty_queue,
+                blocks_following,
+                self.local.manifest(),
+            )
+        {
             return Ok(None);
         }
-        let Some(fence) = self.local.validate_submission(graph, uploads, grammar)? else {
+        let Some(fence) = self.local.validate_submission_step(
+            graph,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+        )?
+        else {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
@@ -997,19 +1379,27 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         // acquiring every peer's release store made strictly after it dropped its `&StepSlot`
         // borrow for `next_epoch - 2` inside `executor.submit()` (or cancel handling).
         let coordinated = unsafe {
-            coordinate_step(
+            coordinate_step_with_barrier(
                 &self.ring,
                 peers.len(),
                 &mut self.next_epoch,
                 fence,
                 graph,
-                grammar,
+                requires_empty_queue,
+                blocks_following,
                 uploads,
                 self.timeout,
                 || Self::surface_peer_error(peers),
                 local,
-                |exec| exec.validate_submission(graph, uploads, grammar),
-                |exec| exec.submit(graph, uploads, grammar),
+                |exec| {
+                    exec.validate_submission_step(
+                        graph,
+                        uploads,
+                        requires_empty_queue,
+                        blocks_following,
+                    )
+                },
+                |exec| exec.submit_step(graph, uploads, requires_empty_queue, blocks_following),
             )
         };
         match coordinated {
@@ -1017,7 +1407,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 self.pending.push_back(InFlightFrame {
                     fence: submitted_fence,
                     graph,
-                    grammar,
+                    blocks_following,
                     dispatched,
                     queued,
                     world_size: self.peers.len() + 1,
@@ -1100,6 +1490,8 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 super::parallel::agree
             };
             agreement(&root, &completion)
+                .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+            protocol::agree_outputs(&root, &completion, self.local.manifest())
                 .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
@@ -1313,6 +1705,7 @@ fn run_peer_thread<E: ThreadedRankEngine>(
             };
         }
     };
+    flare_eos::prefer_high_capacity_cpus();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         rank_loop(peer_index, &mut executor, commands, &replies, &ring, timeout)
     }))
@@ -1456,25 +1849,32 @@ fn rank_loop<E: ThreadedRankEngine>(
     }
     // Serving phase: lock-free Prepare -> Ready -> Commit/Cancel step dispatch over DispatchRing.
     let mut next_epoch = 1u64;
+    let mut next_migration = 1u64;
     loop {
         let event = if executor.outstanding() == 0 {
-            Some(ring.wait_next(next_epoch))
+            Some(ring.wait_loop_event(next_epoch, next_migration))
         } else {
-            ring.poll_next(next_epoch)
+            ring.poll_loop_event(next_epoch, next_migration)
         };
         match event {
-            Some(DispatchEvent::Step) => {
+            Some(LoopEvent::Step) => {
                 // SAFETY: `ring` published `prepare_epoch >= next_epoch`; this borrow ends
                 // before signalling readiness or advancing past `next_epoch`.
-                let (fence, graph, grammar, validated) = {
+                let (fence, graph, requires_empty_queue, blocks_following, validated) = {
                     let slot = unsafe { ring.slot(next_epoch) };
                     let fence = slot.fence;
                     let graph = slot.graph;
-                    let grammar = slot.grammar;
+                    let requires_empty_queue = slot.requires_empty_queue;
+                    let blocks_following = slot.blocks_following;
                     let validated = slot.with_uploads(|uploads| {
-                        executor.validate_submission(graph, uploads, grammar)
+                        executor.validate_submission_step(
+                            graph,
+                            uploads,
+                            requires_empty_queue,
+                            blocks_following,
+                        )
                     });
-                    (fence, graph, grammar, validated)
+                    (fence, graph, requires_empty_queue, blocks_following, validated)
                 };
                 let validation_error = match validated {
                     Ok(Some(v)) if v == fence => None,
@@ -1506,7 +1906,14 @@ fn rank_loop<E: ThreadedRankEngine>(
                         // which happens strictly after this block drops `&StepSlot`.
                         let submitted = {
                             let slot = unsafe { ring.slot(next_epoch) };
-                            slot.with_uploads(|uploads| executor.submit(graph, uploads, grammar))?
+                            slot.with_uploads(|uploads| {
+                                executor.submit_step(
+                                    graph,
+                                    uploads,
+                                    requires_empty_queue,
+                                    blocks_following,
+                                )
+                            })?
                         };
                         if submitted != Some(fence) {
                             return Err(invalid("rank submission fence differs"));
@@ -1523,7 +1930,25 @@ fn rank_loop<E: ThreadedRankEngine>(
                     }
                 }
             }
-            Some(DispatchEvent::Drain) => {
+            Some(LoopEvent::MigrateKvPages) => {
+                if executor.outstanding() != 0 {
+                    let error = invalid("rank KV migration arrived with outstanding frames");
+                    let _ = replies.send(Err(error.clone()));
+                    ring.mark_peer_exited();
+                    return Err(error);
+                }
+                let pairs = ring.migration_pairs();
+                next_migration += 1;
+                match executor.migrate_kv_pages(&pairs) {
+                    Ok(()) => send(Reply::MigratedKv(Ok(())))?,
+                    Err(error) => {
+                        let _ = replies.send(Ok(Reply::MigratedKv(Err(error.clone()))));
+                        ring.mark_peer_exited();
+                        return Err(error);
+                    }
+                }
+            }
+            Some(LoopEvent::Drain) => {
                 return drain_rank(executor, &mut started, timeout, &send);
             }
             None => {}
@@ -1598,6 +2023,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
                 && a.confidence_width == b.confidence_width
                 && a.packed_token_capacity == b.packed_token_capacity
                 && a.prefill_capacity == b.prefill_capacity
+                && a.output_bindings == b.output_bindings
                 && a.tuned_bindings == b.tuned_bindings
                 && a.input_bindings.len() == b.input_bindings.len()
                 && a.input_bindings
@@ -1624,6 +2050,51 @@ mod tests {
         assert!(same_layout(&a, &b));
         b.completion_token_capacity += 1;
         assert!(!same_layout(&a, &b));
+    }
+
+    #[test]
+    fn threaded_executor_rejects_grammar_delivery_on_any_rank() {
+        let make_binding = || {
+            let controller = crate::grammar_delivery::Controller::new_for_test(
+                crate::grammar_delivery::Descriptor {
+                    mailbox_buffer: "grammar_proposal_mailbox".into(),
+                    row_mask_index_buffer: "grammar_row_mask_index".into(),
+                    masks_buffer: "grammar_masks".into(),
+                    ready_event: "grammar_ready".into(),
+                    max_packed_rows: 8,
+                    mask_words: 4,
+                    commit_token_capacity: 8,
+                    readiness_interval: Some(0),
+                },
+                4,
+                8,
+            )
+            .unwrap();
+            crate::grammar_delivery::Binding {
+                controller,
+                event: 0x1234,
+            }
+        };
+
+        let base = super::super::tests::manifest();
+
+        // Rank 0 declaring grammar_delivery is rejected in multi-rank execution.
+        let mut rank0_replicated = base.clone();
+        rank0_replicated.grammar_delivery = Some(make_binding());
+        let err = unsafe { ThreadedExecutor::new(rank0_replicated, vec![base.clone()]) }
+            .err()
+            .expect("rank-0 grammar_delivery must be rejected in multi-rank execution")
+            .to_string();
+        assert!(err.contains("single-rank"), "{err}");
+
+        // Peer ranks declaring grammar_delivery are rejected.
+        let mut peer_with_gd = base.clone();
+        peer_with_gd.grammar_delivery = Some(make_binding());
+        let err = unsafe { ThreadedExecutor::new(base, vec![peer_with_gd]) }
+            .err()
+            .expect("peer grammar_delivery must be rejected in multi-rank execution")
+            .to_string();
+        assert!(err.contains("single-rank"), "{err}");
     }
 
     #[test]
@@ -1721,12 +2192,14 @@ mod tests {
                     Shared::layout_fixture(
                         Index {
                             tables: vec![Table {
+                                layer: 1,
                                 planes: crate::engram::Planes::two(
                                     Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
                                     Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
                                 ),
                                 partition: partitioned.then_some(rank),
                                 heads: 24,
+                                per_rank: false,
                                 weights: "weights".into(),
                                 scales: Some("scales".into()),
                                 hashes: "hashes".into(),
@@ -1853,12 +2326,14 @@ mod tests {
                         Shared::layout_fixture(
                             Index {
                                 tables: vec![Table {
+                                    layer: 1,
                                     planes: crate::engram::Planes::two(
                                         Plane::single(rank, rank as u64 * 4096, (100 + rank) * 256, 256),
                                         Plane::single(rank, rank as u64 * 4096, (100 + rank) * 8, 8),
                                     ),
                                     partition: partitioned.then_some(rank),
                                     heads: 24,
+                                    per_rank: false,
                                     weights: "weights".into(),
                                     scales: Some("scales".into()),
                                     hashes: "hashes".into(),
@@ -2663,6 +3138,7 @@ mod tests {
         WaitingCancel = 2,
         Draining = 3,
         LaunchingLocal = 4,
+        Migrating = 5,
     }
 
     #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -2674,6 +3150,7 @@ mod tests {
         Draining = 4,
         Closed = 5,
         Abandoned = 6,
+        Migrating = 7,
     }
 
     #[derive(Clone)]
@@ -2694,6 +3171,10 @@ mod tests {
         stranded_on_drain: bool,
         abandoned_in_flight: bool,
         local_launch_before_commit: bool,
+        migration_epoch: u64,
+        peer_migration: [u64; 2],
+        peer_mig_ack: [u64; 2],
+        migration_while_active: bool,
     }
 
     impl RingModelState {
@@ -2715,6 +3196,10 @@ mod tests {
                 stranded_on_drain: false,
                 abandoned_in_flight: false,
                 local_launch_before_commit: false,
+                migration_epoch: 0,
+                peer_migration: [1; 2],
+                peer_mig_ack: [0; 2],
+                migration_while_active: false,
             }
         }
 
@@ -2724,6 +3209,9 @@ mod tests {
             ring.decision.0.store(self.decision_word, Ordering::SeqCst);
             ring.drain.0.store(self.drain, Ordering::SeqCst);
             ring.peer_exited.0.store(self.peer_exited, Ordering::SeqCst);
+            ring.migration_epoch
+                .0
+                .store(self.migration_epoch, Ordering::SeqCst);
             for p in 0..2 {
                 ring.peer_ack[p].0.store(self.peer_ack[p], Ordering::SeqCst);
             }
@@ -2735,16 +3223,18 @@ mod tests {
             self.decision_word = ring.decision.0.load(Ordering::SeqCst);
             self.drain = ring.drain.0.load(Ordering::SeqCst);
             self.peer_exited = ring.peer_exited.0.load(Ordering::SeqCst);
+            self.migration_epoch = ring.migration_epoch.0.load(Ordering::SeqCst);
             for p in 0..2 {
                 self.peer_ack[p] = ring.peer_ack[p].0.load(Ordering::SeqCst);
             }
         }
 
-        fn projection(&self) -> [usize; 18] {
+        fn projection(&self) -> [usize; 23] {
             let flags = usize::from(self.slot_write_conflict)
                 | (usize::from(self.stranded_on_drain) << 1)
                 | (usize::from(self.abandoned_in_flight) << 2)
-                | (usize::from(self.local_launch_before_commit) << 3);
+                | (usize::from(self.local_launch_before_commit) << 3)
+                | (usize::from(self.migration_while_active) << 4);
             [
                 self.prepare_epoch as usize,
                 (self.decision_word >> 1) as usize,
@@ -2764,6 +3254,11 @@ mod tests {
                 self.peer_ack[1] as usize,
                 self.peer_in_flight[1] as usize,
                 flags,
+                self.migration_epoch as usize,
+                self.peer_migration[0] as usize,
+                self.peer_mig_ack[0] as usize,
+                self.peer_migration[1] as usize,
+                self.peer_mig_ack[1] as usize,
             ]
         }
 
@@ -2777,7 +3272,7 @@ mod tests {
 
     struct LiveRingTrace {
         state: RingModelState,
-        edges: Vec<([usize; 18], [usize; 3], [usize; 18])>,
+        edges: Vec<([usize; 23], [usize; 3], [usize; 23])>,
         actions: HashSet<usize>,
     }
 
@@ -2857,7 +3352,7 @@ mod tests {
     }
 
     fn record_production_coordinate_step_edges(
-        edges: &mut BTreeSet<([usize; 18], [usize; 3], [usize; 18])>,
+        edges: &mut BTreeSet<([usize; 23], [usize; 3], [usize; 23])>,
     ) {
         let mut observed_actions = HashSet::new();
         let data = 1u64.to_le_bytes();
@@ -3544,12 +4039,14 @@ mod tests {
     #[test]
     fn dispatch_ring_matches_model_edges() {
         const MAX_EPOCHS: u64 = 3;
+        const MAX_MIGRATIONS: u64 = 1;
         let mut work = vec![RingModelState::initial()];
         let mut states = HashSet::new();
         let mut edges = BTreeSet::new();
         let mut observed_commit_after_drain = false;
         let mut observed_drain_with_in_flight = false;
         let mut observed_cancel_slot_reuse = false;
+        let mut observed_migration = false;
 
         while let Some(state) = work.pop() {
             let before = state.projection();
@@ -3571,6 +4068,10 @@ mod tests {
             assert!(
                 !state.local_launch_before_commit,
                 "peer commit must be published before local CUDA submission"
+            );
+            assert!(
+                !state.migration_while_active,
+                "KV migration must not run while frames are in flight"
             );
             for e in 1..=MAX_EPOCHS {
                 if (state.committed & (1 << (e - 1))) != 0 {
@@ -3703,6 +4204,40 @@ mod tests {
                         after.coord_phase = ModelCoordPhase::Draining;
                         emit(after, [8, 0, 0]);
                     }
+                    if !state.drain
+                        && !state.peer_exited
+                        && state.pending == 0
+                        && state.migration_epoch < MAX_MIGRATIONS
+                    {
+                        // 19. CoordPublishMigration
+                        let mut after = state.clone();
+                        let ring = after.hydrate_ring();
+                        ring.publish_migration(&[]);
+                        after.sync_from_ring(&ring);
+                        after.coord_phase = ModelCoordPhase::Migrating;
+                        observed_migration = true;
+                        let mig_epoch = after.migration_epoch as usize;
+                        emit(after, [19, mig_epoch, 0]);
+                    }
+                }
+                ModelCoordPhase::Migrating => {
+                    if !state.peer_exited
+                        && (0..2).all(|p| state.peer_mig_ack[p] == state.migration_epoch)
+                    {
+                        // 23. CoordCompleteMigration
+                        let mut after = state.clone();
+                        after.coord_phase = ModelCoordPhase::Idle;
+                        emit(after, [23, state.migration_epoch as usize, 0]);
+                    }
+                    if state.peer_exited {
+                        // 24. CoordFailMigration
+                        let mut after = state.clone();
+                        let ring = after.hydrate_ring();
+                        ring.request_drain();
+                        after.sync_from_ring(&ring);
+                        after.coord_phase = ModelCoordPhase::Draining;
+                        emit(after, [24, state.migration_epoch as usize, 0]);
+                    }
                 }
                 ModelCoordPhase::Draining => {}
             }
@@ -3720,19 +4255,29 @@ mod tests {
                 }
             }
 
-            // Peer transitions driven by production poll_next / mark_peer_ready / poll_decision / mark_peer_cancelled / drain_outstanding_frames.
+            // Peer transitions driven by production poll_loop_event / mark_peer_ready / poll_decision / mark_peer_cancelled / drain_outstanding_frames.
             for p in 0..2 {
                 let epoch = state.peer_epoch[p];
+                let migration = state.peer_migration[p];
                 match state.peer_phase[p] {
                     ModelPeerPhase::WaitingStep => {
-                        match ring_ro.poll_next(epoch) {
-                            Some(DispatchEvent::Step) => {
+                        match ring_ro.poll_loop_event(epoch, migration) {
+                            Some(LoopEvent::Step) => {
                                 // 2. PeerObserveStep
                                 let mut after = state.clone();
                                 after.peer_phase[p] = ModelPeerPhase::ReadingPrepare;
                                 emit(after, [2, p, epoch as usize]);
                             }
-                            Some(DispatchEvent::Drain) => {
+                            Some(LoopEvent::MigrateKvPages) => {
+                                // 20. PeerObserveMigration
+                                let mut after = state.clone();
+                                if state.peer_in_flight[p] != 0 {
+                                    after.migration_while_active = true;
+                                }
+                                after.peer_phase[p] = ModelPeerPhase::Migrating;
+                                emit(after, [20, p, migration as usize]);
+                            }
+                            Some(LoopEvent::Drain) => {
                                 // 13. PeerObserveStepDrain
                                 let mut after = state.clone();
                                 if epoch <= MAX_EPOCHS && (state.committed & (1 << (epoch - 1))) != 0 {
@@ -3743,6 +4288,26 @@ mod tests {
                             }
                             None => {}
                         }
+                    }
+                    ModelPeerPhase::Migrating => {
+                        // 21. PeerFinishMigration
+                        let mut after = state.clone();
+                        after.peer_phase[p] = ModelPeerPhase::WaitingStep;
+                        after.peer_migration[p] += 1;
+                        after.peer_mig_ack[p] = state.migration_epoch;
+                        emit(after, [21, p, state.migration_epoch as usize]);
+
+                        // 22. PeerFailMigration
+                        let mut after = state.clone();
+                        let ring = after.hydrate_ring();
+                        ring.mark_peer_exited();
+                        after.sync_from_ring(&ring);
+                        after.peer_phase[p] = if state.peer_in_flight[p] == 0 {
+                            ModelPeerPhase::Abandoned
+                        } else {
+                            ModelPeerPhase::Draining
+                        };
+                        emit(after, [22, p, state.migration_epoch as usize]);
                     }
                     ModelPeerPhase::ReadingPrepare => {
                         // 3. PeerValidateOk
@@ -3855,6 +4420,10 @@ mod tests {
         assert!(
             observed_cancel_slot_reuse,
             "exploration must exercise parity slot reuse after cancel while prior frame is in flight"
+        );
+        assert!(
+            observed_migration,
+            "exploration must exercise idle LoopEvent::MigrateKvPages migration"
         );
         record_production_coordinate_step_edges(&mut edges);
         println!(

@@ -411,7 +411,7 @@ fn official(
             }
             encoder.render_conversation(conversation)
         }
-        PromptEncoder::Jinja | PromptEncoder::TmlV0 => unreachable!(),
+        PromptEncoder::Jinja | PromptEncoder::TmlV0 | PromptEncoder::RawText => unreachable!(),
     })
 }
 
@@ -420,6 +420,16 @@ pub(super) fn render(
     messages: &[Json],
     options: &Map<String, Json>,
 ) -> Result<RenderedPrompt> {
+    Ok(render_with_prefix(frontend, messages, options, None, false)?.0)
+}
+
+pub(super) fn render_with_prefix(
+    frontend: &Frontend,
+    messages: &[Json],
+    options: &Map<String, Json>,
+    previous: Option<&super::RenderedPrefix>,
+    build_prefix: bool,
+) -> Result<(RenderedPrompt, Option<super::RenderedPrefix>, usize)> {
     let (conversation, assistant_hints, reasoning_effort_score) =
         conversation(frontend, messages, options)?;
     let rendered = official(
@@ -435,37 +445,6 @@ pub(super) fn render(
             _ => Err(invalid("image input requires a data URL")),
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut token_ids = Vec::new();
-    let mut offsets = Vec::new();
-    let mut start = 0;
-    let mut image_count = 0;
-    for range in &rendered.special_ranges {
-        frontend.push_ordinary(&rendered.prompt, start..range.start, &mut token_ids, &mut offsets)?;
-        let special = &rendered.prompt[range.clone()];
-        let id = if special == IMAGE_SPECIAL_TOKEN {
-            image_count += 1;
-            frontend.image_placeholder_token_id.ok_or_else(|| {
-                invalid("image inputs require a prepared image placeholder token ID")
-            })?
-        } else {
-            frontend.tokenizer.get_added_vocabulary().get_vocab().get(special).copied()
-                .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
-        };
-        token_ids.push(id);
-        offsets.push((range.start, range.end));
-        start = range.end;
-    }
-    frontend.push_ordinary(
-        &rendered.prompt,
-        start..rendered.prompt.len(),
-        &mut token_ids,
-        &mut offsets,
-    )?;
-    if image_count != image_sources.len() {
-        return Err(invalid(
-            "image placeholder count does not match image sources",
-        ));
-    }
     let mut checkpoint_hints = rendered.checkpoint_hints.clone();
     if assistant_hints.iter().any(|(_, hints)| !hints.is_empty()) {
         let assistant = SpecialToken::Assistant.default_str();
@@ -504,20 +483,272 @@ pub(super) fn render(
             return Err(invalid("rendered assistant message is missing"));
         }
     }
+    if checkpoint_hints.is_empty()
+        && !rendered.message_boundaries.windows(2).any(|w| w[0] > w[1])
+        && let Some(super::RenderedPrefix {
+            kind:
+                super::prefix::PrefixKind::Deepseek {
+                    text: prev_text,
+                    token_ids: prev_ids,
+                    special_cuts: prev_cuts,
+                    mark_ends: prev_marks,
+                },
+        }) = previous
+    {
+        let lcp = super::prefix::longest_common_prefix(
+            rendered.prompt.as_bytes(),
+            prev_text.as_bytes(),
+        );
+        let mut matched = 0usize;
+        let mut cut_byte = 0usize;
+        let mut cut_tok = 0usize;
+        let mut prefix_images = 0usize;
+        for (range, &(s_start, s_end, tok_end, is_image)) in
+            rendered.special_ranges.iter().zip(prev_cuts.iter())
+        {
+            if range.start != s_start
+                || range.end != s_end
+                || s_end > lcp
+                || tok_end > prev_ids.len()
+            {
+                break;
+            }
+            matched += 1;
+            cut_byte = s_end;
+            cut_tok = tok_end;
+            if is_image {
+                prefix_images += 1;
+            }
+        }
+        if matched > 0
+            && cut_tok > 0
+            && !rendered
+                .message_boundaries
+                .iter()
+                .filter(|&&b| b < cut_byte)
+                .any(|&b| prev_marks.binary_search_by_key(&b, |(m, _)| *m).is_err())
+        {
+            let mut special_cuts = if build_prefix {
+                let mut cuts = Vec::with_capacity(rendered.special_ranges.len());
+                cuts.extend_from_slice(&prev_cuts[..matched]);
+                cuts
+            } else {
+                Vec::new()
+            };
+            let (suffix_ids, suffix_offsets) = encode_deepseek_segment(
+                frontend,
+                &rendered.prompt,
+                &rendered.special_ranges[matched..],
+                DeepseekSegmentPrefix {
+                    start_byte: cut_byte,
+                    token_base: cut_tok,
+                    initial_images: prefix_images,
+                },
+                image_sources.len(),
+                build_prefix.then_some(&mut special_cuts),
+            )?;
+            let total_tokens = cut_tok + suffix_ids.len();
+            if let Some((mut message_boundaries, suffix_byte_marks)) =
+                super::prefix::resolve_prefix_marks(
+                    &rendered.message_boundaries,
+                    cut_byte,
+                    cut_tok,
+                    total_tokens,
+                    prev_marks,
+                )
+            {
+                let suffix_len = rendered.prompt.len() - cut_byte;
+                let suffix_boundary_tokens = super::boundaries::token_ends(
+                    &suffix_byte_marks,
+                    &[],
+                    &suffix_offsets,
+                    suffix_len,
+                )?;
+                for tok in suffix_boundary_tokens {
+                    let shifted = cut_tok + tok;
+                    if shifted < total_tokens && message_boundaries.last() != Some(&shifted) {
+                        message_boundaries.push(shifted);
+                    }
+                }
+                let mut token_ids = Vec::with_capacity(total_tokens);
+                token_ids.extend_from_slice(&prev_ids[..cut_tok]);
+                token_ids.extend_from_slice(&suffix_ids);
+                let next_prefix = build_prefix.then(|| {
+                    let suffix_marks = super::prefix::record_mark_ends(
+                        &suffix_byte_marks,
+                        &suffix_offsets,
+                        suffix_len,
+                    );
+                    let mut mark_ends: Vec<(usize, Option<usize>)> = prev_marks
+                        .iter()
+                        .copied()
+                        .filter(|&(b, _)| b < cut_byte)
+                        .collect();
+                    if rendered.message_boundaries.contains(&cut_byte) {
+                        mark_ends.push((cut_byte, Some(cut_tok)));
+                    }
+                    for (b, tok) in suffix_marks {
+                        mark_ends.push((b + cut_byte, tok.map(|t| t + cut_tok)));
+                    }
+                    super::RenderedPrefix {
+                        kind: super::prefix::PrefixKind::Deepseek {
+                            text: rendered.prompt.clone(),
+                            token_ids: token_ids.clone(),
+                            special_cuts,
+                            mark_ends,
+                        },
+                    }
+                });
+                return Ok((
+                    RenderedPrompt {
+                        text: rendered.prompt,
+                        token_ids,
+                        image_sources,
+                        image_checkpoint_hints: Vec::new(),
+                        ordinary: Vec::new(),
+                        message_boundaries,
+                    },
+                    next_prefix,
+                    cut_tok,
+                ));
+            }
+        }
+    }
+    let mut special_cuts = if build_prefix {
+        Vec::with_capacity(rendered.special_ranges.len())
+    } else {
+        Vec::new()
+    };
+    let (token_ids, offsets) = encode_deepseek_segment(
+        frontend,
+        &rendered.prompt,
+        &rendered.special_ranges,
+        DeepseekSegmentPrefix::default(),
+        image_sources.len(),
+        build_prefix.then_some(&mut special_cuts),
+    )?;
     let message_boundaries = super::boundaries::token_ends(
         &rendered.message_boundaries,
         &checkpoint_hints,
         &offsets,
         rendered.prompt.len(),
     )?;
-    Ok(RenderedPrompt {
-        text: rendered.prompt,
-        token_ids,
-        image_sources,
-        image_checkpoint_hints: Vec::new(),
-        ordinary: Vec::new(),
-        message_boundaries,
-    })
+    let next_prefix = build_prefix.then(|| {
+        let mark_ends = super::prefix::record_mark_ends(
+            &rendered.message_boundaries,
+            &offsets,
+            rendered.prompt.len(),
+        );
+        super::RenderedPrefix {
+            kind: super::prefix::PrefixKind::Deepseek {
+                text: rendered.prompt.clone(),
+                token_ids: token_ids.clone(),
+                special_cuts,
+                mark_ends,
+            },
+        }
+    });
+    Ok((
+        RenderedPrompt {
+            text: rendered.prompt,
+            token_ids,
+            image_sources,
+            image_checkpoint_hints: Vec::new(),
+            ordinary: Vec::new(),
+            message_boundaries,
+        },
+        next_prefix,
+        0,
+    ))
+}
+
+#[derive(Clone, Copy, Default)]
+struct DeepseekSegmentPrefix {
+    start_byte: usize,
+    token_base: usize,
+    initial_images: usize,
+}
+
+fn encode_deepseek_segment(
+    frontend: &Frontend,
+    prompt: &str,
+    special_ranges: &[std::ops::Range<usize>],
+    prefix: DeepseekSegmentPrefix,
+    expected_images: usize,
+    mut special_cuts: Option<&mut Vec<(usize, usize, usize, bool)>>,
+) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+    let mut special_ids = Vec::with_capacity(special_ranges.len());
+    let mut ordinary_spans = Vec::new();
+    let mut start = prefix.start_byte;
+    let mut image_count = prefix.initial_images;
+    let added = frontend.tokenizer.get_added_vocabulary().get_vocab();
+    for range in special_ranges {
+        if start < range.start {
+            ordinary_spans.push((&prompt[start..range.start], false));
+        }
+        let special = &prompt[range.clone()];
+        let is_image = special == IMAGE_SPECIAL_TOKEN;
+        let id = if is_image {
+            image_count += 1;
+            frontend.image_placeholder_token_id.ok_or_else(|| {
+                invalid("image inputs require a prepared image placeholder token ID")
+            })?
+        } else {
+            added
+                .get(special)
+                .copied()
+                .ok_or_else(|| invalid(format!("missing DeepSeek special token: {special}")))?
+        };
+        special_ids.push((id, is_image));
+        start = range.end;
+    }
+    if start < prompt.len() {
+        ordinary_spans.push((&prompt[start..], false));
+    }
+    if image_count != expected_images {
+        return Err(invalid(
+            "image placeholder count does not match image sources",
+        ));
+    }
+    let encoded = frontend.encode_spans(&ordinary_spans)?;
+    let total = special_ids.len() + encoded.total_tokens();
+    let mut token_ids = Vec::with_capacity(total);
+    let mut offsets = Vec::with_capacity(total);
+    let mut span_idx = 0usize;
+    let mut pos = prefix.start_byte;
+    for (range, (id, is_image)) in special_ranges.iter().zip(special_ids) {
+        if pos < range.start {
+            let (part_ids, part_offsets) = encoded.get(span_idx);
+            token_ids.extend_from_slice(part_ids);
+            offsets.extend(
+                part_offsets
+                    .iter()
+                    .map(|&(a, b)| (pos + a - prefix.start_byte, pos + b - prefix.start_byte)),
+            );
+            span_idx += 1;
+        }
+        token_ids.push(id);
+        offsets.push((range.start - prefix.start_byte, range.end - prefix.start_byte));
+        if let Some(cuts) = special_cuts.as_deref_mut() {
+            cuts.push((
+                range.start,
+                range.end,
+                prefix.token_base + token_ids.len(),
+                is_image,
+            ));
+        }
+        pos = range.end;
+    }
+    if pos < prompt.len() {
+        let (part_ids, part_offsets) = encoded.get(span_idx);
+        token_ids.extend_from_slice(part_ids);
+        offsets.extend(
+            part_offsets
+                .iter()
+                .map(|&(a, b)| (pos + a - prefix.start_byte, pos + b - prefix.start_byte)),
+        );
+    }
+    Ok((token_ids, offsets))
 }
 
 impl Frontend {

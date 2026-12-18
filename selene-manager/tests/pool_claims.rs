@@ -1382,9 +1382,14 @@ async fn a_restarted_manager_releases_its_regions_when_the_previous_runs_process
         .nth(19)
         .unwrap()
         .to_owned();
+    let pidns = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata("/proc/self/ns/pid").unwrap();
+        format!("pidns={}:{}", meta.dev(), meta.ino())
+    };
     std::fs::write(
         host.shm_directory().join("holders"),
-        format!("{} {start}\n", child.0.id()),
+        format!("{} {start} {pidns}\n", child.0.id()),
     )
     .unwrap();
     host.run();

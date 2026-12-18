@@ -5,9 +5,10 @@
  */
 
 use super::*;
+use super::encode::{duration_ms, finite_ratio};
 use crate::{
     output::{Event, Termination},
-    server::inference::{Input, Part, RawPrompt, ToolChoice, template_messages},
+    server::{inference::{Input, Part, RawPrompt, ToolChoice, template_messages}, runtime::RequestTimings},
 };
 use serde_json::{Value, json};
 
@@ -86,6 +87,36 @@ fn custom_tool_encoder(tool_choice: ToolChoice) -> Encoder {
     )]));
     encoder
 }
+fn request_timings(
+    first_step_ns: Option<u64>,
+    first_token_ns: Option<u64>,
+    last_token_ns: Option<u64>,
+    offered_drafts: u64,
+    accepted_drafts: u64,
+) -> RequestTimings {
+    RequestTimings {
+        first_step_ns,
+        first_token_ns,
+        last_token_ns,
+        offered_drafts,
+        accepted_drafts,
+    }
+}
+
+fn assert_finite_numbers(value: &Value) {
+    for key in [
+        "prompt_ms",
+        "prompt_per_token_ms",
+        "prompt_per_second",
+        "predicted_ms",
+        "predicted_per_token_ms",
+        "predicted_per_second",
+    ] {
+        assert!(value[key].is_number(), "{key}: {}", value[key]);
+        assert!(value[key].as_f64().is_some_and(f64::is_finite), "{key}: {}", value[key]);
+    }
+}
+
 fn events() -> Vec<Event> {
     vec![
         Event::Reasoning("考え".into()),
@@ -519,6 +550,8 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                     tag_separator: separator.into(),
                     open: String::new(),
                     close: String::new(),
+                    args_marker: String::new(),
+                    call_id_marker: String::new(),
                 });
                 let mut parser = OutputPipeline::new(OutputConfig {
                     syntax,
@@ -665,6 +698,8 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut parser = OutputPipeline::new(OutputConfig {
             syntax,
@@ -778,7 +813,7 @@ fn disabled_parallel_calls_stop_before_the_second_call_is_emitted() {
                         Event::Content("after second".into()),
                     ]);
                     let frames = enc.apply(0, first).unwrap();
-                    assert_eq!(enc.tool_limit_reached, !parallel);
+                    assert_eq!(enc.tool_limit_reached(0), !parallel);
                     if !parallel {
                         assert!(!format!("{frames:?}").contains("second"));
                         assert!(enc.apply(0, vec![Event::Content("ignored".into())]).unwrap().is_empty());
@@ -867,6 +902,28 @@ fn response_history_retains_reasoning_calls_results_and_namespaces() {
     assert_eq!(native[0]["reasoning_content"], "Think");
     assert_eq!(native[0]["tool_calls"][0]["id"], "c");
     assert_eq!(native[1]["tool_call_id"], "c");
+}
+#[test]
+fn responses_history_uses_summary_only_when_reasoning_text_is_empty() {
+    for (text, expected) in [("", "Check café hours"), ("Read the sign", "Read the sign")] {
+        let req = request(
+            Protocol::Responses,
+            json!({"input": [
+                {"role":"user", "content":"When does the café open?"},
+                {"type":"reasoning",
+                 "content":[{"type":"reasoning_text", "text":""}, {"type":"reasoning_text", "text":text}],
+                 "summary":[{"type":"summary_text", "text":"Check café hours"}]},
+                {"role":"assistant", "content":"At nine."},
+                {"role":"user", "content":"And on Sundays?"}
+            ]}),
+        );
+        let Input::Conversation(messages) = req.input else {
+            panic!()
+        };
+        let native = template_messages(&messages, ToolChoice::Auto, &[], true).unwrap();
+        assert_eq!(native[1]["reasoning_content"], expected);
+        assert_eq!(native[1]["content"], "At nine.");
+    }
 }
 #[test]
 fn messages_accept_webp_image_sources() {
@@ -1006,9 +1063,11 @@ fn all_completion_prompt_forms_and_choice_counts() {
 fn unsupported_controls_are_rejected_before_generation() {
     for field in [
         json!({"store":true}),
-        json!({"previous_response_id":"r"}),
         json!({"conversation":"c"}),
         json!({"background":true}),
+        json!({"previous_response_id":""}),
+        json!({"store":"yes"}),
+        json!({"generate":"no"}),
         json!({"tool_choice":{"type":"function","name":"lookup"}}),
         json!({"truncation":"auto"}),
         json!({"tools":[{"type":"custom","name":"f","strict":true}]}),
@@ -1021,6 +1080,37 @@ fn unsupported_controls_are_rejected_before_generation() {
             .extend(field.as_object().unwrap().clone());
         assert!(decode(Protocol::Responses, body, false).is_err());
     }
+    let stateful = decode(
+        Protocol::Responses,
+        json!({
+            "instructions": "Be brief.",
+            "previous_response_id": "resp-1",
+            "store": false,
+            "generate": false,
+            "input": [{"type": "function_call_output", "call_id": "c1", "output": "ok"}]
+        }),
+        false,
+    )
+    .unwrap();
+    assert!(!stateful.generate);
+    assert_eq!(stateful.previous_response_id.as_deref(), Some("resp-1"));
+    assert_eq!(stateful.instructions.as_deref(), Some("Be brief."));
+    let Input::Conversation(delta) = stateful.request.input else {
+        panic!("expected conversation input");
+    };
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].role, inference::Role::Tool);
+
+    let empty_delta = decode(
+        Protocol::Responses,
+        json!({"previous_response_id": "resp-1"}),
+        false,
+    )
+    .unwrap();
+    assert!(empty_delta.generate);
+    assert_eq!(empty_delta.previous_response_id.as_deref(), Some("resp-1"));
+    assert!(matches!(empty_delta.request.input, Input::Conversation(ref m) if m.is_empty()));
+
     for field in [
         json!({"suffix":"tail"}),
         json!({"best_of":2}),
@@ -1189,6 +1279,65 @@ fn messages_stream_reconstructs_ordered_buffered_blocks() {
     assert_eq!(json!(blocks), expected["content"]);
     assert_eq!(frames.last().unwrap().data["type"], "message_stop");
 }
+
+#[test]
+fn chat_usage_excludes_tool_calls_before_a_thinking_frame() {
+    use crate::{
+        output::{OutputConfig, OutputPipeline, tagged},
+        server::output::{Decoder, tests::frontend},
+    };
+
+    let pieces = [
+        "<|message_model|>",
+        "lookup",
+        "<|content_invoke_tool_json|>",
+        r#"{"name":"lookup","args":{"q":"café"}}"#,
+        "<|end_message|>",
+        "<|content_thinking|>",
+        "Plan",
+    ];
+    let frontend = frontend(&pieces);
+    let mut contracts: Value = serde_json::from_str(include_str!(
+        "../../../tests/support/contracts/inkling2_frontend.json"
+    ))
+    .unwrap();
+    let config = OutputConfig {
+        syntax: serde_json::from_value(contracts["text"].take()).unwrap(),
+        control_tokens: [0, 2, 4, 5]
+            .map(|id| (id, pieces[id as usize].into()))
+            .to_vec(),
+        content: tagged::OutputConfig {
+            start: tagged::OutputStart::RecipientFrame,
+            structured: false,
+            tools: vec![json!({"function":{"name":"lookup"}})],
+        },
+    };
+    let mut decoder = Decoder::<OutputPipeline>::new(&frontend, &[], Some(config));
+    let mut enc = encoder(Protocol::Chat);
+    let tokens = [0, 1, 2, 3, 4, 0, 5, 6, 4];
+    for token in tokens {
+        enc.apply(0, decoder.push(token).unwrap()).unwrap();
+    }
+    enc.apply(0, decoder.finish(Termination::Eos).unwrap())
+        .unwrap();
+    enc.report_reasoning_tokens(0, decoder.reasoning_tokens());
+    let frames = enc
+        .finish(0, Termination::Eos, tokens.len() as u32, 0, None)
+        .unwrap();
+    let response = enc.response();
+    let message = &response["choices"][0]["message"];
+    assert_eq!(
+        message["tool_calls"][0]["function"]["arguments"],
+        r#"{"q":"café"}"#
+    );
+    assert_eq!(message["reasoning_content"], "Plan");
+    let usage = &response["usage"];
+    assert_eq!(usage["completion_tokens"], tokens.len());
+    // The thinking frame contributes its two headers and the token spelling "Plan".
+    assert_eq!(usage["completion_tokens_details"]["reasoning_tokens"], 3);
+    assert_eq!(&frames[frames.len() - 2].data["usage"], usage);
+}
+
 #[test]
 fn chat_usage_reports_reasoning_tokens_and_completions_omits_them() {
     let mut chat = encoder(Protocol::Chat);
@@ -1266,6 +1415,45 @@ fn responses_stream_has_stable_ids_sequence_and_terminal_output() {
         .is_ok()
     );
 }
+
+#[test]
+fn responses_failure_preserves_completed_output_items() {
+    let mut enc = custom_tool_encoder(ToolChoice::Auto);
+    let _ = enc.start();
+    let call = |index, input: &str| {
+        [
+            Event::ToolBegin {
+                index,
+                name: "lookup".into(),
+                id: None,
+            },
+            Event::ToolArguments {
+                index,
+                text: json!({"input": input}).to_string(),
+            },
+            Event::ToolEnd { index },
+        ]
+    };
+    let mut first = vec![Event::Reasoning("Check the city".into())];
+    first.extend(call(0, "SELECT city"));
+    let frames = enc.apply(0, first).unwrap();
+    let done: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame.event.as_deref() == Some("response.output_item.done"))
+        .map(|frame| &frame.data["item"])
+        .collect();
+    assert_eq!(done[0]["content"][0]["text"], "Check the city");
+    assert_eq!(done[1]["input"], "SELECT city");
+
+    let error = enc.apply(0, call(1, "SELECT *").into()).unwrap_err();
+    let failed = enc.failure(&error);
+    assert_eq!(failed.event.as_deref(), Some("response.failed"));
+    let output = &failed.data["response"]["output"];
+    assert_eq!(&output[0], done[0]);
+    assert_eq!(&output[1], done[1]);
+    assert_ne!(output[2]["status"], "completed");
+}
+
 #[test]
 fn thinking_markers_round_trip_and_foreign_opaque_history_is_rejected() {
     let mut encoder = encoder(Protocol::Messages);
@@ -1286,6 +1474,240 @@ fn thinking_markers_round_trip_and_foreign_opaque_history_is_rejected() {
         .is_err()
     );
 }
+#[test]
+fn final_timings_report_counts_rates_and_protocol_placement() {
+    for protocol in [
+        Protocol::Chat,
+        Protocol::Completions,
+        Protocol::Messages,
+        Protocol::Responses,
+    ] {
+        let mut enc = encoder(protocol);
+        enc.report_timings(0, request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 7, 5));
+        let frames = enc.finish(0, Termination::Eos, 5, 9, None).unwrap();
+        let expected = json!({
+            "cache_n": 9,
+            "prompt_n": 8,
+            "prompt_ms": 10.0,
+            "prompt_per_token_ms": 1.25,
+            "prompt_per_second": 800.0,
+            "predicted_n": 5,
+            "predicted_ms": 20.0,
+            "predicted_per_token_ms": 5.0,
+            "predicted_per_second": 200.0,
+            "draft_n": 7,
+            "draft_n_accepted": 5,
+        });
+        assert_eq!(enc.complete_response()["timings"], expected);
+        match protocol {
+            Protocol::Chat | Protocol::Completions => {
+                assert_eq!(frames[frames.len() - 2].data["timings"], expected);
+                assert_eq!(frames[frames.len() - 2].data["choices"], json!([]));
+                assert!(frames.last().unwrap().done);
+                assert!(frames.last().unwrap().data.get("timings").is_none());
+            }
+            Protocol::Messages => {
+                let delta = frames.iter().find(|frame| frame.data["type"] == "message_delta").unwrap();
+                assert_eq!(delta.data["timings"], expected);
+            }
+            Protocol::Responses => {
+                let terminal = frames.last().unwrap();
+                assert_eq!(terminal.data["timings"], expected);
+                assert!(terminal.data["response"].get("timings").is_none());
+                let mut incomplete = encoder(protocol);
+                incomplete.report_timings(0, request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 7, 5));
+                let frames = incomplete.finish(0, Termination::OutputLimit, 5, 9, None).unwrap();
+                let terminal = frames.last().unwrap();
+                assert_eq!(terminal.data["type"], "response.incomplete");
+                assert_eq!(terminal.data["timings"], expected);
+                assert!(terminal.data["response"].get("timings").is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn final_choice_carries_timings_when_stream_usage_is_not_requested() {
+    for protocol in [Protocol::Chat, Protocol::Completions] {
+        let mut enc = encoder(protocol);
+        enc.include_usage = false;
+        enc.report_timings(0, request_timings(Some(1), Some(2), Some(3), 0, 0));
+        let frames = enc.finish(0, Termination::Eos, 2, 4, None).unwrap();
+        assert_eq!(frames[0].data["timings"]["cache_n"], 4);
+        assert_eq!(frames[0].data["choices"][0]["finish_reason"], "stop");
+        assert!(frames[0].data.get("usage").is_none());
+        assert!(frames.last().unwrap().done);
+        assert!(frames.last().unwrap().data.get("timings").is_none());
+    }
+}
+
+#[test]
+fn multi_choice_and_multi_prompt_completions_omit_timings() {
+    // n = 2 (including max_tokens = 1 zero-decode case) omits timings.
+    let mut multi_choice = Encoder::new(
+        Protocol::Completions,
+        "test".into(),
+        "model".into(),
+        1,
+        2,
+        vec![PromptUsage { tokens: 17, image_tokens: 0 }],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    multi_choice.report_timings(0, request_timings(Some(1_000_000), Some(10_000_000), Some(10_000_000), 2, 1));
+    multi_choice.report_timings(1, request_timings(Some(2_000_000), Some(20_000_000), Some(20_000_000), 5, 3));
+    let f0 = multi_choice.finish(0, Termination::OutputLimit, 1, 4, None).unwrap();
+    let f1 = multi_choice.finish(1, Termination::OutputLimit, 1, 4, None).unwrap();
+    assert!(f0.iter().chain(&f1).all(|frame| frame.data.get("timings").is_none()));
+    assert!(multi_choice.complete_response().get("timings").is_none());
+
+    // Batched prompts (prompts.len() = 2, n = 1) omits timings.
+    let mut multi_prompt = Encoder::new(
+        Protocol::Completions,
+        "test".into(),
+        "model".into(),
+        1,
+        1,
+        vec![
+            PromptUsage { tokens: 10, image_tokens: 0 },
+            PromptUsage { tokens: 10_000, image_tokens: 0 },
+        ],
+        vec![],
+        ToolChoice::Auto,
+        true,
+        false,
+        json!({}),
+    );
+    multi_prompt.report_timings(0, request_timings(Some(0), Some(1_000_000), Some(2_000_000), 0, 0));
+    multi_prompt.report_timings(1, request_timings(Some(1_000_000), Some(501_000_000), Some(510_000_000), 0, 0));
+    let p0 = multi_prompt.finish(0, Termination::Eos, 2, 0, None).unwrap();
+    let p1 = multi_prompt.finish(1, Termination::Eos, 2, 0, None).unwrap();
+    assert!(p0.iter().chain(&p1).all(|frame| frame.data.get("timings").is_none()));
+    assert!(multi_prompt.complete_response().get("timings").is_none());
+}
+
+#[test]
+fn parallel_tool_limit_preserves_timings_while_ordinary_cancel_omits_it() {
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        let mut tool_stopped = encoder(protocol);
+        tool_stopped.set_tool_limit_reached(0, true);
+        tool_stopped.report_timings(
+            0,
+            request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 4, 3),
+        );
+        let frames = tool_stopped
+            .finish(0, Termination::Cancelled, 5, 9, None)
+            .unwrap();
+        let response = tool_stopped.complete_response();
+        assert_eq!(response["timings"]["cache_n"], 9);
+        assert_eq!(response["timings"]["prompt_n"], 8);
+        assert_eq!(response["timings"]["predicted_n"], 5);
+        assert_eq!(response["timings"]["draft_n"], 4);
+        assert_eq!(response["timings"]["draft_n_accepted"], 3);
+        let terminal = frames
+            .iter()
+            .rev()
+            .find(|frame| !frame.done && frame.event.as_deref() != Some("message_stop"))
+            .unwrap();
+        assert_eq!(terminal.data["timings"], response["timings"]);
+
+        let mut tool_errored = encoder(protocol);
+        tool_errored.set_tool_limit_reached(0, true);
+        tool_errored.report_timings(
+            0,
+            request_timings(Some(1_000_000), Some(11_000_000), Some(31_000_000), 4, 3),
+        );
+        let err_frames = tool_errored
+            .finish(0, Termination::ExecutionError, 5, 9, None)
+            .unwrap();
+        assert!(tool_errored.complete_response().get("timings").is_none());
+        assert!(err_frames.iter().all(|frame| frame.data.get("timings").is_none()));
+    }
+}
+
+#[test]
+fn zero_decode_and_missing_endpoint_responses_omit_timings() {
+    for (first_step, first_token, last_token, generated, cached) in [
+        // Score-only prefill / token-1 guard termination with prompt_n > 0 must not fabricate prompt_ms = 0.0.
+        (Some(1_000_000), None, None, 0, 0),
+        (Some(1_000_000), None, None, 0, 17),
+        // Missing first_step_ns also lacks both endpoints of prompt_ms.
+        (None, Some(11_000_000), Some(11_000_000), 1, 0),
+    ] {
+        for protocol in [
+            Protocol::Chat,
+            Protocol::Completions,
+            Protocol::Messages,
+            Protocol::Responses,
+        ] {
+            let mut enc = encoder(protocol);
+            enc.report_timings(0, request_timings(first_step, first_token, last_token, 0, 0));
+            let frames = enc
+                .finish(0, Termination::OutputLimit, generated, cached, None)
+                .unwrap();
+            assert!(enc.complete_response().get("timings").is_none());
+            assert!(frames.iter().all(|frame| frame.data.get("timings").is_none()));
+        }
+    }
+}
+
+#[test]
+fn zero_decode_and_nonfinite_guards_emit_finite_zero_rates() {
+    for (first_token, last_token, generated) in [
+        (Some(11_000_000), Some(11_000_000), 1),
+        (Some(11_000_000), Some(9_000_000), 2),
+    ] {
+        let mut enc = encoder(Protocol::Chat);
+        enc.report_timings(0, request_timings(Some(1_000_000), first_token, last_token, 0, 0));
+        enc.finish(0, Termination::OutputLimit, generated, 17, None).unwrap();
+        let timings = enc.complete_response()["timings"].clone();
+        assert_eq!(timings["cache_n"], 17);
+        assert_eq!(timings["prompt_n"], 0);
+        assert_eq!(timings["prompt_per_token_ms"], 0.0);
+        assert_eq!(timings["prompt_per_second"], 0.0);
+        assert_eq!(timings["predicted_per_token_ms"], 0.0);
+        assert_eq!(timings["predicted_per_second"], 0.0);
+        assert!(timings.get("draft_n").is_none());
+        assert!(timings.get("draft_n_accepted").is_none());
+        assert_finite_numbers(&timings);
+    }
+    assert_eq!(duration_ms(Some(2), Some(1)), 0.0);
+    assert_eq!(finite_ratio(1.0, 0.0), 0.0);
+    assert_eq!(finite_ratio(f64::NAN, 1.0), 0.0);
+    assert_eq!(finite_ratio(f64::INFINITY, 1.0), 0.0);
+    assert_eq!(finite_ratio(f64::MAX, f64::MIN_POSITIVE), 0.0);
+}
+
+#[test]
+fn cancelled_failed_and_unobserved_responses_omit_timings() {
+    for protocol in [
+        Protocol::Chat,
+        Protocol::Completions,
+        Protocol::Messages,
+        Protocol::Responses,
+    ] {
+        let mut unobserved = encoder(protocol);
+        let frames = unobserved.finish(0, Termination::Eos, 1, 0, None).unwrap();
+        assert!(unobserved.complete_response().get("timings").is_none());
+        assert!(frames.iter().all(|frame| frame.data.get("timings").is_none()));
+
+        let mut cancelled = encoder(protocol);
+        cancelled.report_timings(0, request_timings(Some(1), Some(2), Some(3), 2, 1));
+        let frames = cancelled.finish(0, Termination::Cancelled, 1, 0, None).unwrap();
+        assert!(cancelled.complete_response().get("timings").is_none());
+        assert!(frames.iter().all(|frame| frame.data.get("timings").is_none()));
+
+        let mut failed = encoder(protocol);
+        failed.report_timings(0, request_timings(Some(1), Some(2), Some(3), 2, 1));
+        let failure = failed.failure(&crate::Error::from("test failure"));
+        assert!(failure.data.get("timings").is_none());
+        assert!(failure.data["response"].get("timings").is_none());
+    }
+}
+
 #[test]
 fn usage_reports_uncached_partial_and_full_prefix_reuse() {
     for protocol in [
@@ -1950,7 +2372,79 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
     .unwrap();
     assert!(resp_ok.request.tools[0].strict);
 
-    // Reject strict:true without parameters, non-bool strict, or strict on custom tools
+    let msg_ok = decode(
+        Protocol::Messages,
+        json!({
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {
+                    "name": "lookup",
+                    "strict": true,
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "required": ["q"],
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "type": "custom",
+                    "name": "lookup_custom_client",
+                    "strict": true,
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"n": {"type": "integer", "minimum": 1}},
+                        "required": ["n"],
+                        "additionalProperties": false
+                    }
+                }
+            ]
+        }),
+        false,
+    )
+    .unwrap();
+    assert!(msg_ok.request.tools[0].strict);
+    assert!(msg_ok.request.tools[1].strict);
+
+    // Exact decimal raw-JSON scanning works for Messages input_schema too.
+    let msg_raw = br#"{
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "name": "bounded",
+            "strict": true,
+            "input_schema": {
+                "type": "object",
+                "properties": {"x": {"type": "integer", "minimum": 9007199254740993}},
+                "required": ["x"],
+                "additionalProperties": false
+            }
+        }]
+    }"#;
+    let mut msg_bounded = decode(
+        Protocol::Messages,
+        serde_json::from_slice(msg_raw).unwrap(),
+        false,
+    )
+    .unwrap();
+    super::attach_raw_strict_tool_parameters(
+        Protocol::Messages,
+        msg_raw,
+        &mut msg_bounded.request.tools,
+    )
+    .unwrap();
+    assert!(msg_bounded.request.tools[0].raw_parameters.is_some());
+    assert!(
+        crate::server::request::compile_strict_validators_requiring_raw(
+            &compiler,
+            &msg_bounded.request
+        )
+        .is_err(),
+        "unrepresentable >2^53 integer bound must be rejected on Messages strict tools"
+    );
+
+    // Reject strict:true without parameters/input_schema, non-bool strict, or strict on Responses custom tools
     for (protocol, bad_body) in [
         (
             Protocol::Chat,
@@ -1972,6 +2466,14 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             Protocol::Responses,
             json!({"input":"hi","tools":[{"type":"custom","name":"f","strict":true}]}),
         ),
+        (
+            Protocol::Messages,
+            json!({"max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","strict":true}]}),
+        ),
+        (
+            Protocol::Messages,
+            json!({"max_tokens":64,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","strict":"yes","input_schema":{"type":"object"}}]}),
+        ),
     ] {
         assert!(
             decode(protocol, bad_body.clone(), false).is_err(),
@@ -1989,7 +2491,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
         "required": ["a", "b"],
         "additionalProperties": false
     });
-    for protocol in [Protocol::Chat, Protocol::Responses] {
+    for protocol in [Protocol::Chat, Protocol::Responses, Protocol::Messages] {
         let make_enc = || {
             let validator = crate::grammar::strict::validate_strict_tool_schema(
                 &compiler, "lookup", &schema,
@@ -2077,6 +2579,13 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             .unwrap();
         assert!(!end_frames.is_empty());
         enc.finish(0, Termination::Eos, 8, 0, None).unwrap();
+        if protocol == Protocol::Messages {
+            let resp = enc.response();
+            assert_eq!(resp["stop_reason"], "tool_use");
+            assert_eq!(resp["content"][0]["type"], "tool_use");
+            assert_eq!(resp["content"][0]["name"], "lookup");
+            assert_eq!(resp["content"][0]["input"], json!({"a": "ok", "b": 12}));
+        }
 
         // Validation must not convert a generated integer through binary64.
         let mut enc = make_enc();
@@ -2162,12 +2671,20 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
             .unwrap();
         assert!(held.is_empty());
         enc.finish(0, Termination::OutputLimit, 8, 0, None).unwrap();
-        if protocol == Protocol::Chat {
-            assert_eq!(enc.response()["choices"][0]["finish_reason"], "length");
-            assert!(enc.response()["choices"][0]["message"]["tool_calls"].is_null());
-        } else {
-            assert_eq!(enc.response()["status"], "incomplete");
-            assert!(enc.response()["output"].as_array().unwrap().is_empty());
+        match protocol {
+            Protocol::Chat => {
+                assert_eq!(enc.response()["choices"][0]["finish_reason"], "length");
+                assert!(enc.response()["choices"][0]["message"]["tool_calls"].is_null());
+            }
+            Protocol::Responses => {
+                assert_eq!(enc.response()["status"], "incomplete");
+                assert!(enc.response()["output"].as_array().unwrap().is_empty());
+            }
+            Protocol::Messages => {
+                assert_eq!(enc.response()["stop_reason"], "max_tokens");
+                assert!(enc.response()["content"].as_array().unwrap().is_empty());
+            }
+            Protocol::Completions => unreachable!(),
         }
     }
 }
@@ -2344,6 +2861,8 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                 tag_separator: case.separator.into(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             OutputPipeline::new(OutputConfig {
                 syntax,
@@ -2571,6 +3090,8 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                 tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             OutputPipeline::new(OutputConfig {
                 syntax,
@@ -2738,7 +3259,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             single.apply(0, ev1).unwrap();
             let ev2 = parser.finish(Termination::Eos).unwrap();
             single.apply(0, ev2).unwrap();
-            assert!(single.tool_limit_reached, "{} {protocol:?}", case.name);
+            assert!(single.tool_limit_reached(0), "{} {protocol:?}", case.name);
             single.finish(0, Termination::Eos, 12, 0, None).unwrap();
             let single_resp = single.response();
             match protocol {
@@ -4164,6 +4685,8 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     let mut parser = OutputPipeline::new(OutputConfig {
         syntax,
@@ -4355,4 +4878,162 @@ fn a_truncated_call_does_not_satisfy_a_required_tool_choice() {
             );
         }
     }
+}
+
+#[test]
+fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers() {
+    let chat_body = |n: Value, best_of: Option<Value>| {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "n": n,
+        });
+        if let Some(best_of) = best_of {
+            body["best_of"] = best_of;
+        }
+        body
+    };
+    assert_eq!(
+        decode(Protocol::Chat, chat_body(json!(1), None), false)
+            .unwrap()
+            .request
+            .choices,
+        1
+    );
+    assert_eq!(
+        decode(Protocol::Chat, chat_body(json!(3), Some(json!(3))), false)
+            .unwrap()
+            .request
+            .choices,
+        3
+    );
+    assert!(decode(Protocol::Chat, chat_body(json!(0), None), false).is_err());
+    assert!(decode(Protocol::Chat, chat_body(json!(2), Some(json!(3))), false).is_err());
+    assert!(
+        decode(
+            Protocol::Messages,
+            json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "n": 2}),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        decode(
+            Protocol::Responses,
+            json!({"input": "hi", "n": 2}),
+            false
+        )
+        .is_err()
+    );
+
+    // Buffered + streamed Chat n = 2 with parallel_tool_calls: false isolates
+    // choice 0's tool-limit stop from choice 1 and preserves choice-0 cached usage.
+    let mut enc = Encoder::new(
+        Protocol::Chat,
+        "chat-multi".into(),
+        "model".into(),
+        1,
+        2,
+        vec![PromptUsage {
+            tokens: 20,
+            image_tokens: 0,
+        }],
+        tools(),
+        ToolChoice::Auto,
+        false,
+        true,
+        json!({}),
+    );
+    let start0 = enc.start();
+    assert_eq!(start0.len(), 1);
+    assert_eq!(start0[0].data["choices"][0]["index"], 0);
+    assert_eq!(
+        start0[0].data["choices"][0]["delta"],
+        json!({"role": "assistant", "content": ""})
+    );
+    let start1 = enc.start_choice(1);
+    assert_eq!(start1.data["choices"][0]["index"], 1);
+    assert_eq!(
+        start1.data["choices"][0]["delta"],
+        json!({"role": "assistant", "content": ""})
+    );
+    assert!(start1.data["usage"].is_null());
+
+    // Choice 0 emits two tool calls -> hits parallel_tool_calls=false limit.
+    let mut c0_events = events();
+    c0_events.extend([
+        Event::ToolBegin {
+            index: 1,
+            name: "lookup".into(),
+            id: Some("second".into()),
+        },
+        Event::ToolArguments {
+            index: 1,
+            text: "{}".into(),
+        },
+        Event::ToolEnd { index: 1 },
+    ]);
+    enc.apply(0, c0_events).unwrap();
+    assert!(enc.tool_limit_reached(0));
+    assert!(!enc.tool_limit_reached(1));
+
+    // Choice 1 remains unaffected and emits reasoning + text content.
+    let c1_frames = enc
+        .apply(
+            1,
+            vec![
+                Event::Reasoning("plan".into()),
+                Event::Content("answer".into()),
+            ],
+        )
+        .unwrap();
+    assert!(!c1_frames.is_empty());
+    assert!(c1_frames.iter().all(|f| f.data["choices"][0]["index"] == 1));
+    assert!(!enc.tool_limit_reached(1));
+
+    enc.report_reasoning_tokens(0, 2);
+    enc.report_reasoning_tokens(1, 3);
+    enc.report_timings(
+        0,
+        request_timings(Some(1_000_000), Some(11_000_000), Some(21_000_000), 0, 0),
+    );
+    enc.report_timings(
+        1,
+        request_timings(Some(12_000_000), Some(15_000_000), Some(25_000_000), 0, 0),
+    );
+    // Choice 0 reports 5 cached prompt tokens; choice 1 reports 20 (sibling reuse).
+    let f0 = enc.finish(0, Termination::Cancelled, 6, 5, None).unwrap();
+    assert!(f0.iter().all(|f| !f.done));
+    assert_eq!(f0[0].data["choices"][0]["index"], 0);
+    assert_eq!(f0[0].data["choices"][0]["finish_reason"], "tool_calls");
+
+    let f1 = enc.finish(1, Termination::Eos, 4, 20, None).unwrap();
+    assert_eq!(f1[0].data["choices"][0]["index"], 1);
+    assert_eq!(f1[0].data["choices"][0]["finish_reason"], "stop");
+    assert_eq!(f1[1].data["choices"], json!([]));
+    assert_eq!(f1[1].data["usage"]["prompt_tokens"], 20);
+    assert_eq!(f1[1].data["usage"]["completion_tokens"], 10);
+    assert_eq!(f1[1].data["usage"]["total_tokens"], 30);
+    assert_eq!(f1[1].data["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+    assert_eq!(
+        f1[1].data["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        5
+    );
+    assert!(f1[1].data.get("timings").is_none());
+    assert!(f1[2].done);
+    assert_eq!(enc.cached_tokens(), 5);
+
+    let resp = enc.complete_response();
+    assert!(resp.get("timings").is_none());
+    let choices = resp["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(choices[0]["index"], 0);
+    assert_eq!(choices[0]["finish_reason"], "tool_calls");
+    assert_eq!(choices[0]["message"]["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(choices[1]["index"], 1);
+    assert_eq!(choices[1]["finish_reason"], "stop");
+    assert_eq!(choices[1]["message"]["reasoning_content"], "plan");
+    assert_eq!(choices[1]["message"]["content"], "answer");
+    assert_eq!(resp["usage"]["prompt_tokens"], 20);
+    assert_eq!(resp["usage"]["completion_tokens"], 10);
+    assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
 }

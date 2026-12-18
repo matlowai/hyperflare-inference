@@ -100,6 +100,69 @@ impl PutBytes for PinBytes {
         }
         Ok(sums)
     }
+
+    fn chain_records(&self) -> Option<Vec<crate::pool::HostRecord>> {
+        Some(self.pin.chain().records.clone())
+    }
+
+    fn record_packed_offer(&self, record: usize) -> Option<crate::shared::wire::PackedOffer> {
+        self.pin.packed_offer_for(record)
+    }
+
+    fn record_literal_offer(
+        &mut self,
+        record: usize,
+    ) -> Result<Option<crate::shared::wire::PackedOffer>> {
+        self.pin.literal_packed_offer_for(record)
+    }
+
+    fn fill_packed(
+        &mut self,
+        first_page: u64,
+        page_count: u32,
+        row: bool,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let records = self.pin.chain().records.clone();
+        let last = records
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| Error::new("the chain to write is empty"))?;
+        let total_pages: u64 = records.iter().map(|r| u64::from(r.pages)).sum();
+        let end = first_page
+            .checked_add(u64::from(page_count))
+            .ok_or_else(|| Error::new("packed put window exceeds chain pages"))?;
+        if end > total_pages || (row && end != total_pages) {
+            return Err(Error::new("packed put window exceeds chain pages"));
+        }
+        let (mut base, mut offset) = (0u64, 0usize);
+        for (index, record) in records.iter().enumerate() {
+            let from = first_page.max(base);
+            let to = end.min(base + u64::from(record.pages));
+            let count = to.saturating_sub(from) as u32;
+            let with_row = row && index == last;
+            if count > 0 || with_row {
+                let first = if count > 0 {
+                    record.first_page + (from - base) as u32
+                } else {
+                    record.first_page + record.pages
+                };
+                let window = HostWindow {
+                    record: index as u32,
+                    first_page: first,
+                    page_count: count,
+                    row: with_row,
+                };
+                let n = self.pin.read_packed(&window, &mut dst[offset..])?;
+                offset += n;
+            }
+            base += u64::from(record.pages);
+        }
+        if offset != dst.len() {
+            return Err(Error::new("the window is larger than its records"));
+        }
+        Ok(offset)
+    }
 }
 
 struct Move {
@@ -766,6 +829,11 @@ mod tests {
         assert_eq!(&dst[..20], packed_p3.as_slice());
         assert_eq!(&dst[20..44], packed_p4.as_slice());
         assert_eq!(&dst[44..], packed_row.as_slice());
+        // Nonterminal row-only fill_packed fails closed while terminal (5, 0, true) succeeds.
+        let mut row_dst = vec![0u8; 16];
+        assert!(bytes.fill_packed(4, 0, true, &mut row_dst).is_err());
+        assert_eq!(bytes.fill_packed(5, 0, true, &mut row_dst).unwrap(), 16);
+        assert_eq!(row_dst.as_slice(), packed_row.as_slice());
 
         // 2. Reverse ordering (packed parent + raw child): `packed_offer()` returns None
         //    and raw suffix fill for the raw child succeeds cleanly.

@@ -81,13 +81,35 @@ retire only when all ranks agree on epochs, consumed tokens, and status; a 120-s
 deadline bounds stranded collectives, and frame, graph, and collective owners stay live until
 all referencing ranks complete.
 
-At most two steps are outstanding: a second step enters only after the first commits and both
-allow pipelining (`can_submit_pending` in [`protocol.rs`](../helios/src/execution/threaded/protocol.rs)
-and `GraphKind::pipelines()` in [`manifest.rs`](../helios/src/execution/manifest.rs):
-`Decode`, `Speculative`, and `Prefill`). Non-terminal `Prefill` pipelines only when
-`plan_requires_feedback` ([`scheduler.rs`](../helios/src/scheduler.rs)) is false (no grammar
-constraint, active age-priced stream, prompt logprobs, feedback-requiring checkpoint capture,
-stale/probe cost, or barrier); all other operations require an empty window.
+At most two steps are outstanding: a second step enters only after the first commits and is
+non-blocking (`can_submit_pending_step` / `step_requires_empty_queue` in
+[`protocol.rs`](../helios/src/execution/threaded/protocol.rs) and `GraphKind::pipelines()` in
+[`manifest.rs`](../helios/src/execution/manifest.rs): `Decode`, `Speculative`, and `Prefill`).
+While an age-priced stream is active, `Prefill` requires an empty window and blocks following
+work until completion so the scheduler can reprice requests using observed service. Otherwise
+non-terminal `Prefill` pipelines when `plan_requires_feedback` in
+[`scheduler.rs`](../helios/src/scheduler.rs) is false. `TerminalPrefill` and sampling
+`Prefill` tail chunks set `blocks_following = true` (`plan_requires_feedback = true`) while
+setting `requires_empty_queue = false` (`plan_requires_empty_queue = false`) so they may chain
+behind a committed non-feedback `Prefill` frame when no synchronous grammar constraint,
+active age-priced stream, prompt-logprobs barrier, already-armed checkpoint capture,
+completion input, or probe is active. A stale prefill cost alone does not force a drain.
+
+The state-lifecycle graphs `Init`, `Restore`, `Resume`, and `Snapshot`
+(`GraphKind::chains_on_disjoint_slots`) always set `blocks_following = true`. To chain
+behind one committed non-blocking `Decode`, `Speculative`, or `Prefill` frame, the scheduler
+requires disjoint request slots, a fresh state step cost, no completion inputs, no probe,
+and no synchronous grammar constraint on the state step's lanes. The scheduler clears
+`requires_empty_queue` and the protocol checks the predecessor kind
+(`trailing_barrier_accepts_predecessor`). A chained frame passes
+through the same peer readiness and `Commit` publication as any other step before rank zero
+launches it, and every rank replays both frames in order on its model stream. All other
+blocking operations require an empty window;
+single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and multi-process
+`RankPeers::Processes` (`TensorParallelExecutor`) all enforce the same split
+`(requires_empty_queue, blocks_following)` rules via `can_submit_pending_step` and
+`step_requires_empty_queue`. Multi-process ranks advertise these admission rules through
+rank-control protocol version 12, so mixed-build ranks fail `HELLO` before serving.
 
 ## 4. Execution modes and preparation diagnostics
 

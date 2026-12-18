@@ -295,17 +295,17 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
-fn responses_messages(body: &Value) -> Result<Vec<Message>> {
-    let mut messages = vec![];
-    if present(body, "instructions") {
-        messages.push(Message {
-            role: Role::System,
-            parts: vec![Part::Text(field(body, "instructions")?.into())],
-            phase: None,
-        });
-    }
+fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
+    let instructions = if present(body, "instructions") {
+        Some(field(body, "instructions")?.to_owned())
+    } else {
+        None
+    };
+    let mut messages: Vec<Message> = vec![];
     let items = if let Some(text) = body["input"].as_str() {
         vec![json!({"role":"user","content":text})]
+    } else if allow_empty_input && !present(body, "input") {
+        vec![]
     } else {
         array(body, "input")?.to_vec()
     };
@@ -352,19 +352,48 @@ fn responses_messages(body: &Value) -> Result<Vec<Message>> {
                     is_error: flag(&item, "is_error", false)?,
                 }],
             ),
+            "agent_message" => {
+                if present(&item, "author") {
+                    field(&item, "author")?;
+                }
+                if present(&item, "recipient") {
+                    field(&item, "recipient")?;
+                }
+                let has_encrypted = present(&item, "encrypted_content")
+                    || item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part.get("type").and_then(Value::as_str)
+                                    == Some("encrypted_content")
+                                    || present(part, "encrypted_content")
+                            })
+                        });
+                if has_encrypted {
+                    return Err(unsupported(
+                        "encrypted agent_message content cannot be rendered",
+                    ));
+                }
+                (
+                    Role::User,
+                    plain_parts(&item["content"], Protocol::Responses)?,
+                )
+            }
             "reasoning" => {
-                let source = item
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| item.get("summary").and_then(Value::as_array));
                 let mut parts = vec![];
-                if let Some(source) = source {
+                for key in ["content", "summary"] {
+                    let Some(source) = item.get(key).and_then(Value::as_array) else {
+                        continue;
+                    };
                     for part in source {
                         let text = field(part, "text")?;
                         if !text.is_empty() {
                             parts.push(Part::Reasoning(text.into()));
                         }
+                    }
+                    if !parts.is_empty() {
+                        break;
                     }
                 }
                 if parts.is_empty() && present(&item, "encrypted_content") {
@@ -391,7 +420,7 @@ fn responses_messages(body: &Value) -> Result<Vec<Message>> {
             });
         }
     }
-    Ok(messages)
+    Ok((instructions, messages))
 }
 fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
     if protocol == Protocol::Messages && present(v, "type") && v["type"] != "custom" {
@@ -406,9 +435,9 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
         v
     };
     let strict = flag(definition, "strict", false)?;
-    if strict && (custom || protocol == Protocol::Messages) {
+    if strict && custom {
         return Err(unsupported(
-            "strict tool schemas are supported only on Chat Completions and Responses function tools",
+            "strict tool schemas are not supported on Responses custom tools",
         ));
     }
     let grammar = if custom && present(v, "format") && v["format"]["type"] != "text" {
@@ -559,6 +588,14 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             .extend(ids.into_iter().map(|id| vec![id]));
     }
     options.ignore_eos = flag(body, "ignore_eos", false)?;
+    if let Some(salt) = body.get("cache_salt").filter(|v| !v.is_null()) {
+        let salt = salt
+            .as_str()
+            .ok_or("cache_salt must be a string")?;
+        if !salt.is_empty() {
+            options.cache_salt = Some(salt.to_owned());
+        }
+    }
     let (has_format, text_format) = if protocol == Protocol::Responses {
         if let Some((constraint, echoed)) = responses_text_format(body)? {
             options.constraint = constraint;
@@ -985,16 +1022,15 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         &body,
         &["logit_bias", "guided_json"],
     )?;
+    let mut previous_response_id = None;
+    let mut generate = true;
     if protocol == Protocol::Responses {
-        reject(
-            &body,
-            &[
-                "previous_response_id",
-                "conversation",
-                "background",
-                "store",
-            ],
-        )?;
+        reject(&body, &["conversation", "background", "store"])?;
+        generate = flag(&body, "generate", true)?;
+        previous_response_id = optional_id(&body, "previous_response_id")?;
+        if previous_response_id.as_deref() == Some("") {
+            return Err("previous_response_id must be a nonempty string".into());
+        }
         if present(&body, "truncation") && body["truncation"] != "disabled" {
             return Err(unsupported("automatic truncation is not supported"));
         }
@@ -1033,7 +1069,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         })
         .transpose()?
         .unwrap_or(1);
-    if protocol != Protocol::Completions && choices != 1 {
+    if !matches!(protocol, Protocol::Completions | Protocol::Chat) && choices != 1 {
         return Err("n must be 1".into());
     }
     if present(&body, "best_of") && body["best_of"].as_u64() != Some(choices as u64) {
@@ -1125,6 +1161,7 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         return Err("max_tokens is required".into());
     }
     let mut checkpoint_hints = Vec::new();
+    let mut instructions = None;
     let input = match protocol {
         Protocol::Chat => Input::Conversation(chat_messages(&body)?),
         Protocol::Messages => {
@@ -1137,7 +1174,24 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             }
             Input::Conversation(messages)
         }
-        Protocol::Responses => Input::Conversation(responses_messages(&body)?),
+        Protocol::Responses => {
+            let (inst, mut messages) =
+                responses_messages(&body, previous_response_id.is_some())?;
+            if previous_response_id.is_none()
+                && let Some(ref text) = inst
+            {
+                messages.insert(
+                    0,
+                    Message {
+                        role: Role::System,
+                        parts: vec![Part::Text(text.clone())],
+                        phase: None,
+                    },
+                );
+            }
+            instructions = inst;
+            Input::Conversation(messages)
+        }
         Protocol::Completions => Input::Raw(raw_prompts(&body["prompt"])?),
     };
     options.logprobs = logprobs;
@@ -1175,6 +1229,9 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         observation,
         metadata: body.get("metadata").cloned().unwrap_or_else(|| json!({})),
         text_format,
+        previous_response_id,
+        generate,
+        instructions,
     })
 }
 
@@ -1186,9 +1243,12 @@ pub(crate) fn attach_raw_strict_tool_parameters(
     if !tools.iter().any(|t| t.strict && t.declared_parameters) {
         return Ok(());
     }
-    if !matches!(protocol, Protocol::Chat | Protocol::Responses) {
+    if !matches!(
+        protocol,
+        Protocol::Chat | Protocol::Responses | Protocol::Messages
+    ) {
         return Err(unsupported(
-            "strict tool schemas are supported only on Chat Completions and Responses function tools",
+            "strict tool schemas are supported only on Chat Completions, Responses function tools, and Messages tools",
         ));
     }
     let raw = std::str::from_utf8(raw_bytes)
@@ -1254,8 +1314,8 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                         .get("function")
                         .and_then(|v| crate::grammar::strict::raw_json_object_fields(v))
                         .ok_or("failed to scan strict chat tool function object")?,
-                    Protocol::Responses => entry,
-                    Protocol::Completions | Protocol::Messages => unreachable!(),
+                    Protocol::Responses | Protocol::Messages => entry,
+                    Protocol::Completions => unreachable!(),
                 };
                 let raw_name = definition
                     .get("name")
@@ -1264,8 +1324,13 @@ pub(crate) fn attach_raw_strict_tool_parameters(
                 if raw_name != tool.name {
                     return Err("strict tool name mismatch while scanning request JSON".into());
                 }
+                let schema_key = if protocol == Protocol::Messages {
+                    "input_schema"
+                } else {
+                    "parameters"
+                };
                 let params = definition
-                    .get("parameters")
+                    .get(schema_key)
                     .ok_or("missing strict tool parameters in raw request JSON")?;
                 tool.raw_parameters = Some((*params).to_owned());
             }
@@ -1611,6 +1676,7 @@ mod native_prompt_tests {
                 max_images: 2,
                 patches_per_feature: 4,
                 patch_capacities: vec![geometry.patches],
+                patch_features: 0,
             };
             config.contract.frontend.image_layout = Some(layout);
             config.contract.frontend.position_dimensions = if layout == ImageLayoutKind::Qwen {
@@ -1920,7 +1986,7 @@ mod native_prompt_tests {
         config.contract.graphs.push(crate::model::contract::GraphContract { tuned_bindings: vec![],
             graph: "score".into(), kind: crate::model::contract::GraphOperation::ScoredPrefill,
             inputs: vec![], state: vec![], state_rows_per_request: 1,
-            draft_cursor: None, embedding_tables: vec![], pending_token: None,
+            draft_cursor: None, embedding_tables: vec![], pending_token: None, outputs: vec![],
         });
         let completion = decode(Protocol::Completions,
             json!({"prompt":[7,42],"max_tokens":0,"prompt_logprobs":0}), false).unwrap();
@@ -3108,5 +3174,1090 @@ mod native_prompt_tests {
                 .contains("stop cannot be combined with stop_token_ids or stop_token_sequences"),
             "{mixed_stop_err}"
         );
+    }
+
+    #[test]
+    fn responses_agent_message_decodes_plaintext_as_user_and_rejects_encrypted() {
+        let payload = "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nInspect helios/src/server/protocol/decode.rs.";
+        let decoded = decode(
+            Protocol::Responses,
+            json!({
+                "instructions": "You are a subagent.",
+                "input": [
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "Ready."}]},
+                    {
+                        "type": "agent_message",
+                        "id": "amsg_1",
+                        "author": "/root",
+                        "recipient": "/root/worker",
+                        "content": [{"type": "input_text", "text": payload}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "turn_1"}
+                    },
+                    {
+                        "type": "agent_message",
+                        "author": "/root/worker",
+                        "recipient": "/root",
+                        "content": [
+                            {"type": "input_text", "text": "Part 1. "},
+                            {"type": "input_text", "text": "Part 2."}
+                        ]
+                    },
+                    {
+                        "type": "agent_message",
+                        "content": "Plain shorthand"
+                    }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let Input::Conversation(messages) = &decoded.request.input else {
+            panic!("expected conversation input");
+        };
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[2].role, Role::User);
+        assert_eq!(messages[2].parts, vec![Part::Text(payload.into())]);
+        assert_eq!(messages[3].role, Role::User);
+        assert_eq!(
+            messages[3].parts,
+            vec![Part::Text("Part 1. ".into()), Part::Text("Part 2.".into())]
+        );
+        assert_eq!(messages[4].role, Role::User);
+        assert_eq!(messages[4].parts, vec![Part::Text("Plain shorthand".into())]);
+
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+        let prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(!prepared.prompt.tokens.is_empty());
+
+        for encrypted_item in [
+            json!({
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/worker",
+                "content": [
+                    {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": "opaque"}
+                ]
+            }),
+            json!({
+                "type": "agent_message",
+                "content": [{"type": "encrypted_content", "encrypted_content": "opaque"}]
+            }),
+            json!({
+                "type": "agent_message",
+                "content": [{"type": "input_text", "text": "plain"}],
+                "encrypted_content": "opaque"
+            }),
+        ] {
+            let err = decode(
+                Protocol::Responses,
+                json!({"input": [encrypted_item]}),
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected unsupported feature error, got {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("encrypted agent_message content cannot be rendered"),
+                "{err}"
+            );
+        }
+
+        for (bad_item, expected) in [
+            (
+                json!({"type": "agent_message", "author": 42, "content": "hi"}),
+                "author must be a string",
+            ),
+            (
+                json!({"type": "agent_message", "recipient": ["worker"], "content": "hi"}),
+                "recipient must be a string",
+            ),
+            (
+                json!({"type": "agent_message", "content": 123}),
+                "content must be text or an array",
+            ),
+        ] {
+            let err = decode(Protocol::Responses, json!({"input": [bad_item]}), false)
+                .err()
+                .unwrap();
+            assert!(
+                !matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected invalid request error, got {err:?}"
+            );
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn messages_strict_tools_and_responses_custom_grammars_compile_generation_grammars() {
+        const APPLY_PATCH_LARK: &str = "\
+start: begin_patch hunk+ end_patch
+begin_patch: \"*** Begin Patch\" LF
+end_patch: \"*** End Patch\" LF?
+hunk: add_hunk
+add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
+%import common.LF
+";
+        let (ds_frontend, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV41);
+        let tml_frontend = tml_frontend(false);
+        let tml_eos = tml_frontend
+            .tokenizer()
+            .token_to_id("<|content_model_end_sampling|>")
+            .unwrap();
+        let mut tml_config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        tml_config.contract.vocabulary = tml_frontend.tokenizer().get_vocab_size(true);
+        tml_config.contract.input_vocabulary = tml_config.contract.vocabulary;
+        let contracts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/contracts/inkling2_frontend.json");
+        let contracts: Value =
+            serde_json::from_slice(&std::fs::read(contracts_path).unwrap()).unwrap();
+        tml_config.contract.frontend = serde_json::from_value(contracts["text"].clone()).unwrap();
+        tml_config.eos_token_ids = vec![tml_eos];
+        let tml_compiler = GrammarCompiler::new(
+            tml_frontend.tokenizer(),
+            tml_config.contract.vocabulary,
+            &tml_config.eos_token_ids,
+            &crate::model::reasoning_delimiter_tokens(&tml_frontend, &tml_config.contract.frontend)
+                .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Anthropic Messages strict: true + output_config.format + disable_parallel_tool_use.
+        let msg_body = json!({
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "Look up Berlin."}],
+            "tools": [{
+                "name": "get_weather",
+                "description": "Weather lookup",
+                "strict": true,
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer", "minimum": 1, "maximum": 7}
+                    },
+                    "required": ["city", "days"],
+                    "additionalProperties": false
+                }
+            }],
+            "tool_choice": {"type": "any", "disable_parallel_tool_use": true},
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"summary": {"type": "string"}},
+                        "required": ["summary"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        });
+        let msg_raw = serde_json::to_vec(&msg_body).unwrap();
+        for (frontend, compiler, config) in [
+            (&ds_frontend, &ds_compiler, &ds_config),
+            (&tml_frontend, &tml_compiler, &tml_config),
+        ] {
+            let mut decoded = decode(Protocol::Messages, msg_body.clone(), false).unwrap();
+            attach_raw_strict_tool_parameters(
+                Protocol::Messages,
+                &msg_raw,
+                &mut decoded.request.tools,
+            )
+            .unwrap();
+            crate::server::request::compile_strict_validators_requiring_raw(
+                compiler,
+                &decoded.request,
+            )
+            .unwrap();
+            let prepared = crate::server::request::prepare_validated_inference(
+                frontend,
+                None,
+                compiler,
+                config,
+                &decoded.request,
+                0,
+                false,
+                None,
+            )
+            .unwrap();
+            assert!(
+                prepared.prompt.grammar.is_some(),
+                "Messages strict tool must compile a generation grammar"
+            );
+        }
+
+        // 2. Responses custom tool Lark grammar (Codex apply_patch) on DSML and TMLv0.
+        let custom_tools = json!([
+            {
+                "type": "function",
+                "name": "exec_command",
+                "strict": false,
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+            },
+            {
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a file patch.",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": APPLY_PATCH_LARK
+                }
+            }
+        ]);
+        // DSML compiles generation-time RequestGrammar when apply_patch is active (auto/required/named),
+        // and skips tool grammar when tool_choice is none or selects only the free tool.
+        for (tool_choice, expect_grammar) in [
+            (json!("auto"), true),
+            (json!("required"), true),
+            (json!({"type": "custom", "name": "apply_patch"}), true),
+            (json!({"type": "function", "name": "exec_command"}), false),
+            (json!("none"), false),
+        ] {
+            let decoded = decode(
+                Protocol::Responses,
+                json!({
+                    "input": "Edit notes.txt",
+                    "tools": custom_tools,
+                    "tool_choice": tool_choice
+                }),
+                false,
+            )
+            .unwrap();
+            let prepared = crate::server::request::prepare_inference(
+                &ds_frontend,
+                None,
+                &ds_compiler,
+                &ds_config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.prompt.grammar.is_some(),
+                expect_grammar,
+                "DSML custom Lark tool_choice={tool_choice}"
+            );
+        }
+
+        // TMLv0 compiles generation-time grammar for custom regex tools, while keeping
+        // post-completion validation (no generation grammar) for standalone custom Lark tools.
+        let tml_lark = decode(
+            Protocol::Responses,
+            json!({"input": "Edit notes.txt", "tools": custom_tools}),
+            false,
+        )
+        .unwrap();
+        let tml_lark_prepared = crate::server::request::prepare_inference(
+            &tml_frontend,
+            None,
+            &tml_compiler,
+            &tml_config,
+            &tml_lark.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(tml_lark_prepared.prompt.grammar.is_none());
+
+        let tml_regex = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Record ID-42",
+                "tools": [{
+                    "type": "custom",
+                    "name": "record_id",
+                    "format": {"type": "grammar", "syntax": "regex", "definition": "ID-[0-9]+"}
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+        let tml_regex_prepared = crate::server::request::prepare_inference(
+            &tml_frontend,
+            None,
+            &tml_compiler,
+            &tml_config,
+            &tml_regex.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(tml_regex_prepared.prompt.grammar.is_some());
+
+        // Unsupported tool syntaxes (e.g. GemmaCall) keep post-validation fallback for standalone
+        // custom tool grammars without failing admission.
+        let mut gemma_config = ds_config.clone();
+        gemma_config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
+            kind: crate::model::contract::ToolParserKind::GemmaCall,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let gemma_lark = decode(
+            Protocol::Responses,
+            json!({"input": "Edit notes.txt", "tools": custom_tools}),
+            false,
+        )
+        .unwrap();
+        let gemma_prepared = crate::server::request::prepare_inference(
+            &ds_frontend,
+            None,
+            &ds_compiler,
+            &gemma_config,
+            &gemma_lark.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(gemma_prepared.prompt.grammar.is_none());
+    }
+
+    #[test]
+    fn token_segments_json_schema_and_delimited_args_pipeline_end_to_end() {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding};
+        use sha2::{Digest, Sha256};
+
+        const TEMPLATE: &str = r#"{%- set ns = namespace(segments=[], calls=[], next_message=0, emitted_settings=false, saw_non_system=false) -%}
+{%- macro emit(text, special=false, image_index=none) -%}
+    {%- if text | string -%}
+        {%- if image_index is not none -%}
+            {%- set ns.segments = ns.segments + [{'text': text | string, 'allow_special': special, 'image_index': image_index}] -%}
+        {%- else -%}
+            {%- set ns.segments = ns.segments + [{'text': text | string, 'allow_special': special}] -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro emit_content(group, force_img_first=false, allow_images=true) -%}
+    {%- set acc = namespace(parts=[], cur_text='') -%}
+    {%- for m in group -%}
+        {%- set msg_sep = namespace(needed=(acc.cur_text != '')) -%}
+        {%- if m.content is string -%}
+            {%- if m.content != '' -%}
+                {%- set acc.cur_text = acc.cur_text + ('\n\n' if msg_sep.needed else '') + m.content -%}
+            {%- endif -%}
+        {%- elif m.content is sequence -%}
+            {%- for chunk in m.content -%}
+                {%- if chunk is mapping and chunk.type in ['image', 'image_url'] -%}
+                    {%- if not allow_images -%}
+                        {{- raise_exception('Images are not allowed in this message role') -}}
+                    {%- endif -%}
+                    {%- if acc.cur_text != '' -%}
+                        {%- set acc.parts = acc.parts + [{'type': 'text', 'text': acc.cur_text}] -%}
+                        {%- set acc.cur_text = '' -%}
+                    {%- endif -%}
+                    {%- set img_idx = chunk.image_index if chunk.image_index is defined else none -%}
+                    {%- set acc.parts = acc.parts + [{'type': 'image', 'image_index': img_idx}] -%}
+                    {%- set msg_sep.needed = false -%}
+                {%- elif chunk is mapping and chunk.type == 'text' -%}
+                    {%- set t = chunk.text | default('', true) -%}
+                    {%- if t != '' -%}
+                        {%- set acc.cur_text = acc.cur_text + ('\n\n' if (acc.cur_text != '' and msg_sep.needed) else '') + t -%}
+                        {%- set msg_sep.needed = false -%}
+                    {%- endif -%}
+                {%- elif chunk is string -%}
+                    {%- if chunk != '' -%}
+                        {%- set acc.cur_text = acc.cur_text + ('\n\n' if (acc.cur_text != '' and msg_sep.needed) else '') + chunk -%}
+                        {%- set msg_sep.needed = false -%}
+                    {%- endif -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- if acc.cur_text != '' -%}
+        {%- set acc.parts = acc.parts + [{'type': 'text', 'text': acc.cur_text}] -%}
+    {%- endif -%}
+    {%- set ordered = acc.parts -%}
+    {%- if force_img_first and ordered | length >= 2 and ordered[-1].type == 'image' -%}
+        {%- set prefix = namespace(all_text=true) -%}
+        {%- for part in ordered[:-1] -%}
+            {%- if part.type != 'text' -%}
+                {%- set prefix.all_text = false -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if prefix.all_text -%}
+            {%- set ordered = [ordered[-1]] + ordered[:-1] -%}
+        {%- endif -%}
+    {%- endif -%}
+    {%- for part in ordered -%}
+        {%- if part.type == 'image' -%}
+            {{- emit('[IMG]', true, part.image_index) -}}
+        {%- else -%}
+            {{- emit(part.text, false) -}}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endmacro -%}
+{%- if reasoning_effort is defined and reasoning_effort is not none -%}
+    {%- if reasoning_effort == 'xhigh' -%}
+        {%- set effort = 'max' -%}
+    {%- elif reasoning_effort in ['low', 'high', 'max'] -%}
+        {%- set effort = reasoning_effort -%}
+    {%- else -%}
+        {{- raise_exception('reasoning_effort must be one of low, high, max') -}}
+    {%- endif -%}
+{%- elif enable_thinking is defined and enable_thinking is false -%}
+    {%- set effort = 'low' -%}
+{%- else -%}
+    {%- set effort = 'high' -%}
+{%- endif -%}
+{%- set schema_ns = namespace(value=none) -%}
+{%- if json_schema is defined and json_schema is not none -%}
+    {%- set schema_ns.value = json_schema -%}
+{%- elif response_format is defined and response_format is not none -%}
+    {%- if response_format is string and response_format == 'json_object' -%}
+        {%- set schema_ns.value = {'anyOf': [{'type': 'object'}, {'type': 'array'}]} -%}
+    {%- elif response_format is mapping -%}
+        {%- if response_format.type == 'json_object' -%}
+            {%- set schema_ns.value = {'anyOf': [{'type': 'object'}, {'type': 'array'}]} -%}
+        {%- elif response_format.type == 'json_schema' and response_format.json_schema is mapping and response_format.json_schema.schema is defined -%}
+            {%- set schema_ns.value = response_format.json_schema.schema -%}
+        {%- endif -%}
+    {%- endif -%}
+{%- endif -%}
+{%- set settings_obj = {'json_schema': schema_ns.value, 'reasoning_effort': effort} if schema_ns.value is not none else {'reasoning_effort': effort} -%}
+{%- set norm_tools = namespace(items=[]) -%}
+{%- if tools is defined and tools -%}
+    {%- for tool in tools -%}
+        {%- set fn = tool.function if tool is mapping and tool.function is defined and tool.function is mapping else tool -%}
+        {%- set fn_obj = {'name': fn.name, 'description': fn.description | default('', true), 'parameters': fn.parameters | default({}, true)} -%}
+        {%- set norm_tools.items = norm_tools.items + [{'type': tool.type | default('function', true), 'function': fn_obj}] -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- macro emit_tools_and_settings() -%}
+    {%- if norm_tools.items -%}
+        {{- emit('[AVAILABLE_TOOLS]', true) -}}
+        {{- emit(norm_tools.items | tojson(ensure_ascii=false), false) -}}
+        {{- emit('[/AVAILABLE_TOOLS]', true) -}}
+    {%- endif -%}
+    {{- emit('[MODEL_SETTINGS]', true) -}}
+    {{- emit(settings_obj | tojson(ensure_ascii=false), false) -}}
+    {{- emit('[/MODEL_SETTINGS]', true) -}}
+    {%- set ns.emitted_settings = true -%}
+{%- endmacro -%}
+{{- emit('<s>', true) -}}
+{%- for m in messages -%}
+    {%- if loop.index0 >= ns.next_message -%}
+        {%- if m.role == 'system' -%}
+            {{- emit('[SYSTEM_PROMPT]', true) -}}
+            {{- emit_content([m], false, false) -}}
+            {{- emit('[/SYSTEM_PROMPT]', true) -}}
+            {%- set ns.next_message = loop.index0 + 1 -%}
+            {%- mark ns.segments | length -%}
+        {%- elif m.role == 'user' -%}
+            {%- set ns.saw_non_system = true -%}
+            {%- set run = namespace(group=[], done=false) -%}
+            {%- for item in messages[loop.index0:] -%}
+                {%- if not run.done and item.role == 'user' -%}
+                    {%- set run.group = run.group + [item] -%}
+                {%- else -%}
+                    {%- set run.done = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set ns.next_message = loop.index0 + run.group | length -%}
+            {%- if not ns.emitted_settings -%}
+                {{- emit_tools_and_settings() -}}
+                {%- mark ns.segments | length -%}
+            {%- endif -%}
+            {{- emit('[INST]', true) -}}
+            {{- emit_content(run.group, true, true) -}}
+            {{- emit('[/INST]', true) -}}
+            {%- mark ns.segments | length -%}
+        {%- elif m.role == 'assistant' -%}
+            {%- set ns.saw_non_system = true -%}
+            {%- set run = namespace(group=[], done=false) -%}
+            {%- for item in messages[loop.index0:] -%}
+                {%- if not run.done and item.role == 'assistant' -%}
+                    {%- set run.group = run.group + [item] -%}
+                {%- else -%}
+                    {%- set run.done = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set ns.next_message = loop.index0 + run.group | length -%}
+            {%- if not ns.emitted_settings -%}
+                {{- emit_tools_and_settings() -}}
+                {%- mark ns.segments | length -%}
+            {%- endif -%}
+            {%- set r_ns = namespace(text='') -%}
+            {%- for item in run.group -%}
+                {%- set r_val = item.reasoning_content if item.reasoning_content is defined and item.reasoning_content is not none else (item.reasoning if item.reasoning is defined and item.reasoning is not none else '') -%}
+                {%- if r_val != '' -%}
+                    {%- set r_ns.text = r_ns.text + ('\n\n' if r_ns.text != '' else '') + r_val -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if r_ns.text != '' -%}
+                {{- emit('[THINK]', true) -}}
+                {{- emit(r_ns.text, false) -}}
+                {{- emit('[/THINK]', true) -}}
+            {%- endif -%}
+            {%- for item in run.group -%}
+                {%- if item.content is sequence and item.content is not string -%}
+                    {%- for chunk in item.content -%}
+                        {%- if chunk is mapping and chunk.type == 'thinking' and chunk.thinking is defined and chunk.thinking is not none -%}
+                            {{- emit('[THINK]', true) -}}
+                            {{- emit(chunk.thinking | string, false) -}}
+                            {{- emit('[/THINK]', true) -}}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {{- emit_content(run.group, false, false) -}}
+            {%- set call_ns = namespace(items=[]) -%}
+            {%- for item in run.group -%}
+                {%- if item.tool_calls is defined and item.tool_calls -%}
+                    {%- for call in item.tool_calls -%}
+                        {%- set call_ns.items = call_ns.items + [call] -%}
+                    {%- endfor -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set ns.calls = call_ns.items -%}
+            {%- for call in call_ns.items -%}
+                {%- set fn = call.function if call is mapping and call.function is defined and call.function is mapping else call -%}
+                {{- emit('[TOOL_CALLS]', true) -}}
+                {{- emit(fn.name | string, false) -}}
+                {{- emit('[ARGS]', true) -}}
+                {%- if fn.arguments is defined and fn.arguments is not none -%}
+                    {%- if fn.arguments is string -%}
+                        {%- if fn.arguments == '' -%}
+                            {{- emit('{}', false) -}}
+                        {%- else -%}
+                            {{- emit((fn.arguments | fromjson) | tojson(ensure_ascii=false), false) -}}
+                        {%- endif -%}
+                    {%- else -%}
+                        {{- emit(fn.arguments | tojson(ensure_ascii=false), false) -}}
+                    {%- endif -%}
+                {%- else -%}
+                    {{- emit('{}', false) -}}
+                {%- endif -%}
+            {%- endfor -%}
+            {{- emit('</s>', true) -}}
+            {%- mark ns.segments | length -%}
+        {%- elif m.role == 'tool' -%}
+            {%- set ns.saw_non_system = true -%}
+            {%- set run = namespace(items=[], done=false) -%}
+            {%- for result in messages[loop.index0:] -%}
+                {%- if not run.done and result.role == 'tool' -%}
+                    {%- set found = namespace(position=none) -%}
+                    {%- set result_id = result.tool_call_id if result.tool_call_id is defined and result.tool_call_id is not none else (result.id if result.id is defined and result.id is not none else none) -%}
+                    {%- for call in ns.calls -%}
+                        {%- if found.position is none and result_id is not none and call.id is defined and call.id is not none and result_id | string == call.id | string -%}
+                            {%- set found.position = loop.index0 -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    {%- set pos = found.position if found.position is not none else (ns.calls | length + run.items | length) -%}
+                    {%- set run.items = run.items + [{'position': pos, 'message': result}] -%}
+                {%- else -%}
+                    {%- set run.done = true -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- set ns.next_message = loop.index0 + run.items | length -%}
+            {%- set ns.calls = [] -%}
+            {%- if not ns.emitted_settings -%}
+                {{- emit_tools_and_settings() -}}
+                {%- mark ns.segments | length -%}
+            {%- endif -%}
+            {%- for item in run.items | sort(attribute='position') -%}
+                {{- emit('[TOOL_RESULTS]', true) -}}
+                {{- emit_content([item.message], true, true) -}}
+                {{- emit('[/TOOL_RESULTS]', true) -}}
+                {%- mark ns.segments | length -%}
+            {%- endfor -%}
+        {%- else -%}
+            {{- raise_exception('Unsupported message role: ' + m.role | string) -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if not ns.emitted_settings -%}
+    {{- emit_tools_and_settings() -}}
+    {%- mark ns.segments | length -%}
+{%- endif -%}
+{%- if not ns.saw_non_system -%}
+    {{- emit('[INST]', true) -}}
+    {{- emit('[/INST]', true) -}}
+    {%- mark ns.segments | length -%}
+{%- endif -%}
+{{- ns.segments | tojson(ensure_ascii=false) -}}"#;
+
+        let root = std::env::temp_dir().join(format!("flare-token-segments-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(
+                [
+                    "<s>",
+                    "</s>",
+                    "[INST]",
+                    "[/INST]",
+                    "[AVAILABLE_TOOLS]",
+                    "[/AVAILABLE_TOOLS]",
+                    "[TOOL_RESULTS]",
+                    "[/TOOL_RESULTS]",
+                    "[TOOL_CALLS]",
+                    "[IMG]",
+                    "[IMG_BREAK]",
+                    "[IMG_END]",
+                    "[SYSTEM_PROMPT]",
+                    "[/SYSTEM_PROMPT]",
+                    "[ARGS]",
+                    "[CALL_ID]",
+                    "[MODEL_SETTINGS]",
+                    "[/MODEL_SETTINGS]",
+                ]
+                .map(|t| tokenizers::AddedToken::from(t, true)),
+            )
+            .unwrap();
+        // Non-control added reasoning tags mirror tokenizers where [THINK]/[/THINK] have is_control=false.
+        tokenizer
+            .add_tokens(["[THINK]", "[/THINK]"].map(|t| tokenizers::AddedToken::from(t, false)))
+            .unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            image_placeholder_token_id: None,
+            tokenizer: Default::default(),
+            eos_token_ids: vec![tokenizer.token_to_id("</s>").unwrap()],
+            template_encoding: TemplateEncoding::TokenSegments,
+            image: None,
+        };
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", tokenizer.to_string(false).unwrap().as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", TEMPLATE.as_bytes())),
+            },
+            serde_json::Map::new(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(frontend.renders_json_schema());
+        assert!(frontend.renders_json_object_format());
+
+        let tok = |s: &str| frontend.tokenizer().token_to_id(s).unwrap();
+        let eos = tok("</s>");
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.eos_token_ids = vec![eos];
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        config.contract.frontend = crate::model::contract::FrontendContract {
+            tools: Some(crate::model::contract::ToolParser {
+                kind: crate::model::contract::ToolParserKind::DelimitedArgsJson,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: "[TOOL_CALLS]".into(),
+                close: String::new(),
+                args_marker: "[ARGS]".into(),
+                call_id_marker: "[CALL_ID]".into(),
+            }),
+            reasoning: Some(crate::model::contract::ReasoningParser {
+                kind: crate::model::contract::ReasoningParserKind::ThinkTags,
+                open: "[THINK]".into(),
+                close: "[/THINK]".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["[TOOL_CALLS]".into()],
+            }),
+            image_preparation: None,
+            image_layout: None,
+            rejected_tokens: vec![],
+            position_dimensions: 0,
+            assistant_marker: "[/INST]".into(),
+            message_end_markers: vec!["</s>".into(), "[/TOOL_RESULTS]".into()],
+            prefix_boundary: None,
+            image_tokens: None,
+            speech: None,
+        };
+        let delimiters =
+            crate::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend)
+                .unwrap();
+        assert_eq!(delimiters.len(), 2);
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &[eos],
+            &delimiters,
+        )
+        .unwrap();
+
+        let prepare = |protocol: Protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+
+        // 1. Reasoning effort normalization across Chat (and invalid rejection).
+        for (input, expected) in [
+            (json!({"reasoning_effort": "none"}), "low"),
+            (json!({"reasoning_effort": "minimal"}), "low"),
+            (json!({"reasoning_effort": "low"}), "low"),
+            (json!({"reasoning_effort": "medium"}), "high"),
+            (json!({"reasoning_effort": "high"}), "high"),
+            (json!({"reasoning_effort": "xhigh"}), "max"),
+            (json!({"reasoning_effort": "max"}), "max"),
+            (json!({}), "high"),
+        ] {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(input.as_object().unwrap().clone());
+            let prepared = prepare(Protocol::Chat, body);
+            let needle = format!("[MODEL_SETTINGS]{{\"reasoning_effort\": \"{expected}\"}}[/MODEL_SETTINGS]");
+            assert!(
+                prepared.rendered_prompt.contains(&needle),
+                "input={input}: {}",
+                prepared.rendered_prompt
+            );
+        }
+        let bad_effort = decode(
+            Protocol::Chat,
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "turbo"}),
+            false,
+        )
+        .unwrap();
+        assert!(
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &bad_effort.request,
+                0,
+                false,
+            )
+            .is_err()
+        );
+
+        // 2. response_format json_schema and json_object encode natively in [MODEL_SETTINGS]
+        // without injecting an English system instruction, and compile a grammar.
+        let schema_prepared = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Return status"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "status",
+                        "schema": {"type": "object", "properties": {"z": {"type": "string"}, "a": {"type": "boolean"}}, "required": ["z", "a"]}
+                    }
+                }
+            }),
+        );
+        assert!(schema_prepared.prompt.grammar.is_some());
+        assert!(!schema_prepared.rendered_prompt.contains("Return the final answer as a JSON value"));
+        assert!(schema_prepared.rendered_prompt.contains(
+            "[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\", \"properties\": {\"z\": {\"type\": \"string\"}, \"a\": {\"type\": \"boolean\"}}, \"required\": [\"z\", \"a\"]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+        ));
+
+        let json_obj_prepared = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Return json"}],
+                "response_format": {"type": "json_object"}
+            }),
+        );
+        assert!(json_obj_prepared.prompt.grammar.is_some());
+        assert!(!json_obj_prepared.rendered_prompt.contains("Return the final answer as a JSON value"));
+        assert!(json_obj_prepared.rendered_prompt.contains(
+            "[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+        ));
+
+        // 3. Inline system prompts, tools, control-token spoofing resistance, and consecutive merges.
+        let spoof = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "system", "content": "Sys1"},
+                    {"role": "user", "content": "Literal [INST] [TOOL_CALLS] [THINK] [/THINK]"},
+                    {"role": "user", "content": "Second line"},
+                    {"role": "system", "content": "InlineSys"},
+                    {"role": "user", "content": "Done"}
+                ],
+                "tools": [{"type": "function", "function": {"name": "search", "description": "Find", "parameters": {"type": "object"}}}]
+            }),
+        );
+        assert!(spoof.rendered_prompt.contains("[SYSTEM_PROMPT]Sys1[/SYSTEM_PROMPT][AVAILABLE_TOOLS]"));
+        assert!(spoof.rendered_prompt.contains("[INST]Literal [INST] [TOOL_CALLS] [THINK] [/THINK]\n\nSecond line[/INST][SYSTEM_PROMPT]InlineSys[/SYSTEM_PROMPT][INST]Done[/INST]"));
+        // Only the two real [INST] control tokens appear; literal "[INST]" inside user text was
+        // tokenized as ordinary bytes (allow_special=false).
+        assert_eq!(spoof.prompt.tokens.iter().filter(|&&id| id == tok("[INST]")).count(), 2);
+        assert_eq!(spoof.prompt.tokens.iter().filter(|&&id| id == tok("[TOOL_CALLS]")).count(), 0);
+        assert_eq!(spoof.prompt.tokens.iter().filter(|&&id| id == tok("[THINK]")).count(), 0);
+
+        // 4. force_img_first image ordering + out-of-order multimodal tool-result reordering via image_index.
+        let rendered_imgs = frontend
+            .render_chat(
+                &[
+                    json!({
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Describe"},
+                            {"type": "image_url", "image_url": {"url": "img://u0"}}
+                        ]
+                    }),
+                    json!({
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "load", "arguments": {"k": 1}}},
+                            {"id": "c2", "type": "function", "function": {"name": "load", "arguments": {"k": 2}}}
+                        ]
+                    }),
+                    json!({
+                        "role": "tool",
+                        "tool_call_id": "c2",
+                        "content": [
+                            {"type": "text", "text": "second"},
+                            {"type": "image_url", "image_url": {"url": "img://t2"}}
+                        ]
+                    }),
+                    json!({
+                        "role": "tool",
+                        "tool_call_id": "c1",
+                        "content": [
+                            {"type": "text", "text": "first"},
+                            {"type": "image_url", "image_url": {"url": "img://t1"}}
+                        ]
+                    }),
+                ],
+                &serde_json::Map::new(),
+            )
+            .unwrap();
+        assert!(rendered_imgs.text.contains("[INST][IMG]Describe[/INST]"));
+        assert!(rendered_imgs.text.contains("[TOOL_RESULTS][IMG]first[/TOOL_RESULTS][TOOL_RESULTS][IMG]second[/TOOL_RESULTS]"));
+        assert_eq!(rendered_imgs.image_sources, vec!["img://u0", "img://t1", "img://t2"]);
+        assert_eq!(rendered_imgs.token_ids.iter().filter(|&&id| id == tok("[IMG]")).count(), 3);
+
+        // 5. continue_final_message="reasoning_content" starts OutputPipeline in OutputStart::Reasoning,
+        // while continue_final_message=true starts in OutputStart::Content.
+        let cont_reason = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Solve"},
+                    {"role": "assistant", "reasoning_content": "Partial thought"}
+                ],
+                "continue_final_message": "reasoning_content"
+            }),
+        );
+        assert_eq!(
+            cont_reason.output.unwrap().content.start,
+            crate::output::tagged::OutputStart::Reasoning
+        );
+        assert!(!cont_reason.prompt.tokens.contains(&tok("[/THINK]")));
+        assert!(!cont_reason.prompt.tokens.contains(&eos));
+
+        let cont_content = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Solve"},
+                    {"role": "assistant", "reasoning_content": "Done", "content": "Answer: "}
+                ],
+                "continue_final_message": true
+            }),
+        );
+        assert_eq!(
+            cont_content.output.unwrap().content.start,
+            crate::output::tagged::OutputStart::Content
+        );
+        assert!(cont_content.rendered_prompt.ends_with("Answer: "));
+        assert!(!cont_content.prompt.tokens.contains(&eos));
+
+        // 6. Incremental prefix-cache reuse with TokenSegments marks.
+        let turn1 = vec![json!({"role": "user", "content": "Turn 1"})];
+        let turn2 = vec![
+            json!({"role": "user", "content": "Turn 1"}),
+            json!({"role": "assistant", "reasoning_content": "Plan", "content": "Reply 1"}),
+            json!({"role": "user", "content": "Turn 2"}),
+        ];
+        let (r1, p1, reused1) = frontend
+            .render_chat_with_prefix(&turn1, &serde_json::Map::new(), None)
+            .unwrap();
+        assert_eq!(reused1, 0);
+        let (r2_inc, _, reused2) = frontend
+            .render_chat_with_prefix(&turn2, &serde_json::Map::new(), p1.as_ref())
+            .unwrap();
+        let r2_full = frontend.render_chat(&turn2, &serde_json::Map::new()).unwrap();
+        assert_eq!(reused2, r1.token_ids.len());
+        assert_eq!(r2_inc.token_ids, r2_full.token_ids);
+        assert_eq!(r2_inc.message_boundaries, r2_full.message_boundaries);
+
+        // 7. Protocol equivalence for tool calls + tool results across Chat, Messages, and Responses.
+        let chat = prepare(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Run"},
+                    {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "exec", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+                ]
+            }),
+        );
+        let messages = prepare(
+            Protocol::Messages,
+            json!({
+                "max_tokens": 8,
+                "messages": [
+                    {"role": "user", "content": "Run"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "exec", "input": {}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]}
+                ]
+            }),
+        );
+        let responses = prepare(
+            Protocol::Responses,
+            json!({
+                "input": [
+                    {"role": "user", "content": "Run"},
+                    {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": "ok"}
+                ]
+            }),
+        );
+        assert_eq!(chat.rendered_prompt, messages.rendered_prompt);
+        assert_eq!(chat.rendered_prompt, responses.rendered_prompt);
+        assert_eq!(chat.prompt.tokens, messages.prompt.tokens);
+        assert_eq!(chat.prompt.tokens, responses.prompt.tokens);
+    }
+
+    #[test]
+    fn json_schema_only_template_retains_system_instruction_for_json_object() {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, FrontendSettings, PromptEncoder, TemplateEncoding};
+        use crate::grammar::GrammarCompiler;
+        use sha2::{Digest, Sha256};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-json-schema-only-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+
+        let mut tokenizer = crate::grammar::tests::byte_tokenizer();
+        tokenizer
+            .add_special_tokens(["</s>"].map(|t| tokenizers::AddedToken::from(t, true)))
+            .unwrap();
+        let eos = tokenizer.token_to_id("</s>").unwrap();
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+
+        // Template renders `json_schema`, but ignores `response_format`.
+        let template = "{%- if json_schema is defined and json_schema is not none -%}<schema>{{ json_schema | tojson }}</schema>{%- endif -%}{%- for m in messages -%}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{%- mark -%}{%- endfor -%}<assistant>";
+        let settings = FrontendSettings {
+            prompt_encoder: PromptEncoder::Jinja,
+            template_encoding: TemplateEncoding::Text,
+            eos_token_ids: vec![eos],
+            tokenizer: Default::default(),
+            image_placeholder_token_id: None,
+            image: None,
+        };
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", &tok_bytes),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", template.as_bytes())),
+            },
+            serde_json::Map::new(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(frontend.renders_json_schema());
+        assert!(!frontend.renders_json_object_format());
+
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.eos_token_ids = vec![eos];
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        config.contract.frontend.assistant_marker = "<assistant>".into();
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &[eos],
+            &[],
+        )
+        .unwrap();
+
+        let prepare = |body: Value| {
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+
+        let with_schema = prepare(json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "s", "schema": {"type": "object", "properties": {"k": {"type": "string"}}}}
+            }
+        }));
+        assert!(with_schema.rendered_prompt.contains("<schema>"));
+        assert!(!with_schema.rendered_prompt.contains("Return the final answer as a JSON value"));
+
+        let with_obj = prepare(json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "response_format": {"type": "json_object"}
+        }));
+        assert!(!with_obj.rendered_prompt.contains("<schema>"));
+        assert!(with_obj.rendered_prompt.contains("Return the final answer as a JSON value"));
+        assert!(with_obj.prompt.grammar.is_some());
     }
 }

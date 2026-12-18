@@ -8,11 +8,40 @@ from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import ctypes
+import errno
 import os
 
 from b12x.loader import DirectWeightSession, TensorRange
 
 from .checkpoint_source import BLOCK_BYTES, row_extent, tensor_dtype
+
+_MFD_CLOEXEC = 1
+
+
+def _create_memfd(name: str) -> int:
+    """Create an anonymous close-on-exec memory descriptor, falling back to libc.
+
+    Standalone Linux Python builds (such as uv-managed python-build-standalone
+    interpreters built against pre-2.27 glibc headers) omit ``os.memfd_create``
+    and ``os.MFD_CLOEXEC`` even when the running kernel and C library provide
+    ``memfd_create(2)``.
+    """
+    memfd_create = getattr(os, "memfd_create", None)
+    mfd_cloexec = getattr(os, "MFD_CLOEXEC", None)
+    if memfd_create is not None and mfd_cloexec is not None:
+        return memfd_create(name, mfd_cloexec)
+    libc = ctypes.CDLL(None, use_errno=True)
+    native = getattr(libc, "memfd_create", None)
+    if native is None:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS), name)
+    native.argtypes = (ctypes.c_char_p, ctypes.c_uint)
+    native.restype = ctypes.c_int
+    fd = native(os.fsencode(name), _MFD_CLOEXEC)
+    if fd < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), name)
+    return fd
 
 
 def chunks(offset, width, rows, source_stride, destination, destination_stride, expand):
@@ -68,16 +97,18 @@ class RemoteWeightSession(DirectWeightSession):
 
     def __init__(self, source, manifest, *, device):
         super().__init__(device=device, io_threads=1, read_mode="bounce")
-        self.source, self.checkpoint = source, manifest
-        self.names = tuple(source.name(manifest.snapshot / shard.path) for shard in manifest.shards)
-        self.ids = {name: index for index, name in enumerate(self.names)}
-        self.shards = {name: shard.path for name, shard in zip(self.names, manifest.shards, strict=True)}
-        self.buffer_write = os.memfd_create("flare-checkpoint-read", os.MFD_CLOEXEC)
+        self.buffer_write = None
         try:
+            self.source, self.checkpoint = source, manifest
+            self.names = tuple(source.name(manifest.snapshot / shard.path) for shard in manifest.shards)
+            self.ids = {name: index for index, name in enumerate(self.names)}
+            self.shards = {name: shard.path for name, shard in zip(self.names, manifest.shards, strict=True)}
+            self.buffer_write = _create_memfd("flare-checkpoint-read")
             # Keep b12x's bounded bounce reader without writing every network block to NVMe.
             self.buffer_read = os.open(f"/proc/self/fd/{self.buffer_write}", os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
         except BaseException:
-            os.close(self.buffer_write)
+            if self.buffer_write is not None:
+                os.close(self.buffer_write)
             super()._close()
             raise
 

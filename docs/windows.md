@@ -13,6 +13,10 @@ host-architecture Microsoft Visual C++ Redistributable; release `flare.exe`
 binaries link the static C runtime (`+crt-static`), and the desktop client
 bundles its runtime files.
 
+On WDDM SM89 devices with one copy engine, expert offload uses two queued-frame
+kernels from the signed model core. Export the SM89 offload deployment with
+Ignition on a CUDA preparation host. The same core can serve on Linux and Windows.
+
 ## Build from Linux
 
 Install Rust, Clang/LLVM (`lld-link`), CMake, Ninja, NASM, and `protoc`, then
@@ -120,6 +124,32 @@ prefix-cache layouts, and tensor-parallel offload. Multi-host RoCE is
 unsupported on Windows; single-host tensor parallelism uses single-process
 per-rank threads subject to driver and peer capabilities.
 
+### Pinned RAM for asynchronous transfers on discrete GPUs
+
+With automatic host-pool sizing, Flare queries the WDDM non-local memory budget
+and current process usage on each participating CUDA adapter. The smallest
+available budget and available physical RAM bound the shared host allocation.
+Flare reserves planned host allocations and transfer staging before sizing the
+pool. If the WDDM query is unavailable, the physical RAM estimate still applies.
+
+Startup reports the physical and WDDM memory figures and the size and result
+of each registration attempt. On a host allocation or CUDA registration OOM,
+automatic sizing retries in 2 MiB-aligned decrements of one sixteenth of the
+initial pool, with a minimum decrement of 256 MiB. The first success supplies
+the pool size to the core. A zero-byte host pool serves from disk.
+An explicit `--pool-ram` uses the configured limit and surfaces a registration
+failure at the attempted size.
+
+### Queued uploads on discrete Ada GPUs
+
+When an SM89 WDDM adapter reports one asynchronous copy engine and the rank has
+expert offload enabled, a queued frame uploads request inputs and embedding rows
+from mapped host staging with CUDA kernels. One GPU thread waits for the host
+reader to publish the exact staging generation before the row copy runs. This
+keeps the copy engine available for the preceding frame's expert transfers
+while both model graphs are queued. On these ranks Flare reads completion
+records in mapped host memory after the frame's return event completes.
+
 ### Unified memory, WDDM commit limit, and virtual addresses
 
 On RTX Spark, CUDA totals include dedicated GPU carveout plus shared system
@@ -170,8 +200,8 @@ archives.
 Single-GPU `qwen3.8-27b` preparation on Windows is qualified with x64 CPython
 3.12, PyTorch `2.13.0+cu130`, CuTe DSL `4.8.0`, `triton-windows`
 `3.7.1.post27`, and the x64 CUDA `13.4.1` toolkit. Repository `pyproject.toml`
-pins `torch==2.14.1+cu132` (with `triton==3.8.0`) for Linux preparation, and
-the Linux lock does not provision Windows.
+pins `torch==2.14.1+cu132` (with `triton==3.8.0`) for Linux preparation and
+does not provision Windows.
 
 On ARM64 Windows, Python preparation runs under x64 emulation while serving
 runs native ARM64: build Heliopause for `x86_64-pc-windows-msvc` from an MSVC

@@ -586,6 +586,13 @@ def test_filter_world_sizes_receives_selected_or_supported_gpus():
     sm120_gpus = tuple(_gpu(i) for i in range(4))
     sm121_gpus = tuple(_gpu(i, capability=(12, 1)) for i in range(3))
 
+    ada = tuple(_gpu(i, capability=(8, 9)) for i in range(4))
+    for selection in (None, (0, 1, 2, 3)):
+        declared = replace(model, preparation_capabilities=((8, 9),))
+        assert planning.plan(declared, ckpt, ada, selected=selection).world_size == 4
+    with pytest.raises(CapacityError):
+        planning.plan(model, ckpt, ada, selected=(0, 1, 2, 3))
+
     # Automatic planning on 4x SM120 selects TP4, not TP3.
     assert planning.plan(model, ckpt, sm120_gpus).world_size == 4
     with pytest.raises(CapacityError, match="needs 4"):

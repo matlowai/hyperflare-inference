@@ -99,7 +99,8 @@ def gather_rows(source, rows, destination):
     source = source.view(source.shape[0], -1)
     output = destination.view(destination.shape[0], -1)
     if source.is_cuda:
-        torch.library.wrap_triton(_gather_rows)[(output.shape[0], triton.cdiv(output.shape[1], 1024))](
+        # Place column tiles on gridDim.x (limit 2^31 - 1) so >64 MiB state rows never exceed gridDim.y (65,535).
+        torch.library.wrap_triton(_gather_rows)[(triton.cdiv(output.shape[1], 1024), output.shape[0])](
             source, rows, output, source.stride(0), output.stride(0), rows.stride(0), output.shape[1], 1024)
     else:
         output.copy_(source[rows, :output.shape[1]])
@@ -109,8 +110,8 @@ def gather_rows(source, rows, destination):
 @triton.jit
 def _gather_rows(Source, Rows, Output, SS: tl.constexpr, OS: tl.constexpr,
                  RS: tl.constexpr, WIDTH: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    columns = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    columns = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    row = tl.program_id(1).to(tl.int64)
     selected = tl.load(Rows + row * RS).to(tl.int64)
     value = tl.load(Source + selected * SS + columns, columns < WIDTH, other=0)
     tl.store(Output + row * OS + columns, value, columns < WIDTH)
@@ -122,7 +123,7 @@ def gather_rows_three(sources, rows, destinations):
     out_first, out_second, out_third = (value.view(value.shape[0], -1) for value in destinations)
     if first.is_cuda:
         width = max(out_first.shape[1], out_second.shape[1], out_third.shape[1])
-        torch.library.wrap_triton(_gather_rows_three)[(out_first.shape[0], triton.cdiv(width, 1024))](
+        torch.library.wrap_triton(_gather_rows_three)[(triton.cdiv(width, 1024), out_first.shape[0])](
             first, second, third, rows, out_first, out_second, out_third,
             first.stride(0), second.stride(0), third.stride(0),
             out_first.stride(0), out_second.stride(0), out_third.stride(0), rows.stride(0),
@@ -137,8 +138,8 @@ def _gather_rows_three(First, Second, Third, Rows, OutFirst, OutSecond, OutThird
                        FS: tl.constexpr, SS: tl.constexpr, TS: tl.constexpr,
                        FO: tl.constexpr, SO: tl.constexpr, TO: tl.constexpr, RS: tl.constexpr,
                        FW: tl.constexpr, SW: tl.constexpr, TW: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    columns = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    columns = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    row = tl.program_id(1).to(tl.int64)
     selected = tl.load(Rows + row * RS).to(tl.int64)
     first = tl.load(First + selected * FS + columns, columns < FW, other=0)
     second = tl.load(Second + selected * SS + columns, columns < SW, other=0)
@@ -179,7 +180,7 @@ def scatter_rows(source, rows, destination, active, *, memory_capacity=None, all
             raise ValueError("memory_capacity must be a nonempty int64 tensor on the destination device")
     if source.is_cuda:
         capacity_tensor = rows if memory_capacity is None else memory_capacity
-        torch.library.wrap_triton(_scatter_rows)[(source.shape[0], triton.cdiv(source.shape[1], 1024))](
+        torch.library.wrap_triton(_scatter_rows)[(triton.cdiv(source.shape[1], 1024), source.shape[0])](
             source, rows, output, active, capacity_tensor, source.stride(0), source.stride(1), output.stride(0),
             source.shape[1], output.shape[0], 1024, memory_capacity is not None, bool(allow_zero))
     else:
@@ -193,8 +194,8 @@ def scatter_rows(source, rows, destination, active, *, memory_capacity=None, all
 def _scatter_rows(Source, Rows, Output, Active, MemoryCapacity, SS: tl.constexpr, CS: tl.constexpr,
                   OS: tl.constexpr, WIDTH: tl.constexpr, SLOTS: tl.constexpr, BLOCK: tl.constexpr,
                   HAS_CAPACITY: tl.constexpr, ALLOW_ZERO: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    columns = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    columns = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    row = tl.program_id(1).to(tl.int64)
     selected = tl.load(Rows + row).to(tl.int64)
     limit = tl.load(MemoryCapacity).to(tl.int64) if HAS_CAPACITY else SLOTS
     in_bounds = (selected >= 0) if ALLOW_ZERO else (selected > 0)

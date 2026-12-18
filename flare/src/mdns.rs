@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-//! mDNS/DNS-SD advertisement of the HTTP serving endpoint.
+//! mDNS/DNS-SD advertisement for HTTP serving endpoints and Orbit agents.
 //!
-//! The process that serves the client HTTP API registers one `_ai-gateway._tcp.local.` instance
-//! while its listener is bound to a non-loopback address, unless advertisement is disabled. The
-//! record follows the DNS-SD profile of the Internet-Draft `draft-su-ai-gateway-discovery-00`;
-//! `docs/api.md` specifies it.
+//! A serving process registers one `_ai-gateway._tcp.local.` instance while its HTTP listener is
+//! bound to a non-loopback address, unless advertisement is disabled, following the DNS-SD profile
+//! of `draft-su-ai-gateway-discovery-00`. A resident Orbit agent (`flare agent`) registers one
+//! `_flare-agent._tcp.local.` instance on non-loopback addresses unless `--no-mdns` is set, and
+//! `flare orbit discover` / `flare orbit pair` browse that service type. `docs/api.md` specifies
+//! both profiles.
 
-use flare_helios::server::Server;
+use flare_helios::{
+    model::{CoreCapabilities, Modality},
+    server::Server,
+};
 use mdns_sd::{
-    DaemonStatus, IfKind, IfPredicate, Membership, RunningState, ServiceDaemon, ServiceInfo,
-    UnregisterStatus,
+    DaemonStatus, IfKind, IfPredicate, Membership, ResolvedService, RunningState, ServiceDaemon,
+    ServiceEvent, ServiceInfo, UnregisterStatus,
 };
 use std::{
     net::{IpAddr, SocketAddr},
@@ -18,11 +23,26 @@ use std::{
 
 /// DNS-SD service type of an HTTP endpoint that serves AI wire protocols.
 pub const SERVICE_TYPE: &str = "_ai-gateway._tcp.local.";
+/// DNS-SD service type of a resident Orbit agent.
+pub const AGENT_SERVICE_TYPE: &str = "_flare-agent._tcp.local.";
+/// Maximum length of one DNS-SD TXT entry (`key=value`).
+const MAX_TXT_ENTRY_BYTES: usize = 255;
 /// Value of the TXT key `txtvers`, which versions the TXT key set.
 const TXT_VERSION: &str = "1";
-/// The profile's tokens for the routes every Flare server registers under `/v1`: chat
-/// completions, Responses over HTTP, Messages, text completions, and Messages token counting.
-const PROTOCOLS: &str = "chat-completions,responses,messages,completions,count-tokens";
+/// The profile's tokens for text-generation routes under `/v1`.
+const TEXT_PROTOCOLS: [&str; 5] = [
+    "chat-completions",
+    "responses",
+    "messages",
+    "completions",
+    "count-tokens",
+];
+/// The profile's token for the image-generation route under `/v1`.
+const IMAGE_PROTOCOL: &str = "images-generations";
+/// The profile's token for the video-generation route under `/v1`.
+const VIDEO_PROTOCOL: &str = "videos";
+/// The profile's token for the audio-speech route under `/v1`.
+const AUDIO_SPEECH_PROTOCOL: &str = "audio-speech";
 /// Longest wait for the mDNS thread to report its interfaces while registering.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest time withdrawing an advertisement and stopping the mDNS thread takes in total, so an
@@ -42,6 +62,27 @@ pub struct Endpoint {
     pub run: u64,
     /// Whether the authenticated routes require the serving key.
     pub authenticated: bool,
+    /// Comma-separated protocol tokens derived from the loaded core's output modalities.
+    pub protocols: String,
+}
+
+/// Derives the comma-separated mDNS `protocols` value from the core's structural capabilities,
+/// returning `None` if no supported HTTP serving modality is advertised.
+pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<String> {
+    let mut tokens = Vec::new();
+    if capabilities.produces(Modality::Text) {
+        tokens.extend(TEXT_PROTOCOLS);
+    }
+    if capabilities.produces(Modality::Image) {
+        tokens.push(IMAGE_PROTOCOL);
+    }
+    if capabilities.serves_video() {
+        tokens.push(VIDEO_PROTOCOL);
+    }
+    if capabilities.serves_audio_speech() {
+        tokens.push(AUDIO_SPEECH_PROTOCOL);
+    }
+    (!tokens.is_empty()).then(|| tokens.join(","))
 }
 
 /// The addresses an advertisement publishes for a listener's bind address.
@@ -99,7 +140,7 @@ pub fn txt(endpoint: &Endpoint) -> [(&'static str, String); 7] {
             "auth",
             if endpoint.authenticated { "1" } else { "0" }.into(),
         ),
-        ("protocols", PROTOCOLS.into()),
+        ("protocols", endpoint.protocols.clone()),
         ("product", "flare".into()),
         ("id", format!("{:016x}", endpoint.run)),
     ]
@@ -115,10 +156,14 @@ impl Advertisement {
     /// Advertises the endpoint `server` serves. Returns `None` when its listener is bound to a
     /// loopback address. An error leaves no mDNS thread behind and does not affect `server`.
     pub fn start(server: &Server) -> Result<Option<Self>, String> {
+        let Some(protocols) = protocols_for_capabilities(server.capabilities()) else {
+            return Ok(None);
+        };
         Self::register(&Endpoint {
             address: server.address(),
             run: server.snapshot().session_id,
             authenticated: server.requires_api_key(),
+            protocols,
         })
     }
 
@@ -284,6 +329,314 @@ fn host_label(name: &str) -> Result<&str, String> {
     Ok(&label[..end])
 }
 
+/// The Orbit agent endpoint one mDNS advertisement describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentEndpoint {
+    /// Address the agent TCP listener is bound to.
+    pub address: SocketAddr,
+    /// Host or node name advertised for discovery and pairing.
+    pub name: String,
+    /// Agent wire protocol version.
+    pub version: u32,
+    /// Node public-key fingerprint.
+    pub fingerprint: String,
+    /// Whether the node holds an authorized controller set.
+    pub paired: bool,
+    /// GPU product name read without creating a CUDA context, or empty when absent.
+    pub gpu: String,
+    /// RoCE endpoints formatted as `name address/prefix` or `name -`.
+    pub rails: String,
+}
+
+/// One Orbit agent resolved from `_flare-agent._tcp.local.`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredAgent {
+    /// Advertised node name (instance label before any `:port` suffix).
+    pub name: String,
+    /// Address the advertisement reported for reaching the agent.
+    pub address: SocketAddr,
+    pub version: Option<u32>,
+    pub fingerprint: String,
+    pub paired: bool,
+    pub gpu: String,
+    pub rails: String,
+}
+
+/// Format encoded `roce_fabric` lines (`name ipv4/prefix lldp` or `name - -`) into the compact
+/// `rails` TXT value (`name address/prefix` per device with an IPv4 GID, `name -` otherwise).
+pub fn format_rails_txt(encoded_fabric: &[u8]) -> String {
+    let Ok(text) = std::str::from_utf8(encoded_fabric) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let address = fields.next().unwrap_or("-");
+        if address == "-" {
+            parts.push(format!("{name} -"));
+        } else {
+            parts.push(format!("{name} {address}"));
+        }
+    }
+    parts.join(", ")
+}
+
+fn clamp_txt_value(key: &str, value: &str) -> String {
+    let max_val = MAX_TXT_ENTRY_BYTES.saturating_sub(key.len() + 1);
+    if value.len() <= max_val {
+        return value.to_owned();
+    }
+    let mut end = max_val;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+/// The TXT record of an Orbit agent advertisement.
+pub fn agent_txt(endpoint: &AgentEndpoint) -> [(&'static str, String); 5] {
+    [
+        ("v", clamp_txt_value("v", &endpoint.version.to_string())),
+        ("fp", clamp_txt_value("fp", &endpoint.fingerprint)),
+        ("paired", if endpoint.paired { "1" } else { "0" }.to_owned()),
+        ("gpu", clamp_txt_value("gpu", &endpoint.gpu)),
+        ("rails", clamp_txt_value("rails", &endpoint.rails)),
+    ]
+}
+
+/// Parse one `_flare-agent._tcp.local.` instance name, socket address, and TXT entries into a
+/// [`DiscoveredAgent`].
+pub fn parse_agent_txt<'a>(
+    instance_or_fullname: &str,
+    address: SocketAddr,
+    properties: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> DiscoveredAgent {
+    let stripped = instance_or_fullname
+        .strip_suffix(AGENT_SERVICE_TYPE)
+        .unwrap_or(instance_or_fullname)
+        .trim_end_matches('.');
+    let name = stripped
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(stripped, |(prefix, _)| prefix)
+        .to_owned();
+
+    let mut version = None;
+    let mut fingerprint = String::new();
+    let mut paired = false;
+    let mut gpu = String::new();
+    let mut rails = String::new();
+
+    for (key, value) in properties {
+        match key.to_ascii_lowercase().as_str() {
+            "v" => version = value.parse::<u32>().ok(),
+            "fp" => fingerprint = value.to_owned(),
+            "paired" => paired = value == "1",
+            "gpu" => gpu = value.to_owned(),
+            "rails" => rails = value.to_owned(),
+            _ => {}
+        }
+    }
+
+    DiscoveredAgent {
+        name,
+        address,
+        version,
+        fingerprint,
+        paired,
+        gpu,
+        rails,
+    }
+}
+
+/// A registered Orbit agent advertisement. Dropping it sends the goodbye and stops the mDNS thread.
+pub struct AgentAdvertisement {
+    daemon: ServiceDaemon,
+    fullname: String,
+    scope: Option<Scope>,
+}
+
+fn build_agent_service_info(
+    endpoint: &AgentEndpoint,
+) -> Result<Option<(Scope, ServiceInfo)>, String> {
+    let Some(scope) = scope(endpoint.address.ip(), ipv6_wildcard_accepts_ipv4()) else {
+        return Ok(None);
+    };
+    let raw_name = if endpoint.name.trim().is_empty() {
+        host_name()?
+    } else {
+        endpoint.name.clone()
+    };
+    let label = host_label(&raw_name)?;
+    let port = endpoint.address.port();
+    let instance = format!("{label}:{port}");
+    let fp_suffix: String = endpoint
+        .fingerprint
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    let host = if fp_suffix.is_empty() {
+        format!("flare-agent-{port}.local.")
+    } else {
+        format!("flare-agent-{fp_suffix}.local.")
+    };
+    let properties = agent_txt(endpoint);
+    let info = match scope {
+        Scope::Interfaces { .. } => ServiceInfo::new(
+            AGENT_SERVICE_TYPE,
+            &instance,
+            &host,
+            (),
+            port,
+            &properties[..],
+        )
+        .map(ServiceInfo::enable_addr_auto),
+        Scope::Address(address) => ServiceInfo::new(
+            AGENT_SERVICE_TYPE,
+            &instance,
+            &host,
+            address,
+            port,
+            &properties[..],
+        ),
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(Some((scope, info)))
+}
+
+impl AgentAdvertisement {
+    /// Advertises `endpoint` as `_flare-agent._tcp.local.`, or returns `None` when bound to a
+    /// loopback address.
+    pub fn register(endpoint: &AgentEndpoint) -> Result<Option<Self>, String> {
+        let Some((scope, info)) = build_agent_service_info(endpoint)? else {
+            return Ok(None);
+        };
+        let fullname = info.get_fullname().to_owned();
+        let daemon = ServiceDaemon::new().map_err(|error| error.to_string())?;
+        if let Err(error) = publish(&daemon, scope, info) {
+            stop(&daemon, Instant::now() + TEARDOWN_TIMEOUT);
+            return Err(error);
+        }
+        Ok(Some(Self {
+            daemon,
+            fullname,
+            scope: Some(scope),
+        }))
+    }
+
+    /// Re-registers the advertisement with refreshed TXT records (for example after pairing or
+    /// controller-set changes) without restarting the mDNS daemon or disrupting unchanged scopes.
+    pub fn update(&mut self, endpoint: &AgentEndpoint) -> Result<(), String> {
+        let Some((scope, info)) = build_agent_service_info(endpoint)? else {
+            return Err("cannot update mDNS advertisement to a loopback address".into());
+        };
+        let next_fullname = info.get_fullname().to_owned();
+        let old_fullname = (next_fullname != self.fullname).then(|| self.fullname.clone());
+        if self.scope != Some(scope) {
+            // `publish` disables all interfaces before enabling `scope`, so a failed scope change
+            // leaves the daemon interface set unknown; clear `self.scope` before calling `publish`
+            // so any subsequent update re-enables interfaces instead of taking the fast path.
+            self.scope = None;
+            publish(&self.daemon, scope, info)?;
+            self.scope = Some(scope);
+        } else {
+            self.daemon
+                .register(info)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(old) = old_fullname {
+            let _ = self.daemon.unregister(&old);
+        }
+        self.fullname = next_fullname;
+        Ok(())
+    }
+
+    pub fn fullname(&self) -> &str {
+        &self.fullname
+    }
+}
+
+impl Drop for AgentAdvertisement {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + TEARDOWN_TIMEOUT;
+        let left = || deadline.saturating_duration_since(Instant::now());
+        let withdrawn = self
+            .daemon
+            .unregister(&self.fullname)
+            .ok()
+            .and_then(|reply| reply.recv_timeout(left()).ok());
+        if matches!(withdrawn, Some(UnregisterStatus::OK)) {
+            std::thread::sleep(GOODBYE_REPEAT.min(left()));
+        }
+        stop(&self.daemon, deadline);
+    }
+}
+
+fn preferred_address(service: &ResolvedService) -> Option<IpAddr> {
+    let mut fallback = None;
+    for addr in &service.addresses {
+        let ip = addr.to_ip_addr();
+        if ip.is_loopback() {
+            continue;
+        }
+        if ip.is_ipv4() {
+            return Some(ip);
+        }
+        if fallback.is_none() {
+            fallback = Some(ip);
+        }
+    }
+    fallback
+}
+
+/// Browse `_flare-agent._tcp.local.` for `timeout` and return resolved agents sorted by name and
+/// address.
+pub fn discover_agents(timeout: Duration) -> Result<Vec<DiscoveredAgent>, String> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| "discovery timeout exceeds maximum representable duration".to_owned())?;
+    let daemon = ServiceDaemon::new().map_err(|error| error.to_string())?;
+    let receiver = daemon
+        .browse(AGENT_SERVICE_TYPE)
+        .map_err(|error| error.to_string())?;
+    let mut seen = std::collections::BTreeMap::<(String, String), DiscoveredAgent>::new();
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(ServiceEvent::ServiceResolved(service)) => {
+                let Some(ip) = preferred_address(&service) else {
+                    continue;
+                };
+                let socket = SocketAddr::new(ip, service.port);
+                let props: Vec<(&str, &str)> = service
+                    .txt_properties
+                    .iter()
+                    .map(|p| (p.key(), p.val_str()))
+                    .collect();
+                let discovered = parse_agent_txt(&service.fullname, socket, props);
+                let key = (service.fullname.clone(), discovered.fingerprint.clone());
+                seen.insert(key, discovered);
+            }
+            Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                seen.retain(|(name, _), _| name != &fullname);
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = daemon.stop_browse(AGENT_SERVICE_TYPE);
+    stop(&daemon, Instant::now() + TEARDOWN_TIMEOUT);
+    let mut results: Vec<DiscoveredAgent> = seen.into_values().collect();
+    results.sort_by(|a, b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +654,7 @@ mod tests {
             address,
             run: 0x00ab_cdef_0123_4567,
             authenticated: true,
+            protocols: TEXT_PROTOCOLS.join(","),
         }
     }
 
@@ -409,6 +763,57 @@ mod tests {
             .map(|(key, value)| 1 + key.len() + 1 + value.len())
             .sum();
         assert!(payload <= 400, "{payload}");
+
+        let caps = |outputs: Vec<Modality>| CoreCapabilities {
+            input_modalities: vec![Modality::Text],
+            output_modalities: outputs,
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: false,
+            preview_images: false,
+            image_outputs: vec![],
+            video_outputs: vec![],
+            audio_outputs: vec![],
+            speech: None,
+            iteration_bounds: None,
+        };
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Text])).as_deref(),
+            Some("chat-completions,responses,messages,completions,count-tokens")
+        );
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Image])).as_deref(),
+            Some("images-generations")
+        );
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Text, Modality::Image])).as_deref(),
+            Some("chat-completions,responses,messages,completions,count-tokens,images-generations")
+        );
+        assert_eq!(
+            protocols_for_capabilities(&caps(vec![Modality::Video])),
+            None
+        );
+        let mut nv12_video = caps(vec![Modality::Video]);
+        nv12_video
+            .video_outputs
+            .push(flare_helios::model::VideoOutputVariant {
+                graph_name: "decode_video".into(),
+                graph_index: 0,
+                buffer: "video_out".into(),
+                kind: flare_helios::model::contract::OutputKind::VideoNv12U8,
+                width: 640,
+                height: 360,
+                frames: 24,
+                fps: 24,
+                patch_tokens: 1024,
+                default_variant: true,
+                audio: None,
+            });
+        assert_eq!(
+            protocols_for_capabilities(&nv12_video).as_deref(),
+            Some("videos")
+        );
+        assert_eq!(protocols_for_capabilities(&caps(vec![Modality::Audio])), None);
     }
 
     #[test]
@@ -534,5 +939,184 @@ mod tests {
         assert_eq!(addresses(&service), [bound]);
         drop(advertisement);
         let _ = browser.shutdown();
+    }
+
+    #[test]
+    fn discover_agents_rejects_unrepresentable_timeout_without_panicking() {
+        let error = discover_agents(Duration::MAX).expect_err("Duration::MAX must return Err");
+        assert!(error.contains("timeout"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn agent_txt_and_parser_round_trip_and_clamp_long_values() {
+        let encoded = b"rocep1s0f0 10.10.0.1/24 peer-a\nrocep1s0f1 - -\n";
+        let rails = format_rails_txt(encoded);
+        assert_eq!(rails, "rocep1s0f0 10.10.0.1/24, rocep1s0f1 -");
+
+        let endpoint = AgentEndpoint {
+            address: "0.0.0.0:29900".parse().unwrap(),
+            name: "spark-1.local".into(),
+            version: 7,
+            fingerprint: "0123456789abcdef".into(),
+            paired: false,
+            gpu: "NVIDIA GB10".into(),
+            rails: rails.clone(),
+        };
+        let props = agent_txt(&endpoint);
+        let addr: SocketAddr = "198.51.100.20:29900".parse().unwrap();
+        let parsed = parse_agent_txt(
+            "spark-1:29900._flare-agent._tcp.local.",
+            addr,
+            props.iter().map(|(k, v)| (*k, v.as_str())),
+        );
+        assert_eq!(parsed.name, "spark-1");
+        assert_eq!(parsed.address, addr);
+        assert_eq!(parsed.version, Some(7));
+        assert_eq!(parsed.fingerprint, "0123456789abcdef");
+        assert!(!parsed.paired);
+        assert_eq!(parsed.gpu, "NVIDIA GB10");
+        assert_eq!(parsed.rails, rails);
+
+        // DNS-SD TXT entries must not exceed 255 bytes (`key=value`).
+        let long_endpoint = AgentEndpoint {
+            rails: "r".repeat(400),
+            ..endpoint
+        };
+        for (key, value) in agent_txt(&long_endpoint) {
+            assert!(key.len() + 1 + value.len() <= MAX_TXT_ENTRY_BYTES);
+        }
+    }
+
+    #[test]
+    fn loopback_agent_is_not_advertised() {
+        let endpoint = AgentEndpoint {
+            address: "127.0.0.1:29900".parse().unwrap(),
+            name: "local".into(),
+            version: 7,
+            fingerprint: "abcdef0123456789".into(),
+            paired: true,
+            gpu: String::new(),
+            rails: String::new(),
+        };
+        assert!(AgentAdvertisement::register(&endpoint).unwrap().is_none());
+    }
+
+    #[test]
+    fn agent_advertisement_is_discovered_and_updated_with_its_txt_fields() {
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fp = format!("fp{:014x}", addr.port());
+        let endpoint = AgentEndpoint {
+            address: addr,
+            name: format!("orbit-test-{}", addr.port()),
+            version: 7,
+            fingerprint: fp.clone(),
+            paired: false,
+            gpu: "NVIDIA GB10".into(),
+            rails: "mlx5_0 10.10.0.1/24".into(),
+        };
+        let mut adv = AgentAdvertisement::register(&endpoint)
+            .unwrap()
+            .expect("wildcard agent address advertises");
+        let found = discover_agents(Duration::from_secs(2)).unwrap();
+        let matched = found
+            .iter()
+            .find(|agent| agent.fingerprint == fp)
+            .unwrap_or_else(|| panic!("expected agent {fp} in {found:?}"));
+        assert_eq!(matched.name, endpoint.name);
+        assert_eq!(matched.address.port(), addr.port());
+        assert_eq!(matched.version, Some(7));
+        assert!(!matched.paired);
+        assert_eq!(matched.gpu, "NVIDIA GB10");
+        assert_eq!(matched.rails, "mlx5_0 10.10.0.1/24");
+
+        // Loopback update must fail cleanly instead of silently keeping stale records.
+        let loopback = AgentEndpoint {
+            address: "127.0.0.1:29900".parse().unwrap(),
+            ..endpoint.clone()
+        };
+        let loopback_err = adv
+            .update(&loopback)
+            .expect_err("loopback update must fail");
+        assert!(loopback_err.contains("loopback"), "{loopback_err}");
+
+        // Refreshing TXT fields (e.g. unpaired -> paired) updates the live advertisement.
+        let paired_endpoint = AgentEndpoint {
+            paired: true,
+            ..endpoint.clone()
+        };
+        adv.update(&paired_endpoint).unwrap();
+        let refreshed = discover_agents(Duration::from_secs(2)).unwrap();
+        let matched_after = refreshed
+            .iter()
+            .find(|agent| agent.fingerprint == fp)
+            .unwrap_or_else(|| panic!("expected updated agent {fp} in {refreshed:?}"));
+        assert!(matched_after.paired);
+
+        // Failed scope change must invalidate cached scope so restoring the original scope
+        // re-enables interfaces instead of registering on a disabled daemon.
+        let unreachable_scope = AgentEndpoint {
+            address: "198.51.100.99:29900".parse().unwrap(),
+            ..paired_endpoint.clone()
+        };
+        assert!(
+            adv.update(&unreachable_scope).is_err(),
+            "unassigned address scope update must fail"
+        );
+        assert_eq!(adv.scope, None);
+        adv.update(&paired_endpoint).unwrap();
+        assert!(adv.scope.is_some());
+        let recovered = discover_agents(Duration::from_secs(2)).unwrap();
+        assert!(
+            recovered.iter().any(|agent| agent.fingerprint == fp && agent.paired),
+            "expected recovered agent {fp} after failed scope change in {recovered:?}"
+        );
+        drop(adv);
+    }
+
+    #[test]
+    fn parse_agent_txt_accepts_only_literal_one_for_paired() {
+        let addr: SocketAddr = "10.0.0.1:29900".parse().unwrap();
+        assert!(parse_agent_txt("n._flare-agent._tcp.local.", addr, [("paired", "1")]).paired);
+        for raw in ["0", "", "false", "true", "yes", "2"] {
+            assert!(
+                !parse_agent_txt("n._flare-agent._tcp.local.", addr, [("paired", raw)]).paired,
+                "unexpected paired=true for {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn protocols_for_capabilities_advertises_videos_only_when_nv12_variants_exist() {
+        let rgb_only = CoreCapabilities {
+            input_modalities: vec![Modality::Text],
+            output_modalities: vec![Modality::Video],
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: false,
+            preview_images: false,
+            image_outputs: Vec::new(),
+            video_outputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            speech: None,
+            iteration_bounds: None,
+        };
+        assert_eq!(protocols_for_capabilities(&rgb_only), None);
+
+        let mut nv12 = rgb_only;
+        nv12.video_outputs.push(flare_helios::model::VideoOutputVariant {
+            graph_name: "decode_video".into(),
+            graph_index: 0,
+            buffer: "video_out".into(),
+            kind: flare_helios::model::contract::OutputKind::VideoNv12U8,
+            width: 640,
+            height: 360,
+            frames: 24,
+            fps: 24,
+            patch_tokens: 1024,
+            default_variant: true,
+            audio: None,
+        });
+        assert_eq!(protocols_for_capabilities(&nv12).as_deref(), Some("videos"));
     }
 }

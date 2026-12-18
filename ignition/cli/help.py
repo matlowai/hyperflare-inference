@@ -39,11 +39,16 @@ def catalog_epilog(*, recipes=(), prog="ignition") -> str:
 def model_epilog(recipe, checkpoint, *, prog="ignition") -> str:
     """Format the recipe summary appended to dynamic `MODEL --help` output."""
     gpus = ", ".join(map(str, recipe.checkpoint_tensor_parallel(checkpoint)))
+    context_line = (
+        f"  Context: {recipe.declared_context(checkpoint):,} tokens"
+        if recipe.page_tokens == 0
+        else f"  Context: {recipe.declared_context(checkpoint):,} tokens (page size: {recipe.page_tokens})"
+    )
     lines = [
         f"Model recipe: {checkpoint.alias}",
         f"  Checkpoint: {checkpoint.repository}",
         f"  --gpus: select {gpus} GPUs",
-        f"  Context: {recipe.declared_context(checkpoint):,} tokens (page size: {recipe.page_tokens})",
+        context_line,
     ]
     spec = recipe.speculation
     if spec is not None:

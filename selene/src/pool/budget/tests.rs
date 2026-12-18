@@ -35,13 +35,14 @@ fn approval_charges_whole_regions_and_each_gpu_before_registration() {
         }
         .approve(&plan)
         .unwrap_err()
+        .to_string()
         .contains("host budget")
     );
     let budget = Budget {
         host: Ok(host),
         devices: vec![(device, false), (device - 1, false)],
     };
-    assert!(budget.approve(&plan).unwrap_err().contains("GPU 1"));
+    assert!(budget.approve(&plan).unwrap_err().to_string().contains("GPU 1"));
     assert!(Budget::costs(self::plan(u64::MAX, 1).iter().map(|region| region.bytes)).is_err());
 }
 
@@ -69,13 +70,10 @@ fn remote_staging_and_shared_memory_use_the_same_budget() {
         .approve(&plan)
         .is_err()
     );
-    assert!(
-        Budget {
-            host: Err("no memory observation".into()),
-            devices: Vec::new()
-        }
-        .approve(&plan)
-        .unwrap_err()
-        .contains("no memory observation")
-    );
+    let missing_observation = Budget {
+        host: Err("no memory observation".into()),
+        devices: Vec::new(),
+    }.approve(&plan).unwrap_err();
+    assert_eq!(missing_observation.kind(), ErrorKind::Other);
+    assert!(missing_observation.to_string().contains("no memory observation"));
 }

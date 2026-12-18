@@ -112,6 +112,8 @@ impl std::fmt::Display for CudaError {
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ExecutionError {
+    #[error("Model loading cancelled")]
+    LoadCancelled,
     #[error(transparent)]
     Manifest(Failure),
     #[error(transparent)]
@@ -190,8 +192,7 @@ impl From<&str> for Error {
     }
 }
 
-/// Host-tier failures are state failures with the same message and cause, except
-/// that an error carried across a seam returns as it left.
+/// Preserve host-tier capacity errors and the original kind of errors carried across a seam.
 impl From<flare_selene::Error> for Error {
     fn from(error: flare_selene::Error) -> Self {
         if let Some(carried) = error.carried()
@@ -199,10 +200,15 @@ impl From<flare_selene::Error> for Error {
         {
             return original.clone();
         }
-        Self::Execution(ExecutionError::State(Failure::shared(
-            error.to_string(),
-            error.cause().cloned(),
-        )))
+        let failure = Failure::shared(error.to_string(), error.cause().cloned());
+        if error.cause().is_some_and(|source| {
+            source.downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.kind() == std::io::ErrorKind::OutOfMemory)
+        }) {
+            ExecutionError::Capacity(failure).into()
+        } else {
+            ExecutionError::State(failure).into()
+        }
     }
 }
 

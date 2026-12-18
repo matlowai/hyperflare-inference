@@ -114,7 +114,7 @@ specified in [manifest.md](manifest.md)) runs on one native OS thread;
 the optional Python qualification binding releases the GIL around native calls:
 
 ```text
-GraphExecutor(owner, manifest, *, peer_fds=None)
+GraphExecutor(owner, manifest, *, peer_fds=None, contract_json=None)
 executor.submit(graph_index, [(buffer_name, byte_offset, bytes), ...],
                 grammar_constrained=False) -> fence | None
 executor.poll() -> ExecutionCompletion | None
@@ -174,7 +174,11 @@ SHA-256-guarded insertion patches in `helios/src/frontend/templates.rs`
 
 The Jinja renderer tracks which output bytes originate from request strings and
 object keys (`RenderedPrompt::ordinary`), propagating ordinary ranges through
-captures, namespaces, and string operations while treating template literals
+captures, namespaces, and string operations (including the `str.format` subset
+supporting automatic `{}` positional, unsigned-digit `{0}` numbered, `{name}`
+keyword, and `{{`/`}}` escaped-brace placeholders while preserving receiver and
+argument provenance and argument checkpoint hints, and rejecting format specs,
+conversions, or attribute/item indexing) while treating template literals
 and unoverridden template defaults as controls. After whole-prompt encoding,
 controls include special tokens, template/default-named added tokens, contract
 markers (reasoning delimiters/terminals, tool parser markers, image feature and
@@ -202,13 +206,25 @@ cargo bench --manifest-path helios/Cargo.toml --features frontend --bench templa
 Disk-backed embedding tables use a bounded host-RAM row cache defaulting to
 4 GiB per host on discrete GPUs or 1 GiB when any selected GPU shares host
 memory (`flare run --embedding-table-cache-size SIZE`; `0` disables; RAM tables
-allocate none), deducted from host memory before KV and snapshot sizing. Cached
+allocate none), deducted from host memory before KV and snapshot sizing. On
+integrated (unified-memory) GPUs, disk readers and resident scale planes load
+in the background before `Plan cache`, while row-cache allocation and
+pre-faulting wait until after GPU KV cache, prefix-cache offload, and
+async-transfer allocations complete so unswappable CUDA allocations do not
+trigger Linux swap-out of the row cache; Linux startup also warns on stderr if
+`/proc/self/status` reports `VmSwap` while holding a nonzero row cache. Under
+`--embedding-table-storage hybrid`, complete tables are promoted into host RAM
+in ascending layer order (atomically across local rank groups) while they fit
+inside `--embedding-table-cache-size` and commit before KV sizing, while only
+leftover disk row-cache bytes above `CachedReader`'s minimum defer past KV,
+offload, and async-transfer allocations; RAM-promoted and uncached disk tables
+skip advisory lookahead prefetch. Cached
 entries hold immutable shared rows copied into pinned staging without altering
 consumer fences, protected by approximate usage counts with recency tie-breaks
 and periodic decay. Each server start creates an empty cache: demand gathers
 stage cache hits and direct-I/O misses into the pinned frame, signal
 `engram_ready`, and then insert misses into the cache with no persistent files.
-`/metrics` exposes `flare_engram_gather_nanoseconds_total` (pre-signal gather
+`/metrics` exposes `flare_engram_gather_nanoseconds_total`, `flare_engram_gather_source_nanoseconds_total`, `flare_engram_gather_outcomes_total` (pre-signal gather
 time excluding deferred insertion), disk traffic, hits, misses, evictions,
 occupancy, capacity, bytes, `flare_engram_prefetch_rows_loaded_total`, and
 `flare_engram_prefetch_errors_total` (on single-process multi-rank deployments
@@ -236,11 +252,12 @@ resources; unready fences reserve resources without serving lookups until
 `advance_completed`) or `Existing` (leaving unused proposal resources with the
 caller through their fence). Pinning increments the checkpoint and all
 ancestors with direct-pin accounting, and `mark_used` records GPU fences
-independently of logical pins. Two-tier eviction (probationary before
-reuse-protected, ordered by demand recency and role via leaf removal or
-single-child ancestor compaction) accepts separate page and snapshot targets
-and yields `RetiredResources` carrying final-use fences; storage becomes
-reusable only via `advance_completed(...).reusable`. Checkpoint IDs are
+independently of logical pins. Offload-aware GDSF eviction (cost-zero
+role-preserving compactions when only snapshots are needed, page-releasing
+victims first under page pressure, and monotonic inflation-clock priority over
+`miss_cost_ns / freed_pages` with a `4x` reuse multiplier) accepts separate
+page and snapshot targets and yields `RetiredResources` carrying final-use
+fences; storage becomes reusable only via `advance_completed(...).reusable`. Checkpoint IDs are
 monotonic and never reused; logical ordinals map through the model contract.
 
 ## Native image preparation
@@ -250,8 +267,9 @@ The `images` feature provides `frontend::images::ImageProcessor` (enabling
 `image/webp`, and single-frame `image/gif` data URLs (animation, video, and
 remote URLs are unsupported). Typed core metadata selects preparation profile
 and layout independently across Qwen, MiMo, patch-merge, DeepSeek, DeepSeek
-row-major, MoonViT, Step, RADIO, GLM, and padded-grid
-(`ImagePreparationKind::PaddedGrid`).
+row-major, MoonViT, Step, RADIO, GLM, padded-grid
+(`ImagePreparationKind::PaddedGrid`), and area-budget
+(`ImagePreparationKind::AreaBudget`).
 
 Decoding enforces encoded-byte and pixel limits before allocation and matches
 Pillow parity without running Pillow at serving time: baseline/progressive
@@ -259,15 +277,28 @@ Huffman JPEG uses accurate IDCT, smooth chroma upsampling, and at most 100
 scans (lossless and arithmetic JPEG are rejected); 16-bit PNG keeps the high
 byte for RGB/RGBA/grayscale-alpha and clamps grayscale to 8 bits (animated PNG
 rejected); single-frame GIF renders onto the canvas covering logical screen and
-frame (animated GIF rejected; MoonViT and padded-grid retain the transparent
-index as alpha); PNG/JPEG EXIF orientations 1–8 apply before resize (invalid
-metadata rejected; GIF has no EXIF); RGB conversion drops alpha and ignores
-embedded color profiles. `RgbImage` carries the profile's decoded channels, and
-semantic identities cover decoded channels plus processor settings while
-encoded-source keys cover media type, source bytes, and settings. See
+frame (animated GIF rejected; MoonViT, padded-grid, and area-budget retain the
+transparent index as alpha); PNG/JPEG EXIF orientations 1–8 apply before resize
+(out-of-range values decode unrotated; malformed metadata rejected; GIF has no EXIF); RGB conversion drops alpha and
+ignores embedded color profiles. `RgbImage` carries the profile's decoded
+channels, and semantic identities cover decoded channels plus processor settings
+(with area-budget hashing white-composited RGB bytes) while encoded-source keys cover
+media type, source bytes, and settings. See
 [host retention](../docs/prefix-cache-offload.md) and
 [multimodal identity](../docs/gpu-prefix-cache.md#multimodal-identity) for
 windowed vision replay and host tensor caching.
+
+For `AreaBudget`, `ImageProcessor` streams area-bounded RGB8 bicubic-antialias
+resizing and composites retained alpha onto opaque white per sample (matching
+Pillow's decoded-image compositing) to multiples of
+`patch_size * pooling_kernel_size`, packs interleaved `(y, x, channel)`
+float32 patch vectors scaled by `1/255` with width reported via
+`ImageProcessor::patch_features()` (`3 * patch_size²`), and emits `[x, y]`
+patch coordinates. `ImageLayoutKind::Bracketed` expands the start/feature/end
+token envelope, reading distinct token IDs directly from
+`FrontendContract.image_tokens` when `span` is declared (and emitting atomic
+spans) while falling back to string-configured envelope tokens on span-less
+profiles such as `PatchMerge`.
 
 Resize coefficient generation and integer convolution follow PyTorch's
 [`UpSampleKernel.cpp`](https://github.com/pytorch/pytorch/blob/cf30153c4c131c8164ee7798e5022d810682e2cb/aten/src/ATen/native/cpu/UpSampleKernel.cpp)
@@ -282,3 +313,16 @@ cargo test --manifest-path helios/Cargo.toml --features images --offline
 cargo run --manifest-path helios/Cargo.toml --features images,test-tools --offline \
   --bin test_images -- "$SNAPSHOT" tests/frontend/qwen38_images.json
 ```
+Area-budget reference fixtures in `tests/frontend/gemma4_images.json` pin Transformers
+`5.23.0`, PyTorch `2.14.1+cu132`, Torchvision `0.29.1+cu132`, and
+`google/gemma-4-31B-it` at revision `842da3794eaa0b77d5f08bae87a17459d91ff475`
+across 8 bit-exact SHA256 RGB cases (`max_soft_tokens` 280 and 1120) and 2
+encoded RGBA PNG cases, regenerated with:
+
+```sh
+.venv/bin/python tests/frontend/generate_gemma4_image_fixtures.py \
+  "$SNAPSHOT" tests/frontend/gemma4_images.json
+```
+
+These checks qualify CPU preparation; vision graph execution and decoder
+consumption require separate model integration.

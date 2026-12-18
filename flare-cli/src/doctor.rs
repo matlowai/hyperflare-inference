@@ -18,6 +18,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{cli::Doctor, inspect::Canvas};
+use flare_helios::execution::roce_fabric::Selection;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -171,8 +172,9 @@ impl Report {
 }
 
 /// Run `flare doctor` and return whether all verified checks passed (`true` = exit 0).
-pub fn run(args: Doctor) -> Result<bool> {
-    let report = diagnose(&args.gpus)?;
+/// Diagnose this host, checking the RoCE devices and traffic class `roce` selects as serving does.
+pub fn run(args: Doctor, roce: &Selection) -> Result<bool> {
+    let report = diagnose(&args.gpus, roce)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -217,7 +219,7 @@ pub fn check_pcie_tp_after_gpu_init(_pci_bus_ids: &[String]) -> std::result::Res
     Ok(())
 }
 
-fn diagnose(requested_gpus: &[i32]) -> Result<Report> {
+fn diagnose(requested_gpus: &[i32], roce: &Selection) -> Result<Report> {
     #[cfg(target_os = "linux")]
     {
         let inherited = std::env::var("CUDA_VISIBLE_DEVICES").ok();
@@ -228,12 +230,13 @@ fn diagnose(requested_gpus: &[i32]) -> Result<Report> {
             sysfs,
             Path::new(NVIDIA_PARAMS_PATH),
             Path::new(CMDLINE_PATH),
+            roce,
             flare_helios::execution::roce_fabric::discover,
         ))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = requested_gpus;
+        let _ = (requested_gpus, roce);
         Ok(Report {
             platform: std::env::consts::OS,
             interconnect: Interconnect::Unknown,
@@ -272,7 +275,10 @@ fn evaluate_linux_host(
     sysfs_root: &Path,
     nvidia_params_path: &Path,
     cmdline_path: &Path,
-    discover: impl FnOnce() -> flare_helios::Result<flare_helios::execution::roce_fabric::Fabric>,
+    roce: &Selection,
+    discover: impl FnOnce(
+        &Selection,
+    ) -> flare_helios::Result<flare_helios::execution::roce_fabric::Fabric>,
 ) -> Report {
     let gpu_bdfs: Vec<String> = probe.gpus.iter().map(|g| g.pci_bus_id.clone()).collect();
     let ancestor_chains = collect_ancestor_chains(sysfs_root, &gpu_bdfs);
@@ -283,7 +289,7 @@ fn evaluate_linux_host(
         Interconnect::Pcie | Interconnect::Mixed
     );
 
-    let spark_check = spark::check_host(sysfs_root, discover);
+    let spark_check = spark::check_host(sysfs_root, roce, discover);
     let mut notes = probe.notes;
     let mut checks = if probe.interconnect == Interconnect::NvLink {
         notes.push(
@@ -1401,7 +1407,8 @@ RegistryDwords: "ForceP2P=0x11;RMForceP2PType=1;RMPcieP2PType=2;GrdmaPciTopoChec
                 sysfs,
                 &sysfs.join("params"),
                 &sysfs.join("cmdline"),
-                || panic!("RoCE discovery must be skipped when there is no CX7 adapter"),
+                &Selection::default(),
+                |_| panic!("RoCE discovery must be skipped when there is no CX7 adapter"),
             )
         };
 
@@ -1820,7 +1827,8 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             dir.path(),
             &dir.path().join("missing-params"),
             &dir.path().join("missing-cmdline"),
-            || panic!("RoCE discovery must be skipped on this host"),
+            &Selection::default(),
+            |_| panic!("RoCE discovery must be skipped on this host"),
         );
         assert!(report.ok);
         assert!(!report.pcie_tp_checks_required);
@@ -1879,9 +1887,14 @@ RegistryDwords: "ForceP2P=0x01;RMForceP2PType=1;RMPcieP2PType=0"
             interconnect: Interconnect::Pcie,
             notes: Vec::new(),
         };
-        let report = evaluate_linux_host(pcie_probe, dir.path(), &params, &cmdline, || {
-            panic!("RoCE discovery must be skipped on this host")
-        });
+        let report = evaluate_linux_host(
+            pcie_probe,
+            dir.path(),
+            &params,
+            &cmdline,
+            &Selection::default(),
+            |_| panic!("RoCE discovery must be skipped on this host"),
+        );
         assert!(!report.ok);
         let plain = render(&report, Canvas::sized(100, false));
         assert!(plain.contains("Flare doctor"), "{plain}");

@@ -242,25 +242,105 @@ pub(crate) fn strip_debug(image: &[u8]) -> ExportResult<Vec<u8>> {
 }
 
 pub(crate) fn global_symbols(image: &[u8]) -> ExportResult<Vec<String>> {
+    Elf::parse(image)?.global_symbols_inner()
+}
+
+/// Returns true if the cubin carries any module-level state section (`.nv.global*`,
+/// `.nv.texref*`, `.nv.surfref*`, `.nv.samplerref*`, non-parameter `.nv.constant*`,
+/// `.bss*`, `.data*`, or their SM120+ `.nv.merc*`/`.nv.capmerc*` counterparts) or any
+/// `STT_OBJECT` symbol referencing such a section across standard and `SHT_CUDA_MERC_SYMTAB`
+/// symbol tables.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn has_module_state_sections(image: &[u8]) -> ExportResult<bool> {
+    Elf::parse(image)?.has_module_state_sections_inner()
+}
+
+/// Inspects both `global_symbols` and `has_module_state_sections` from a single `Elf::parse`.
+pub(crate) fn inspect_module_state(image: &[u8]) -> ExportResult<(Vec<String>, bool)> {
     let elf = Elf::parse(image)?;
-    let mut result = BTreeSet::new();
-    for (_, _, name, kind, index, _, size) in elf.symbols(false)? {
-        if kind != 1 || size == 0 || index == 0 || index >= elf.sections.len() {
-            continue;
+    Ok((
+        elf.global_symbols_inner()?,
+        elf.has_module_state_sections_inner()?,
+    ))
+}
+
+/// Returns true if an ELF section name represents module-level state rather than per-kernel
+/// parameter space (`.nv.constant0.<func>`), code, debug, info, or relocation metadata.
+///
+/// Normalizes SM120+ Mercury/capmerc prefixes (`.nv.merc*`, `.nv.capmerc*`) so stateless
+/// Mercury cubins remain deduplicatable while Mercury-prefixed state sections (such as
+/// `.nv.merc.nv.global*` or `.nv.merc.nv.constant*`) are treated as stateful.
+fn is_module_state_section_name(name: &[u8]) -> bool {
+    let base = name
+        .strip_prefix(b".nv.merc")
+        .or_else(|| name.strip_prefix(b".nv.capmerc"))
+        .unwrap_or(name);
+    let stem = base.strip_prefix(b".nv").unwrap_or(base);
+    stem.starts_with(b".global")
+        || stem.starts_with(b".texref")
+        || stem.starts_with(b".surfref")
+        || stem.starts_with(b".samplerref")
+        || (stem.starts_with(b".constant") && !stem.starts_with(b".constant0."))
+        || stem == b".bss"
+        || stem.starts_with(b".bss.")
+        || stem == b".data"
+        || stem.starts_with(b".data.")
+}
+
+impl<'a> Elf<'a> {
+    fn global_symbols_inner(&self) -> ExportResult<Vec<String>> {
+        let mut result = BTreeSet::new();
+        for (_, _, name, kind, index, _, size) in self.symbols(false)? {
+            if kind != 1 || size == 0 || index == 0 || index >= self.sections.len() {
+                continue;
+            }
+            let section_name = self.string(self.names, self.sections[index].name)?;
+            if section_name.starts_with(b".nv.global") || section_name.starts_with(b".nv.constant")
+            {
+                result.insert(std::str::from_utf8(name)?.to_owned());
+            }
         }
-        let section_name = elf.string(elf.names, elf.sections[index].name)?;
-        if section_name.starts_with(b".nv.global") || section_name.starts_with(b".nv.constant") {
-            result.insert(std::str::from_utf8(name)?.to_owned());
-        }
+        Ok(result.into_iter().collect())
     }
-    Ok(result.into_iter().collect())
+
+    fn has_module_state_sections_inner(&self) -> ExportResult<bool> {
+        for s in &self.sections {
+            if s.size == 0 {
+                continue;
+            }
+            let name = self.string(self.names, s.name)?;
+            if is_module_state_section_name(name) {
+                return Ok(true);
+            }
+        }
+        for (_, _, _, kind, index, _, size) in self.symbols(true)? {
+            if kind != 1 || size == 0 || index == 0 || index >= self.sections.len() {
+                continue;
+            }
+            let section_name = self.string(self.names, self.sections[index].name)?;
+            if is_module_state_section_name(section_name) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 fn is_debug_section(name: &[u8]) -> bool {
-    [b".debug".as_slice(), b".zdebug", b".nv_debug"]
-        .iter()
-        .any(|needle| name.windows(needle.len()).any(|w| w == *needle))
-        || name == b".comment"
+    // Relocations and Mercury can wrap a section name. After the section kind,
+    // a suffix such as `debug_tiles` in `.text.debug_tiles` names the kernel.
+    let Some(section) = name.strip_prefix(b".") else {
+        return false;
+    };
+    let kind = section
+        .split(|&byte| byte == b'.')
+        .find(|part| !matches!(*part, b"rel" | b"rela" | b"nv" | b"merc" | b"capmerc"));
+    name == b".comment"
+        || kind.is_some_and(|kind| {
+            kind.starts_with(b"debug")
+                || kind.starts_with(b"zdebug")
+                || kind.starts_with(b"nv_debug")
+        })
 }
 
 fn is_mercury_section(section: &Section, name: &[u8]) -> bool {
@@ -335,8 +415,8 @@ fn filter_global_nvinfo(raw: &[u8], dead_syms: &BTreeSet<usize>) -> Option<Vec<u
     let records = parse_eiattr_records(raw)?;
     let mut out = Vec::with_capacity(raw.len());
     for rec in records {
-        // Global .nv.info carries per-symbol EIATTR_MIN_STACK_SIZE (0x11),
-        // EIATTR_FRAME_SIZE (0x12), EIATTR_MAX_STACK_SIZE (0x23), and
+        // Global .nv.info carries per-symbol EIATTR_FRAME_SIZE (0x11),
+        // EIATTR_MIN_STACK_SIZE (0x12), EIATTR_MAX_STACK_SIZE (0x23), and
         // EIATTR_REGCOUNT (0x2f) as (u32 sym_idx, u32 val).
         if rec.fmt == 4
             && rec.raw.len() == 12
@@ -1581,6 +1661,51 @@ mod tests {
     }
 
     #[test]
+    fn pruning_preserves_debug_prefixed_kernel_sections() {
+        let mut image = multi_kernel_cubin_with(FixtureOptions {
+            use_externs_attr: true,
+            extra_section: Some((
+                b".rela.debug_info".to_vec(),
+                SHT_RELA,
+                0,
+                3,
+                15,
+                8,
+                24,
+                vec![0; 24],
+            )),
+            ..Default::default()
+        });
+        // Rename the live symbol and its sections without shifting string table offsets.
+        for entry in image.split_mut(|&byte| byte == 0) {
+            if entry.ends_with(b"live_kernel") {
+                let start = entry.len() - b"live_kernel".len();
+                entry[start..].copy_from_slice(b"debug_tiles");
+            }
+        }
+
+        let clean = strip_debug(&image).unwrap();
+        let stripped = Elf::parse(&clean).unwrap();
+        assert_eq!(stripped.sections[15].size, 0);
+        assert_eq!(stripped.sections[16].size, 0);
+
+        let pruned = strip_and_prune(&image, &BTreeSet::from(["debug_tiles"])).unwrap();
+        let elf = Elf::parse(&pruned).unwrap();
+        let contents = |name: &[u8]| {
+            elf.sections
+                .iter()
+                .position(|s| elf.string(elf.names, s.name).unwrap() == name)
+                .map(|i| elf.contents(i).unwrap())
+        };
+        assert_eq!(contents(b".text.debug_tiles").unwrap(), &[0x11; 64]);
+        assert_eq!(contents(b".nv.constant0.debug_tiles").unwrap(), &[0xaa; 64]);
+        // Only the kernel's .nv.info entry references this helper.
+        assert_eq!(contents(b".text.helper_fn").unwrap(), &[0x22; 32]);
+        assert!(contents(b".text.dead_kernel").is_none());
+        assert!(contents(b".debug_info").is_none());
+    }
+
+    #[test]
     fn pruning_preserves_standalone_and_no_phdr_modules() {
         let original = multi_kernel_cubin(false);
         let standalone = strip_and_prune(&original, &BTreeSet::new()).unwrap();
@@ -1744,5 +1869,212 @@ mod tests {
         // Corrupt RX PT_LOAD p_filesz past image end.
         put(&mut bad_ph, phoff + 56 + 32, bad_filesz, 8);
         assert!(validate_pruned_cubin(&bad_ph).is_err());
+    }
+
+    fn state_fixture_cubin(
+        extra_sections: &[(&[u8], u32, u64, usize, Vec<u8>)],
+        symtab_kind: u32,
+        symbols: &[(&[u8], u8, u16, u64)],
+    ) -> Vec<u8> {
+        let mut shstr = vec![0u8];
+        let mut add_sh = |name: &[u8]| -> u32 {
+            let off = shstr.len() as u32;
+            shstr.extend_from_slice(name);
+            shstr.push(0);
+            off
+        };
+        let mut strtab = vec![0u8];
+        let mut add_str = |name: &[u8]| -> u32 {
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(name);
+            strtab.push(0);
+            off
+        };
+
+        let mut symbytes = vec![0u8; 24];
+        for &(name, info, shndx, size) in symbols {
+            let mut sym = vec![0u8; 24];
+            put(&mut sym, 0, add_str(name) as u64, 4);
+            sym[4] = info;
+            put(&mut sym, 6, shndx as u64, 2);
+            put(&mut sym, 16, size, 8);
+            symbytes.extend_from_slice(&sym);
+        }
+
+        // Section layout:
+        // 0: NULL
+        // 1: .shstrtab
+        // 2: .strtab
+        // 3: symtab (.symtab or .nv.merc.symtab)
+        // 4: .text.kern
+        // 5..: extra_sections
+        let symtab_name: &[u8] = if symtab_kind == SHT_CUDA_MERC_SYMTAB {
+            b".nv.merc.symtab"
+        } else {
+            b".symtab"
+        };
+        let mut defs: Vec<(u32, u32, u64, usize, u32, u64, Vec<u8>)> = vec![
+            (0, 0, 0, 0, 0, 0, vec![]),
+            (add_sh(b".shstrtab"), SHT_STRTAB, 0, 0, 0, 0, vec![]),
+            (add_sh(b".strtab"), SHT_STRTAB, 0, strtab.len(), 0, 0, strtab),
+            (add_sh(symtab_name), symtab_kind, 0, symbytes.len(), 2, 24, symbytes),
+            (add_sh(b".text.kern"), 1, SHF_ALLOC | 4, 16, 0, 0, vec![0x11; 16]),
+        ];
+        for (name, kind, flags, size, data) in extra_sections {
+            defs.push((add_sh(name), *kind, *flags, *size, 0, 0, data.clone()));
+        }
+        defs[1].3 = shstr.len();
+        defs[1].6 = shstr;
+
+        let mut image = vec![0u8; 64];
+        image[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        let mut offsets = Vec::with_capacity(defs.len());
+        for (_, kind, _, _, _, _, data) in &defs {
+            if *kind == SHT_NOBITS || data.is_empty() {
+                offsets.push(image.len());
+            } else {
+                let off = image.len();
+                image.extend_from_slice(data);
+                offsets.push(off);
+            }
+        }
+        let shoff = image.len();
+        for (i, (name_off, kind, flags, size, link, stride, _)) in defs.iter().enumerate() {
+            let mut sh = vec![0u8; 64];
+            put(&mut sh, 0, *name_off as u64, 4);
+            put(&mut sh, 4, *kind as u64, 4);
+            put(&mut sh, 8, *flags, 8);
+            put(&mut sh, 24, if i == 0 { 0 } else { offsets[i] as u64 }, 8);
+            put(&mut sh, 32, *size as u64, 8);
+            put(&mut sh, 40, *link as u64, 4);
+            put(&mut sh, 56, *stride, 8);
+            image.extend_from_slice(&sh);
+        }
+        put(&mut image, 40, shoff as u64, 8);
+        put(&mut image, 58, 64, 2);
+        put(&mut image, 60, defs.len() as u64, 2);
+        put(&mut image, 62, 1, 2);
+        image
+    }
+
+    #[test]
+    fn stripping_preserves_debug_prefixed_kernel_sections_in_mercury() {
+        let image = state_fixture_cubin(
+            &[
+                (
+                    b".nv.capmerc.text.debug_tiles",
+                    1,
+                    SHF_CUDA_MERCURY,
+                    16,
+                    vec![1; 16],
+                ),
+                (b".nv_debug_line_sass", 1, 0, 8, vec![2; 8]),
+                (b".zdebug_line", 1, 0, 8, vec![3; 8]),
+                (b".nv.merc.debug_info", 1, SHF_CUDA_MERCURY, 8, vec![4; 8]),
+            ],
+            SHT_CUDA_MERC_SYMTAB,
+            &[(b"debug_tiles", 0x12, 5, 16)],
+        );
+        let clean = strip_debug(&image).unwrap();
+        let elf = Elf::parse(&clean).unwrap();
+        assert_eq!(elf.contents(5).unwrap(), &[1; 16]);
+        for section in &elf.sections[6..] {
+            assert_eq!(section.size, 0);
+        }
+    }
+
+    #[test]
+    fn has_module_state_sections_classifies_stateless_and_stateful_elf_fixtures() {
+        // Stateless cubin including per-kernel parameter bank and SM120 Mercury metadata.
+        let stateless = state_fixture_cubin(
+            &[
+                (b".nv.constant0.kern", 1, SHF_ALLOC, 64, vec![0; 64]),
+                (b".nv.info.kern", SHT_CUDA_INFO, 0, 16, vec![0; 16]),
+                (b".nv.shared.kern", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 1024, vec![]),
+                (b".nv.capmerc.text.kern", 1, SHF_CUDA_MERCURY, 32, vec![0; 32]),
+                (b".nv.merc.nv.info.kern", SHT_CUDA_MERC_START, SHF_CUDA_MERCURY, 16, vec![0; 16]),
+                (b".nv.merc.nv.constant0.kern", 1, SHF_CUDA_MERCURY, 32, vec![0; 32]),
+                (b".debug_info", 1, 0, 12, vec![0; 12]),
+                // Zero-sized state section with no symbols is empty and stateless.
+                (b".nv.global", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0, vec![]),
+            ],
+            SHT_SYMTAB,
+            &[(b"kern", 0x12, 4, 16)],
+        );
+        assert!(!has_module_state_sections(&stateless).unwrap());
+        let (globals, has_state) = inspect_module_state(&stateless).unwrap();
+        assert!(globals.is_empty());
+        assert!(!has_state);
+
+        // Every module-level state section family must trigger detection (including SHT_NOBITS and Mercury).
+        for &(name, kind) in &[
+            (b".nv.global".as_slice(), SHT_NOBITS),
+            (b".nv.global.init".as_slice(), 1u32),
+            (b".nv.texref".as_slice(), 1u32),
+            (b".nv.surfref".as_slice(), 1u32),
+            (b".nv.samplerref".as_slice(), 1u32),
+            (b".nv.constant0".as_slice(), 1u32),
+            (b".nv.constant2.kern".as_slice(), 1u32),
+            (b".nv.constant3".as_slice(), 1u32),
+            (b".nv.constant4".as_slice(), 1u32),
+            (b".bss".as_slice(), SHT_NOBITS),
+            (b".bss.state".as_slice(), SHT_NOBITS),
+            (b".data".as_slice(), 1u32),
+            (b".data.state".as_slice(), 1u32),
+            (b".nv.merc.nv.global".as_slice(), SHT_NOBITS),
+            (b".nv.merc.global".as_slice(), 1u32),
+            (b".nv.merc.nv.constant4".as_slice(), 1u32),
+            (b".nv.capmerc.nv.global".as_slice(), 1u32),
+        ] {
+            let data = if kind == SHT_NOBITS { vec![] } else { vec![1u8; 8] };
+            let img = state_fixture_cubin(
+                &[(name, kind, SHF_ALLOC | SHF_WRITE, 8, data)],
+                SHT_SYMTAB,
+                &[(b"kern", 0x12, 4, 16)],
+            );
+            assert!(
+                has_module_state_sections(&img).unwrap(),
+                "expected state detection for {}",
+                String::from_utf8_lossy(name)
+            );
+        }
+
+        // Standard and SHT_CUDA_MERC_SYMTAB object symbols referencing a zero-size state section
+        // must still be caught via the symbol table pass, while non-object / zero-size / param-bank
+        // symbols must not false-positive.
+        for symtab_kind in [SHT_SYMTAB, SHT_CUDA_MERC_SYMTAB] {
+            let with_obj = state_fixture_cubin(
+                &[(b".nv.merc.nv.global", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0, vec![])],
+                symtab_kind,
+                &[(b"state_sym", 0x11, 5, 8)],
+            );
+            assert!(
+                has_module_state_sections(&with_obj).unwrap(),
+                "expected symbol-pass detection for symtab_kind={symtab_kind:#x}"
+            );
+
+            let zero_size_obj = state_fixture_cubin(
+                &[(b".nv.merc.nv.global", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0, vec![])],
+                symtab_kind,
+                &[(b"empty_sym", 0x11, 5, 0)],
+            );
+            assert!(!has_module_state_sections(&zero_size_obj).unwrap());
+
+            let func_sym = state_fixture_cubin(
+                &[(b".nv.merc.nv.global", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0, vec![])],
+                symtab_kind,
+                &[(b"not_object", 0x12, 5, 8)],
+            );
+            assert!(!has_module_state_sections(&func_sym).unwrap());
+
+            let param_bank_obj = state_fixture_cubin(
+                &[(b".nv.constant0.kern", 1, SHF_ALLOC, 32, vec![0; 32])],
+                symtab_kind,
+                &[(b"param_entry", 0x11, 5, 8)],
+            );
+            assert!(!has_module_state_sections(&param_bank_obj).unwrap());
+        }
+
+        assert!(has_module_state_sections(b"not-an-elf").is_err());
     }
 }

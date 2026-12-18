@@ -129,6 +129,8 @@ typedef struct flare_chat_message {
     flare_string role, content, reasoning, error;
     uint32_t cancelled;
 } flare_chat_message;
+/* Hub inventory hints are independent of verified local compatibility. */
+enum { FLARE_BUILD_UNKNOWN=0, FLARE_BUILD_SINGLE_GPU=1, FLARE_BUILD_UNAVAILABLE=2 };
 typedef struct flare_model {
     flare_string id;
     flare_string name;
@@ -145,7 +147,8 @@ typedef struct flare_model {
     uint32_t rank_count;
     uint32_t metadata_known;
     flare_string revision_updated_at;
-    uint32_t published_build_mismatch;
+    uint32_t published_build;
+    flare_string published_build_reason;
     flare_string update_commit, update_updated_at, installed_updated_at;
 } flare_model;
 typedef struct flare_model_update_check {
@@ -207,6 +210,7 @@ uint32_t flare_snapshot_status(const flare_snapshot* snapshot, flare_status* val
 uint32_t flare_snapshot_dashboard(const flare_snapshot* snapshot, flare_dashboard* value);
 size_t flare_snapshot_dashboard_point_count(const flare_snapshot* snapshot);
 uint32_t flare_snapshot_dashboard_point(const flare_snapshot* snapshot, size_t index, flare_dashboard_point* value);
+uint64_t flare_default_kv_target(void);
 uint32_t flare_snapshot_runtime_settings(const flare_snapshot* snapshot, flare_runtime_settings* value);
 uint64_t flare_app_set_runtime_settings(flare_app* app, const flare_runtime_settings* value);
 size_t flare_snapshot_model_count(const flare_snapshot* snapshot);

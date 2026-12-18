@@ -33,6 +33,7 @@ use tokio::sync::{mpsc, oneshot};
 pub(super) struct Link {
     pub connection: u64,
     pub namespace: NamespaceId,
+    pub holder_recorded: bool,
 }
 
 pub(super) struct StoreHandle {
@@ -210,6 +211,68 @@ impl Core {
 
     // ------------------------------------------------------------------ links
 
+    /// Opens a store connection for a process without mutating pool state yet.
+    /// Shared-memory links record the process in the holders file; non-shm links do not.
+    pub(super) fn open_store_link(
+        &mut self,
+        descriptor: Descriptor,
+        pid: u32,
+        process_nonce: Option<[u8; 16]>,
+        shm: bool,
+    ) -> Option<Link> {
+        let connection = self.new_store_connection()?;
+        let namespace = descriptor.namespace_id();
+        let hello_pid = if shm { pid } else { 0 };
+        let hello_nonce = shm.then_some(process_nonce).flatten();
+        self.store_call(|reply| StoreCommand::Hello {
+            connection,
+            pid: hello_pid,
+            process_nonce: hello_nonce,
+            descriptor,
+            reply,
+        })
+        .ok()?;
+        Some(Link {
+            connection,
+            namespace,
+            holder_recorded: shm && (hello_pid != 0 || hello_nonce.is_some()),
+        })
+    }
+
+    /// Upgrades a retained channel-only store connection to a recorded shared-memory holder.
+    pub(super) fn register_store_holder(
+        &mut self,
+        connection: u64,
+        pid: u32,
+        process_nonce: Option<[u8; 16]>,
+    ) -> bool {
+        self.store_call(|reply| StoreCommand::RegisterHolder {
+            connection,
+            pid,
+            process_nonce,
+            reply,
+        })
+        .is_ok()
+    }
+
+    /// Settles a previous-run shared-memory hold for a process reattaching without shared memory.
+    /// Returns `true` when settled (or no store / no matching prior hold), `false` if persistence failed.
+    pub(super) fn settle_prior_holder(
+        &mut self,
+        pid: u32,
+        process_nonce: Option<[u8; 16]>,
+    ) -> bool {
+        if self.store.is_none() {
+            return true;
+        }
+        self.store_call(|reply| StoreCommand::SettlePriorHolder {
+            pid,
+            process_nonce,
+            reply,
+        })
+        .is_ok()
+    }
+
     /// The process's store connection, opened on first use.
     pub(super) fn link_for(
         &mut self,
@@ -218,25 +281,13 @@ impl Core {
         pid: u32,
         shm: bool,
     ) -> Option<Link> {
+        let expected_ns = self.scopes.get(&scope)?.valid.descriptor.namespace_id();
         if let Some(link) = self.procs.get(&process).and_then(|p| p.link) {
-            return Some(link);
+            return (link.namespace == expected_ns && (!shm || link.holder_recorded))
+                .then_some(link);
         }
         let descriptor: Descriptor = self.scopes.get(&scope)?.valid.descriptor.clone();
-        let connection = self.new_store_connection()?;
-        let namespace = descriptor.namespace_id();
-        let process_nonce = shm.then_some(process.1);
-        self.store_call(|reply| StoreCommand::Hello {
-            connection,
-            pid,
-            process_nonce,
-            descriptor,
-            reply,
-        })
-        .ok()?;
-        let link = Link {
-            connection,
-            namespace,
-        };
+        let link = self.open_store_link(descriptor, pid, Some(process.1), shm)?;
         if let Some(proc) = self.procs.get_mut(&process) {
             proc.link = Some(link);
         }
@@ -409,15 +460,7 @@ impl Core {
             return Ok(());
         };
         let descriptor = self.scopes[&scope].valid.descriptor.clone();
-        if m.packed.is_some() && self.sessions[&sid].ranks.is_some() {
-            self.put_refusal(
-                sid,
-                put_id,
-                v2::Reason::Invalid,
-                "packed storage is not supported for multi-process puts",
-            );
-            return Ok(());
-        }
+
         let next_child = match m
             .next_child
             .as_ref()
@@ -439,6 +482,15 @@ impl Core {
         let descendant_row = m.descendant_row;
         let row = m.row;
         let packed = m.packed;
+        if packed.is_some() && self.sessions[&sid].codec.is_none() {
+            self.put_refusal(
+                sid,
+                put_id,
+                v2::Reason::Invalid,
+                "packed put requires negotiated codec capabilities",
+            );
+            return Ok(());
+        }
         let raw_chain_pages = m.chain_pages;
         let Some(transfer) = self.new_store_transfer() else {
             self.put_refusal(sid, put_id, v2::Reason::Io, "the store is not available");
@@ -800,6 +852,31 @@ impl Core {
         {
             return Err(Violation::new("PutFilled for a put on the data channel"));
         }
+        if self.puts.get(&key).is_some_and(|rec| rec.packed) {
+            if !m.page_xxh3.is_empty() || m.has_row || !m.rank_sums.is_empty() {
+                return Err(Violation::new(
+                    "packed put windows do not carry raw checksums",
+                ));
+            }
+            let rec = &self.puts[&key];
+            let world = rec.mp.layout.world();
+            let parts: Vec<_> = (0..world)
+                .filter(|&rank| {
+                    rank == 0 || rec.legs.iter().all(|leg| leg.rank as usize != rank)
+                })
+                .map(|rank| {
+                    (
+                        rank,
+                        flare_selene::shared::SliceSums {
+                            pages: Vec::new(),
+                            row: None,
+                        },
+                    )
+                })
+                .collect();
+            self.window_parts(ChanOwner::Put(key), m.index, parts, 0);
+            return Ok(());
+        }
         if self
             .puts
             .get(&key)
@@ -839,6 +916,9 @@ impl Core {
         let Some(rec) = self.puts.get_mut(&key) else {
             return;
         };
+        if rec.packed {
+            return self.put_window_filled(key, index, Vec::new(), None);
+        }
         let mp = &mut rec.mp;
         if mp.layout.world() == 1 {
             let whole = stated.into_iter().next().unwrap();
@@ -1061,7 +1141,7 @@ impl Core {
         // A multi-process writer's ranks cannot state whole-page checksums; the record keeps
         // the ones the manager computed over the assembled windows.
         let mut metadata = m.metadata.clone();
-        if rec.mp.layout.world() > 1 {
+        if rec.mp.layout.world() > 1 && !rec.packed {
             let mp = &rec.mp;
             let header = Header::decode(&metadata).expect("validated above");
             let pages: Option<Vec<u64>> = (0..header.tail_pages as usize)
@@ -1198,6 +1278,16 @@ impl Core {
         let Some(link) = self.procs.get(&process).and_then(|p| p.link) else {
             return Err(v2::ClaimReason::SourceBusy);
         };
+        let expected_ns = self
+            .claims
+            .get(&key)
+            .and_then(|claim| self.sessions.get(&claim.requester_sid))
+            .and_then(|session| self.scopes.get(&session.scope))
+            .map(|scope| scope.valid.descriptor.namespace_id())
+            .ok_or(v2::ClaimReason::SourceBusy)?;
+        if link.namespace != expected_ns {
+            return Err(v2::ClaimReason::SourceBusy);
+        }
         let Ok(expected) = u32::try_from(pages) else {
             return Err(v2::ClaimReason::InvalidClaim);
         };
@@ -1208,7 +1298,7 @@ impl Core {
         let begun = self.store_call(|reply| StoreCommand::GetBegin {
             connection: link.connection,
             transfer,
-            namespace: link.namespace,
+            namespace: expected_ns,
             chain,
             skip_pages,
             expected_pages: expected,
@@ -1491,6 +1581,7 @@ mod tests {
             Proc {
                 pid: None,
                 pidfd: None,
+                start_time: None,
                 exited: false,
                 claim_hw: 0,
                 put_hw: 0,
@@ -1521,6 +1612,7 @@ mod tests {
                 link: Link {
                     connection: 1,
                     namespace: [0; 32],
+                    holder_recorded: true,
                 },
                 transfer: 1,
                 pending_windows: 0,
@@ -1639,6 +1731,65 @@ mod tests {
             &[1, 2, 3],
             None
         ));
+    }
+
+    #[test]
+    fn retained_store_links_are_scoped_to_their_namespace() {
+        let (mut core, _handle, _events) = Core::new(
+            Default::default(),
+            Default::default(),
+            crate::arena::Arena::new(4096).unwrap(),
+            None,
+        );
+        let open = |core: &mut Core, identity: u8, nonce: [u8; 16]| {
+            let (tx, _rx) = mpsc::channel(8);
+            core.open(
+                super::super::core::OpenPeer {
+                    unix: true,
+                    pid: std::process::id(),
+                    uid: core.euid,
+                    gid: core.egid,
+                    pidfd: None,
+                },
+                v2::OpenSession {
+                    manager_incarnation: core.incarnation,
+                    instance_id: vec![identity; 16],
+                    process_nonce: nonce.to_vec(),
+                    scope: Some(v2::Scope {
+                        model_identity: vec![identity; 32],
+                        layout_fingerprint: vec![2; 16],
+                        geometry: Some(v2::Geometry {
+                            page_tokens: 64,
+                            ranks: vec![v2::RankPlanes {
+                                plane_bytes: vec![4096],
+                                row_bytes: 4096,
+                            }],
+                            page_record_bytes: 4096,
+                            row_record_bytes: 4096,
+                        }),
+                    }),
+                    export_slots: 1,
+                    claim_slots: 1,
+                    ..Default::default()
+                },
+                tx,
+            )
+            .expect("scope opens")
+        };
+        let sid_a = open(&mut core, 1, [6; 16]);
+        let sid_b = open(&mut core, 3, [7; 16]);
+        let scope_a = core.sessions[&sid_a].scope;
+        let scope_b = core.sessions[&sid_b].scope;
+        let namespace_a = core.scopes[&scope_a].valid.descriptor.namespace_id();
+        let process = ([1; 16], [6; 16]);
+        core.procs.get_mut(&process).unwrap().link = Some(Link {
+            connection: 9,
+            namespace: namespace_a,
+            holder_recorded: false,
+        });
+        assert!(core.link_for(process, scope_a, std::process::id(), false).is_some());
+        assert!(core.link_for(process, scope_b, std::process::id(), false).is_none());
+        assert!(core.link_for(process, scope_a, std::process::id(), true).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1871,6 +2022,7 @@ mod tests {
             Proc {
                 pid: None,
                 pidfd: None,
+                start_time: None,
                 exited: false,
                 claim_hw: 0,
                 put_hw: 0,
@@ -2077,6 +2229,7 @@ mod tests {
         let link = Link {
             connection: 1,
             namespace: [0; 32],
+            holder_recorded: true,
         };
         let make_core = || {
             let (core, _handle, _events) = Core::new(
@@ -2093,6 +2246,7 @@ mod tests {
                 Proc {
                     pid: None,
                     pidfd: None,
+                    start_time: None,
                     exited,
                     claim_hw: 0,
                     put_hw: 0,

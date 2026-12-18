@@ -18,23 +18,46 @@ Python. See [core format](core-format-design.md),
 
 ## Environment setup
 
-`pyproject.toml` pins `flashinfer-python` at an exact Git commit in
-`[tool.uv.sources]` and provides the recipe-free `ignition-core` CLI. Official
-model recipes with a locked `uv.lock` and the `ignition` CLI live in
+`pyproject.toml` exact-pins (`==`) the listed PyPI and CUDA preparation
+dependencies (`torch`, `torchvision`, `transformers`, `nvidia-cutlass-dsl`,
+`cuda-python`, `cuda-tile`, `safetensors`, `tokenizers`, `huggingface-hub`,
+`accelerate`, `Pillow`, and the Linux `nvidia-cublas` override), tracks
+`branch = "main"` of `local-inference-lab/flashinfer` in `[tool.uv.sources]`,
+and provides the recipe-free `ignition-core` CLI. Official model recipes and
+the `ignition` CLI live in
 [`local-inference-lab/hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes).
-Build the native CLI and install core `ignition` and `heliopause` into `.venv`
-from the repository root (re-run the `./heliopause` command after Rust changes
-in `heliopause/` or Helios code it links):
+`uv.lock` is gitignored rather than committed; CI resolves FlashInfer `main`
+directly while the listed PyPI and CUDA dependencies stay exact-pinned in
+`pyproject.toml`.
+
+Build the native CLI and synchronize the preparation environment from the
+repository root (re-run after Rust changes in `heliopause/` or Helios code it
+links):
 
 ```sh
 cargo build --release --manifest-path flare-cli/Cargo.toml
-uv pip install --python .venv/bin/python --no-deps ./heliopause
-uv pip install --python .venv/bin/python --no-deps -e .
+python3 scripts/setup_preparation.py
 ```
 
-Run `python scripts/setup_preparation.py` to upgrade FlashInfer, sync `prepare`
-and `test` extras, and rebuild FlashInfer and Heliopause; for a sibling
-FlashInfer checkout, use `uv pip install --python .venv/bin/python --no-deps -e ../flashinfer`.
+`scripts/setup_preparation.py` defaults to `sync`
+(`uv sync --extra prepare --extra test`). Available subcommands:
+
+- `sync [--qualification]`: synchronize `.venv` from `pyproject.toml`, reusing
+  any untracked local `uv.lock` for the resolved FlashInfer commit until
+  `upgrade` is run (add `--qualification` to rebuild `flare-heliopause` with
+  `--features=qualification`).
+- `link --flashinfer ../flashinfer [--qualification] [--no-sync]`: overlay a
+  sibling FlashInfer checkout in editable mode without editing `pyproject.toml`.
+- `upgrade [--qualification]`: advance `flashinfer-python` to upstream `main`
+  head and rebuild `flare-heliopause`.
+- `status`: inspect installed `ignition`, `flare-heliopause`, and
+  `flashinfer-python` origins.
+
+Pull requests that depend on an unmerged `local-inference-lab/flashinfer` pull
+request may add `Depends-On: local-inference-lab/flashinfer#NNN` on its own
+line in the PR body; `python-cpu.yml` overlays that PR head for CI execution
+and blocks `depends-on-gate` until it is merged into `main`.
+
 Process-local PyTorch and Triton fixes live in `ignition.runtime_patches`
 ([runtime patches](preparation-development.md#runtime-patches)).
 
@@ -136,7 +159,11 @@ share DRAM, so reserve host headroom via `[memory] reserve` (for example,
 `reserve = "4G"` leaves 4 GiB outside the cache budget). RAM embedding tables
 load before cache sizing; disk tables default to a 1 GiB host-RAM row cache
 (`--embedding-table-cache-size`, `0` disables) and optionally pin scales with
-`--embedding-table-resident-scales`, both accounted for before KV sizing.
+`--embedding-table-resident-scales`. `--embedding-table-storage hybrid` promotes
+complete tables in ascending layer order within `--embedding-table-cache-size`
+before KV sizing and defers only the remaining disk row-cache allocation past
+KV, prefix-cache offload, and async-transfer allocations so unified-memory
+`cuMemAlloc` does not push an already pre-faulted row cache into Linux swap.
 
 NVML does not report VRAM capacity on Spark. Ignition detects integrated GPUs
 via CUDA and plans against Linux `MemAvailable` capped by CUDA device total

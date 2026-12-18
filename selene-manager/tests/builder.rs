@@ -96,10 +96,14 @@ fn over_budget_startup_fails_before_registering_memory() {
         ),
     ] {
         let registrar = Arc::new(Registrar::default());
-        let reason = start(&manager, registrar.clone(), budget)
+        let error = start(&manager, registrar.clone(), budget)
             .err()
-            .expect("an unapproved pool must fail startup")
-            .to_string();
+            .expect("an unapproved pool must fail startup");
+        assert_eq!(
+            error.cause().and_then(|source| source.downcast_ref::<std::io::Error>()).map(|e| e.kind()),
+            Some(std::io::ErrorKind::OutOfMemory),
+        );
+        let reason = error.to_string();
         for text in [
             "arena 8388608 bytes",
             "staging 8388608 bytes",

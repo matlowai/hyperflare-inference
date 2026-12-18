@@ -63,9 +63,11 @@ fn scheduler_with_concurrency(snapshots: u32, mtp: bool, page_tokens: usize, act
                 max_images: 4,
                 patches_per_feature: 4,
                 patch_capacities: vec![256, 1024, 4096, 16384],
+                patch_features: 0,
             },
             draft_pages_per_request: 1,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -302,16 +304,19 @@ fn completion_refreshes_only_terminal_and_canonical_parent_for_duplicate_publica
             .use_epoch
             <= demand_epoch
     );
+    // `parent` is a role-preserving interior Endpoint (child is terminal Endpoint), so
+    // cost-zero compaction retires `parent` first without losing `ancestor` (Anchor) or
+    // any KV pages in `terminal`'s chain.
     let evicted = s.evict(EvictionTarget {
         pages: 0,
         snapshots: 1,
     });
-    assert_eq!(evicted.retired[0].checkpoint, ancestor);
-    assert_eq!(evicted.retired[0].heir, Some(parent));
+    assert_eq!(evicted.retired[0].checkpoint, parent);
+    assert_eq!(evicted.retired[0].heir, Some(terminal));
     assert_eq!(s.cache.page_chain(terminal).unwrap(), pages);
     assert_eq!(
-        s.cache.lookup(&history(140)).unwrap().checkpoint,
-        Some(parent)
+        s.cache.lookup(&history(70)).unwrap().checkpoint,
+        Some(ancestor)
     );
 }
 
@@ -833,8 +838,10 @@ fn branch_saturation_reclaims_old_endpoints_without_stalling() {
         finish(&mut s, handle);
     }
     assert!(s.free_page_count() > 128);
+    // Cost-zero interior compactions along the active branch reclaim snapshots without
+    // displacing `idle`'s 1024-token root checkpoint, while keeping the latest branch tip.
     let handle = s.admit(idle).unwrap();
-    assert_eq!(s.request(handle).unwrap().reused_prompt_tokens(), 0);
+    assert_eq!(s.request(handle).unwrap().reused_prompt_tokens(), 1024);
     s.cancel(handle).unwrap();
     let mut recent = spec(None, 1024 + 179 * 8, 2);
     recent.prompt[1..].fill(1001);

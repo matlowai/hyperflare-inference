@@ -264,6 +264,14 @@ fn advance_json_string(bytes: &[u8], in_string: &mut bool, escaped: &mut bool) {
     }
 }
 
+fn miss_search_cursor(buffer: &str, search_from: usize, max_close: usize) -> usize {
+    let idx = crate::floor_char_boundary(
+        buffer,
+        buffer.len().saturating_sub(max_close.saturating_sub(1)),
+    );
+    search_from.max(idx)
+}
+
 fn select_candidate(
     outer: Option<usize>,
     outer_len: usize,
@@ -286,6 +294,7 @@ impl<D: ToolDialect> TaggedTools<D> {
             Termination::Cancelled
                 | Termination::ExecutionError
                 | Termination::UserStop
+                | Termination::ProtocolStop
                 | Termination::OutputLimit
         ) {
             EosDecision::Omit
@@ -370,6 +379,22 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                 inner,
                 inner_len,
             ) else {
+                let next = miss_search_cursor(
+                    &self.buffer,
+                    self.search_from,
+                    self.close.len().max(inner_len),
+                );
+                if D::JSON_BODY && next > self.search_from {
+                    advance_json_string(
+                        &self.buffer.as_bytes()[self.search_from..next],
+                        &mut self.in_json_string,
+                        &mut self.escaped,
+                    );
+                }
+                self.search_from = next;
+                if self.in_json_string {
+                    continue;
+                }
                 return Ok(Progress::default());
             };
             let prev = self.search_from;
@@ -569,6 +594,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
     fn grammar_envelope(config: &Self::Config) -> Option<crate::grammar::OutputEnvelope> {
         Some(crate::grammar::OutputEnvelope {
             recipient: None,
+            delimited_args: None,
             reasoning_end: (config.start == OutputStart::Reasoning).then_some("</think>".into()),
             tool: (!config.tools.is_empty()).then_some((D::OPEN.into(), D::CLOSE.into())),
             function: D::FUNCTION,
@@ -1288,5 +1314,258 @@ mod tests {
             index: 0,
         };
         assert!(tools.finish(Termination::Eos).is_err());
+    }
+
+    #[test]
+    fn tagged_tools_advances_search_cursor_across_multi_kilobyte_streams() {
+        use crate::output::chatml::FunctionTags;
+        use serde_json::json;
+
+        let tools: Arc<[Value]> = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    }
+                }
+            }
+        })]
+        .into();
+        let segment = "line with café 世界 😀 and partial < or </ or </func or </tool_cal text\n";
+        let body_content = segment.repeat(950);
+        assert!(body_content.len() > 64 * 1024);
+        let prefix = format!(
+            "<function=write_file>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n<parameter=content>\n{body_content}"
+        );
+        let suffix = "\n</parameter>\n</function>\n</tool_call>Done.";
+        let full = format!("{prefix}{suffix}");
+
+        let mut single = TaggedTools::<FunctionTags<true>> {
+            dialect: std::marker::PhantomData,
+            buffer: String::new(),
+            close: FunctionTags::<true>::CLOSE.into(),
+            search_from: 0,
+            in_json_string: false,
+            in_value: false,
+            escaped: false,
+            confirmed: true,
+            outer_closed: false,
+            tools: tools.clone(),
+            index: 0,
+        };
+        let expected = single.push(Input::Text(&full)).unwrap();
+        assert_eq!(expected.remainder.as_deref(), Some("\n</tool_call>Done."));
+
+        let mut streamed = TaggedTools::<FunctionTags<true>> {
+            dialect: std::marker::PhantomData,
+            buffer: String::new(),
+            close: FunctionTags::<true>::CLOSE.into(),
+            search_from: 0,
+            in_json_string: false,
+            in_value: false,
+            escaped: false,
+            confirmed: true,
+            outer_closed: false,
+            tools,
+            index: 0,
+        };
+        let max_close = "</tool_call>".len().max("</function>".len());
+        let mut last_search_from = 0;
+        let chars: Vec<char> = prefix.chars().collect();
+        for chunk in chars.chunks(3) {
+            let text: String = chunk.iter().collect();
+            let progress = streamed.push(Input::Text(&text)).unwrap();
+            assert!(progress.events.is_empty());
+            assert!(progress.remainder.is_none());
+            assert!(streamed.search_from >= last_search_from);
+            if streamed.buffer.len() >= max_close {
+                // At most max_close - 1 trailing bytes plus up to 3 UTF-8 continuation bytes stay unscanned.
+                assert!(
+                    streamed.buffer.len() - streamed.search_from <= max_close + 3,
+                    "buffer_len={} search_from={}",
+                    streamed.buffer.len(),
+                    streamed.search_from
+                );
+            }
+            last_search_from = streamed.search_from;
+        }
+        let mut actual_events = Vec::new();
+        let mut actual_remainder = None;
+        let mut suffix_chars = suffix.chars();
+        for ch in suffix_chars.by_ref() {
+            let text = ch.to_string();
+            let progress = streamed.push(Input::Text(&text)).unwrap();
+            actual_events.extend(progress.events);
+            if let Some(mut remainder) = progress.remainder {
+                remainder.extend(suffix_chars);
+                actual_remainder = Some(remainder);
+                break;
+            }
+        }
+        assert_eq!(actual_events, expected.events);
+        assert_eq!(actual_remainder, expected.remainder);
+    }
+
+    #[test]
+    fn tagged_tools_recovers_from_closing_tags_inside_json_strings() {
+        use crate::output::chatml::ChatMlOutput;
+        use serde_json::json;
+
+        fn coalesce_content(events: Vec<Event>) -> Vec<Event> {
+            let mut merged: Vec<Event> = Vec::new();
+            for event in events {
+                match (merged.last_mut(), event) {
+                    (Some(Event::Content(prev)), Event::Content(next)) => prev.push_str(&next),
+                    (_, other) => merged.push(other),
+                }
+            }
+            merged
+        }
+
+        let config = OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "patch",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "ops": {"type": "array", "items": {"type": "string"}},
+                            "meta": {"type": "object"}
+                        },
+                        "required": ["ops", "meta"],
+                        "additionalProperties": false
+                    }
+                }
+            })],
+        };
+        let payload = concat!(
+            "Applying edit.\n\n<tool_call>\n<function=patch>\n",
+            "<parameter=ops>\n",
+            r#"["keep </function>", "escaped \"</tool_call>\" and \\", "end with </function>", "tail </tool_call>"]"#,
+            "\n</parameter>\n",
+            "<parameter=meta>\n",
+            r#"{"note": "café </function> 世界 </tool_call>", "closing": "</function>"}"#,
+            "\n</parameter>\n</function>\n</tool_call>After.",
+        );
+
+        let mut whole = ChatMlOutput::new(config.clone());
+        let mut expected = whole.push(Input::Text(payload)).unwrap();
+        expected.extend(whole.finish(Termination::Eos).unwrap());
+        let expected = coalesce_content(expected);
+
+        for step in [1usize, 2, 5, 11, 12, 13] {
+            let mut parser = ChatMlOutput::new(config.clone());
+            let mut actual = Vec::new();
+            let chars: Vec<char> = payload.chars().collect();
+            for chunk in chars.chunks(step) {
+                let text: String = chunk.iter().collect();
+                actual.extend(parser.push(Input::Text(&text)).unwrap());
+            }
+            actual.extend(parser.finish(Termination::Eos).unwrap());
+            assert_eq!(coalesce_content(actual), expected, "chunk step {step}");
+        }
+    }
+
+    #[test]
+    fn tagged_json_advances_cursor_preserves_json_string_state_and_eos() {
+        use crate::output::tagged_json::TaggedJson;
+        use serde_json::json;
+
+        let make_tools = |tools: Arc<[Value]>| TaggedTools::<TaggedJson> {
+            dialect: std::marker::PhantomData,
+            buffer: String::new(),
+            close: "</tool_call>".into(),
+            search_from: 0,
+            in_json_string: false,
+            in_value: false,
+            escaped: false,
+            confirmed: true,
+            outer_closed: false,
+            tools,
+            index: 0,
+        };
+        let tools: Arc<[Value]> = vec![json!({
+            "type": "function",
+            "function": {"name": "write_file"}
+        })]
+        .into();
+
+        // 1. JSON string containing escaped quotes, escaped backslashes, and literal closing tags
+        //    must produce identical events across every chunk boundary size.
+        let payload = concat!(
+            r#"{"name":"write_file","arguments":{"note":"café \"</tool_call>\" \\"#,
+            r#" and </tool_call> tail","count":12345678901234567890}}</tool_call>After."#,
+        );
+        let mut whole = make_tools(tools.clone());
+        let expected = whole.push(Input::Text(payload)).unwrap();
+        assert_eq!(expected.remainder.as_deref(), Some("After."));
+
+        for step in [1usize, 2, 3, 7, 11, 12, 13, 19] {
+            let mut streamed = make_tools(tools.clone());
+            let mut events = Vec::new();
+            let mut remainder = None;
+            let chars: Vec<char> = payload.chars().collect();
+            let mut iter = chars.chunks(step);
+            for chunk in iter.by_ref() {
+                let text: String = chunk.iter().collect();
+                let progress = streamed.push(Input::Text(&text)).unwrap();
+                events.extend(progress.events);
+                if let Some(mut rem) = progress.remainder {
+                    for tail_chunk in iter {
+                        rem.extend(tail_chunk);
+                    }
+                    remainder = Some(rem);
+                    break;
+                }
+            }
+            assert_eq!(events, expected.events, "chunk step {step}");
+            assert_eq!(remainder, expected.remainder, "chunk step {step}");
+        }
+
+        // 2. Long non-string JSON body (large integer array) advances search_from linearly on misses.
+        let mut long_parser = make_tools(tools.clone());
+        let prefix = format!(r#"{{"name":"write_file","arguments":{{"nums":[{}"#, "12345,".repeat(12_000));
+        let mut prev_cursor = 0;
+        let max_close = "</tool_call>".len();
+        for chunk in prefix.as_bytes().chunks(17) {
+            let text = std::str::from_utf8(chunk).unwrap();
+            let progress = long_parser.push(Input::Text(text)).unwrap();
+            assert!(progress.events.is_empty());
+            assert!(long_parser.search_from >= prev_cursor);
+            if long_parser.buffer.len() >= max_close {
+                assert!(long_parser.buffer.len() - long_parser.search_from <= max_close + 3);
+            }
+            prev_cursor = long_parser.search_from;
+        }
+        let done = long_parser.push(Input::Text("0]}}</tool_call>")).unwrap();
+        assert_eq!(done.events.len(), 3);
+        assert_eq!(done.remainder.as_deref(), Some(""));
+
+        // 3. Unclosed-tag EOS call whose closing quote sits inside the trailing `max_close - 1`
+        //    bytes must not leave `in_json_string` latched true at finish(Eos).
+        let eos_body = r#"{"name":"write_file","arguments":{"x":"abcdefgh"}}"#;
+        let mut eos_single = make_tools(tools.clone());
+        assert!(eos_single.push(Input::Text(eos_body)).unwrap().events.is_empty());
+        assert!(!eos_single.in_json_string);
+        let eos_events = eos_single.finish(Termination::Eos).unwrap();
+        assert_eq!(eos_events.len(), 3);
+
+        // Also test when an escape sequence straddles `len - (max_close - 1)` right before EOS.
+        let eos_escaped = r#"{"name":"write_file","arguments":{"x":"abc\"def"}}"#;
+        for split in 1..eos_escaped.len() {
+            let mut p = make_tools(tools.clone());
+            assert!(p.push(Input::Text(&eos_escaped[..split])).unwrap().events.is_empty());
+            assert!(p.push(Input::Text(&eos_escaped[split..])).unwrap().events.is_empty());
+            assert!(!p.in_json_string, "split={split}");
+            assert_eq!(p.finish(Termination::Eos).unwrap().len(), 3, "split={split}");
+        }
     }
 }

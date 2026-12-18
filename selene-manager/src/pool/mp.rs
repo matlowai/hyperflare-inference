@@ -98,7 +98,7 @@ pub struct Leg {
 #[derive(Default)]
 pub struct Delivery {
     pub next: u32,
-    pub ready: BTreeMap<u32, PassOut>,
+    pub ready: BTreeMap<u32, Vec<SliceSums>>,
 }
 
 /// What a claim tracks for multi-process instances.
@@ -218,21 +218,22 @@ impl Core {
         let Some(claim) = self.claims.get_mut(&key) else {
             return;
         };
+        let single_rank = claim.mp.req.layout.world() == 1 && claim.mp.src.layout.world() == 1;
         if claim.windows[index].packed.is_some() {
-            let ranks = claim.mp.req.layout.world();
-            return self.deliver(
-                key,
-                index,
-                vec![
-                    SliceSums {
-                        pages: vec![],
-                        row: None
-                    };
-                    ranks
-                ],
-            );
+            let sums = vec![
+                SliceSums {
+                    pages: vec![],
+                    row: None,
+                };
+                claim.mp.req.layout.world()
+            ];
+            if single_rank {
+                return self.deliver(key, index, sums);
+            }
+            claim.mp.deliver.ready.insert(index as u32, sums);
+            return self.drain_deliver(key);
         }
-        if claim.mp.req.layout.world() == 1 && claim.mp.src.layout.world() == 1 {
+        if single_rank {
             return self.deliver(key, index, stated);
         }
         let Some(regions) = self.cfg.regions.clone() else {
@@ -367,7 +368,12 @@ impl Core {
         }
         match result {
             Ok(out) => {
-                claim.mp.deliver.ready.insert(index, out);
+                let sums = if claim.mp.req.layout.world() == 1 {
+                    vec![out.whole]
+                } else {
+                    out.slices
+                };
+                claim.mp.deliver.ready.insert(index, sums);
             }
             Err(PassError::Mismatch(why)) => {
                 eprintln!("selene: claim {}: {why}", key.2);
@@ -378,6 +384,11 @@ impl Core {
                 return self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
             }
         }
+        self.drain_deliver(key);
+    }
+
+    /// Release completed windows (raw and packed alike) strictly in window-index order.
+    fn drain_deliver(&mut self, key: ClaimKey) {
         loop {
             let Some(claim) = self.claims.get_mut(&key) else {
                 return;
@@ -386,15 +397,10 @@ impl Core {
                 return;
             }
             let next = claim.mp.deliver.next;
-            let Some(ready) = claim.mp.deliver.ready.remove(&next) else {
+            let Some(sums) = claim.mp.deliver.ready.remove(&next) else {
                 return;
             };
             claim.mp.deliver.next += 1;
-            let sums = if self.claims[&key].mp.req.layout.world() == 1 {
-                vec![ready.whole]
-            } else {
-                ready.slices
-            };
             self.deliver(key, next as usize, sums);
         }
     }
@@ -420,6 +426,16 @@ impl Core {
         let Some(region) = u8::try_from(spec.region).ok().and_then(Region::from_u8) else {
             return self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
         };
+        let mut leg_windows = Vec::new();
+        if self.cfg.channel.is_some() {
+            for leg in claim.legs.iter().filter(|leg| !leg.source) {
+                let rank = leg.rank as usize;
+                let Ok(shape) = super::claims::shape_for(&spec, &layout, rank, false) else {
+                    return self.finish(key, v2::ClaimState::Failed, v2::ClaimReason::CopyError);
+                };
+                leg_windows.push((leg.ch.transfer, rank, shape));
+            }
+        }
         let window = &mut claim.windows[index];
         window.phase = Phase::RequesterRead;
         window.readers = 1 | leg_readers(&claim.legs);
@@ -429,13 +445,12 @@ impl Core {
         let sid = claim.requester_sid;
         let channel = claim.channel().is_some();
         if let Some(hub) = &self.cfg.channel {
-            for leg in claim.legs.iter().filter(|leg| !leg.source) {
-                let rank = leg.rank as usize;
+            for (transfer, rank, shape) in leg_windows {
                 hub.push_window(
-                    leg.ch.transfer,
+                    transfer,
                     channel::WindowOut {
                         packed: spec.packed.clone(),
-                        shape: super::claims::shape_for(&spec, &layout, rank),
+                        shape,
                         page_xxh3: sums[rank].pages.clone(),
                         row_xxh3: sums[rank].row.unwrap_or(0),
                         region,

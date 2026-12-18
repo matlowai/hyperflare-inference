@@ -509,6 +509,33 @@ def test_trim_releases_unshared_candidate_before_selected_allocation(monkeypatch
     assert arena.nbytes == 512
 
 
+def test_trim_reallocate_replaces_same_size_default_pool_storage(monkeypatch):
+    arena = ScratchArena("cpu")
+    arena.reserve(512)
+    original = weakref.ref(arena.tensor)
+    allocate = torch.empty
+
+    def inspect(size, **kwargs):
+        if size == 512:
+            assert original() is None
+            assert arena.nbytes == 0
+        return allocate(size, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", inspect)
+    arena.trim(512, reallocate=True)
+    assert arena.nbytes == 512 and original() is None
+
+    arena.freeze()
+    with pytest.raises(RuntimeError, match="frozen"):
+        arena.trim(512, reallocate=True)
+
+    pooled = ScratchArena("cpu", allocation_pool=object())
+    pooled.tensor = allocate(512, dtype=torch.uint8, device="cpu")
+    selected = pooled.tensor
+    pooled.trim(512, reallocate=True)
+    assert pooled.tensor is selected
+
+
 def test_trim_allocation_failure_leaves_empty_unfrozen_storage(monkeypatch):
     arena = ScratchArena("cpu")
     arena.reserve(1024)

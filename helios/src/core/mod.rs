@@ -8,16 +8,13 @@
 pub mod cache;
 pub mod container;
 pub mod conversion;
-pub mod derivation;
 pub mod export;
-pub mod inverse;
 pub mod naming;
 pub mod progress;
 pub mod prepared_weights;
 pub mod protection;
 pub mod reader;
 pub mod schema;
-pub mod synthesis;
 
 /// SHA-256 of exact payload bytes, independent of container framing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

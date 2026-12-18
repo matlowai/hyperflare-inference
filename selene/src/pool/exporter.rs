@@ -102,6 +102,14 @@ pub trait HostPin: Send {
         let first = self.is_packed(0);
         (1..count).any(|i| self.is_packed(i) != first)
     }
+    /// Build a `PackedOffer` for `record`, synthesizing `Literal` units with persisted
+    /// checksums when `record` is stored raw v3 (used when merging mixed raw/packed ranks).
+    fn literal_packed_offer_for(
+        &mut self,
+        record: usize,
+    ) -> Result<Option<crate::shared::wire::PackedOffer>> {
+        Ok(self.packed_offer_for(record))
+    }
     /// Copy packed bytes for `window` into `dst`, returning bytes written.
     fn read_packed(&mut self, _window: &HostWindow, _dst: &mut [u8]) -> Result<usize> {
         Err(crate::Error::new("host pin does not carry packed records"))
@@ -127,4 +135,32 @@ pub trait PutBytes: Send {
         row: bool,
         dst: &mut [u8],
     ) -> Result<Checksums>;
+    /// Records in the pinned host chain backing this put, if known.
+    fn chain_records(&self) -> Option<Vec<crate::pool::HostRecord>> {
+        None
+    }
+    /// In-memory v4 `PackedOffer` for `record` in `chain_records()` (no disk I/O).
+    fn record_packed_offer(&self, _record: usize) -> Option<crate::shared::wire::PackedOffer> {
+        None
+    }
+    /// Synthesize a `Literal` `PackedOffer` for a raw v3 span in `chain_records()` when a peer
+    /// rank reports a v4 record and a mixed world-wide merge is required.
+    fn record_literal_offer(
+        &mut self,
+        _record: usize,
+    ) -> Result<Option<crate::shared::wire::PackedOffer>> {
+        Ok(None)
+    }
+    /// Fill `dst` with packed (or raw-literal) bytes for `first_page..first_page + page_count`
+    /// plus the row when `row`, returning bytes written.
+    fn fill_packed(
+        &mut self,
+        first_page: u64,
+        page_count: u32,
+        row: bool,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        self.fill(first_page, page_count, row, dst)?;
+        Ok(dst.len())
+    }
 }

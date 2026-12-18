@@ -217,14 +217,14 @@ impl Allocation {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Module {
     pub name: String,
     pub file: String,
     pub globals: Vec<Global>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Global {
     pub symbol: String,
     pub file: String,
@@ -232,7 +232,7 @@ pub(super) struct Global {
     pub relocations: Vec<Relocation>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Function {
     pub id: usize,
     pub module: String,
@@ -241,19 +241,19 @@ pub(super) struct Function {
     pub attributes: Vec<[i32; 2]>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Reference {
     pub allocation: String,
     pub offset: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RelocationKind {
     Pointer,
     TensorMap,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Relocation {
     pub offset: usize,
     pub target: Reference,
@@ -289,6 +289,198 @@ pub(super) enum CooperativeGridPolicy {
     Fixed,
 }
 
+/// `CU_STREAM_MEM_OP_WAIT_VALUE_32` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_WAIT_VALUE_32: u32 = 1;
+/// `CU_STREAM_MEM_OP_WRITE_VALUE_32` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_WRITE_VALUE_32: u32 = 2;
+/// `CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES: u32 = 3;
+/// `CU_STREAM_MEM_OP_WAIT_VALUE_64` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_WAIT_VALUE_64: u32 = 4;
+/// `CU_STREAM_MEM_OP_WRITE_VALUE_64` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_WRITE_VALUE_64: u32 = 5;
+/// `CU_STREAM_MEM_OP_BARRIER` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_BARRIER: u32 = 6;
+/// `CU_STREAM_WAIT_VALUE_FLUSH` (`cuda.h`): flush outstanding remote writes after wait.
+pub const CU_STREAM_WAIT_VALUE_FLUSH: u32 = 1 << 30;
+
+/// Validated representation of a CUDA `CUstreamBatchMemOpParams` entry,
+/// parameterized by address type (`Reference` in Helios, `u64` during
+/// Heliopause recording, `&wire::Reference` during reachability).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidatedBatchMemOp<A> {
+    Wait32 {
+        address: A,
+        value: u32,
+        flags: u32,
+    },
+    Write32 {
+        address: A,
+        value: u32,
+        flags: u32,
+    },
+    FlushRemoteWrites {
+        flags: u32,
+    },
+    Wait64 {
+        address: A,
+        value: u64,
+        flags: u32,
+    },
+    Write64 {
+        address: A,
+        value: u64,
+        flags: u32,
+    },
+    Barrier {
+        flags: u32,
+    },
+}
+
+impl<A> ValidatedBatchMemOp<A> {
+    pub fn address(&self) -> Option<&A> {
+        match self {
+            Self::Wait32 { address, .. }
+            | Self::Write32 { address, .. }
+            | Self::Wait64 { address, .. }
+            | Self::Write64 { address, .. } => Some(address),
+            Self::FlushRemoteWrites { .. } | Self::Barrier { .. } => None,
+        }
+    }
+
+    pub fn access_width(&self) -> Option<usize> {
+        match self {
+            Self::Wait32 { .. } | Self::Write32 { .. } => Some(4),
+            Self::Wait64 { .. } | Self::Write64 { .. } => Some(8),
+            Self::FlushRemoteWrites { .. } | Self::Barrier { .. } => None,
+        }
+    }
+
+    pub fn validate_flags(&self) -> Result<()> {
+        match *self {
+            Self::Wait32 { flags, .. } | Self::Wait64 { flags, .. } => {
+                if (flags & !CU_STREAM_WAIT_VALUE_FLUSH) > 3 {
+                    return Err(invalid(format!(
+                        "unsupported wait batch mem op flags {flags:#x}"
+                    )));
+                }
+            }
+            Self::Write32 { flags, .. } | Self::Write64 { flags, .. } => {
+                if flags > 1 {
+                    return Err(invalid(format!(
+                        "unsupported write batch mem op flags {flags:#x}"
+                    )));
+                }
+            }
+            Self::FlushRemoteWrites { flags } => {
+                if flags != 0 {
+                    return Err(invalid(format!(
+                        "unsupported flush remote writes batch mem op flags {flags:#x}"
+                    )));
+                }
+            }
+            Self::Barrier { flags } => {
+                if flags > 1 {
+                    return Err(invalid(format!(
+                        "unsupported barrier batch mem op flags {flags:#x}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate node-level `BatchMemOp` invariants shared by export, reachability, and replay.
+pub fn validate_batch_mem_op_header(op_count: usize, node_flags: u32) -> Result<()> {
+    if node_flags != 0 {
+        return Err(invalid(format!(
+            "unsupported batch mem op node flags {node_flags}"
+        )));
+    }
+    if op_count == 0 {
+        return Err(invalid("batch mem op node has no operations"));
+    }
+    Ok(())
+}
+
+/// Validate target alignment shared by export (`aligned_reference`) and load (`validate_aligned_reference`).
+pub fn validate_batch_mem_op_alignment(
+    allocation: &str,
+    alignment: u64,
+    base_address: Option<u64>,
+    offset: u64,
+    width: u64,
+) -> Result<()> {
+    if alignment < width
+        || offset % width != 0
+        || base_address.is_some_and(|addr| addr % width != 0)
+    {
+        return Err(invalid(format!(
+            "batch mem op target {allocation:?}+{offset} is not {width}-byte aligned"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate and classify a single `BatchMemOp` entry against the permanent wire contract.
+pub fn validate_batch_mem_op_entry<A>(
+    operation: u32,
+    address: Option<A>,
+    value: u64,
+    flags: u32,
+) -> Result<ValidatedBatchMemOp<A>> {
+    let op = match operation {
+        CU_STREAM_MEM_OP_WAIT_VALUE_32 => ValidatedBatchMemOp::Wait32 {
+            address: address.ok_or_else(|| invalid("32-bit wait batch mem op lacks address"))?,
+            value: u32::try_from(value)
+                .map_err(|_| invalid("32-bit wait batch mem op value exceeds u32::MAX"))?,
+            flags,
+        },
+        CU_STREAM_MEM_OP_WRITE_VALUE_32 => ValidatedBatchMemOp::Write32 {
+            address: address.ok_or_else(|| invalid("32-bit write batch mem op lacks address"))?,
+            value: u32::try_from(value)
+                .map_err(|_| invalid("32-bit write batch mem op value exceeds u32::MAX"))?,
+            flags,
+        },
+        CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES => {
+            if address.is_some() || value != 0 {
+                return Err(invalid(
+                    "flush remote writes batch mem op must not carry an address or value",
+                ));
+            }
+            ValidatedBatchMemOp::FlushRemoteWrites { flags }
+        }
+        CU_STREAM_MEM_OP_WAIT_VALUE_64 => ValidatedBatchMemOp::Wait64 {
+            address: address.ok_or_else(|| invalid("64-bit wait batch mem op lacks address"))?,
+            value,
+            flags,
+        },
+        CU_STREAM_MEM_OP_WRITE_VALUE_64 => ValidatedBatchMemOp::Write64 {
+            address: address.ok_or_else(|| invalid("64-bit write batch mem op lacks address"))?,
+            value,
+            flags,
+        },
+        CU_STREAM_MEM_OP_BARRIER => {
+            if address.is_some() || value != 0 {
+                return Err(invalid(
+                    "barrier batch mem op must not carry an address or value",
+                ));
+            }
+            ValidatedBatchMemOp::Barrier { flags }
+        }
+        other => {
+            return Err(invalid(format!(
+                "unsupported batch mem op operation {other}"
+            )));
+        }
+    };
+    op.validate_flags()?;
+    Ok(op)
+}
+
+pub(super) type BatchMemOpKind = ValidatedBatchMemOp<Reference>;
+
 #[derive(Debug)]
 pub(super) enum Node {
     Kernel {
@@ -317,6 +509,10 @@ pub(super) enum Node {
     EventWait {
         event: String,
     },
+    BatchMemOp {
+        ops: Vec<BatchMemOpKind>,
+        flags: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -326,7 +522,7 @@ pub(super) struct Edge {
     pub data: [u8; 8],
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Graph {
     pub name: String,
     pub flags: u64,
@@ -453,6 +649,7 @@ impl Core {
                     || !a.data_spans.is_empty()
                     || !a.relocations.is_empty()
                     || ![0, 1, 2].contains(&s.capacity)
+                    || (s.pin_in_device && s.capacity != 1)
                     || s.unit_bytes == 0
                     || s.maximum == 0
                     || s.minimum > s.maximum
@@ -734,6 +931,7 @@ impl Core {
         if let Some(execution) = self.execution.as_ref() {
             super::protobuf::validate_persistent_workers(self, execution)?;
             super::protobuf::validate_async_transfers(self, execution)?;
+            super::protobuf::validate_grammar_delivery(self, execution)?;
         } else if !self.external_extents.is_empty() {
             return Err(invalid(
                 "external extent tables require an execution manifest",
@@ -758,6 +956,21 @@ impl Core {
             )));
         }
         Ok(())
+    }
+    fn validate_aligned_reference(&self, r: &Reference, width: usize) -> Result<()> {
+        self.validate_reference(r, width)?;
+        let alloc = self
+            .allocations
+            .iter()
+            .find(|a| a.name == r.allocation)
+            .unwrap();
+        validate_batch_mem_op_alignment(
+            &r.allocation,
+            alloc.alignment as u64,
+            alloc.address,
+            r.offset as u64,
+            width as u64,
+        )
     }
     pub fn validate_relocations(&self, size: usize, values: &[Relocation]) -> Result<()> {
         let mut fields: Vec<_> = values.iter().collect();
@@ -865,6 +1078,15 @@ impl Core {
             Node::EventWait { event } => {
                 if !self.events.contains(event) {
                     return Err(invalid("graph waits on an undeclared external event"));
+                }
+            }
+            Node::BatchMemOp { ops, flags } => {
+                validate_batch_mem_op_header(ops.len(), *flags)?;
+                for op in ops {
+                    op.validate_flags()?;
+                    if let (Some(address), Some(width)) = (op.address(), op.access_width()) {
+                        self.validate_aligned_reference(address, width)?;
+                    }
                 }
             }
         }
@@ -986,6 +1208,7 @@ mod tests {
             unit_bytes: 300,
             maximum: 100,
             minimum: 0,
+            pin_in_device: false,
         });
         assert_eq!(a.extent(), 30208);
         value.reservations.push(Reservation {
@@ -1142,12 +1365,21 @@ mod tests {
             unit_bytes: 4096,
             minimum: 4,
             maximum: 8,
+            pin_in_device: false,
         });
         value.reservations.push(Reservation {
             address: 0x2000_0000_0000,
             nbytes: 32768,
         });
         value.validate().unwrap();
+        value.allocations[0].sizing.as_mut().unwrap().pin_in_device = true;
+        assert!(value.validate().is_err());
+        value.allocations[0].sizing.as_mut().unwrap().capacity = 0;
+        assert!(value.validate().is_err());
+        value.allocations[0].sizing.as_mut().unwrap().capacity = 1;
+        value.validate().unwrap();
+        value.allocations[0].sizing.as_mut().unwrap().capacity = 2;
+        value.allocations[0].sizing.as_mut().unwrap().pin_in_device = false;
         value.allocations[0].sizing.as_mut().unwrap().minimum = 9;
         assert!(value.validate().is_err());
 
@@ -1294,5 +1526,444 @@ mod tests {
         value.strided_initializers[0].fields[0].inner_destination_stride = 64;
         value.strided_initializers[0].fields[0].inner_count = 1;
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn batch_mem_op_validation_and_wire_decode() {
+        let value = core();
+        // Cover all 6 CUDA stream mem op kinds (1..=6) and boundary flag values
+        // (wait mode 3 | FLUSH, write NO_MEMORY_BARRIER = 1, barrier SYS = 0 and GPU = 1).
+        let valid = Node::BatchMemOp {
+            ops: vec![
+                BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 3 | (1 << 30), // NOR | FLUSH
+                },
+                BatchMemOpKind::Write32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 4,
+                    },
+                    value: u32::MAX,
+                    flags: 1, // NO_MEMORY_BARRIER
+                },
+                BatchMemOpKind::FlushRemoteWrites { flags: 0 },
+                BatchMemOpKind::Wait64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 8,
+                    },
+                    value: u64::MAX,
+                    flags: 3 | (1 << 30), // NOR | FLUSH
+                },
+                BatchMemOpKind::Write64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 16,
+                    },
+                    value: 0x0123_4567_89AB_CDEF,
+                    flags: 1, // NO_MEMORY_BARRIER
+                },
+                BatchMemOpKind::Barrier { flags: 0 }, // SYS
+                BatchMemOpKind::Barrier { flags: 1 }, // GPU_ONLY
+            ],
+            flags: 0,
+        };
+        assert!(value.validate_node(&valid).is_ok());
+
+        // Reject empty ops and nonzero node flags.
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![],
+                flags: 0,
+            })
+            .is_err());
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Barrier { flags: 0 }],
+                flags: 1,
+            })
+            .is_err());
+
+        // Reject unaligned 4-byte / 8-byte offsets and out-of-bounds references.
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 2,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Write64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 4,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 4096,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+
+        // Exact alignment boundaries (4 for 32-bit, 8 for 64-bit) and recorded base-address alignment.
+        let mut align4 = core();
+        align4.allocations[0].alignment = 4;
+        assert!(align4
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_ok());
+        assert!(align4
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        let mut align8 = core();
+        align8.allocations[0].alignment = 8;
+        assert!(align8
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Write64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_ok());
+        let mut unaligned_alloc = core();
+        unaligned_alloc.allocations[0].alignment = 2;
+        assert!(unaligned_alloc
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        let mut bad_addr_4 = core();
+        bad_addr_4.allocations[0].address = Some(0x1002);
+        assert!(bad_addr_4
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        let mut bad_addr_8 = core();
+        bad_addr_8.allocations[0].address = Some(0x1004);
+        assert!(bad_addr_8
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_ok());
+        assert!(bad_addr_8
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+
+        // Reject invalid per-op flags for each operation class.
+        for bad_op in [
+            BatchMemOpKind::Wait32 {
+                address: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                value: 0,
+                flags: 4,
+            },
+            BatchMemOpKind::Write32 {
+                address: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                value: 0,
+                flags: 2,
+            },
+            BatchMemOpKind::Wait64 {
+                address: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                value: 0,
+                flags: 1 << 29,
+            },
+            BatchMemOpKind::Write64 {
+                address: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                value: 0,
+                flags: 2,
+            },
+            BatchMemOpKind::FlushRemoteWrites { flags: 1 },
+            BatchMemOpKind::Barrier { flags: 2 },
+        ] {
+            assert!(
+                value
+                    .validate_node(&Node::BatchMemOp {
+                        ops: vec![bad_op],
+                        flags: 0,
+                    })
+                    .is_err()
+            );
+        }
+
+        // Protobuf decode positive coverage across all 6 opcodes (1..=6) and
+        // negative rejections across every opcode and guard branch.
+        use super::super::protobuf::{node as decode_node, wire};
+        let valid_wire_all = wire::Node {
+            operation: Some(wire::node::Operation::BatchMemOp(wire::BatchMemOp {
+                ops: vec![
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_WAIT_VALUE_32,
+                        address: Some(wire::Reference {
+                            allocation: "state".into(),
+                            offset: 0,
+                        }),
+                        value: 7,
+                        flags: 3 | CU_STREAM_WAIT_VALUE_FLUSH,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_WRITE_VALUE_32,
+                        address: Some(wire::Reference {
+                            allocation: "state".into(),
+                            offset: 4,
+                        }),
+                        value: u64::from(u32::MAX),
+                        flags: 1,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES,
+                        address: None,
+                        value: 0,
+                        flags: 0,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_WAIT_VALUE_64,
+                        address: Some(wire::Reference {
+                            allocation: "state".into(),
+                            offset: 8,
+                        }),
+                        value: u64::MAX,
+                        flags: 3 | CU_STREAM_WAIT_VALUE_FLUSH,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_WRITE_VALUE_64,
+                        address: Some(wire::Reference {
+                            allocation: "state".into(),
+                            offset: 16,
+                        }),
+                        value: 0x0123_4567_89AB_CDEF,
+                        flags: 1,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_BARRIER,
+                        address: None,
+                        value: 0,
+                        flags: 1,
+                    },
+                ],
+                flags: 0,
+            })),
+        };
+        let decoded_all = decode_node(valid_wire_all).unwrap();
+        assert!(value.validate_node(&decoded_all).is_ok());
+        match &decoded_all {
+            Node::BatchMemOp { ops, flags } => {
+                assert_eq!(*flags, 0);
+                assert_eq!(
+                    ops.as_slice(),
+                    &[
+                        BatchMemOpKind::Wait32 {
+                            address: Reference {
+                                allocation: "state".into(),
+                                offset: 0,
+                            },
+                            value: 7,
+                            flags: 3 | CU_STREAM_WAIT_VALUE_FLUSH,
+                        },
+                        BatchMemOpKind::Write32 {
+                            address: Reference {
+                                allocation: "state".into(),
+                                offset: 4,
+                            },
+                            value: u32::MAX,
+                            flags: 1,
+                        },
+                        BatchMemOpKind::FlushRemoteWrites { flags: 0 },
+                        BatchMemOpKind::Wait64 {
+                            address: Reference {
+                                allocation: "state".into(),
+                                offset: 8,
+                            },
+                            value: u64::MAX,
+                            flags: 3 | CU_STREAM_WAIT_VALUE_FLUSH,
+                        },
+                        BatchMemOpKind::Write64 {
+                            address: Reference {
+                                allocation: "state".into(),
+                                offset: 16,
+                            },
+                            value: 0x0123_4567_89AB_CDEF,
+                            flags: 1,
+                        },
+                        BatchMemOpKind::Barrier { flags: 1 },
+                    ]
+                );
+            }
+            other => panic!("expected BatchMemOp, got {other:?}"),
+        }
+
+        let wrap = |entry: wire::BatchMemOpEntry| wire::Node {
+            operation: Some(wire::node::Operation::BatchMemOp(wire::BatchMemOp {
+                ops: vec![entry],
+                flags: 0,
+            })),
+        };
+        let dev_ref = || {
+            Some(wire::Reference {
+                allocation: "state".into(),
+                offset: 0,
+            })
+        };
+        for bad_entry in [
+            // Unknown opcodes
+            wire::BatchMemOpEntry { operation: 0, address: None, value: 0, flags: 0 },
+            wire::BatchMemOpEntry { operation: 99, address: None, value: 0, flags: 0 },
+            // Missing address on all four value ops (1, 2, 4, 5)
+            wire::BatchMemOpEntry { operation: 1, address: None, value: 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 2, address: None, value: 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 4, address: None, value: 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 5, address: None, value: 1, flags: 0 },
+            // 32-bit value overflow on both 32-bit ops (1, 2)
+            wire::BatchMemOpEntry { operation: 1, address: dev_ref(), value: u64::from(u32::MAX) + 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 2, address: dev_ref(), value: u64::from(u32::MAX) + 1, flags: 0 },
+            // Address present or nonzero value on both flush (3) and barrier (6)
+            wire::BatchMemOpEntry { operation: 3, address: dev_ref(), value: 0, flags: 0 },
+            wire::BatchMemOpEntry { operation: 3, address: None, value: 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 6, address: dev_ref(), value: 0, flags: 0 },
+            wire::BatchMemOpEntry { operation: 6, address: None, value: 1, flags: 0 },
+            // Invalid per-op flags on all six opcodes (1..=6)
+            wire::BatchMemOpEntry { operation: 1, address: dev_ref(), value: 0, flags: 4 },
+            wire::BatchMemOpEntry { operation: 2, address: dev_ref(), value: 0, flags: 2 },
+            wire::BatchMemOpEntry { operation: 3, address: None, value: 0, flags: 1 },
+            wire::BatchMemOpEntry { operation: 4, address: dev_ref(), value: 0, flags: 4 },
+            wire::BatchMemOpEntry { operation: 5, address: dev_ref(), value: 0, flags: 2 },
+            wire::BatchMemOpEntry { operation: 6, address: None, value: 0, flags: 2 },
+        ] {
+            assert!(
+                decode_node(wrap(bad_entry)).is_err(),
+                "expected decode_node rejection"
+            );
+        }
+
+        // Wire-bytes decoding round-trip (WAIT_VALUE_32 + BARRIER + WRITE_VALUE_32).
+        use prost::Message as _;
+        let wire_bytes: &[u8] = b"\x32\x2c\x0a\x14\x08\x01\x12\x0c\x0a\x0adevice-107\x18\x01\x20\x01\x0a\x02\x08\x06\x0a\x10\x08\x02\x12\x0c\x0a\x0adevice-107";
+        let decoded_wire = wire::Node::decode(wire_bytes).unwrap();
+        let decoded = decode_node(decoded_wire).unwrap();
+        match &decoded {
+            Node::BatchMemOp { ops, flags } => {
+                assert_eq!(*flags, 0);
+                assert_eq!(
+                    ops.as_slice(),
+                    &[
+                        BatchMemOpKind::Wait32 {
+                            address: Reference {
+                                allocation: "device-107".into(),
+                                offset: 0,
+                            },
+                            value: 1,
+                            flags: 1,
+                        },
+                        BatchMemOpKind::Barrier { flags: 0 },
+                        BatchMemOpKind::Write32 {
+                            address: Reference {
+                                allocation: "device-107".into(),
+                                offset: 0,
+                            },
+                            value: 0,
+                            flags: 0,
+                        },
+                    ]
+                );
+            }
+            other => panic!("expected BatchMemOp, got {other:?}"),
+        }
+        let mut with_dev107 = core();
+        with_dev107.allocations[0].name = "device-107".into();
+        assert!(with_dev107.validate_node(&decoded).is_ok());
     }
 }

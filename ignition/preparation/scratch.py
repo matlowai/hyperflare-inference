@@ -245,14 +245,17 @@ class ScratchArena:
         if self._released:
             raise RuntimeError("scratch preparation storage has been released")
 
-    def trim(self, nbytes):
+    def trim(self, nbytes, *, reallocate: bool = False):
         self._require_active()
         if type(nbytes) is not int or nbytes < 0:
             raise ValueError("scratch size must be a nonnegative integer")
         capacity = (nbytes + 255) // 256 * 256
         if capacity > self.nbytes:
             raise ValueError("selected scratch exceeds the reserved candidate capacity")
-        if capacity < self.nbytes:
+        should_reallocate = capacity < self.nbytes or (
+            reallocate and capacity > 0 and self.allocation_pool is None
+        )
+        if should_reallocate:
             if self.frozen:
                 raise RuntimeError("cannot trim a frozen scratch arena")
             device = self.device

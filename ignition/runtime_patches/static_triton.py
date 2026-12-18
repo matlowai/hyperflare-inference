@@ -1,14 +1,54 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Preserve Triton's cooperative launch ABI in static Inductor launchers."""
+"""Preserve Triton's cooperative launch ABI and atomic cubin reloads in static Inductor launchers."""
 
 from contextlib import contextmanager
 from functools import cached_property
+import os
+from pathlib import Path
 import sys
+import tempfile
 import threading
 
 from . import _replace
+
+
+def write_cubin_atomic(path, data: bytes) -> None:
+    """Publish cubin bytes via a unique sibling temp file and os.replace."""
+    if not isinstance(data, bytes):
+        raise TypeError(f"expected bytes for cubin payload, got {type(data).__name__}")
+    target = Path(path)
+    try:
+        if target.read_bytes() == data:
+            return
+    except OSError:
+        pass
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(data)
+        try:
+            os.replace(tmp_path, target)
+        except PermissionError:
+            if sys.platform == "win32":
+                try:
+                    if target.read_bytes() == data:
+                        tmp_path.unlink(missing_ok=True)
+                        return
+                except OSError:
+                    pass
+            raise
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 COOPERATIVE_GRID_POLICIES = ("clamp_largest_axis", "fixed")
 _CAPTURE_COOPERATIVE_POLICIES_LOCAL = threading.local()
@@ -251,10 +291,34 @@ def replacements():
             'f"{self.kernel.name[:150]}{binary_ext}"',
         ),
     ), allow_applied=True)
+    reload_from_raw = _replace(StaticallyLaunchedTritonKernel.reload_cubin_from_raw, (
+        (
+            '        os.makedirs(os.path.dirname(filepath), exist_ok=True)\n'
+            '        with open(filepath, "wb") as f:\n'
+            '            f.write(self.cubin_raw)\n'
+            '            self.cubin_path = filepath  # pyre-ignore\n',
+            '        from ignition.runtime_patches.static_triton import write_cubin_atomic\n'
+            '\n'
+            '        write_cubin_atomic(filepath, self.cubin_raw)\n'
+            '        self.cubin_path = filepath  # pyre-ignore\n',
+        ),
+    ), allow_applied=True)
+    agnostic_cubin_path = _replace(StaticallyLaunchedTritonKernel._agnostic_cubin_path, (
+        (
+            '    os.makedirs(os.path.dirname(self.cubin_path), exist_ok=True)\n'
+            '    with open(self.cubin_path, "wb") as f:\n'
+            '        f.write(self.cubin_raw)\n',
+            '    from ignition.runtime_patches.static_triton import write_cubin_atomic\n'
+            '\n'
+            '    write_cubin_atomic(self.cubin_path, self.cubin_raw)\n',
+        ),
+    ), allow_applied=True)
     return [
         (StaticallyLaunchedTritonKernel, '__init__', initialize),
         (StaticallyLaunchedTritonKernel, 'arg_ty_from_signature', argument_types),
         (StaticallyLaunchedTritonKernel, 'run', run),
+        (StaticallyLaunchedTritonKernel, 'reload_cubin_from_raw', reload_from_raw),
+        (StaticallyLaunchedTritonKernel, '_agnostic_cubin_path', agnostic_cubin_path),
         (StaticallyLaunchedCudaKernel, '_cooperative_launcher', cached_property(_cooperative_launcher)),
         (StaticallyLaunchedCudaKernel, '_run_cooperative', _run_cooperative),
         (StaticallyLaunchedCudaKernel, '__getstate__', _cuda_getstate),

@@ -722,6 +722,78 @@ pub fn verify_legacy_metadata(
     })
 }
 
+/// Failure classification when authenticating a legacy core primary's signed envelope
+/// without opening companion files or snapshot blobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LegacyEnvelopeAuthError {
+    /// The file could not be read, is not a structurally valid legacy core envelope, or its
+    /// signed envelope digest differs from the expected digest.
+    StaleOrCorrupt(String),
+    /// The envelope is structurally valid and matches any expected digest, but the supplied
+    /// publisher profile rejected it.
+    PublisherMismatch(String),
+}
+
+/// Authenticate a legacy (`"flare"` / `"flare-snapshot"`) primary file's signed envelope
+/// strictly against `publisher` without opening companion files or snapshot blobs.
+///
+/// Checks the optional `expected_envelope` SHA-256 digest and structural envelope framing before
+/// matching `publisher`, so unreadable, tampered, or mismatched-digest primaries are distinguished
+/// from policy rejections by a mismatched publisher profile.
+pub fn authenticate_legacy_envelope(
+    path: &Path,
+    expected_envelope: Option<[u8; 32]>,
+    publisher: &Publisher,
+) -> std::result::Result<[u8; 32], LegacyEnvelopeAuthError> {
+    let (_, _, payload, bytes, _) = Archive::envelope(path)
+        .map_err(|e| LegacyEnvelopeAuthError::StaleOrCorrupt(e.to_string()))?;
+    let digest: [u8; 32] = sha256(&bytes).try_into().map_err(|_| {
+        LegacyEnvelopeAuthError::StaleOrCorrupt(
+            "signed envelope digest has the wrong length".into(),
+        )
+    })?;
+    if let Some(expected) = expected_envelope
+        && digest != expected
+    {
+        return Err(LegacyEnvelopeAuthError::StaleOrCorrupt(
+            "cached primary signed envelope differs from the grant".into(),
+        ));
+    }
+    let envelope = wire::ProtectedIndex::decode(bytes.as_slice()).map_err(|e| {
+        LegacyEnvelopeAuthError::StaleOrCorrupt(format!("invalid signed envelope: {e}"))
+    })?;
+    ExecutableEncoding::from_version(envelope.version)
+        .map_err(|e| LegacyEnvelopeAuthError::StaleOrCorrupt(e.to_string()))?;
+    if envelope.core_id.len() != 32
+        || envelope.signer.len() != 32
+        || envelope.groups.len() != 3
+        || envelope.ranks.is_empty()
+    {
+        return Err(LegacyEnvelopeAuthError::StaleOrCorrupt(
+            "invalid signed core envelope".into(),
+        ));
+    }
+    if sha256(&publisher.public_key) != envelope.signer {
+        return Err(LegacyEnvelopeAuthError::PublisherMismatch(
+            "unknown core publisher; supply a matching publisher verification profile".into(),
+        ));
+    }
+    if let Err(error) = publisher.validate() {
+        return Err(LegacyEnvelopeAuthError::PublisherMismatch(error.to_string()));
+    }
+    match Protection::verify(&bytes, std::slice::from_ref(publisher), payload, None) {
+        Ok(_) => Ok(digest),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("namespace or official source mismatch") {
+                Err(LegacyEnvelopeAuthError::PublisherMismatch(message))
+            } else {
+                Err(LegacyEnvelopeAuthError::StaleOrCorrupt(message))
+            }
+        }
+    }
+}
+
 impl LegacyVerified {
     pub(super) fn verified_rank(&self) -> Option<usize> {
         self.archive.protection.rank
@@ -756,11 +828,11 @@ impl LegacyVerified {
     }
     /// Digest the stored data of every verified rank against the signed index.
     pub fn verify_stored_data(&self) -> Result<()> {
-        self.archive.protection.verify_data(&self.archive)
+        self.archive.protection.verify_data(&self.archive, None)
     }
     /// Require explicit acceptance of the authenticated publisher namespace.
     pub fn authorize(self, accepted: &str, verify_weights: bool) -> Result<AuthorizedCore> {
-        self.authorize_with_loadable(accepted, verify_weights, true)
+        self.authorize_with_loadable(accepted, verify_weights, true, None)
     }
 
     fn authorize_with_loadable(
@@ -768,12 +840,13 @@ impl LegacyVerified {
         accepted: &str,
         verify_weights: bool,
         loadable: bool,
+        phase: Option<&crate::startup::Phase>,
     ) -> Result<AuthorizedCore> {
         if accepted != self.archive.protection.publisher.namespace {
             return Err(invalid("publisher namespace acceptance does not match"));
         }
         if verify_weights {
-            self.archive.protection.verify_data(&self.archive)?;
+            self.archive.protection.verify_data(&self.archive, phase)?;
         }
         self.archive.protection.accepted = Some(accepted.to_owned());
         Ok(AuthorizedCore {
@@ -1116,7 +1189,8 @@ impl VerifiedCore {
     }
 
     /// Report hashed bytes to `phase` where the on-disk format can count them. Legacy cores
-    /// hash through one archive pass and keep their own progress reporting.
+    /// hash through one archive pass and keep their own progress reporting. This method is
+    /// strictly read-only and never modifies file permissions.
     pub fn verify_stored_data_with_progress(
         &self,
         phase: Option<&crate::startup::Phase>,
@@ -1124,6 +1198,41 @@ impl VerifiedCore {
         match self {
             Self::Legacy(core) => core.verify_stored_data(),
             Self::Payload(core) => core.verify_stored_data_with_progress(phase),
+        }
+    }
+
+    /// Verify stored data inside an exclusively-owned staging tree, clearing write bits on
+    /// single-link companion files before hashing and returning crate-sealed inode evidence so
+    /// staged deduplication can adopt unchanged verified companions into `blobs/` without hashing
+    /// them a second time.
+    pub fn verify_stored_data_with_evidence(
+        &self,
+        phase: Option<&crate::startup::Phase>,
+    ) -> Result<crate::core::cache::VerifiedStagedPayloads> {
+        self.verify_stored_data_with_preverified(
+            phase,
+            &crate::core::cache::VerifiedStagedPayloads::new(),
+        )
+    }
+
+    /// Verify stored data inside an exclusively-owned staging tree while reusing crate-sealed
+    /// immutable inode evidence from [`crate::core::cache::Root::prestage_cached_companions`].
+    ///
+    /// Companions whose read-only inode metadata still matches `preverified` skip redundant
+    /// cold-disk SHA-256 hashing and are carried forward into the returned evidence so subsequent
+    /// staged deduplication also skips re-hashing. Every other required payload is hashed and
+    /// sealed as in [`Self::verify_stored_data_with_evidence`].
+    pub fn verify_stored_data_with_preverified(
+        &self,
+        phase: Option<&crate::startup::Phase>,
+        preverified: &crate::core::cache::VerifiedStagedPayloads,
+    ) -> Result<crate::core::cache::VerifiedStagedPayloads> {
+        match self {
+            Self::Legacy(core) => {
+                core.verify_stored_data()?;
+                Ok(crate::core::cache::VerifiedStagedPayloads::new())
+            }
+            Self::Payload(core) => core.verify_stored_data_with_preverified(phase, preverified),
         }
     }
     pub fn authorize(self, accepted: &str, verify_weights: bool) -> Result<AuthorizedCore> {
@@ -1149,13 +1258,16 @@ impl VerifiedCore {
         verify_payloads: bool,
         progress: Option<&crate::startup::StartupProgress>,
     ) -> Result<AuthorizedCore> {
+        if let Some(progress) = progress {
+            progress.check_cancelled()?;
+        }
         match self {
             Self::Legacy(core) => {
                 let verify = verify_weights && verify_payloads;
                 let phase = progress
                     .filter(|_| verify)
                     .map(|progress| progress.phase("Verify stored data", None));
-                let authorized = core.authorize_with_loadable(accepted, verify, verify_payloads)?;
+                let authorized = core.authorize_with_loadable(accepted, verify, verify_payloads, phase.as_ref())?;
                 if let Some(phase) = phase {
                     phase.finish("stored-data contents");
                 }
@@ -1612,7 +1724,7 @@ impl Protection {
     pub fn data_parts(&self) -> impl Iterator<Item = &wire::Span> {
         self.data.iter().flat_map(|data| &data.parts)
     }
-    fn verify_data(&self, archive: &Archive) -> Result<()> {
+    fn verify_data(&self, archive: &Archive, phase: Option<&crate::startup::Phase>) -> Result<()> {
         // Scope guard: releases page cache on function exit (success or error).
         struct ReleaseOnDrop<'a>(&'a Archive);
         impl<'a> Drop for ReleaseOnDrop<'a> {
@@ -1634,6 +1746,9 @@ impl Protection {
             for part in &range.parts {
                 let mut pos = 0;
                 while pos < part.nbytes {
+                    if let Some(phase) = phase {
+                        phase.check_cancelled()?;
+                    }
                     let count = (part.nbytes - pos).min(block.len() as u64) as usize;
                     archive.read_logical(part, pos, &mut block[..count])?;
                     hash.update(&block[..count]);
@@ -1916,6 +2031,12 @@ pub struct PayloadSource {
     executables: BTreeMap<String, payload_wire::ExecutableResource>,
     authorized: Arc<payload_auth::AuthorizedCore>,
     supporting_verified: bool,
+    /// Precomputed header and non-payload metadata spans for packed/hybrid primaries; `None`
+    /// for directory-layout cores whose primary carries metadata only.
+    primary_metadata_ranges: Option<Vec<(u64, u64)>>,
+    /// Precomputed header and non-payload metadata spans for external companions that hold more
+    /// than one payload tensor in `locations`, keyed by pinned `Arc<File>` pointer identity.
+    companion_metadata_ranges: BTreeMap<usize, Vec<(u64, u64)>>,
 }
 
 const HASH_CHUNK: usize = 4 << 20;
@@ -2719,6 +2840,7 @@ impl PayloadVerifiedCore {
 
     /// Hash the stored payloads while advancing `phase` by the bytes each payload verifies, so a
     /// launch that must rehash a cached rank reports progress instead of appearing stuck.
+    /// Strictly read-only: never modifies permissions on caller-owned files.
     pub fn verify_stored_data_with_progress(
         &self,
         phase: Option<&crate::startup::Phase>,
@@ -2735,6 +2857,197 @@ impl PayloadVerifiedCore {
             },
             phase,
         )
+    }
+
+    /// Hash the stored payloads inside a private staging directory and return verified read-only
+    /// inode evidence for staged companion deduplication.
+    ///
+    /// Single-link companion files have write bits cleared before hashing and are checked for
+    /// identical `(dev, ino, len, mtime, ctime, nlink == 1, read-only)` metadata before and after
+    /// hashing so evidence is emitted only for immutable, exclusively-held inodes whose exact
+    /// bytes were hashed.
+    pub(crate) fn verify_stored_data_with_preverified(
+        &self,
+        phase: Option<&crate::startup::Phase>,
+        preverified: &crate::core::cache::VerifiedStagedPayloads,
+    ) -> Result<crate::core::cache::VerifiedStagedPayloads> {
+        let ids = payload_reader::required_payloads(&self.verified)?;
+        #[cfg(unix)]
+        let mut carried_over: std::collections::BTreeSet<Vec<u8>> =
+            std::collections::BTreeSet::new();
+        #[cfg(not(unix))]
+        let _ = preverified;
+        #[cfg(unix)]
+        let pre_snapshots: BTreeMap<Vec<u8>, (u64, u64, u64, i64, i64, i64, i64)> = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let primary = self.metadata.primary().file();
+            let mut snapshots = BTreeMap::new();
+            for id in &ids {
+                let Some(placement) = self.placements.get(id) else {
+                    continue;
+                };
+                let Some(file) = self.files.get(&placement.token) else {
+                    continue;
+                };
+                if Arc::ptr_eq(&file.file, primary) {
+                    continue;
+                }
+                if let Ok(raw) = <[u8; 32]>::try_from(id.as_slice())
+                    && preverified
+                        .matches_immutable_file(
+                            crate::core::PayloadId::from_bytes(raw),
+                            &file.file,
+                            file.start,
+                            placement.nbytes,
+                        )
+                        .is_some()
+                {
+                    carried_over.insert(id.clone());
+                    continue;
+                }
+                let Ok(meta) = file.file.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() || meta.nlink() != 1 {
+                    continue;
+                }
+                let mode = meta.mode() & 0o777;
+                if (mode & 0o222) != 0
+                    && file
+                        .file
+                        .set_permissions(std::fs::Permissions::from_mode(mode & !0o222))
+                        .is_err()
+                {
+                    continue;
+                }
+                if let Ok(sealed) = file.file.metadata()
+                    && sealed.is_file()
+                    && sealed.nlink() == 1
+                    && (sealed.mode() & 0o222) == 0
+                {
+                    snapshots.insert(
+                        id.clone(),
+                        (
+                            sealed.dev(),
+                            sealed.ino(),
+                            sealed.len(),
+                            sealed.mtime(),
+                            sealed.mtime_nsec(),
+                            sealed.ctime(),
+                            sealed.ctime_nsec(),
+                        ),
+                    );
+                }
+            }
+            snapshots
+        };
+        #[cfg(unix)]
+        let mut to_hash = std::collections::BTreeSet::new();
+        #[cfg(unix)]
+        for id in &ids {
+            if carried_over.contains(id) {
+                if let Some(phase) = phase
+                    && let Some(placement) = self.placements.get(id)
+                {
+                    phase.advance_bytes(placement.nbytes);
+                }
+            } else {
+                to_hash.insert(id.clone());
+            }
+        }
+        #[cfg(not(unix))]
+        let to_hash = ids;
+        verify_payload_ids(
+            to_hash,
+            |id| {
+                let placement = self
+                    .placements
+                    .get(id)
+                    .ok_or_else(|| invalid("payload has no physical placement"))?;
+                self.hash_payload(id)?;
+                Ok(placement.nbytes)
+            },
+            phase,
+        )?;
+        let mut evidence = crate::core::cache::VerifiedStagedPayloads::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for id in &carried_over {
+                let Ok(raw) = <[u8; 32]>::try_from(id.as_slice()) else {
+                    continue;
+                };
+                let Some(placement) = self.placements.get(id) else {
+                    continue;
+                };
+                let Some(file) = self.files.get(&placement.token) else {
+                    continue;
+                };
+                let payload_id = crate::core::PayloadId::from_bytes(raw);
+                if let Some(pv) = preverified.matches_immutable_file(
+                    payload_id,
+                    &file.file,
+                    file.start,
+                    placement.nbytes,
+                ) && let Ok(meta) = file.file.metadata()
+                {
+                    evidence.record(
+                        payload_id,
+                        pv.dev,
+                        pv.ino,
+                        file.start,
+                        placement.nbytes,
+                        meta.len(),
+                        pv.mtime_sec,
+                        pv.mtime_nsec,
+                        pv.ctime_sec,
+                        pv.ctime_nsec,
+                    );
+                } else {
+                    // Fail closed if a pre-staged immutable companion changed mid-verification.
+                    self.hash_payload(id)?;
+                }
+            }
+            for (id, pre) in pre_snapshots {
+                let Ok(raw) = <[u8; 32]>::try_from(id.as_slice()) else {
+                    continue;
+                };
+                let Some(placement) = self.placements.get(&id) else {
+                    continue;
+                };
+                let Some(file) = self.files.get(&placement.token) else {
+                    continue;
+                };
+                if let Ok(post) = file.file.metadata()
+                    && post.is_file()
+                    && post.nlink() == 1
+                    && (post.mode() & 0o222) == 0
+                    && (
+                        post.dev(),
+                        post.ino(),
+                        post.len(),
+                        post.mtime(),
+                        post.mtime_nsec(),
+                        post.ctime(),
+                        post.ctime_nsec(),
+                    ) == pre
+                {
+                    evidence.record(
+                        crate::core::PayloadId::from_bytes(raw),
+                        post.dev(),
+                        post.ino(),
+                        file.start,
+                        placement.nbytes,
+                        post.len(),
+                        post.mtime(),
+                        post.mtime_nsec(),
+                        post.ctime(),
+                        post.ctime_nsec(),
+                    );
+                }
+            }
+        }
+        Ok(evidence)
     }
     pub fn describe(
         &self,
@@ -2896,6 +3209,65 @@ impl PayloadVerifiedCore {
             .iter()
             .map(|(id, placement)| (placement.token.clone(), id.clone()))
             .collect();
+        // Precompute packed primary and multi-tensor companion metadata spans once from the
+        // already-opened catalog so per-rank `rank_ranges` planning never rereads or re-decodes
+        // `LOCATIONS`.
+        let primary_payload_tensors: std::collections::BTreeSet<&str> = metadata
+            .locations
+            .locations
+            .iter()
+            .filter(|loc| loc.file.is_empty())
+            .map(|loc| loc.tensor.as_str())
+            .collect();
+        let primary_metadata_ranges = if primary_payload_tensors.is_empty() {
+            None
+        } else {
+            let primary_container = metadata.primary();
+            let mut ranges = vec![(0, primary_container.data_start())];
+            for name in primary_container.payload_names() {
+                if !primary_payload_tensors.contains(name) {
+                    let slice = primary_container.tensor(name)?;
+                    ranges.push((slice.offset(), slice.len()));
+                }
+            }
+            Some(super::archive::merge_ranges(ranges))
+        };
+        let mut companion_tensors: BTreeMap<&str, std::collections::BTreeSet<&str>> =
+            BTreeMap::new();
+        for loc in &metadata.locations.locations {
+            if !loc.file.is_empty() {
+                companion_tensors
+                    .entry(loc.file.as_str())
+                    .or_default()
+                    .insert(loc.tensor.as_str());
+            }
+        }
+        let mut companion_metadata_ranges = BTreeMap::new();
+        for (token, payload_file) in &files {
+            let Some(rel) = relative.get(token) else {
+                continue;
+            };
+            let Some(located_tensors) = companion_tensors.get(rel.as_str()) else {
+                continue;
+            };
+            if located_tensors.len() <= 1 {
+                continue;
+            }
+            let file_key = Arc::as_ptr(&payload_file.file) as usize;
+            if companion_metadata_ranges.contains_key(&file_key) {
+                continue;
+            }
+            let container =
+                crate::core::container::Container::open_pinned(payload_file.file.clone())?;
+            let mut ranges = vec![(0, container.data_start())];
+            for name in container.payload_names() {
+                if !located_tensors.contains(name) {
+                    let slice = container.tensor(name)?;
+                    ranges.push((slice.offset(), slice.len()));
+                }
+            }
+            companion_metadata_ranges.insert(file_key, super::archive::merge_ranges(ranges));
+        }
         let source = PayloadSource {
             path: metadata.path.clone(),
             primary: metadata.primary().file().clone(),
@@ -2906,6 +3278,8 @@ impl PayloadVerifiedCore {
             executables,
             authorized,
             supporting_verified: verify_payloads,
+            primary_metadata_ranges,
+            companion_metadata_ranges,
         };
         if verify_payloads {
             let payloads = source.verification_payloads(verify_weights)?;
@@ -2918,7 +3292,9 @@ impl PayloadVerifiedCore {
             payloads.verify_with_progress(&|bytes| {
                 if let Some(phase) = &phase {
                     phase.advance_bytes(bytes);
+                    phase.check_cancelled()?;
                 }
+                Ok(())
             })?;
             if let Some(phase) = phase {
                 phase.finish(crate::core::progress::format_bytes(total));
@@ -3053,8 +3429,9 @@ impl PayloadAuthorizedCore {
     pub(super) fn into_parts(self) -> (PayloadSource, Vec<super::format::Core>) {
         (self.source, self.cores)
     }
-    /// Files a host serving `rank` needs, transferred whole because payload containers are
-    /// immutable content-addressed objects. The primary always travels with the rank.
+    /// Files and byte ranges a host serving `rank` needs. Single-payload companions transfer
+    /// whole; packed primaries and multi-tensor external companions carry their header,
+    /// non-payload metadata tensors, and only `rank`'s required payload extents.
     pub fn rank_ranges(&self, rank: usize) -> Result<Vec<super::archive::CoreFile>> {
         let body = self
             .source
@@ -3099,17 +3476,14 @@ impl PayloadAuthorizedCore {
                 }
             }
         }
-        let mut files: Vec<super::archive::CoreFile> = Vec::new();
-        // Transfer uses the handle the reader opened; the path is never reopened, and the primary
-        // is preseede in the dedup set because a packed primary also holds payload tensors.
+        // Transfer uses the handles the reader opened; paths are never reopened and catalog
+        // metadata spans are reused from `PayloadSource` without re-decoding `LOCATIONS`.
         let primary = self.source.primary.clone();
-        let mut seen = std::collections::BTreeSet::from([Arc::as_ptr(&primary) as usize]);
         let primary_len = primary.metadata().map_err(|error| error.to_string())?.len();
-        files.push(super::archive::CoreFile {
-            filename: String::new(),
-            file: primary,
-            ranges: vec![(0, primary_len)],
-        });
+        let mut primary_payload_spans: Vec<(u64, u64)> = Vec::new();
+        let mut companion_order: Vec<usize> = Vec::new();
+        type CompanionSpans = (String, Arc<File>, Vec<(u64, u64)>);
+        let mut companions: BTreeMap<usize, CompanionSpans> = BTreeMap::new();
         for id in ids {
             let placement = self
                 .source
@@ -3121,23 +3495,59 @@ impl PayloadAuthorizedCore {
                 .files
                 .get(&placement.token)
                 .ok_or_else(|| invalid("payload container is not open"))?;
-            if !seen.insert(Arc::as_ptr(&file.file) as usize) {
+            if Arc::ptr_eq(&file.file, &primary) {
+                primary_payload_spans.push((file.start, file.length));
                 continue;
             }
-            let length = file
-                .file
-                .metadata()
-                .map_err(|error| error.to_string())?
-                .len();
-            files.push(super::archive::CoreFile {
-                filename: self
+            let key = Arc::as_ptr(&file.file) as usize;
+            if let Some((_, _, spans)) = companions.get_mut(&key) {
+                spans.push((file.start, file.length));
+            } else {
+                let filename = self
                     .source
                     .relative
                     .get(&placement.token)
                     .cloned()
-                    .ok_or_else(|| invalid("payload container has no signed relative name"))?,
-                file: file.file.clone(),
-                ranges: vec![(0, length)],
+                    .ok_or_else(|| invalid("payload container has no signed relative name"))?;
+                companion_order.push(key);
+                companions.insert(
+                    key,
+                    (filename, file.file.clone(), vec![(file.start, file.length)]),
+                );
+            }
+        }
+        let primary_ranges = match &self.source.primary_metadata_ranges {
+            None => vec![(0, primary_len)],
+            Some(meta_ranges) => {
+                let mut ranges = meta_ranges.clone();
+                ranges.extend(primary_payload_spans);
+                super::archive::merge_ranges(ranges)
+            }
+        };
+        let mut files: Vec<super::archive::CoreFile> =
+            Vec::with_capacity(1 + companion_order.len());
+        files.push(super::archive::CoreFile {
+            filename: String::new(),
+            file: primary,
+            ranges: primary_ranges,
+        });
+        for key in companion_order {
+            let (filename, file, payload_spans) = companions.remove(&key).unwrap();
+            let ranges = match self.source.companion_metadata_ranges.get(&key) {
+                Some(meta_ranges) => {
+                    let mut ranges = meta_ranges.clone();
+                    ranges.extend(payload_spans);
+                    super::archive::merge_ranges(ranges)
+                }
+                None => {
+                    let length = file.metadata().map_err(|error| error.to_string())?.len();
+                    vec![(0, length)]
+                }
+            };
+            files.push(super::archive::CoreFile {
+                filename,
+                file,
+                ranges,
             });
         }
         Ok(files)
@@ -4794,6 +5204,34 @@ mod payload_core_tests {
     }
 
     #[test]
+    fn cancelled_startup_rejects_authorization_and_gpu_load() {
+        use crate::{Error, ExecutionError, startup::StartupProgress};
+
+        let (root, publishers) = two_initializer_core();
+        let _guard = TempDirGuard(root.clone());
+        let open = || VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
+        let namespace = &publishers[0].namespace;
+        let (progress, _) = StartupProgress::observed_with_cancel(Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        assert!(matches!(
+            open().authorize_with_progress(namespace, true, true, Some(&progress)),
+            Err(Error::Execution(ExecutionError::LoadCancelled))
+        ));
+        let authorized = open().authorize(namespace, true).unwrap();
+        // Cancellation must precede device selection, even on a host without CUDA.
+        let result = unsafe {
+            super::super::NativeModel::load(
+                authorized,
+                &[],
+                &super::super::LoadOptions::default(),
+                &progress,
+            )
+        };
+        assert!(matches!(result, Err(Error::Execution(ExecutionError::LoadCancelled))));
+    }
+
+    #[test]
     fn authorize_metadata_is_not_loadable() {
         let (root, publishers) = two_initializer_core();
         let verified = VerifiedCore::open_tensor_parallel(&root, &publishers, 1, None).unwrap();
@@ -4953,6 +5391,7 @@ mod payload_core_tests {
                         unit_bytes: 4096,
                         minimum: 0,
                         maximum: 4,
+                        pin_in_device: false,
                     }),
                     relocations: vec![],
                 },
@@ -5686,5 +6125,590 @@ mod payload_core_tests {
             corrupt_selected.contains("decode prepared weight catalog"),
             "expected single corrupt rank selection to fail on invalid zstd, got: {corrupt_selected}"
         );
+    }
+
+    #[test]
+    fn packed_two_rank_payload_core_rank_ranges_slice_only_requested_rank_payloads() {
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource,
+        };
+        use crate::core::{PayloadId, schema::wire as pw};
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-packed-rank-ranges-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "packed-rank-test".into(),
+            namespace: "packed-rank-test".into(),
+            public_key,
+            development: false,
+        };
+
+        let rank0_weights = vec![0xA1u8; 64 * 1024];
+        let rank1_weights = vec![0xB2u8; 64 * 1024];
+        let shared_asset = b"shared-tokenizer-asset-bytes".to_vec();
+        let r0_id = PayloadId::of(&rank0_weights);
+        let r1_id = PayloadId::of(&rank1_weights);
+        let asset_id = PayloadId::of(&shared_asset);
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let r0_path = write(&stage, "r0.bin", &rank0_weights);
+        let r1_path = write(&stage, "r1.bin", &rank1_weights);
+        let asset_path = write(&stage, "tokenizer.json", &shared_asset);
+        let g0_path = write(&stage, "g0.bin", b"rank0-graph-bytes");
+        let g1_path = write(&stage, "g1.bin", b"rank1-graph-bytes");
+
+        let make_rank = |rank: u32, w_id: PayloadId, w_len: u64, w_path: &Path, g_path: &Path| {
+            let file = Arc::new(std::fs::File::open(w_path).unwrap());
+            let g_len = std::fs::metadata(g_path).unwrap().len();
+            PublishRank {
+                body: pw::RankBody {
+                    rank,
+                    deployment_id: "sm120-tp2".into(),
+                    context: Some(crate::runtime_core::wire::Context::default()),
+                    allocations: vec![pw::Allocation {
+                        name: "device-0".into(),
+                        nbytes: w_len,
+                        alignment: 4096,
+                        address: Some(0x1000),
+                        ..Default::default()
+                    }],
+                    initializers: vec![pw::Initializer {
+                        allocation: "device-0".into(),
+                        destination_offset: 0,
+                        source: Some(pw::PayloadUse {
+                            slice: Some(pw::PayloadSlice {
+                                payload_id: w_id.as_bytes().to_vec(),
+                                offset: 0,
+                                nbytes: w_len,
+                            }),
+                            role: pw::PayloadRole::Weights as i32,
+                        }),
+                    }],
+                    graphs: vec![pw::Graph {
+                        name: "decode".into(),
+                        resource: 0,
+                        node_count: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                payloads: vec![PublishPayload {
+                    role: pw::PayloadRole::Weights,
+                    relative: format!("weights/rank-{rank}.safetensors"),
+                    source: crate::core::container::Slice::new(file, 0, w_len).unwrap().into(),
+                    id: w_id,
+                    tensor: None,
+                }],
+                resources: vec![PublishResource {
+                    kind: pw::ExecutableKind::Graph,
+                    path: g_path.to_path_buf(),
+                    nbytes: g_len,
+                }],
+            }
+        };
+
+        let request = PublishRequest {
+            core: pw::CoreBody {
+                model_identity: "owner/packed-tp2".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(pw::PublisherMetadata {
+                    namespace: "packed-rank-test".into(),
+                    official_source: "https://huggingface.co/packed-rank-test/packed-tp2".into(),
+                    development: false,
+                    ..Default::default()
+                }),
+                assets: vec![pw::FrontendAsset {
+                    name: "tokenizer".into(),
+                    payload: Some(pw::PayloadUse {
+                        slice: Some(pw::PayloadSlice {
+                            payload_id: asset_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: shared_asset.len() as u64,
+                        }),
+                        role: pw::PayloadRole::Frontend as i32,
+                    }),
+                    sha256: asset_id.as_bytes().to_vec(),
+                }],
+                ..Default::default()
+            },
+            payloads: vec![PublishPayload {
+                role: pw::PayloadRole::Frontend,
+                relative: String::new(),
+                source: crate::core::container::Slice::new(
+                    Arc::new(std::fs::File::open(&asset_path).unwrap()),
+                    0,
+                    shared_asset.len() as u64,
+                )
+                .unwrap()
+                .into(),
+                id: asset_id,
+                tensor: Some("frontend.tokenizer".into()),
+            }],
+            deployments: vec![PublishDeployment {
+                body: pw::DeploymentBody {
+                    deployment_id: "sm120-tp2".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 2,
+                    cluster: Some(crate::runtime_core::wire::Cluster {
+                        world: 2,
+                        export_id: "exp-packed-tp2".into(),
+                    }),
+                    contract: Some(crate::runtime_core::wire::ServingContract {
+                        model_id: "owner/packed-tp2".into(),
+                        identity: "packed-tp2-sm120".into(),
+                        max_sequence_tokens: 8,
+                        prefill_chunk_size: 1,
+                        pages: 1,
+                        state_rows: 1,
+                        page_tokens: 1,
+                        model_contract: Some(crate::runtime_core::wire::ModelContract {
+                            vocabulary: 8,
+                            graphs: vec![crate::runtime_core::wire::GraphContract {
+                                graph: "decode".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ranks: vec![
+                    make_rank(0, r0_id, rank0_weights.len() as u64, &r0_path, &g0_path),
+                    make_rank(1, r1_id, rank1_weights.len() as u64, &r1_path, &g1_path),
+                ],
+                payloads: vec![],
+            }],
+            core_id: [0x51; 32],
+            public_key,
+            accepted: "packed-rank-test".into(),
+            no_weights: false,
+        };
+
+        let dir_path = root.join("dir-core");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        crate::core::export::publish(&request, &key, Destination::Directory(&dir_path)).unwrap();
+        let packed_path = root.join("packed.safetensors");
+        crate::core::conversion::pack(&dir_path, &packed_path).unwrap();
+        let primary_len = std::fs::metadata(&packed_path).unwrap().len();
+
+        let verified = VerifiedCore::open(&packed_path, std::slice::from_ref(&publisher), None)
+            .unwrap();
+        let authorized = verified.authorize(&publisher.namespace, true).unwrap();
+        let rank1_files = crate::runtime_core::rank_ranges(&authorized, 1).unwrap();
+        assert_eq!(rank1_files.len(), 1);
+        assert!(rank1_files[0].filename.is_empty());
+        let transferred_bytes: u64 = rank1_files[0].ranges.iter().map(|&(_, len)| len).sum();
+        assert!(
+            transferred_bytes + rank0_weights.len() as u64 <= primary_len,
+            "packed rank 1 ranges ({transferred_bytes} bytes) must exclude rank 0 weights ({} bytes) out of {primary_len}",
+            rank0_weights.len()
+        );
+        // Verify emitted rank-1 ranges are strictly disjoint from EVERY rank-0-only payload span
+        // (both rank-0 weights AND rank-0 graph executable).
+        let packed_meta = crate::core::reader::Metadata::open(&packed_path).unwrap();
+        let rank0_only_ids: std::collections::BTreeSet<Vec<u8>> = {
+            let v0 = VerifiedCore::open(&packed_path, std::slice::from_ref(&publisher), Some(0))
+                .unwrap();
+            let v1 = VerifiedCore::open(&packed_path, std::slice::from_ref(&publisher), Some(1))
+                .unwrap();
+            let (VerifiedCore::Payload(p0), VerifiedCore::Payload(p1)) = (&v0, &v1) else {
+                panic!("expected payload cores");
+            };
+            let ids0 = crate::core::reader::required_payloads(&p0.verified).unwrap();
+            let ids1 = crate::core::reader::required_payloads(&p1.verified).unwrap();
+            ids0.difference(&ids1).cloned().collect()
+        };
+        assert!(
+            rank0_only_ids.len() >= 2,
+            "fixture must have distinct rank-0 weight and graph payloads, got {}",
+            rank0_only_ids.len()
+        );
+        for id in &rank0_only_ids {
+            let loc = packed_meta
+                .locations
+                .locations
+                .iter()
+                .find(|l| &l.payload_id == id)
+                .expect("rank-0 payload location");
+            assert!(loc.file.is_empty());
+            let slice = packed_meta.primary().tensor(&loc.tensor).unwrap();
+            let r0_start = slice.offset();
+            let r0_end = r0_start + slice.len();
+            for &(start, len) in &rank1_files[0].ranges {
+                let end = start + len;
+                assert!(
+                    end <= r0_start || start >= r0_end,
+                    "rank-1 range [{start}, {end}) must not intersect rank-0 payload {} [{r0_start}, {r0_end})",
+                    loc.tensor
+                );
+            }
+        }
+
+        let sparse_path = root.join("sparse-rank1.safetensors");
+        {
+            let mut src = std::fs::File::open(&packed_path).unwrap();
+            let mut dst = std::fs::File::create(&sparse_path).unwrap();
+            dst.set_len(primary_len).unwrap();
+            for &(offset, len) in &rank1_files[0].ranges {
+                src.seek(SeekFrom::Start(offset)).unwrap();
+                dst.seek(SeekFrom::Start(offset)).unwrap();
+                let mut buf = vec![0u8; len as usize];
+                src.read_exact(&mut buf).unwrap();
+                dst.write_all(&buf).unwrap();
+            }
+            dst.sync_all().unwrap();
+        }
+        let sparse_r1 = VerifiedCore::open(&sparse_path, std::slice::from_ref(&publisher), Some(1))
+            .unwrap();
+        sparse_r1
+            .verify_stored_data()
+            .expect("sparse rank-1 packed primary must verify cleanly for rank 1");
+
+        let sparse_r0 = VerifiedCore::open(&sparse_path, std::slice::from_ref(&publisher), Some(0))
+            .unwrap();
+        assert!(
+            sparse_r0.verify_stored_data().is_err(),
+            "rank 0 weights must not be present in the sparse rank-1 packed copy"
+        );
+
+        // Repeated rank_ranges calls reuse precomputed catalog metadata spans
+        // without rereading or re-decoding the primary container.
+        #[cfg(unix)]
+        {
+            let (_, primary_reads) = crate::core::container::count_payload_reads(
+                std::slice::from_ref(&packed_path),
+                || {
+                    let _ = crate::runtime_core::rank_ranges(&authorized, 0).unwrap();
+                    let _ = crate::runtime_core::rank_ranges(&authorized, 1).unwrap();
+                },
+            );
+            assert_eq!(
+                primary_reads, 0,
+                "rank_ranges must reuse precomputed catalog metadata without rereading primary"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_tensor_companion_rank_ranges_exclude_sibling_tensor_and_verify_peer() {
+        use crate::core::container::{self, Source, Writer};
+        use crate::core::export::{
+            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource,
+        };
+        use crate::core::{PayloadId, reader, schema::wire as pw};
+        use prost::Message as _;
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-multi-tensor-comp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "multi-tensor-comp-test".into(),
+            namespace: "multi-tensor-comp-test".into(),
+            public_key,
+            development: false,
+        };
+
+        let rank0_weights = vec![0xA1u8; 64 * 1024];
+        let rank1_weights = vec![0xB2u8; 64 * 1024];
+        let r0_id = PayloadId::of(&rank0_weights);
+        let r1_id = PayloadId::of(&rank1_weights);
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let r0_path = write(&stage, "r0.bin", &rank0_weights);
+        let r1_path = write(&stage, "r1.bin", &rank1_weights);
+        let g0_path = write(&stage, "g0.bin", b"rank0-graph-bytes");
+        let g1_path = write(&stage, "g1.bin", b"rank1-graph-bytes");
+
+        let make_rank = |rank: u32, w_id: PayloadId, w_len: u64, w_path: &Path, g_path: &Path| {
+            let file = Arc::new(std::fs::File::open(w_path).unwrap());
+            let g_len = std::fs::metadata(g_path).unwrap().len();
+            PublishRank {
+                body: pw::RankBody {
+                    rank,
+                    deployment_id: "sm120-tp2".into(),
+                    context: Some(crate::runtime_core::wire::Context::default()),
+                    allocations: vec![pw::Allocation {
+                        name: "device-0".into(),
+                        nbytes: w_len,
+                        alignment: 4096,
+                        address: Some(0x1000),
+                        ..Default::default()
+                    }],
+                    initializers: vec![pw::Initializer {
+                        allocation: "device-0".into(),
+                        destination_offset: 0,
+                        source: Some(pw::PayloadUse {
+                            slice: Some(pw::PayloadSlice {
+                                payload_id: w_id.as_bytes().to_vec(),
+                                offset: 0,
+                                nbytes: w_len,
+                            }),
+                            role: pw::PayloadRole::Weights as i32,
+                        }),
+                    }],
+                    graphs: vec![pw::Graph {
+                        name: "decode".into(),
+                        resource: 0,
+                        node_count: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                payloads: vec![PublishPayload {
+                    role: pw::PayloadRole::Weights,
+                    relative: format!("weights/rank-{rank}.safetensors"),
+                    source: crate::core::container::Slice::new(file, 0, w_len).unwrap().into(),
+                    id: w_id,
+                    tensor: None,
+                }],
+                resources: vec![PublishResource {
+                    kind: pw::ExecutableKind::Graph,
+                    path: g_path.to_path_buf(),
+                    nbytes: g_len,
+                }],
+            }
+        };
+
+        let request = PublishRequest {
+            core: pw::CoreBody {
+                model_identity: "multi-tensor-comp-test/model".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(crate::runtime_core::wire::FrontendSettings::default()),
+                sampling_defaults: Some(
+                    crate::runtime_core::wire::DefaultSamplingParameters::default(),
+                ),
+                publisher: Some(pw::PublisherMetadata {
+                    namespace: "multi-tensor-comp-test".into(),
+                    official_source: "https://huggingface.co/multi-tensor-comp-test/model".into(),
+                    development: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: pw::DeploymentBody {
+                    deployment_id: "sm120-tp2".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 2,
+                    cluster: Some(crate::runtime_core::wire::Cluster {
+                        world: 2,
+                        export_id: "exp-shared-comp".into(),
+                    }),
+                    contract: Some(crate::runtime_core::wire::ServingContract {
+                        model_id: "multi-tensor-comp-test/model".into(),
+                        identity: "multi-tensor-comp-sm120".into(),
+                        max_sequence_tokens: 8,
+                        prefill_chunk_size: 1,
+                        pages: 1,
+                        state_rows: 1,
+                        page_tokens: 1,
+                        model_contract: Some(crate::runtime_core::wire::ModelContract {
+                            vocabulary: 8,
+                            graphs: vec![crate::runtime_core::wire::GraphContract {
+                                graph: "decode".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ranks: vec![
+                    make_rank(0, r0_id, rank0_weights.len() as u64, &r0_path, &g0_path),
+                    make_rank(1, r1_id, rank1_weights.len() as u64, &r1_path, &g1_path),
+                ],
+                payloads: vec![],
+            }],
+            core_id: [0x55; 32],
+            public_key,
+            accepted: "multi-tensor-comp-test".into(),
+            no_weights: false,
+        };
+        let core_dir = root.join("core");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        crate::core::export::publish(&request, &key, Destination::Directory(&core_dir)).unwrap();
+
+        // Combine both rank weights into ONE shared multi-tensor external companion and update
+        // `LOCATIONS` in `model.safetensors` (envelope remains untouched and valid).
+        let primary_path = core_dir.join("model.safetensors");
+        let meta = reader::Metadata::open(&primary_path).unwrap();
+        let shared_rel = "weights/shared-ranks.safetensors";
+        let shared_path = core_dir.join(shared_rel);
+        std::fs::create_dir_all(shared_path.parent().unwrap()).unwrap();
+        {
+            let mut w = Writer::new(
+                std::fs::File::create(&shared_path).unwrap(),
+                container::PAYLOAD_FORMAT,
+            )
+            .unwrap();
+            w.add(
+                "rank0_w",
+                rank0_weights.len() as u64,
+                Source::Bytes(rank0_weights.clone()),
+            )
+            .unwrap();
+            w.add(
+                "rank1_w",
+                rank1_weights.len() as u64,
+                Source::Bytes(rank1_weights.clone()),
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        let _ = std::fs::remove_file(core_dir.join("weights/rank-0.safetensors"));
+        let _ = std::fs::remove_file(core_dir.join("weights/rank-1.safetensors"));
+
+        let mut new_locations = meta.locations.clone();
+        for loc in &mut new_locations.locations {
+            if loc.payload_id == r0_id.as_bytes() {
+                loc.file = shared_rel.into();
+                loc.tensor = "rank0_w".into();
+            } else if loc.payload_id == r1_id.as_bytes() {
+                loc.file = shared_rel.into();
+                loc.tensor = "rank1_w".into();
+            }
+        }
+        let primary_container = meta.primary();
+        let mut rebuilt_primary = Vec::new();
+        {
+            let mut w = Writer::new(&mut rebuilt_primary, container::PAYLOAD_FORMAT).unwrap();
+            for name in primary_container.payload_names() {
+                if name == reader::LOCATIONS {
+                    let encoded = new_locations.encode_to_vec();
+                    w.add(name, encoded.len() as u64, Source::Bytes(encoded))
+                        .unwrap();
+                } else {
+                    let slice = primary_container.tensor(name).unwrap();
+                    let mut buf = vec![0u8; slice.len() as usize];
+                    slice.read_at(0, &mut buf).unwrap();
+                    w.add(name, buf.len() as u64, Source::Bytes(buf)).unwrap();
+                }
+            }
+            w.finish().unwrap();
+        }
+        std::fs::write(&primary_path, &rebuilt_primary).unwrap();
+
+        let verified =
+            VerifiedCore::open(&primary_path, std::slice::from_ref(&publisher), None).unwrap();
+        let authorized = verified.authorize(&publisher.namespace, true).unwrap();
+        let r1_files = crate::runtime_core::rank_ranges(&authorized, 1).unwrap();
+        let shared_entry = r1_files
+            .iter()
+            .find(|f| f.filename == shared_rel)
+            .expect("rank 1 must include shared companion");
+        let shared_len = std::fs::metadata(&shared_path).unwrap().len();
+        let transferred_bytes: u64 = shared_entry.ranges.iter().map(|(_, n)| *n).sum();
+        assert!(
+            transferred_bytes < shared_len,
+            "rank 1 must slice shared companion instead of transferring whole file ({transferred_bytes} vs {shared_len})"
+        );
+        let shared_container = container::Container::open(&shared_path).unwrap();
+        let r0_slice = shared_container.tensor("rank0_w").unwrap();
+        let r0_start = r0_slice.offset();
+        let r0_end = r0_start + r0_slice.len();
+        for &(off, len) in &shared_entry.ranges {
+            let end = off + len;
+            assert!(
+                end <= r0_start || off >= r0_end,
+                "rank 1 range [{off}, {end}) must exclude rank 0 sibling tensor [{r0_start}, {r0_end})"
+            );
+        }
+
+        // Reconstruct a sparse peer directory containing ONLY rank 1's ranges and verify rank 1.
+        let peer_dir = root.join("peer-rank1");
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        for f in &r1_files {
+            let dst_path = if f.filename.is_empty() {
+                peer_dir.join("model.safetensors")
+            } else {
+                peer_dir.join(&f.filename)
+            };
+            if let Some(parent) = dst_path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            let src_len = f.file.metadata().unwrap().len();
+            let mut src = f.file.try_clone().unwrap();
+            let mut dst = std::fs::File::create(&dst_path).unwrap();
+            dst.set_len(src_len).unwrap();
+            for &(off, len) in &f.ranges {
+                let mut buf = vec![0u8; len as usize];
+                src.seek(SeekFrom::Start(off)).unwrap();
+                src.read_exact(&mut buf).unwrap();
+                dst.seek(SeekFrom::Start(off)).unwrap();
+                dst.write_all(&buf).unwrap();
+            }
+        }
+        let peer_primary = peer_dir.join("model.safetensors");
+        let peer_r1 =
+            VerifiedCore::open(&peer_primary, std::slice::from_ref(&publisher), Some(1)).unwrap();
+        peer_r1
+            .verify_stored_data()
+            .expect("sparse rank-1 peer must verify cleanly");
+        // Directly verify rank 0's tensor extent in the peer's shared companion is all zeros.
+        let mut peer_shared = std::fs::File::open(peer_dir.join(shared_rel)).unwrap();
+        let mut peer_r0_bytes = vec![0xFFu8; (r0_end - r0_start) as usize];
+        peer_shared.seek(SeekFrom::Start(r0_start)).unwrap();
+        peer_shared.read_exact(&mut peer_r0_bytes).unwrap();
+        assert!(
+            peer_r0_bytes.iter().all(|&b| b == 0),
+            "rank 0 sibling tensor bytes must remain sparse zeros on the rank-1 peer"
+        );
+        assert!(
+            VerifiedCore::open(&peer_primary, std::slice::from_ref(&publisher), Some(0))
+                .and_then(|c| c.verify_stored_data())
+                .is_err(),
+            "rank 0 must not verify on the rank-1 peer"
+        );
+
+        #[cfg(unix)]
+        {
+            let (_, reads) = crate::core::container::count_payload_reads(
+                &[primary_path.clone(), shared_path.clone()],
+                || {
+                    let _ = crate::runtime_core::rank_ranges(&authorized, 0).unwrap();
+                    let _ = crate::runtime_core::rank_ranges(&authorized, 1).unwrap();
+                },
+            );
+            assert_eq!(
+                reads, 0,
+                "rank_ranges must not reread primary or companion headers"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

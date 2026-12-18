@@ -15,7 +15,7 @@ import subprocess
 import torch
 import triton
 import triton.language as tl
-from b12x.sequence._shared.disk_table import _tensor_from_pointer
+from ignition.preparation.persistent import tensor_from_pointer
 
 from ignition.preparation.execution import GraphSignature, PreparedExecution
 from ignition.preparation.module_images import ModuleImages
@@ -93,8 +93,8 @@ def prepare(root, shard_size=64 << 30, legacy=False, completion_token_capacity=8
         with CoreStorage() as storage:
             external = C.c_uint64()
             storage.cuda.call("cuMemAlloc_v2", C.byref(external), C.c_size_t(65536))
-            source = _tensor_from_pointer(external.value, shape=(128,), dtype=torch.float32,
-                                          device=torch.device("cuda", 0), nbytes=65536)
+            source = tensor_from_pointer(external.value, shape=(128,), dtype=torch.float32,
+                                         device=torch.device("cuda", 0), nbytes=65536)
             source.copy_(torch.arange(128, device="cuda", dtype=torch.float32))
             output = torch.zeros_like(source)
             transient = torch.full((1 << 20,), 0xA5, dtype=torch.uint8, device="cuda")

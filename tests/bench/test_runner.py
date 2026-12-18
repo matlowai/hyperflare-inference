@@ -557,18 +557,26 @@ def test_observer_uploads_preserve_native_input_offsets_and_frame_identity():
             _upload_step(runner, dict(message, uploads=[(name, 0, b"x")]))
 
 
-@pytest.mark.parametrize("compiled", [False, True])
-def test_study_captures_observations_separately_from_timed_forward(monkeypatch, compiled):
+def _study_owner():
     from types import SimpleNamespace
     import torch
 
+    production = SimpleNamespace(batch=1, width=8, draft=None)
+    owner = SimpleNamespace(
+        block_size=16,
+        requests=SimpleNamespace(generation=torch.zeros(1, dtype=torch.int64)),
+        round=lambda *args, **kwargs: production,
+    )
+    production.owner = owner
+    return owner
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_study_captures_observations_separately_from_timed_forward(monkeypatch, compiled):
     from ignition.bench.study import SpeculationStudy
 
-    production = SimpleNamespace(batch=1, width=8, draft=None)
-    owner = SimpleNamespace(block_size=16,
-        requests=SimpleNamespace(generation=torch.zeros(1, dtype=torch.int64)),
-        round=lambda *args, **kwargs: production)
-    production.owner = owner
+    owner = _study_owner()
+    production = owner.round()
     captured = {}
 
     def capture(functions, signatures, **kwargs):
@@ -609,3 +617,324 @@ def test_study_rates_use_actual_replay_emitted_deltas():
     state.pending_token[0] = 29
     with pytest.raises(RuntimeError, match="invalid committed request state"):
         _check_request_state(model, scheduler, case)
+
+
+def test_study_capture_isolates_stream_per_study_and_closes_one_shot(
+    monkeypatch, fake_graph_cls, make_dedicated_streams
+):
+    from types import SimpleNamespace
+    import weakref
+    import torch
+
+    from ignition.bench.study import SpeculationStudy
+
+    events = []
+    stream_graph_refs = {}
+    serving_stream = SimpleNamespace(
+        name="serving",
+        wait_stream=lambda other: events.append(("serving_wait", other.name)),
+    )
+    created, _, fake_dedicated = make_dedicated_streams(
+        events,
+        stream_prefix="study-stream",
+        stream_graph_refs=stream_graph_refs,
+    )
+    monkeypatch.setattr("ignition.preparation.capture._dedicated_capture_stream", fake_dedicated)
+    captured_streams = []
+    captured_devices = []
+
+    def fake_capture(functions, signatures, **kwargs):
+        stream = kwargs["stream"]
+        captured_streams.append(stream)
+        captured_devices.append(kwargs.get("device"))
+        events.append(("capture", stream.name))
+        graphs = {name: fake_graph_cls(name, events) for name in functions}
+        stream_graph_refs[stream.name] = [weakref.ref(g) for g in graphs.values()]
+        return graphs, {}
+
+    monkeypatch.setattr("ignition.preparation.capture.capture_forwards", fake_capture)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: events.append(("drain", device)))
+
+    owner = _study_owner()
+    study_a = SpeculationStudy(owner, 8)
+    study_b = SpeculationStudy(owner, 13)
+
+    # Reject mismatched capture device before allocating any dedicated stream.
+    with pytest.raises(ValueError, match="does not match"):
+        study_a.capture(cache_root=None, stream=serving_stream, device="cuda:0")
+    assert created == []
+
+    study_a.capture(cache_root=None, stream=serving_stream, device="cpu")
+    study_b.capture(cache_root=None, stream=serving_stream, device="cpu")
+
+    assert len(captured_streams) == 2
+    assert captured_streams[0] is not serving_stream
+    assert captured_streams[1] is not serving_stream
+    assert captured_streams[0] is not captured_streams[1]
+    assert captured_streams[0].device == study_a.device
+    assert captured_devices == ["cpu", "cpu"]
+    assert ("study0_wait", "serving") in events and ("serving_wait", "study-stream-0") in events
+    assert ("study1_wait", "serving") in events and ("serving_wait", "study-stream-1") in events
+
+    with pytest.raises(RuntimeError, match="still active"):
+        study_a.capture(cache_root=None, stream=serving_stream)
+
+    study_a.close()
+    study_a.close()
+    assert study_a.closed and not study_a.observer.outputs
+    assert events.count(("drain", study_a.device)) == 1
+    assert events.count(("release", "study-stream-0")) == 1
+    assert ("release", "study-stream-1") not in events
+
+    # Closed studies must reject re-capture rather than capturing emptied observer outputs.
+    with pytest.raises(RuntimeError, match="closed"):
+        study_a.capture(cache_root=None, stream=serving_stream)
+    assert len(created) == 2
+
+    study_b.close()
+    assert study_b.closed and ("release", "study-stream-1") in events
+
+    # Closing an uncaptured study also seals it one-shot, and active compiled state blocks capture.
+    uncaptured = SpeculationStudy(owner, 8)
+    uncaptured.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        uncaptured.capture(cache_root=None, stream=serving_stream)
+
+    compiled_only = SpeculationStudy(owner, 8)
+    compiled_only.compiled = {compiled_only.name: object()}
+    with pytest.raises(RuntimeError, match="still active"):
+        compiled_only.capture(cache_root=None, stream=serving_stream)
+
+
+def test_study_capture_retains_graphs_and_retires_stream_if_exit_wait_fails(
+    monkeypatch, fake_graph_cls, make_dedicated_streams
+):
+    from types import SimpleNamespace
+    import torch
+
+    from ignition.bench.study import SpeculationStudy
+
+    events = []
+    _, release_calls, fake_dedicated = make_dedicated_streams(events, stream_prefix="study-stream")
+    monkeypatch.setattr("ignition.preparation.capture._dedicated_capture_stream", fake_dedicated)
+    monkeypatch.setattr(
+        "ignition.preparation.capture.capture_forwards",
+        lambda functions, signatures, **kwargs: (
+            {name: fake_graph_cls(name, events) for name in functions},
+            {name: object() for name in functions},
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: events.append("drain"))
+
+    serving = SimpleNamespace(
+        name="serving",
+        wait_stream=lambda other: (_ for _ in ()).throw(RuntimeError("exit wait boom")),
+    )
+    study = SpeculationStudy(_study_owner(), 8)
+    with pytest.raises(RuntimeError, match="exit wait boom"):
+        study.capture(cache_root=None, stream=serving, device="cpu")
+    assert not study.graphs and study._pending_reset_graphs and study.compiled and study._release_capture_stream is None
+    with pytest.raises(RuntimeError, match="still active"):
+        study.capture(cache_root=None, stream=serving, device="cpu")
+    study.close()
+    assert study.closed and not study.graphs and not study.compiled
+    assert release_calls == []
+    assert ("reset", study.name) in events and ("reset", study.observation_name) in events
+
+
+def test_study_close_retains_stream_on_drain_failure_and_retires_on_reset_failure(monkeypatch):
+    from types import SimpleNamespace
+    import torch
+
+    from ignition.bench.study import SpeculationStudy
+
+    released = []
+    study = SpeculationStudy(_study_owner(), 8)
+    study.graphs = {study.name: SimpleNamespace(reset=lambda: None)}
+    study._release_capture_stream = lambda: released.append("drain")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: (_ for _ in ()).throw(RuntimeError("drain boom")))
+    with pytest.raises(RuntimeError, match="drain boom"):
+        study.close()
+    assert released == [] and not study.closed and study._release_capture_stream is not None
+
+    attempts = [0]
+    replayed = []
+    reset_events = []
+
+    def flaky_obs_reset():
+        attempts[0] += 1
+        reset_events.append(("obs", attempts[0]))
+        if attempts[0] == 1:
+            raise RuntimeError("reset boom")
+
+    study2 = SpeculationStudy(_study_owner(), 8)
+    study2.graphs = {
+        study2.name: SimpleNamespace(
+            reset=lambda: reset_events.append(("timed", 1)),
+            replay=lambda: replayed.append("timed"),
+        ),
+        study2.observation_name: SimpleNamespace(
+            reset=flaky_obs_reset,
+            replay=lambda: replayed.append("obs"),
+        ),
+    }
+    study2._release_capture_stream = lambda: released.append("reset")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+
+    def observe():
+        study2.graphs[study2.observation_name].replay()
+
+    retained_exc = None
+    try:
+        study2.close()
+    except RuntimeError as exc:
+        retained_exc = exc
+    assert retained_exc is not None and not study2.closed
+    assert not study2.graphs and study2._pending_reset_graphs
+    assert any("capture stream handle retained after graph reset failure" in n for n in retained_exc.__notes__)
+    with pytest.raises(KeyError):
+        observe()
+    assert replayed == []
+    with pytest.raises(RuntimeError, match="closed"):
+        study2.capture(cache_root=None, stream=None)
+    study2.close()
+    assert study2.closed and not study2.graphs and not study2._pending_reset_graphs and released == []
+    assert ("obs", 2) in reset_events
+
+
+def test_study_rejects_recapture_until_failed_stream_destroy_retries(
+    monkeypatch, make_dedicated_streams, noop_capture_forwards
+):
+    from types import SimpleNamespace
+    import torch
+
+    from ignition.bench.study import SpeculationStudy
+
+    events = []
+    created, release_calls, fake_dedicated = make_dedicated_streams(
+        events, stream_prefix="study-stream", fail_first_release_idx=0
+    )
+    monkeypatch.setattr("ignition.preparation.capture._dedicated_capture_stream", fake_dedicated)
+    monkeypatch.setattr("ignition.preparation.capture.capture_forwards", noop_capture_forwards({}))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+
+    serving = SimpleNamespace(name="serving", wait_stream=lambda other: None)
+    study = SpeculationStudy(_study_owner(), 8)
+    study.capture(cache_root=None, stream=serving)
+    with pytest.raises(RuntimeError, match="destroy failed"):
+        study.close()
+    assert not study.closed
+    # Re-capture is rejected without allocating a new stream while the old release is pending.
+    with pytest.raises(RuntimeError, match="closed"):
+        study.capture(cache_root=None, stream=serving)
+    assert len(created) == 1
+    # Retrying close finishes destruction and seals the study one-shot.
+    study.close()
+    assert study.closed and release_calls == [0, 0]
+    with pytest.raises(RuntimeError, match="closed"):
+        study.capture(cache_root=None, stream=serving)
+    assert len(created) == 1
+
+
+def test_study_capture_forwards_explicit_none_stream_unchanged(monkeypatch, noop_capture_forwards):
+    from ignition.bench.study import SpeculationStudy
+
+    captured = {}
+    monkeypatch.setattr("ignition.preparation.capture.capture_forwards", noop_capture_forwards(captured))
+    study = SpeculationStudy(_study_owner(), 8)
+    study.capture(cache_root=None, stream=None)
+    assert "stream" in captured["kwargs"] and captured["kwargs"]["stream"] is None
+
+
+def test_study_capture_accepts_unindexed_cuda_matching_current_device(monkeypatch, noop_capture_forwards):
+    import torch
+
+    from ignition.bench.study import SpeculationStudy
+
+    captured = {}
+    monkeypatch.setattr("ignition.preparation.capture.capture_forwards", noop_capture_forwards(captured))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    owner = _study_owner()
+    study = SpeculationStudy(owner, 8)
+    study.device = torch.device("cuda:0")
+    study.capture(cache_root=None, stream=None, device="cuda")
+    assert captured["kwargs"]["device"] == "cuda"
+
+    study2 = SpeculationStudy(owner, 8)
+    study2.device = torch.device("cuda:1")
+    with pytest.raises(ValueError, match="does not match"):
+        study2.capture(cache_root=None, stream=None, device="cuda")
+
+
+def test_study_close_retires_stream_when_external_graph_reference_survives(
+    monkeypatch, fake_graph_cls, make_dedicated_streams
+):
+    from types import SimpleNamespace
+    import torch
+
+    from ignition.bench.study import SpeculationStudy
+
+    events = []
+    _, release_calls, fake_dedicated = make_dedicated_streams(events, stream_prefix="study-stream")
+    monkeypatch.setattr("ignition.preparation.capture._dedicated_capture_stream", fake_dedicated)
+    monkeypatch.setattr(
+        "ignition.preparation.capture.capture_forwards",
+        lambda functions, signatures, **kwargs: (
+            {name: fake_graph_cls(name, events) for name in functions},
+            {},
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: events.append("drain"))
+
+    serving = SimpleNamespace(name="serving", wait_stream=lambda other: None)
+    study = SpeculationStudy(_study_owner(), 8)
+    study.capture(cache_root=None, stream=serving, device="cpu")
+    saved = study.graphs[study.name]
+    study.close()
+    assert study.closed and not study.graphs and study._release_capture_stream is None
+    assert ("reset", study.name) in events and ("reset", study.observation_name) in events
+    assert release_calls == []
+    del saved
+
+    # If owner cleanup raises after graphs.clear() while an external graph reference
+    # survives, retrying close() must still complete without destroying the retired stream.
+    study2 = SpeculationStudy(_study_owner(), 8)
+    study2.capture(cache_root=None, stream=serving, device="cpu")
+    saved2 = study2.graphs[study2.name]
+    clear_attempts = [0]
+
+    class FlakyDict(dict):
+        def clear(self):
+            clear_attempts[0] += 1
+            if clear_attempts[0] == 1:
+                raise RuntimeError("owner clear boom")
+            super().clear()
+
+    study2.compiled = FlakyDict({study2.name: object()})
+    with pytest.raises(RuntimeError, match="owner clear boom"):
+        study2.close()
+    assert not study2.closed and study2._release_capture_stream is None
+    with pytest.raises(RuntimeError, match="closed"):
+        study2.capture(cache_root=None, stream=serving, device="cpu")
+    study2.close()
+    assert study2.closed and not study2.graphs and release_calls == []
+    del saved2
+
+    # If the weakref survival check itself raises after clear_owners(), capture()
+    # must stay blocked (close-only state) and retrying close() must not destroy the stream.
+    study3 = SpeculationStudy(_study_owner(), 8)
+    study3.capture(cache_root=None, stream=serving, device="cpu")
+    saved3 = study3.graphs[study3.name]
+    monkeypatch.setattr(
+        "ignition.preparation.capture.weakref.ref",
+        lambda obj: lambda: (_ for _ in ()).throw(RuntimeError("survival check boom")),
+    )
+    with pytest.raises(RuntimeError, match="survival check boom"):
+        study3.close()
+    assert not study3.closed and not study3.observer.outputs and study3._release_capture_stream is None
+    with pytest.raises(RuntimeError, match="closed"):
+        study3.capture(cache_root=None, stream=serving, device="cpu")
+    study3.close()
+    assert study3.closed and release_calls == []
+    del saved3

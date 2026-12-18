@@ -149,3 +149,63 @@ def test_cuda_scatter_rows_dynamic_capacity_and_null_slot_protection():
     gathered = torch.empty((2, 4), dtype=torch.float32, device=device)
     gather_rows(retained, torch.tensor([4, 2], dtype=torch.int32, device=device), gathered)
     assert torch.equal(gathered, proposals[[1, 0]])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="requires CUDA",
+)
+def test_cuda_wide_row_kernels_exceed_legacy_griddim_y_ceiling():
+    import os
+
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1")
+    from ignition.components.state import gather_rows, gather_rows_three, scatter_rows
+
+    device = torch.device("cuda")
+    # 70,000 * 1024 + 37 > 65,535 * 1024 forces >65,535 column blocks on gridDim.x
+    # and exercises the tail mask on the final partial block.
+    width = 70_000 * 1024 + 37
+    pool = torch.zeros((3, width), dtype=torch.uint8, device=device)
+    src = torch.zeros((2, width), dtype=torch.uint8, device=device)
+    probe_cols = [0, 1023, 1024, 65_535 * 1024, 65_536 * 1024, width - 1]
+    for idx, col in enumerate(probe_cols):
+        src[0, col] = (idx + 11) % 251
+        src[1, col] = (idx + 73) % 251
+
+    scatter_rows(
+        src,
+        torch.tensor([2, 1], dtype=torch.int64, device=device),
+        pool,
+        torch.tensor([True, True], device=device),
+    )
+    assert int(pool[0].sum().item()) == 0
+    for idx, col in enumerate(probe_cols):
+        assert int(pool[2, col].item()) == (idx + 11) % 251
+        assert int(pool[1, col].item()) == (idx + 73) % 251
+
+    dst = torch.empty((2, width), dtype=torch.uint8, device=device)
+    gather_rows(pool, torch.tensor([1, 2], dtype=torch.int32, device=device), dst)
+    for idx, col in enumerate(probe_cols):
+        assert int(dst[0, col].item()) == (idx + 73) % 251
+        assert int(dst[1, col].item()) == (idx + 11) % 251
+
+    # Exercise gather_rows_three on wide multi-tile rows as well.
+    w3 = 70_000 * 1024 + 13
+    s0 = torch.zeros((2, w3), dtype=torch.uint8, device=device)
+    s1 = torch.zeros((2, w3), dtype=torch.uint8, device=device)
+    s2 = torch.zeros((2, w3), dtype=torch.uint8, device=device)
+    s0[1, w3 - 1] = 19
+    s1[1, 65_536 * 1024] = 29
+    s2[1, 0] = 37
+    d0 = torch.empty((1, w3), dtype=torch.uint8, device=device)
+    d1 = torch.empty((1, w3), dtype=torch.uint8, device=device)
+    d2 = torch.empty((1, w3), dtype=torch.uint8, device=device)
+    gather_rows_three(
+        (s0, s1, s2),
+        torch.tensor([1], dtype=torch.int32, device=device),
+        (d0, d1, d2),
+    )
+    assert int(d0[0, w3 - 1].item()) == 19
+    assert int(d1[0, 65_536 * 1024].item()) == 29
+    assert int(d2[0, 0].item()) == 37

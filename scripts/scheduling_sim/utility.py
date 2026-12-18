@@ -4,7 +4,7 @@
 """Online prices for useful-token rates and decode-delivery rates."""
 
 from dataclasses import dataclass, replace
-from math import exp, expm1, isfinite, log, log1p
+from math import exp, expm1, gcd, isfinite, log, log1p
 
 from .model import Action, Graph, Lane, Value, View, expected_output
 from .scheduler import candidates
@@ -129,6 +129,10 @@ class UtilityScheduler:
         self._coalesce_token: dict[str, float] = {}
         self._first_output_value: dict[str, float] = {}
         self._initial_prefill: dict[str, int] = {}
+        self._remaining_prefill: dict[str, int] = {}
+        self._output_budget: dict[str, int] = {}
+        self._known_solo_prefills: dict[str, tuple[int, float]] = {}
+        self._prefill_cover_cache: dict[int, float | None] = {}
         self._mask_unknown_prices = False
 
     def prepare(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0,
@@ -143,12 +147,21 @@ class UtilityScheduler:
         self._coalesce_token.clear()
         self._first_output_value.clear()
         self._initial_prefill = {name: total for name, total in self._initial_prefill.items() if name in names}
+        self._remaining_prefill = {v.name: v.remaining_prefill for v in views}
+        self._output_budget = {v.name: v.output_budget for v in views}
         for view in views:
             if view.remaining_prefill > 0 and view.name not in self._initial_prefill:
                 self._initial_prefill[view.name] = view.remaining_prefill
         self._mask_unknown_prices = mask_unknown_prices
         self.ages.clear()
         measured = catalog if known_graphs is None else tuple(g for g in catalog if g.name in known_graphs)
+        self._known_solo_prefills = {
+            g.name: (g.prefill_capacity, g.duration_ms)
+            for g in measured
+            if g.prefill_capacity > 0 and g.decode_capacity == 0
+            and g.prefill_batch_capacity == 1 and g.duration_ms > 0
+        }
+        self._prefill_cover_cache.clear()
         decoding = sum(not view.remaining_prefill for view in views)
         reference = min(
             ((graph.duration_ms / min(decoding, graph.decode_capacity), -min(decoding, graph.decode_capacity))
@@ -230,6 +243,14 @@ class UtilityScheduler:
                                 best_surplus_per_horizon, self.value.decode_value * multiplier
                             )
                 if best_surplus_per_horizon > 0:
+                    min_prefill_cap = min(
+                        (
+                            g.prefill_capacity
+                            for g in catalog
+                            if g.prefill_capacity > 0 and g.prefill_batch_capacity == 1
+                        ),
+                        default=0,
+                    )
                     for view in prefillers:
                         ph = min(self.config.coalescing_horizon_tokens, float(view.output_budget - 1))
                         horizon = sum(min(float(v.output_budget), ph) for v in decoders) / k
@@ -238,9 +259,14 @@ class UtilityScheduler:
                                 self._initial_prefill.get(view.name, view.remaining_prefill),
                                 view.remaining_prefill,
                             )
+                            denom = (
+                                view.remaining_prefill
+                                if view.remaining_prefill <= min_prefill_cap
+                                else initial_prefill
+                            )
                             raw_coalesce[view.name] = (
                                 view.weight * best_surplus_per_horizon * horizon
-                                / initial_prefill
+                                / denom
                             )
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
@@ -275,6 +301,36 @@ class UtilityScheduler:
             work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale)
         return work
 
+    @staticmethod
+    def _cover_ms(shapes: tuple[tuple[int, float], ...], tokens: int) -> float | None:
+        """Least total duration of measured solo prefill graphs covering `tokens`."""
+        if tokens <= 0:
+            return 0.0
+        if not shapes:
+            return None
+        unit = gcd(*(cap for cap, _ in shapes))
+        if unit <= 0:
+            return None
+        scaled = tuple((cap // unit, ms) for cap, ms in shapes)
+        largest = max(size for size, _ in scaled)
+        if largest > 512:
+            return None
+        bulk, bulk_ms = min(scaled, key=lambda pair: (pair[1] / pair[0], pair[0]))
+        units = (tokens + unit - 1) // unit
+        repeats = max(0, units - 2 * largest) // bulk
+        tail = units - repeats * bulk
+        best = [0.0] * (tail + 1)
+        for covered in range(1, tail + 1):
+            best[covered] = min(ms + best[max(0, covered - size)] for size, ms in scaled)
+        return best[tail] + repeats * bulk_ms
+
+    def _nominal_cover_ms(self, tokens: int) -> float | None:
+        if tokens not in self._prefill_cover_cache:
+            self._prefill_cover_cache[tokens] = self._cover_ms(
+                tuple(self._known_solo_prefills.values()), tokens
+            )
+        return self._prefill_cover_cache[tokens]
+
     def score(self, action: Action, *, preceding_ms: float = 0.0) -> float:
         """Value a delivery graph after any non-delivering prerequisite work."""
         if not isfinite(preceding_ms) or preceding_ms < 0:
@@ -282,9 +338,41 @@ class UtilityScheduler:
         duration = preceding_ms + action.graph.duration_ms
         graph = replace(action.graph, duration_ms=duration)
         reward = sum(self.action_lane_value(lane, graph, preceding_ms=preceding_ms) for lane in action.lanes)
-        reward -= (exp(-self.log_scale) * self.config.age_price * duration * duration / 2
-                   * sum(w for _, _, w in self.ages.values()))
-        return reward / duration
+        age_penalty = (exp(-self.log_scale) * self.config.age_price * duration / 2
+                       * sum(w for _, _, w in self.ages.values()))
+        normal_score = reward / duration - age_penalty
+        if (preceding_ms == 0.0
+                and len(action.lanes) == 1
+                and action.graph.prefill_capacity > 0
+                and action.graph.decode_capacity == 0
+                and action.graph.prefill_batch_capacity == 1
+                and action.graph.duration_ms > 0
+                and action.graph.name in self._known_solo_prefills):
+            lane = action.lanes[0]
+            remaining = self._remaining_prefill.get(lane.name, 0)
+            if 0 < lane.prefill < remaining:
+                nominal_cap, nominal_ms = self._known_solo_prefills[action.graph.name]
+                if action.graph.duration_ms == nominal_ms and action.graph.prefill_capacity == nominal_cap:
+                    best_ms = self._nominal_cover_ms(remaining)
+                    rest_ms = self._nominal_cover_ms(remaining - lane.prefill)
+                else:
+                    effective = tuple(
+                        (action.graph.prefill_capacity, action.graph.duration_ms)
+                        if name == action.graph.name else pair
+                        for name, pair in self._known_solo_prefills.items()
+                    )
+                    best_ms = self._cover_ms(effective, remaining)
+                    rest_ms = self._cover_ms(effective, remaining - lane.prefill)
+                if best_ms is not None and rest_ms is not None:
+                    seq_ms = action.graph.duration_ms + rest_ms
+                    if seq_ms > best_ms + 1e-12:
+                        first_out = 1.0 if self._output_budget.get(lane.name, 0) > 0 else 0.0
+                        segment_lane = replace(lane, prefill=remaining, expected_output=first_out)
+                        seq_value = self.lane_value(segment_lane)
+                        seq_score = seq_value / seq_ms - age_penalty
+                        if seq_score < normal_score:
+                            return seq_score
+        return normal_score
 
     def action_lane_value(self, lane: Lane, graph: Graph, *, preceding_ms: float = 0.0) -> float:
         reward = self.lane_value(lane)

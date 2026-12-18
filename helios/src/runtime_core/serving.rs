@@ -8,7 +8,7 @@ use super::{NativeResources, format::invalid, protobuf::size};
 use crate::{
     Result,
     execution::{
-        BufferDescriptor, ExecutionManifest, GraphDescriptor, InputBinding,
+        BufferDescriptor, ExecutionManifest, GraphDescriptor, InputBinding, OutputReadback,
         PersistentWorkerDescriptor, TunedBinding, TuningGraphDescriptor,
     },
 };
@@ -78,6 +78,15 @@ impl NativeResources {
                     token_capacity: size(g.token_capacity)?,
                     prefill_capacity: size(g.prefill_capacity)?,
                     estimated_duration_ns: g.estimated_duration_ns,
+                    output_bindings: g
+                        .output_bindings
+                        .iter()
+                        .map(|binding| OutputReadback {
+                            buffer_name: binding.buffer_name.clone(),
+                            rank_zero_only: binding.rank_zero_only,
+                        })
+                        .collect(),
+                    grammar_delivery: g.grammar_delivery,
                     input_bindings: g
                         .input_bindings
                         .iter()
@@ -184,11 +193,38 @@ impl NativeResources {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let async_transfer_channels = self.async_transfer_handles();
+        let async_transfers = (!async_transfer_channels.is_empty()).then(|| {
+            crate::execution::AsyncTransferHealth::with_pause_mode(std::sync::Arc::new(
+                move |allow_paused| {
+                    for channel in &async_transfer_channels {
+                        if allow_paused {
+                            crate::async_transfer::validate_channel_health_paused(
+                                channel.name(),
+                                channel.rank(),
+                                channel.state(),
+                                channel.fatal_error(),
+                            )?;
+                        } else {
+                            crate::async_transfer::validate_channel_health(
+                                channel.name(),
+                                channel.rank(),
+                                channel.state(),
+                                channel.fatal_error(),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                },
+            ))
+        });
         let manifest = ExecutionManifest {
             tuning_graphs,
             persistent_workers,
             collectives: None,
+            async_transfers,
             engram: None,
+            grammar_delivery: self.grammar_delivery.clone(),
             cache: self.cache.clone(),
             offload: None,
             abi_version: execution.abi_version,
@@ -199,7 +235,13 @@ impl NativeResources {
             input_frame_bytes: size(execution.input_frame_bytes)?,
             buffers,
             graphs,
+            async_transfer_channels: execution.async_transfers.len(),
+            queued_upload_module: self.modules.iter()
+                .find(|(name, _)| name == crate::queued_copy::MODULE_NAME)
+                .map(|(_, handle)| *handle as usize),
             peer_copy_graphs,
+            video_outputs: Vec::new(),
+            audio_output_graphs: Vec::new(),
         };
         manifest.validate()?;
         Ok(manifest)

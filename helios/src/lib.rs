@@ -9,12 +9,14 @@ pub mod cache;
 #[path = "../tests/support/templates.rs"]
 mod template_fixtures;
 mod cuda;
+mod queued_copy;
 #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
 pub mod engram;
 pub mod error;
 pub mod execution;
 #[cfg(feature = "grammar")]
 pub mod grammar;
+pub mod grammar_delivery;
 pub mod kvlink;
 pub mod model;
 pub mod nvml;
@@ -45,3 +47,12 @@ pub use replay::{BufferSpan, Completion, GraphBundle, ReplayWorker, Shutdown};
 
 pub use error::{AdmissionError, CudaError, Error, ExecutionError, Failure, FrontendError};
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(any(feature = "frontend", feature = "server", all(kani, feature = "runtime-core")))]
+pub(crate) fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}

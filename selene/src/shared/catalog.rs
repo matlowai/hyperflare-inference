@@ -37,7 +37,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use super::packed;
-use super::record::{HEADER_BYTES, Header, open_read_nofollow_nonblock, parse_file_name};
+use super::record::{HEADER_BYTES, Header, parse_file_name};
 use crate::PrefixKey;
 
 pub(crate) const CATALOG_NAME: &str = ".catalog";
@@ -95,6 +95,21 @@ impl FileStamp {
         }
     }
 
+    pub(crate) fn from_stat(st: &libc::stat) -> Self {
+        Self {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            size: st.st_size as u64,
+            mtime_sec: st.st_mtime as i64,
+            mtime_nsec: st.st_mtime_nsec as i64,
+            ctime_sec: st.st_ctime as i64,
+            ctime_nsec: st.st_ctime_nsec as i64,
+            mode: st.st_mode as u32,
+            uid: st.st_uid,
+            gid: st.st_gid,
+        }
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.dev.to_le_bytes());
         out.extend_from_slice(&self.ino.to_le_bytes());
@@ -145,6 +160,13 @@ fn stamp_is_readable(stamp: FileStamp, euid: u32) -> bool {
 /// owned by the current effective user and not group- or world-writable.
 fn sidecar_metadata_trusted(meta: &fs::Metadata, euid: u32) -> bool {
     meta.is_file() && meta.nlink() == 1 && meta.uid() == euid && (meta.mode() & 0o022) == 0
+}
+
+fn sidecar_stat_trusted(st: &libc::stat, euid: u32) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && st.st_nlink == 1
+        && st.st_uid == euid
+        && (st.st_mode & 0o022) == 0
 }
 
 /// Borrowed view of a compact `.ckpt` header stored in a `CompactMeta` or in
@@ -288,14 +310,31 @@ impl Catalog {
     /// symlinked, multiply linked, foreign-owned, group/world-writable,
     /// non-regular, oversized, or partially written catalogs degrade cleanly to
     /// whatever valid prefix was recovered.
+    #[cfg(test)]
     pub(crate) fn load(directory: &Path) -> Self {
         Self::load_with_limit(directory, MAX_CATALOG_BYTES)
     }
 
+    pub(crate) fn load_at(dir_fd: &File) -> Self {
+        Self::load_at_with_limit(dir_fd, MAX_CATALOG_BYTES)
+    }
+
+    #[cfg(test)]
     fn load_with_limit(directory: &Path, max_bytes: u64) -> Self {
+        let Ok(dir_fd) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(directory)
+        else {
+            return Self::empty(current_euid(), false, false, 0, 0);
+        };
+        Self::load_at_with_limit(&dir_fd, max_bytes)
+    }
+
+    fn load_at_with_limit(dir_fd: &File, max_bytes: u64) -> Self {
+        let open_res = flare_eos::dirfd_open_read_nofollow_nonblock(dir_fd, CATALOG_NAME);
         let euid = current_euid();
-        let path = directory.join(CATALOG_NAME);
-        let Ok(file) = open_read_nofollow_nonblock(&path) else {
+        let Ok(file) = open_res else {
             return Self::empty(euid, false, false, 0, 0);
         };
         let Ok(meta) = file.metadata() else {
@@ -557,42 +596,50 @@ fn directory_lock(directory: &Path) -> &'static Mutex<()> {
 
 /// Best-effort removal of a leftover `.catalog.tmp` sidecar so failure to
 /// remove a catalog temporary file never aborts mandatory startup recovery.
-pub(crate) fn cleanup_temp(directory: &Path) {
-    let _ = fs::remove_file(directory.join(CATALOG_TEMP_NAME));
+pub(crate) fn cleanup_temp_at(dir_fd: &File) {
+    let _ = flare_eos::dirfd_unlink_file(dir_fd, CATALOG_TEMP_NAME);
 }
 
-/// Atomically rewrite `.catalog` with the verified surviving records (or remove
-/// it if empty), enforcing `MAX_CATALOG_BYTES`. Best-effort: I/O errors are
-/// ignored and `.catalog.tmp` is cleaned up on failure.
-pub(crate) fn rewrite(directory: &Path, items: &[(FileStamp, &str, CompactMetaRef<'_>)]) {
-    rewrite_with_limit(directory, items, MAX_CATALOG_BYTES);
+/// Atomically rewrite `.catalog` anchored to a locked directory descriptor
+/// (or remove it if empty), enforcing `MAX_CATALOG_BYTES`. Best-effort.
+pub(crate) fn rewrite_at(
+    dir_fd: &File,
+    directory: &Path,
+    items: &[(FileStamp, &str, CompactMetaRef<'_>)],
+) {
+    rewrite_at_with_limit(dir_fd, directory, items, MAX_CATALOG_BYTES);
 }
 
-fn rewrite_with_limit(
+fn rewrite_at_with_limit(
+    dir_fd: &File,
     directory: &Path,
     items: &[(FileStamp, &str, CompactMetaRef<'_>)],
     max_bytes: u64,
 ) {
+    // Process-local mutex serializes intra-process catalog rewrites; the caller's
+    // `DirectoryLock` flock provides cross-process exclusion on the directory fd.
     let _guard = directory_lock(directory)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let final_path = directory.join(CATALOG_NAME);
-    if let Ok(existing) = fs::symlink_metadata(&final_path)
-        && !sidecar_metadata_trusted(&existing, current_euid())
-    {
-        return;
+    match flare_eos::dirfd_fstatat_nofollow(dir_fd, CATALOG_NAME) {
+        Ok(existing) => {
+            if !sidecar_stat_trusted(&existing, current_euid()) {
+                return;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return,
     }
     if items.is_empty() {
-        let _ = fs::remove_file(&final_path);
+        let _ = flare_eos::dirfd_unlink_file(dir_fd, CATALOG_NAME);
         return;
     }
     if max_bytes < FILE_HEADER_BYTES as u64 + CAPPED_FRAME_BYTES {
         return;
     }
-    let temp_path = directory.join(CATALOG_TEMP_NAME);
-    let _ = fs::remove_file(&temp_path);
+    let _ = flare_eos::dirfd_unlink_file(dir_fd, CATALOG_TEMP_NAME);
     let result: io::Result<()> = (|| {
-        let file = create_new_nofollow(&temp_path)?;
+        let file = flare_eos::dirfd_create_new_nofollow(dir_fd, CATALOG_TEMP_NAME, 0o600)?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         write_file_header(&mut writer)?;
         let mut written = FILE_HEADER_BYTES as u64;
@@ -617,12 +664,33 @@ fn rewrite_with_limit(
         }
         writer.flush()?;
         drop(writer);
-        fs::rename(&temp_path, &final_path)?;
+        flare_eos::dirfd_rename(dir_fd, CATALOG_TEMP_NAME, CATALOG_NAME)?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+        let _ = flare_eos::dirfd_unlink_file(dir_fd, CATALOG_TEMP_NAME);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn rewrite(directory: &Path, items: &[(FileStamp, &str, CompactMetaRef<'_>)]) {
+    rewrite_with_limit(directory, items, MAX_CATALOG_BYTES);
+}
+
+#[cfg(test)]
+fn rewrite_with_limit(
+    directory: &Path,
+    items: &[(FileStamp, &str, CompactMetaRef<'_>)],
+    max_bytes: u64,
+) {
+    let Ok(dir_fd) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(directory)
+    else {
+        return;
+    };
+    rewrite_at_with_limit(&dir_fd, directory, items, max_bytes);
 }
 
 /// Best-effort append of a newly published `.ckpt` record to `.catalog` using
@@ -791,6 +859,7 @@ fn append_frame(directory: &Path, frame: &[u8], create: bool) {
     }
 }
 
+#[cfg(test)]
 fn create_new_nofollow(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)

@@ -30,6 +30,18 @@ impl Protocol {
             _ => Self::Chat,
         }
     }
+    pub fn request_metric(self, count: bool) -> usize {
+        if count {
+            4
+        } else {
+            match self {
+                Self::Chat => 0,
+                Self::Completions => 1,
+                Self::Messages => 2,
+                Self::Responses => 3,
+            }
+        }
+    }
     pub fn error(self, status: axum::http::StatusCode, message: impl std::fmt::Display) -> Value {
         let kind = match status.as_u16() {
             401 => "authentication_error",
@@ -65,6 +77,9 @@ pub(super) struct Decoded {
     pub observation: ObservationOptions,
     pub metadata: Value,
     pub text_format: Option<Value>,
+    pub previous_response_id: Option<String>,
+    pub generate: bool,
+    pub instructions: Option<String>,
 }
 
 #[cfg(test)]

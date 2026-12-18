@@ -521,6 +521,167 @@ fn read_compact_stall() -> Option<u64> {
     parse_vmstat_counter(&contents, "compact_stall")
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShmemThp {
+    Always,
+    WithinSize,
+    Advise,
+    Force,
+    Never,
+    Deny,
+    Unknown,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_shmem_thp(contents: &str) -> ShmemThp {
+    match parse_active_sysfs_token(contents) {
+        Some("always") => ShmemThp::Always,
+        Some("within_size") => ShmemThp::WithinSize,
+        Some("advise") => ShmemThp::Advise,
+        Some("force") => ShmemThp::Force,
+        Some("never") => ShmemThp::Never,
+        Some("deny") => ShmemThp::Deny,
+        _ => ShmemThp::Unknown,
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shmem_thp_needs_supply_check(shmem: ShmemThp, defrag: ThpDefrag) -> bool {
+    !matches!(shmem, ShmemThp::Never | ShmemThp::Deny | ShmemThp::Unknown)
+        && !matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
+        && !(matches!(
+            shmem,
+            ShmemThp::Always | ShmemThp::WithinSize | ShmemThp::Force
+        ) && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shmem_thp_advice_decision(
+    shmem: ShmemThp,
+    defrag: ThpDefrag,
+    required: Option<u64>,
+    free: Option<u64>,
+) -> crate::ThpAdvice {
+    if matches!(shmem, ShmemThp::Never | ShmemThp::Deny | ShmemThp::Unknown) {
+        return crate::ThpAdvice::NoHuge;
+    }
+    if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+        return crate::ThpAdvice::Huge;
+    }
+    if !shmem_thp_needs_supply_check(shmem, defrag) {
+        // The kernel already uses THP for these shmem policies. Do not turn an
+        // opportunistic fault into a madvise-triggered direct-compaction fault.
+        return crate::ThpAdvice::Default;
+    }
+    if required
+        .zip(free)
+        .is_some_and(|(required, free)| free >= required)
+    {
+        crate::ThpAdvice::Huge
+    } else {
+        crate::ThpAdvice::NoHuge
+    }
+}
+
+/// Whether a shmem mapping may request transparent huge pages without risking
+/// synchronous compaction under the host's current THP policy.
+///
+/// Under a synchronous defrag policy, require enough free PMD-sized blocks for
+/// this mapping before advising it. This mirrors the anonymous `map_host`
+/// policy while accounting for the separate `shmem_enabled` control.
+#[cfg(target_os = "linux")]
+pub fn shmem_thp_advice(bytes: usize) -> crate::ThpAdvice {
+    let shmem = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+        .ok()
+        .map(|contents| parse_shmem_thp(&contents))
+        .unwrap_or(ShmemThp::Unknown);
+    let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+        .ok()
+        .map(|contents| parse_thp_defrag(&contents))
+        .unwrap_or(ThpDefrag::Unknown);
+    if !shmem_thp_needs_supply_check(shmem, defrag) {
+        return shmem_thp_advice_decision(shmem, defrag, None, None);
+    }
+    let base_page_size = page_size();
+    let Some(hpage_pmd_size) = read_hpage_pmd_size(base_page_size) else {
+        return crate::ThpAdvice::NoHuge;
+    };
+    let required = (bytes as u64).div_ceil(hpage_pmd_size as u64);
+    let required = buddyinfo_required_hugepages(required, required);
+    let allowed_nodes = read_mems_allowed_list();
+    let free =
+        read_buddyinfo_free_hugepages(hpage_pmd_size, base_page_size, allowed_nodes.as_deref());
+    shmem_thp_advice_decision(shmem, defrag, Some(required), free)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn anon_thp_needs_supply_check(enabled: ThpEnabled, defrag: ThpDefrag) -> bool {
+    !matches!(enabled, ThpEnabled::Never | ThpEnabled::Unknown)
+        && !matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never)
+        && !(enabled == ThpEnabled::Always
+            && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn anon_thp_advice_decision(
+    enabled: ThpEnabled,
+    defrag: ThpDefrag,
+    required: Option<u64>,
+    free: Option<u64>,
+) -> crate::ThpAdvice {
+    if matches!(enabled, ThpEnabled::Never | ThpEnabled::Unknown) {
+        return crate::ThpAdvice::NoHuge;
+    }
+    if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+        return crate::ThpAdvice::Huge;
+    }
+    if !anon_thp_needs_supply_check(enabled, defrag) {
+        // The kernel already uses THP opportunistically for `enabled=always`
+        // without direct compaction unless `MADV_HUGEPAGE` is passed.
+        return crate::ThpAdvice::Default;
+    }
+    if required
+        .zip(free)
+        .is_some_and(|(required, free)| free >= required)
+    {
+        crate::ThpAdvice::Huge
+    } else {
+        crate::ThpAdvice::NoHuge
+    }
+}
+
+/// Whether a private anonymous mapping may request transparent huge pages
+/// without risking synchronous compaction under the host's current THP policy.
+///
+/// Mirrors [`shmem_thp_advice`] while consulting
+/// `/sys/kernel/mm/transparent_hugepage/enabled` (which governs
+/// `MAP_PRIVATE | MAP_ANONYMOUS` mappings) instead of `shmem_enabled`.
+#[cfg(target_os = "linux")]
+pub fn anon_thp_advice(bytes: usize) -> crate::ThpAdvice {
+    let enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+        .ok()
+        .map(|contents| parse_thp_enabled(&contents))
+        .unwrap_or(ThpEnabled::Unknown);
+    let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+        .ok()
+        .map(|contents| parse_thp_defrag(&contents))
+        .unwrap_or(ThpDefrag::Unknown);
+    if !anon_thp_needs_supply_check(enabled, defrag) {
+        return anon_thp_advice_decision(enabled, defrag, None, None);
+    }
+    let base_page_size = page_size();
+    let Some(hpage_pmd_size) = read_hpage_pmd_size(base_page_size) else {
+        return crate::ThpAdvice::NoHuge;
+    };
+    let required = (bytes as u64).div_ceil(hpage_pmd_size as u64);
+    let required = buddyinfo_required_hugepages(required, required);
+    let allowed_nodes = read_mems_allowed_list();
+    let free =
+        read_buddyinfo_free_hugepages(hpage_pmd_size, base_page_size, allowed_nodes.as_deref());
+    anon_thp_advice_decision(enabled, defrag, Some(required), free)
+}
+
 #[cfg(target_os = "linux")]
 fn advise_range(ptr: *mut u8, len: usize, advice: libc::c_int) {
     if len == 0 {
@@ -1126,9 +1287,730 @@ pub fn total_host_memory() -> Option<u64> {
     Some(clamp_cgroup_memory(physical, physical).1)
 }
 
+fn cstring_entry_name(name: &str) -> io::Result<std::ffi::CString> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid directory entry name: {name:?}"),
+        ));
+    }
+    std::ffi::CString::new(name).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory entry name contains interior NUL",
+        )
+    })
+}
+
+fn clear_errno() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    unsafe {
+        *libc::__error() = 0;
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd"
+    )))]
+    compile_error!("unsupported unix target for clear_errno");
+}
+
+/// `fstatat(..., AT_SYMLINK_NOFOLLOW)` relative to an open directory descriptor.
+pub fn dirfd_fstatat_nofollow(dir: &File, name: &str) -> io::Result<libc::stat> {
+    let c_name = cstring_entry_name(name)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+/// Open an existing entry read-only relative to `dir` without following symlinks or blocking on FIFOs.
+pub fn dirfd_open_read_nofollow_nonblock(dir: &File, name: &str) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let c_name = cstring_entry_name(name)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Atomically create a new regular file relative to `dir` (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`).
+pub fn dirfd_create_new_nofollow(dir: &File, name: &str, mode: u32) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let c_name = cstring_entry_name(name)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Open an existing child directory relative to `parent` (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+pub fn dirfd_open_dir(parent: &File, name: &str) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let c_name = cstring_entry_name(name)?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Open an existing entry relative to `dir` with `O_DIRECT | O_NOFOLLOW | O_CLOEXEC`.
+#[cfg(target_os = "linux")]
+pub fn dirfd_open_direct(dir: &File, name: &str, write: bool) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let c_name = cstring_entry_name(name)?;
+    let access = if write { libc::O_WRONLY } else { libc::O_RDONLY };
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            access | libc::O_DIRECT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Unlink a non-directory entry relative to `dir`.
+pub fn dirfd_unlink_file(dir: &File, name: &str) -> io::Result<()> {
+    let c_name = cstring_entry_name(name)?;
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), c_name.as_ptr(), 0) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Remove an empty child directory relative to `dir` (`unlinkat(..., AT_REMOVEDIR)`).
+pub fn dirfd_unlink_dir(dir: &File, name: &str) -> io::Result<()> {
+    let c_name = cstring_entry_name(name)?;
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create a child directory relative to `dir` (`mkdirat`).
+pub fn dirfd_mkdir(dir: &File, name: &str, mode: u32) -> io::Result<()> {
+    let c_name = cstring_entry_name(name)?;
+    let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c_name.as_ptr(), mode as libc::mode_t) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Create a hard link `new` to `old` within `dir` without replacing an existing target (`linkat`).
+pub fn dirfd_link_no_replace(dir: &File, old: &str, new: &str) -> io::Result<()> {
+    let c_old = cstring_entry_name(old)?;
+    let c_new = cstring_entry_name(new)?;
+    let rc = unsafe {
+        libc::linkat(
+            dir.as_raw_fd(),
+            c_old.as_ptr(),
+            dir.as_raw_fd(),
+            c_new.as_ptr(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically rename `from` to `to` within `dir` (`renameat`).
+pub fn dirfd_rename(dir: &File, from: &str, to: &str) -> io::Result<()> {
+    let c_from = cstring_entry_name(from)?;
+    let c_to = cstring_entry_name(to)?;
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            c_from.as_ptr(),
+            dir.as_raw_fd(),
+            c_to.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Reopen an open directory descriptor as a fresh open file description pinned to the same
+/// directory inode (`openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)`). Because the
+/// returned `File` has its own open file description, any `flock` held on `dir` is not shared
+/// with the returned descriptor.
+pub fn dirfd_reopen_dir(dir: &File) -> io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Visit `(d_ino, name)` for UTF-8 entries (excluding `.` and `..`) of an open directory
+/// descriptor without allocating per-entry strings. Stops early when `visit` returns
+/// `Ok(ControlFlow::Break(()))`.
+pub fn dirfd_for_each_entry(
+    dir: &File,
+    mut visit: impl FnMut(u64, &str) -> io::Result<std::ops::ControlFlow<()>>,
+) -> io::Result<()> {
+    use std::{ffi::CStr, os::fd::IntoRawFd};
+    let dup_fd = dirfd_reopen_dir(dir)?.into_raw_fd();
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+    struct DirClose(*mut libc::DIR);
+    impl Drop for DirClose {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let _close = DirClose(dirp);
+    loop {
+        clear_errno();
+        let entry = unsafe { libc::readdir(dirp) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            break;
+        }
+        let ino = unsafe { (*entry).d_ino as u64 };
+        let cstr = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if let Ok(text) = cstr.to_str()
+            && text != "."
+            && text != ".."
+            && visit(ino, text)?.is_break()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// List `(d_ino, name)` for UTF-8 entries (excluding `.` and `..`) of an open directory descriptor.
+pub fn dirfd_read_entries(dir: &File) -> io::Result<Vec<(u64, String)>> {
+    let mut entries = Vec::new();
+    dirfd_for_each_entry(dir, |ino, name| {
+        entries.push((ino, name.to_owned()));
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    Ok(entries)
+}
+
+#[cfg(target_os = "linux")]
+fn online_cpus() -> usize {
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    if n > 0 { n as usize } else { 1 }
+}
+
+/// Decode every CPU ID present in a Linux `cpu_set_t`, scanning up to
+/// `CPU_SETSIZE` so sparse masks or offlined lower CPUs above online count
+/// are preserved.
+#[cfg(target_os = "linux")]
+pub fn decode_cpu_set(set: &libc::cpu_set_t) -> Vec<usize> {
+    let max_cpus = (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
+    let mut cpus = Vec::new();
+    for cpu in 0..max_cpus {
+        if unsafe { libc::CPU_ISSET(cpu, set) } {
+            cpus.push(cpu);
+        }
+    }
+    cpus
+}
+
+/// Process-initial allowed CPU list from `sched_getaffinity`, captured before
+/// any thread narrows its affinity via [`prefer_high_capacity_cpus`], so
+/// `taskset`/cgroup CPU sets (including sparse masks or offlined lower CPUs)
+/// are preserved and [`unpin_current_thread`] always restores the full initial
+/// mask rather than a narrowed high-capacity subset.
+#[cfg(target_os = "linux")]
+pub fn allowed_cpus() -> &'static [usize] {
+    static ALLOWED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    ALLOWED.get_or_init(|| {
+        let mut cpus = Vec::new();
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+                cpus = decode_cpu_set(&set);
+            }
+        }
+        if cpus.is_empty() {
+            let max_cpus =
+                (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
+            cpus.extend(0..online_cpus().min(max_cpus));
+        }
+        cpus
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_cpu_capacities(cpus: &[usize]) -> Option<Vec<(usize, u32)>> {
+    let mut allowed_with_capacity = Vec::with_capacity(cpus.len());
+    for &cpu in cpus {
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+        let text = std::fs::read_to_string(&path).ok()?;
+        let cap = text.trim().parse::<u32>().ok()?;
+        allowed_with_capacity.push((cpu, cap));
+    }
+    Some(allowed_with_capacity)
+}
+
+/// Select the high-capacity CPU subset from `(cpu_id, cpu_capacity)` pairs
+/// when the allowed set spans asymmetric core tiers (such as ARM big.LITTLE).
+///
+/// Returns `None` when the allowed set is homogeneous, contains fewer than two
+/// CPUs, has invalid zero capacities, or would collapse below two CPUs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_high_capacity_cpus(allowed_with_capacity: &[(usize, u32)]) -> Option<Vec<usize>> {
+    if allowed_with_capacity.len() < 2 {
+        return None;
+    }
+    let mut min_cap = u32::MAX;
+    let mut max_cap = 0u32;
+    for &(_, cap) in allowed_with_capacity {
+        if cap == 0 {
+            return None;
+        }
+        min_cap = min_cap.min(cap);
+        max_cap = max_cap.max(cap);
+    }
+    // Performance cores on asymmetric SoCs can differ by a few percent across
+    // clusters (for example, ACPI CPPC capacities 997..1024 vs efficiency 718..731).
+    let mut selected: Vec<usize> = allowed_with_capacity
+        .iter()
+        .filter(|&&(_, cap)| u64::from(cap) * 10 >= u64::from(max_cap) * 9)
+        .map(|&(cpu, _)| cpu)
+        .collect();
+    if selected.len() < 2 {
+        // Avoid collapsing multiple busy threads onto a single prime core on
+        // three-tier topologies: fall back to all cores above the capacity midpoint.
+        let sum = u64::from(min_cap) + u64::from(max_cap);
+        selected = allowed_with_capacity
+            .iter()
+            .filter(|&&(_, cap)| u64::from(cap) * 2 > sum)
+            .map(|&(cpu, _)| cpu)
+            .collect();
+    }
+    if selected.len() >= 2 && selected.len() < allowed_with_capacity.len() {
+        Some(selected)
+    } else {
+        None
+    }
+}
+
+/// Derive the worker pin-candidate CPU list from the process-initial `allowed`
+/// set and optional sysfs `(cpu_id, cpu_capacity)` pairs.
+///
+/// Returns `(candidates, is_asymmetric)`:
+/// - On asymmetric topologies (`select_high_capacity_cpus` returns `Some`),
+///   candidates are restricted to the high-capacity performance cores so worker
+///   slots never land on efficiency cores.
+/// - On homogeneous hosts or single-tier cpusets, `allowed` is preserved verbatim.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pin_candidates_for_topology(
+    allowed: &[usize],
+    allowed_with_capacity: Option<&[(usize, u32)]>,
+) -> (Vec<usize>, bool) {
+    if let Some(high_cap) = allowed_with_capacity.and_then(select_high_capacity_cpus) {
+        return (high_cap, true);
+    }
+    (allowed.to_vec(), false)
+}
+
+/// Pick the single CPU for `slot` from `candidates`. Returns `None` when fewer
+/// than 8 candidate CPUs are available or `slot >= candidates.len()`, avoiding
+/// wrapping onto CPU 0 or rank execution threads on small hosts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_pin_cpu(candidates: &[usize], slot: usize) -> Option<usize> {
+    (candidates.len() >= 8)
+        .then(|| candidates.get(slot).copied())
+        .flatten()
+}
+
+#[cfg(target_os = "linux")]
+fn cached_pin_candidates() -> &'static (Vec<usize>, bool) {
+    static CANDIDATES: std::sync::OnceLock<(Vec<usize>, bool)> = std::sync::OnceLock::new();
+    CANDIDATES.get_or_init(|| {
+        let allowed = allowed_cpus();
+        let capacities = read_cpu_capacities(allowed);
+        pin_candidates_for_topology(allowed, capacities.as_deref())
+    })
+}
+
+/// Restrict the calling thread to high-capacity CPUs within its current
+/// affinity mask on asymmetric Linux systems. No-op on homogeneous CPUs,
+/// restricted cpusets that already cover one tier, or non-Linux targets.
+pub fn prefer_high_capacity_cpus() {
+    #[cfg(target_os = "linux")]
+    {
+        // Capture the process-initial full affinity mask before narrowing this
+        // thread so `unpin_current_thread()` never restores a narrowed subset.
+        let _ = allowed_cpus();
+        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed)
+        } != 0
+        {
+            return;
+        }
+        let cpus = decode_cpu_set(&allowed);
+        let Some(allowed_with_capacity) = read_cpu_capacities(&cpus) else {
+            return;
+        };
+        let Some(selected) = select_high_capacity_cpus(&allowed_with_capacity) else {
+            return;
+        };
+        let mut next: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        for cpu in selected {
+            unsafe { libc::CPU_SET(cpu, &mut next) };
+        }
+        let _ =
+            unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &next) };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_thread_affinity(cpus: &[usize], context: &str) {
+    let max_cpus = (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let mut count = 0usize;
+    for &cpu in cpus {
+        if cpu < max_cpus {
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) } != 0 {
+        eprintln!(
+            "warning: sched_setaffinity({context}) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Pin the calling thread to `slot` within the host's high-capacity worker CPU
+/// candidate list (or full process-initial allowed list on homogeneous hosts).
+///
+/// On small hosts (`< 8` candidate CPUs) or out-of-range slots, skips single-CPU
+/// pinning rather than wrapping onto CPU 0 / rank headroom, while still keeping
+/// threads on high-capacity cores on asymmetric Linux topologies.
+pub fn pin_current_thread(slot: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        let (candidates, asymmetric) = cached_pin_candidates();
+        if let Some(cpu) = select_pin_cpu(candidates, slot) {
+            set_thread_affinity(&[cpu], &format!("cpu={cpu}"));
+        } else if *asymmetric {
+            set_thread_affinity(candidates, "high-capacity");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = slot;
+}
+
+/// Restore the calling thread's affinity mask to the full process-initial
+/// allowed CPU set (all tiers permitted by the process's initial cpuset).
+pub fn unpin_current_thread() {
+    #[cfg(target_os = "linux")]
+    set_thread_affinity(allowed_cpus(), "unpin");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirfd_for_each_entry_supports_early_exit() {
+        let dir = std::env::temp_dir().join(format!(
+            "eos-dirfd-early-exit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..8 {
+            std::fs::write(dir.join(format!("entry-{i}.txt")), b"x").unwrap();
+        }
+        let fd = File::open(&dir).unwrap();
+        let mut visited = 0usize;
+        dirfd_for_each_entry(&fd, |_ino, _name| {
+            visited += 1;
+            if visited == 2 {
+                Ok(std::ops::ControlFlow::Break(()))
+            } else {
+                Ok(std::ops::ControlFlow::Continue(()))
+            }
+        })
+        .unwrap();
+        assert_eq!(visited, 2, "visitor must stop immediately on ControlFlow::Break");
+        let all = dirfd_read_entries(&fd).unwrap();
+        assert_eq!(all.len(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_high_capacity_cpus_splits_asymmetric_tiers() {
+        let mut gb10 = Vec::new();
+        for cpu in 0..5 {
+            gb10.push((cpu, 718));
+        }
+        for cpu in 5..10 {
+            gb10.push((cpu, 997));
+        }
+        for cpu in 10..15 {
+            gb10.push((cpu, 731));
+        }
+        for cpu in 15..19 {
+            gb10.push((cpu, 1017));
+        }
+        gb10.push((19, 1024));
+        assert_eq!(
+            select_high_capacity_cpus(&gb10),
+            Some(vec![5, 6, 7, 8, 9, 15, 16, 17, 18, 19])
+        );
+    }
+
+    #[test]
+    fn select_high_capacity_cpus_is_noop_on_homogeneous_or_single_tier_cpuset() {
+        let homogeneous: Vec<_> = (0..16).map(|cpu| (cpu, 1024)).collect();
+        assert_eq!(select_high_capacity_cpus(&homogeneous), None);
+
+        let efficiency_only: Vec<_> = (0..5)
+            .map(|cpu| (cpu, 718))
+            .chain((10..15).map(|cpu| (cpu, 731)))
+            .collect();
+        assert_eq!(select_high_capacity_cpus(&efficiency_only), None);
+
+        let performance_only: Vec<_> = (5..10)
+            .map(|cpu| (cpu, 997))
+            .chain((15..19).map(|cpu| (cpu, 1017)))
+            .chain(std::iter::once((19, 1024)))
+            .collect();
+        assert_eq!(select_high_capacity_cpus(&performance_only), None);
+
+        assert_eq!(select_high_capacity_cpus(&[(19, 1024)]), None);
+        assert_eq!(select_high_capacity_cpus(&[(0, 0), (1, 1024)]), None);
+    }
+
+    #[test]
+    fn select_high_capacity_cpus_avoids_single_core_collapse_on_three_tier_soc() {
+        let three_tier = vec![
+            (0, 400),
+            (1, 400),
+            (2, 400),
+            (3, 400),
+            (4, 850),
+            (5, 850),
+            (6, 850),
+            (7, 1024),
+        ];
+        assert_eq!(
+            select_high_capacity_cpus(&three_tier),
+            Some(vec![4, 5, 6, 7])
+        );
+    }
+
+    #[test]
+    fn pin_candidates_on_gb10_asymmetric_topology_select_high_capacity_p_cores() {
+        // Synthetic DGX Spark (GB10 / SM121): E-cores 0..5 (718) and 10..15 (731),
+        // P-cores 5..10 (997) and 15..19 (1017), 19 (1024).
+        let allowed: Vec<usize> = (0..20).collect();
+        let mut gb10 = Vec::new();
+        for cpu in 0..5 {
+            gb10.push((cpu, 718));
+        }
+        for cpu in 5..10 {
+            gb10.push((cpu, 997));
+        }
+        for cpu in 10..15 {
+            gb10.push((cpu, 731));
+        }
+        for cpu in 15..19 {
+            gb10.push((cpu, 1017));
+        }
+        gb10.push((19, 1024));
+
+        let (candidates, asymmetric) = pin_candidates_for_topology(&allowed, Some(&gb10));
+        assert!(asymmetric);
+        assert_eq!(candidates, vec![5, 6, 7, 8, 9, 15, 16, 17, 18, 19]);
+
+        // On 1-GPU DGX Spark, Engram worker slots start at `1 + devices.len() == 2`.
+        // Slots 2, 3, 4 must select Cortex-X925 P-cores (7, 8, 9), never E-cores (2, 3, 4).
+        assert_eq!(select_pin_cpu(&candidates, 2), Some(7));
+        assert_eq!(select_pin_cpu(&candidates, 3), Some(8));
+        assert_eq!(select_pin_cpu(&candidates, 4), Some(9));
+        assert_eq!(select_pin_cpu(&candidates, 5), Some(15));
+        // Out-of-range slots never wrap onto CPU 0 or rank execution headroom.
+        assert_eq!(select_pin_cpu(&candidates, 10), None);
+    }
+
+    #[test]
+    fn pin_candidates_on_homogeneous_sparse_and_small_hosts_preserve_non_collision() {
+        // Homogeneous workstation without sysfs cpu_capacity (x86_64 SM120):
+        // preserves the allowed list verbatim.
+        let homogeneous: Vec<usize> = (0..16).collect();
+        let (candidates, asymmetric) = pin_candidates_for_topology(&homogeneous, None);
+        assert!(!asymmetric);
+        assert_eq!(candidates, homogeneous);
+        assert_eq!(select_pin_cpu(&candidates, 2), Some(2));
+        assert_eq!(select_pin_cpu(&candidates, 15), Some(15));
+        assert_eq!(select_pin_cpu(&candidates, 16), None);
+
+        // Sparse taskset / cgroup mask with uniform capacities:
+        let sparse = vec![8, 10, 12, 14, 16, 18, 20, 22];
+        let uniform_caps: Vec<_> = sparse.iter().map(|&cpu| (cpu, 1024)).collect();
+        let (sparse_candidates, sparse_asym) =
+            pin_candidates_for_topology(&sparse, Some(&uniform_caps));
+        assert!(!sparse_asym);
+        assert_eq!(sparse_candidates, sparse);
+        assert_eq!(select_pin_cpu(&sparse_candidates, 2), Some(12));
+        assert_eq!(select_pin_cpu(&sparse_candidates, 8), None);
+
+        // Small hosts (< 8 candidates) skip single-CPU pinning rather than wrapping:
+        let small_hom: Vec<usize> = (0..6).collect();
+        assert_eq!(select_pin_cpu(&small_hom, 0), None);
+        let small_asym = vec![
+            (0, 700),
+            (1, 700),
+            (2, 700),
+            (3, 700),
+            (4, 1024),
+            (5, 1024),
+            (6, 1024),
+            (7, 1024),
+        ];
+        let (small_p, is_asym) =
+            pin_candidates_for_topology(&(0..8).collect::<Vec<_>>(), Some(&small_asym));
+        assert!(is_asym);
+        assert_eq!(small_p, vec![4, 5, 6, 7]);
+        assert_eq!(select_pin_cpu(&small_p, 2), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn decode_cpu_set_preserves_sparse_ids_at_or_above_online_cpus() {
+        let onln = online_cpus();
+        let max_id = (std::mem::size_of::<libc::cpu_set_t>() * 8)
+            .min(libc::CPU_SETSIZE as usize)
+            - 1;
+        let expected: Vec<usize> = [
+            0,
+            onln.min(max_id),
+            onln.saturating_add(2).min(max_id),
+            max_id,
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::CPU_ZERO(&mut set);
+            for &cpu in &expected {
+                libc::CPU_SET(cpu, &mut set);
+            }
+        }
+        assert_eq!(decode_cpu_set(&set), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unpin_current_thread_restores_full_process_mask_in_scoped_child() {
+        let allowed = allowed_cpus();
+        let (candidates, _) = cached_pin_candidates();
+        if candidates.len() < 8 {
+            return;
+        }
+        let current_cpus = || {
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
+            };
+            assert_eq!(rc, 0);
+            decode_cpu_set(&set)
+        };
+        std::thread::scope(|outer| {
+            outer.spawn(|| {
+                prefer_high_capacity_cpus();
+                pin_current_thread(0);
+                let pinned = current_cpus();
+                assert_eq!(pinned, vec![candidates[0]]);
+                std::thread::scope(|inner| {
+                    let inherited = inner.spawn(|| current_cpus()).join().unwrap();
+                    assert_eq!(inherited, vec![candidates[0]]);
+                    let unpinned = inner
+                        .spawn(|| {
+                            unpin_current_thread();
+                            current_cpus()
+                        })
+                        .join()
+                        .unwrap();
+                    assert_eq!(unpinned.as_slice(), allowed);
+                });
+                unpin_current_thread();
+            });
+        });
+    }
 
     #[test]
     fn raise_open_file_limit_never_lowers_and_respects_hard_limit() {
@@ -1253,6 +2135,35 @@ mod tests {
         );
         assert_eq!(parse_thp_defrag("unexpected"), ThpDefrag::Unknown);
 
+        assert_eq!(
+            parse_shmem_thp("[always] within_size advise force never deny\n"),
+            ShmemThp::Always
+        );
+        assert_eq!(
+            parse_shmem_thp("always [within_size] advise force never deny\n"),
+            ShmemThp::WithinSize
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size [advise] force never deny\n"),
+            ShmemThp::Advise
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size advise [force] never deny\n"),
+            ShmemThp::Force
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size advise force [never] deny\n"),
+            ShmemThp::Never
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size advise force never [deny]\n"),
+            ShmemThp::Deny
+        );
+        assert_eq!(
+            parse_shmem_thp("always within_size advise force never deny\n"),
+            ShmemThp::Unknown
+        );
+
         assert_eq!(default_hpage_pmd_size(4096), Some(2 << 20));
         assert_eq!(default_hpage_pmd_size(16384), Some(32 << 20));
         assert_eq!(default_hpage_pmd_size(65536), Some(512 << 20));
@@ -1310,6 +2221,105 @@ mod tests {
                     expected,
                     "enabled={enabled:?}, defrag={defrag:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn anon_thp_advice_decision_table_covers_all_policy_combinations() {
+        let supply_cases = [
+            (None, Some(2u64), false),
+            (Some(2), None, false),
+            (Some(2), Some(1), false),
+            (Some(2), Some(2), true),
+        ];
+        for enabled in [
+            ThpEnabled::Always,
+            ThpEnabled::Madvise,
+            ThpEnabled::Never,
+            ThpEnabled::Unknown,
+        ] {
+            for defrag in [
+                ThpDefrag::Always,
+                ThpDefrag::Defer,
+                ThpDefrag::DeferPlusMadvise,
+                ThpDefrag::Madvise,
+                ThpDefrag::Never,
+                ThpDefrag::Unknown,
+            ] {
+                let usable = !matches!(enabled, ThpEnabled::Never | ThpEnabled::Unknown);
+                let kernel_default = enabled == ThpEnabled::Always
+                    && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise);
+                for (required, free, supply_ok) in supply_cases {
+                    let expected = if !usable {
+                        crate::ThpAdvice::NoHuge
+                    } else if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+                        crate::ThpAdvice::Huge
+                    } else if kernel_default {
+                        crate::ThpAdvice::Default
+                    } else if supply_ok {
+                        crate::ThpAdvice::Huge
+                    } else {
+                        crate::ThpAdvice::NoHuge
+                    };
+                    assert_eq!(
+                        anon_thp_advice_decision(enabled, defrag, required, free),
+                        expected,
+                        "enabled={enabled:?}, defrag={defrag:?}, required={required:?}, free={free:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shmem_thp_advice_decision_table_covers_all_policy_combinations() {
+        let supply_cases = [
+            (None, Some(2u64), false),
+            (Some(2), None, false),
+            (Some(2), Some(1), false),
+            (Some(2), Some(2), true),
+        ];
+        for shmem in [
+            ShmemThp::Always,
+            ShmemThp::WithinSize,
+            ShmemThp::Advise,
+            ShmemThp::Force,
+            ShmemThp::Never,
+            ShmemThp::Deny,
+            ShmemThp::Unknown,
+        ] {
+            for defrag in [
+                ThpDefrag::Always,
+                ThpDefrag::Defer,
+                ThpDefrag::DeferPlusMadvise,
+                ThpDefrag::Madvise,
+                ThpDefrag::Never,
+                ThpDefrag::Unknown,
+            ] {
+                let usable = !matches!(shmem, ShmemThp::Never | ShmemThp::Deny | ShmemThp::Unknown);
+                let kernel_default = matches!(
+                    shmem,
+                    ShmemThp::Always | ShmemThp::WithinSize | ShmemThp::Force
+                ) && matches!(defrag, ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise);
+                for (required, free, supply_ok) in supply_cases {
+                    let expected = if !usable {
+                        crate::ThpAdvice::NoHuge
+                    } else if matches!(defrag, ThpDefrag::Defer | ThpDefrag::Never) {
+                        crate::ThpAdvice::Huge
+                    } else if kernel_default {
+                        crate::ThpAdvice::Default
+                    } else if supply_ok {
+                        crate::ThpAdvice::Huge
+                    } else {
+                        crate::ThpAdvice::NoHuge
+                    };
+                    assert_eq!(
+                        shmem_thp_advice_decision(shmem, defrag, required, free),
+                        expected,
+                        "shmem={shmem:?}, defrag={defrag:?}, required={required:?}, free={free:?}"
+                    );
+                }
             }
         }
     }
@@ -1994,5 +3004,61 @@ VmFlags: rd wr mr mw me ac hg sd
         assert!(live > 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dirfd_helpers_validate_names_and_round_trip() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("flare-eos-dirfd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&base)
+            .unwrap();
+
+        for bad in ["", ".", "..", "a/b", "a\0b"] {
+            assert_eq!(
+                dirfd_fstatat_nofollow(&dir, bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        let mut f = dirfd_create_new_nofollow(&dir, "a.tmp", 0o600).unwrap();
+        f.write_all(b"ok").unwrap();
+        drop(f);
+        assert_eq!(
+            dirfd_create_new_nofollow(&dir, "a.tmp", 0o600).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+
+        dirfd_link_no_replace(&dir, "a.tmp", "b.txt").unwrap();
+        assert_eq!(
+            dirfd_link_no_replace(&dir, "a.tmp", "b.txt").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        dirfd_unlink_file(&dir, "a.tmp").unwrap();
+        dirfd_rename(&dir, "b.txt", "c.txt").unwrap();
+        let st = dirfd_fstatat_nofollow(&dir, "c.txt").unwrap();
+        assert_eq!(st.st_mode & libc::S_IFMT, libc::S_IFREG);
+        assert_eq!(st.st_size, 2);
+
+        dirfd_mkdir(&dir, "sub", 0o755).unwrap();
+        let sub = dirfd_open_dir(&dir, "sub").unwrap();
+        drop(sub);
+        let names: Vec<String> = dirfd_read_entries(&dir)
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect();
+        assert!(names.contains(&"c.txt".to_string()));
+        assert!(names.contains(&"sub".to_string()));
+
+        dirfd_unlink_dir(&dir, "sub").unwrap();
+        dirfd_unlink_file(&dir, "c.txt").unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

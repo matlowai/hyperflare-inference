@@ -255,6 +255,88 @@ pub(crate) fn read_rank_manifest(directory: &Path, rank: u32) -> Result<Option<L
     Ok(Some(manifest))
 }
 
+/// Path to one content-addressed LCM atom companion blob inside `atom_dir`.
+pub(crate) fn atom_blob_path(atom_dir: &Path, id: PayloadId) -> PathBuf {
+    atom_dir
+        .join("blobs")
+        .join(format!("{}.safetensors", id.to_hex()))
+}
+
+fn open_atom_slice(
+    path: &Path,
+    expected_nbytes: u64,
+) -> Result<helios_core::core::container::Slice> {
+    let container = Container::open(path).map_err(|error| {
+        invalid(format!(
+            "open LCM atom companion {}: {error}",
+            path.display()
+        ))
+    })?;
+    if container.format() != PAYLOAD_FORMAT {
+        return Err(invalid(format!(
+            "LCM atom companion {} has invalid container format",
+            path.display()
+        )));
+    }
+    let slice = container.tensor(COMPANION_TENSOR)?;
+    if slice.len() != expected_nbytes {
+        return Err(invalid(format!(
+            "LCM atom companion {} length {} differs from declared length {expected_nbytes}",
+            path.display(),
+            slice.len()
+        )));
+    }
+    Ok(slice)
+}
+
+/// Verify that `path` is a valid single-tensor `flare.payload` companion whose
+/// `COMPANION_TENSOR` slice has length `expected_nbytes`, without re-hashing the
+/// payload bytes. Used for coordinator-owned atoms already published inside this
+/// run's private `lcm_atom_dir`.
+pub(crate) fn verify_atom_blob_header(path: &Path, expected_nbytes: u64) -> Result<()> {
+    let _ = open_atom_slice(path, expected_nbytes)?;
+    Ok(())
+}
+
+/// Verify that `path` is a valid single-tensor `flare.payload` companion whose
+/// `COMPANION_TENSOR` bytes have length `expected_nbytes` and SHA-256 `expected_id`.
+pub(crate) fn verify_atom_blob(
+    path: &Path,
+    expected_id: PayloadId,
+    expected_nbytes: u64,
+) -> Result<()> {
+    let slice = open_atom_slice(path, expected_nbytes)?;
+    let actual_id = slice.digest()?;
+    if actual_id != expected_id {
+        return Err(invalid(format!(
+            "LCM atom companion {} digest {actual_id} differs from expected {expected_id}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Verify a received temporary LCM atom companion at `partial` and publish it
+/// atomically under `atom_dir/blobs/<id>.safetensors`.
+pub(crate) fn install_atom_blob(
+    atom_dir: &Path,
+    id: PayloadId,
+    expected_nbytes: u64,
+    partial: &Path,
+) -> Result<()> {
+    verify_atom_blob(partial, id, expected_nbytes)?;
+    let blobs_dir = atom_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let target = atom_blob_path(atom_dir, id);
+    match fs::hard_link(partial, &target) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            verify_atom_blob_header(&target, expected_nbytes)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Validate a stored atom companion from `atom_dir/blobs/<sha256>.safetensors`
 /// and return a lazy path-backed [`PayloadSource`] without retaining an open
 /// file descriptor.
@@ -263,32 +345,8 @@ pub(crate) fn atom_blob_source(
     id: PayloadId,
     expected_nbytes: u64,
 ) -> Result<PayloadSource> {
-    let path = atom_dir
-        .join("blobs")
-        .join(format!("{}.safetensors", id.to_hex()));
-    let offset = {
-        let container = Container::open(&path).map_err(|error| {
-            invalid(format!(
-                "open LCM atom companion {}: {error}",
-                path.display()
-            ))
-        })?;
-        if container.format() != PAYLOAD_FORMAT {
-            return Err(invalid(format!(
-                "LCM atom companion {} has invalid container format",
-                path.display()
-            )));
-        }
-        let slice = container.tensor(COMPANION_TENSOR)?;
-        if slice.len() != expected_nbytes {
-            return Err(invalid(format!(
-                "LCM atom companion {} length {} differs from declared length {expected_nbytes}",
-                path.display(),
-                slice.len()
-            )));
-        }
-        slice.offset()
-    };
+    let path = atom_blob_path(atom_dir, id);
+    let offset = open_atom_slice(&path, expected_nbytes)?.offset();
     Ok(PayloadSource::from_path(path, offset, expected_nbytes))
 }
 
@@ -1140,13 +1198,6 @@ fn resolve_source_payload(
     ))
 }
 
-fn is_reserved_primary_tensor(name: &str) -> bool {
-    name == reader::MANIFEST
-        || name == reader::LOCATIONS
-        || name == reader::DERIVATIONS
-        || name.starts_with(reader::EXTERNAL_BODY_PREFIX)
-}
-
 fn engram_semantics_compatible(
     canonical: Option<&pwire::Engram>,
     source: Option<&pwire::Engram>,
@@ -1618,12 +1669,27 @@ fn unique_dedup_placeholder(
 pub(crate) fn assemble_lcm_deployments(
     request: &LcmAssembleRequest<'_>,
 ) -> Result<LcmAssembleReport> {
-    assemble_lcm_deployments_with_target(request, PACKED_GROUP_TARGET_BYTES)
+    assemble_lcm_deployments_excluding(request, &[])
+}
+
+pub(crate) fn assemble_lcm_deployments_excluding(
+    request: &LcmAssembleRequest<'_>,
+    exclude_deployments: &[(usize, String)],
+) -> Result<LcmAssembleReport> {
+    assemble_lcm_deployments_with_options(request, PACKED_GROUP_TARGET_BYTES, exclude_deployments)
 }
 
 fn assemble_lcm_deployments_with_target(
     request: &LcmAssembleRequest<'_>,
     packed_group_target_bytes: u64,
+) -> Result<LcmAssembleReport> {
+    assemble_lcm_deployments_with_options(request, packed_group_target_bytes, &[])
+}
+
+fn assemble_lcm_deployments_with_options(
+    request: &LcmAssembleRequest<'_>,
+    packed_group_target_bytes: u64,
+    exclude_deployments: &[(usize, String)],
 ) -> Result<LcmAssembleReport> {
     if packed_group_target_bytes == 0 {
         return Err(invalid("packed group target bytes must be positive"));
@@ -1640,8 +1706,9 @@ fn assemble_lcm_deployments_with_target(
         )));
     }
 
+    let mut matched_exclusions: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut sources = Vec::with_capacity(request.sources.len());
-    for source_path in request.sources {
+    for (source_idx, source_path) in request.sources.iter().enumerate() {
         if conversion::form(source_path)? != Some(Form::Directory) {
             return Err(invalid(format!(
                 "LCM assembly source {} must be a directory core",
@@ -1684,6 +1751,13 @@ fn assemble_lcm_deployments_with_target(
                 .deployment()
                 .cloned()
                 .ok_or_else(|| invalid("source core has no prepared deployment"))?;
+            if exclude_deployments
+                .iter()
+                .any(|(idx, id)| *idx == source_idx && id == &body.deployment_id)
+            {
+                matched_exclusions.insert((source_idx, body.deployment_id));
+                continue;
+            }
             catalog.insert_all(&body.payloads)?;
             let mut ranks = verified.ranks().to_vec();
             ranks.sort_by_key(|rank| rank.rank);
@@ -1719,6 +1793,14 @@ fn assemble_lcm_deployments_with_target(
             locations,
             deployments,
         });
+    }
+
+    for (src_idx, dep_id) in exclude_deployments {
+        if !matched_exclusions.contains(&(*src_idx, dep_id.clone())) {
+            return Err(invalid(format!(
+                "excluded deployment ({src_idx}, {dep_id:?}) was not found in source cores"
+            )));
+        }
     }
 
     // Order deployments canonically and verify cross-deployment compatibility.
@@ -1771,6 +1853,11 @@ fn assemble_lcm_deployments_with_target(
                 deployment_id: deployment.body.deployment_id.clone(),
             });
         }
+    }
+    if entries.is_empty() {
+        return Err(invalid(
+            "LCM deployment assembly has no remaining deployments after exclusions",
+        ));
     }
     entries.sort_by(|left, right| {
         (
@@ -2333,7 +2420,7 @@ fn assemble_lcm_deployments_with_target(
             resolve_source_payload(&canonical_source.metadata, location, descriptor.nbytes)?;
         let preferred_tensor = if location.file.is_empty()
             && !location.tensor.is_empty()
-            && !is_reserved_primary_tensor(&location.tensor)
+            && !reader::is_reserved_primary_tensor(&location.tensor)
             && location.tensor.starts_with("frontend.")
         {
             location.tensor.clone()
@@ -2344,7 +2431,9 @@ fn assemble_lcm_deployments_with_target(
         };
         let mut tensor = preferred_tensor.clone();
         let mut suffix = 0u32;
-        while is_reserved_primary_tensor(&tensor) || !used_primary_tensors.insert(tensor.clone()) {
+        while reader::is_reserved_primary_tensor(&tensor)
+            || !used_primary_tensors.insert(tensor.clone())
+        {
             suffix += 1;
             tensor = format!("{preferred_tensor}-{suffix}");
         }
@@ -2857,6 +2946,29 @@ mod tests {
         rank_atoms: &[Vec<LcmAtomRecord>],
         state_bytes: &[u8],
     ) {
+        publish_synthetic_lcm_core_with_cluster(
+            dir,
+            atom_dir,
+            publisher,
+            deployment_id,
+            rank_buffers,
+            rank_atoms,
+            state_bytes,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_synthetic_lcm_core_with_cluster(
+        dir: &Path,
+        atom_dir: &Path,
+        publisher: &ExportPublisher,
+        deployment_id: &str,
+        rank_buffers: &[Vec<u8>],
+        rank_atoms: &[Vec<LcmAtomRecord>],
+        state_bytes: &[u8],
+        cluster: Option<runtime::Cluster>,
+    ) {
         let graph_path = dir.parent().unwrap().join(format!("{deployment_id}-graph.bin"));
         fs::write(&graph_path, b"synthetic-graph-bytes").unwrap();
         let state_path = dir.parent().unwrap().join(format!("{deployment_id}-state.bin"));
@@ -2995,6 +3107,7 @@ mod tests {
                     architecture: vec![12, 0],
                     tensor_parallel: rank_buffers.len() as u32,
                     contract: Some(runtime_contract),
+                    cluster,
                     ..Default::default()
                 },
                 ranks: publish_ranks,
@@ -3339,7 +3452,6 @@ mod tests {
 
         // Verify metadata, absence of derivations, bucket locations, and schema validity.
         let metadata = Metadata::open(&assembled_out).unwrap();
-        assert!(metadata.derivations.is_none());
 
         let loc_files: BTreeSet<&str> = metadata
             .locations
@@ -3714,7 +3826,6 @@ mod tests {
 
         let meta_fwd = Metadata::open(&out_fwd).unwrap();
         let meta_rev = Metadata::open(&out_rev).unwrap();
-        assert!(meta_fwd.derivations.is_none());
 
         // Determinism: LocationSet and every companion file byte content must be identical regardless of input order!
         assert_eq!(meta_fwd.locations, meta_rev.locations);
@@ -5171,5 +5282,267 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn assemble_lcm_deployments_excluding_filters_selected_and_validates_errors() {
+        let scratch = tempfile::tempdir().unwrap();
+        let atom_dir = scratch.path().join("atoms");
+        let (publisher, pub_info) = test_publisher();
+
+        let shared_buf = vec![0x11u8; 64];
+        let views = vec![make_view(
+            "shared.weight",
+            "layer-0",
+            0x1000,
+            64,
+            Some(PartitionSpec::Replicated),
+        )];
+        let alloc = vec![WeightAllocationInput {
+            name: "weights".into(),
+            address: 0x1000,
+            nbytes: shared_buf.len() as u64,
+        }];
+        let retained = BTreeSet::from(["weights"]);
+        let atoms = extract_atoms(&atom_dir, &views, &alloc, &retained, &mut |_, off, dst| {
+            dst.copy_from_slice(&shared_buf[off as usize..off as usize + dst.len()]);
+            Ok(())
+        })
+        .unwrap();
+
+        let tp1_dir = scratch.path().join("child-tp1");
+        let tp2_dir = scratch.path().join("child-tp2");
+        publish_synthetic_lcm_core(
+            &tp1_dir,
+            &atom_dir,
+            &publisher,
+            "sm120-tp1",
+            &[shared_buf.clone()],
+            &[atoms.clone()],
+            b"tp1-state",
+        );
+        publish_synthetic_lcm_core(
+            &tp2_dir,
+            &atom_dir,
+            &publisher,
+            "sm120-tp2",
+            &[shared_buf.clone(), shared_buf.clone()],
+            &[atoms.clone(), atoms],
+            b"tp2-state",
+        );
+
+        let sources = [tp1_dir, tp2_dir];
+
+        // Excluding source 1's TP2 deployment leaves only source 0's TP1 deployment.
+        let filtered_out = scratch.path().join("filtered-out");
+        let report = assemble_lcm_deployments_excluding(
+            &LcmAssembleRequest {
+                sources: &sources,
+                output: &filtered_out,
+                publishers: std::slice::from_ref(&pub_info),
+                accepted: "t",
+                target_accepted: "t",
+                key: publisher.signing_key(),
+                fail_on_divergence: true,
+            },
+            &[(1, "sm120-tp2".to_owned())],
+        )
+        .unwrap();
+        assert_eq!(report.deployments, 1);
+
+        // Unmatched exclusion fails explicitly without writing output.
+        let unmatched_out = scratch.path().join("unmatched-out");
+        let err = assemble_lcm_deployments_excluding(
+            &LcmAssembleRequest {
+                sources: &sources,
+                output: &unmatched_out,
+                publishers: std::slice::from_ref(&pub_info),
+                accepted: "t",
+                target_accepted: "t",
+                key: publisher.signing_key(),
+                fail_on_divergence: true,
+            },
+            &[(0, "missing-dep".to_owned())],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("was not found in source cores"), "{err}");
+        assert!(!unmatched_out.exists());
+
+        // Excluding every deployment fails explicitly without writing output.
+        let empty_out = scratch.path().join("empty-out");
+        let err = assemble_lcm_deployments_excluding(
+            &LcmAssembleRequest {
+                sources: &sources,
+                output: &empty_out,
+                publishers: std::slice::from_ref(&pub_info),
+                accepted: "t",
+                target_accepted: "t",
+                key: publisher.signing_key(),
+                fail_on_divergence: true,
+            },
+            &[(0, "sm120-tp1".to_owned()), (1, "sm120-tp2".to_owned())],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no remaining deployments after exclusions"), "{err}");
+        assert!(!empty_out.exists());
+    }
+
+    #[test]
+    fn multi_host_tp3_tp4_cluster_assembly_preserves_cluster_worlds_and_shares_lcm_shards() {
+        let scratch = tempfile::tempdir().unwrap();
+        let atom_dir = scratch.path().join("atoms");
+        let tp3_dir = scratch.path().join("tp3");
+        let tp4_dir = scratch.path().join("tp4");
+        let out_dir = scratch.path().join("unified");
+
+        let (publisher, pub_info) = test_publisher();
+        let shared_w: Vec<u8> = (0u32..512).map(|i| (i.wrapping_mul(13) & 0xff) as u8).collect();
+        let shards: Vec<Vec<u8>> = (0..12u32)
+            .map(|s| {
+                (0u32..256)
+                    .map(|i| ((s * 31 + i * 7) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+
+        let build_ranks = |world: u32| -> (Vec<Vec<u8>>, Vec<Vec<LcmAtomRecord>>) {
+            let per_rank = 12 / world;
+            let mut bufs = Vec::new();
+            let mut rank_atoms = Vec::new();
+            for r in 0..world {
+                let mut buf = shared_w.clone();
+                let mut parts = Vec::new();
+                for c in 0..per_rank {
+                    let shard_idx = r * per_rank + c;
+                    buf.extend_from_slice(&shards[shard_idx as usize]);
+                    parts.push(PartitionPart {
+                        shard_index: shard_idx,
+                        byte_offset: (c as u64) * 256,
+                        outer_rows: 1,
+                        outer_stride_bytes: 256,
+                        inner_count: 1,
+                        inner_stride_bytes: 0,
+                        atom_row_bytes: 256,
+                    });
+                }
+                let alloc = WeightAllocationInput {
+                    name: "weights".into(),
+                    address: 0x1000,
+                    nbytes: buf.len() as u64,
+                };
+                let views = vec![
+                    make_view(
+                        "norm.weight",
+                        "shared",
+                        0x1000,
+                        shared_w.len() as u64,
+                        Some(PartitionSpec::Replicated),
+                    ),
+                    make_view(
+                        "proj.weight",
+                        "layer-0",
+                        0x1000 + shared_w.len() as u64,
+                        (per_rank as u64) * 256,
+                        Some(PartitionSpec::Partitioned {
+                            lcm_shards: 12,
+                            parts,
+                        }),
+                    ),
+                ];
+                let retained = BTreeSet::from(["weights"]);
+                let records = extract_atoms(
+                    &atom_dir,
+                    &views,
+                    &[alloc],
+                    &retained,
+                    &mut |_alloc, off, out| {
+                        let start = off as usize;
+                        out.copy_from_slice(&buf[start..start + out.len()]);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                bufs.push(buf);
+                rank_atoms.push(records);
+            }
+            (bufs, rank_atoms)
+        };
+
+        let (tp3_bufs, tp3_atoms) = build_ranks(3);
+        let (tp4_bufs, tp4_atoms) = build_ranks(4);
+
+        publish_synthetic_lcm_core_with_cluster(
+            &tp3_dir,
+            &atom_dir,
+            &publisher,
+            "sm120-tp3-cluster",
+            &tp3_bufs,
+            &tp3_atoms,
+            b"tp3-state",
+            Some(runtime::Cluster {
+                world: 3,
+                export_id: "exp-tp3".into(),
+            }),
+        );
+        publish_synthetic_lcm_core_with_cluster(
+            &tp4_dir,
+            &atom_dir,
+            &publisher,
+            "sm120-tp4-cluster",
+            &tp4_bufs,
+            &tp4_atoms,
+            b"tp4-state",
+            Some(runtime::Cluster {
+                world: 4,
+                export_id: "exp-tp4".into(),
+            }),
+        );
+
+        let report = assemble_lcm_deployments(&LcmAssembleRequest {
+            sources: &[tp3_dir, tp4_dir],
+            output: &out_dir,
+            publishers: std::slice::from_ref(&pub_info),
+            accepted: "t",
+            target_accepted: "t",
+            key: publisher.signing_key(),
+            fail_on_divergence: true,
+        })
+        .unwrap();
+
+        assert_eq!(report.deployments, 2);
+        assert!(report.divergences.is_empty());
+        assert_eq!(report.shared_bytes, shared_w.len() as u64);
+        assert_eq!(report.shard_bytes, 12 * 256);
+        assert_eq!(report.per_tp_bytes, 0);
+
+        let metadata = Metadata::open(&out_dir).unwrap();
+        let mut seen = BTreeMap::new();
+        for dep_idx in 0..2 {
+            let verified = protection::verify_metadata(
+                &metadata,
+                std::slice::from_ref(&pub_info),
+                Selection::Deployment {
+                    deployment: dep_idx,
+                    rank: None,
+                },
+            )
+            .unwrap();
+            let dep = verified.deployment().unwrap();
+            let cluster = dep.cluster.as_ref().expect("cluster metadata preserved");
+            seen.insert(
+                dep.deployment_id.clone(),
+                (dep.tensor_parallel, cluster.world, cluster.export_id.clone(), verified.ranks().len()),
+            );
+        }
+        assert_eq!(
+            seen.get("sm120-tp3-cluster"),
+            Some(&(3, 3, "exp-tp3".to_string(), 3))
+        );
+        assert_eq!(
+            seen.get("sm120-tp4-cluster"),
+            Some(&(4, 4, "exp-tp4".to_string(), 4))
+        );
     }
 }

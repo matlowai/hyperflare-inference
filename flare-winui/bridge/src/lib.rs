@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Ownership and type conversions for the native Windows presentation layer.
+use flare::catalog::PublishedBuild;
 use flare::controller::{Command, Controller, Snapshot};
 use std::{
     cell::RefCell,
@@ -68,13 +69,17 @@ mod tests {
         assert!(string(output.profile_url).ends_with("/resolve/commit/publisher.json"));
     }
     #[test]
-    fn published_build_mismatch_preserves_unknown_and_matching_targets() {
+    fn discovery_snapshot_distinguishes_build_hints_and_preserves_reasons() {
         let mut view = Snapshot::default();
-        for target in [None, Some(true), Some(false)] {
+        for published_build in [
+            PublishedBuild::Unknown,
+            PublishedBuild::SingleGpu,
+            PublishedBuild::Unavailable("Only multi-GPU deployments listed"),
+        ] {
             view.models.push(flare::controller::ModelView {
                 flags: 16,
                 metadata: flare::controller::ModelMetadata {
-                    build_target_match: target,
+                    published_build,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -82,10 +87,23 @@ mod tests {
         }
         let held = Box::into_raw(Box::new(FlareSnapshot { view }));
         unsafe {
-            for (index, expected) in [0, 0, 1].into_iter().enumerate() {
+            for (index, reason) in [
+                "Single-GPU support unknown",
+                "Single-GPU build listed",
+                "Only multi-GPU deployments listed",
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let mut out = std::mem::MaybeUninit::<FlareModel>::uninit();
                 assert_eq!(flare_snapshot_model(held, index, out.as_mut_ptr()), 1);
-                assert_eq!(out.assume_init().published_build_mismatch, expected);
+                let out = out.assume_init();
+                assert_eq!(out.published_build, index as u32);
+                let message = out.published_build_reason;
+                assert_eq!(
+                    slice::from_raw_parts(message.data.cast::<u8>(), message.length),
+                    reason.as_bytes()
+                );
             }
             flare_snapshot_destroy(held);
         }
@@ -678,7 +696,8 @@ pub struct FlareModel {
     rank_count: u32,
     metadata_known: u32,
     revision_updated_at: FlareString,
-    published_build_mismatch: u32,
+    published_build: u32,
+    published_build_reason: FlareString,
     update_commit: FlareString,
     update_updated_at: FlareString,
     installed_updated_at: FlareString,
@@ -758,6 +777,11 @@ pub unsafe extern "C" fn flare_snapshot_model(
             .models
             .get(index)
             .ok_or("Model index is out of range")?;
+        let published_build = match s.metadata.published_build {
+            PublishedBuild::Unknown => 0,
+            PublishedBuild::SingleGpu => 1,
+            PublishedBuild::Unavailable(_) => 2,
+        };
         unsafe {
             output(
                 out,
@@ -789,7 +813,8 @@ pub unsafe extern "C" fn flare_snapshot_model(
                         | (u32::from(s.metadata.revision_bytes.is_some()) << 2)
                         | (u32::from(s.metadata.rank_count.is_some()) << 3),
                     revision_updated_at: text(&s.metadata.revision_updated_at),
-                    published_build_mismatch: u32::from(s.metadata.build_target_match == Some(false)),
+                    published_build,
+                    published_build_reason: text(s.metadata.published_build.reason()),
                     update_commit: text(s.update.as_ref().map_or("", |update| &update.commit)),
                     update_updated_at: text(s.update.as_ref().map_or("", |update| &update.updated_at)),
                     installed_updated_at: text(&s.installed_updated_at),
@@ -1489,10 +1514,11 @@ unsafe fn runtime_input(
     Ok(flare::settings::RuntimeSettings {
         gpu: s.gpu,
         memory_limit: copy(s.memory_limit)?,
-        // Desktop settings do not yet expose pool limits; retain existing values on save.
+        // Desktop settings do not yet expose pool limits or KV extension; retain existing values on save.
         pool_vram: preserved.pool_vram.clone(),
         pool_ram: preserved.pool_ram.clone(),
         kv_cache_limit: copy(s.kv_cache_limit)?,
+        kv_cache_extend: preserved.kv_cache_extend.clone(),
         host: copy(s.host)?,
         port: u16::try_from(s.port).map_err(|_| "Listen port must be 1 through 65535")?,
         max_concurrency: optional(s.has_max_concurrency, s.max_concurrency)?,
@@ -1521,6 +1547,10 @@ pub unsafe extern "C" fn flare_app_set_runtime_settings(
             runtime_input(value, &current)
         }?))
     })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn flare_default_kv_target() -> u64 {
+    flare::settings::DEFAULT_KV_TARGET
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flare_snapshot_runtime_settings(

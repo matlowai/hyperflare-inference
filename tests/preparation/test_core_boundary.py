@@ -14,6 +14,7 @@ RETAINED_IGNITION_COMPONENTS = frozenset({
     "completion",
     "engram",
     "flashinfer_sampling",
+    "grammar_delivery",
     "logprobs",
     "ngram_delivery",
     "readiness",
@@ -22,6 +23,11 @@ RETAINED_IGNITION_COMPONENTS = frozenset({
     "state_transfer",
     "vision_delivery",
     "vision_state",
+})
+
+RETAINED_IGNITION_COMPONENT_PACKAGES = frozenset({
+    "async_transfer",
+    "roce",
 })
 
 
@@ -59,8 +65,28 @@ def test_core_tests_do_not_import_extracted_recipes_or_qualify():
 
 
 def test_ignition_components_keeps_only_helios_abi_modules():
-    actual = {py.stem for py in (ROOT / "ignition/components").glob("*.py")}
-    assert actual == RETAINED_IGNITION_COMPONENTS
+    comp_dir = ROOT / "ignition/components"
+    actual_modules = {py.stem for py in comp_dir.glob("*.py")}
+    actual_packages = {
+        p.name for p in comp_dir.iterdir() if p.is_dir() and (p / "__init__.py").is_file()
+    }
+    assert actual_modules == RETAINED_IGNITION_COMPONENTS
+    assert actual_packages == RETAINED_IGNITION_COMPONENT_PACKAGES
+
+
+def test_helios_abi_storage_and_peer_helpers_do_not_import_b12x():
+    checked = (
+        ROOT / "ignition/preparation/storage_views.py",
+        ROOT / "ignition/preparation/peer_storage.py",
+        ROOT / "ignition/components/roce/_proxy.py",
+        ROOT / "ignition/components/async_transfer/__init__.py",
+    )
+    violations = []
+    for path in checked:
+        for mod in sorted(_imported_modules(path)):
+            if mod in ("b12x", "flashinfer") or mod.startswith(("b12x.", "flashinfer.")):
+                violations.append(f"{path.relative_to(ROOT)} imports {mod}")
+    assert not violations, "\n".join(violations)
 
 
 def test_rust_core_and_heliopause_do_not_reference_recipe_paths():

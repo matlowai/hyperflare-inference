@@ -1082,6 +1082,84 @@ pub struct DirectoryLock {
     _file: std::sync::Arc<fs::File>,
 }
 
+#[cfg(unix)]
+fn flock_directory(file: &fs::File, path: &Path) -> Result<()> {
+    loop {
+        // SAFETY: The directory descriptor remains open for the guard's lifetime.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        let message = if error.kind() == io::ErrorKind::WouldBlock {
+            format!(
+                "host prefix cache directory {} is already in use; stop its Flare process or choose a different --prefix-cache-disk directory",
+                path.display()
+            )
+        } else {
+            format!("lock record directory {}", path.display())
+        };
+        return Err(io_failure(message, error));
+    }
+}
+
+#[cfg(unix)]
+fn unlinkat_in_dir(dir: &fs::File, name: &str, display_path: &Path) -> Result<()> {
+    match flare_eos::dirfd_unlink_file(dir, name) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_failure(
+            format!("remove record file {}", display_path.display()),
+            error,
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn stat_modified(st: &libc::stat) -> SystemTime {
+    let secs = st.st_mtime as i64;
+    let nsecs = (st.st_mtime_nsec as i64).clamp(0, 999_999_999) as u32;
+    if secs >= 0 {
+        UNIX_EPOCH + std::time::Duration::new(secs as u64, nsecs)
+    } else {
+        UNIX_EPOCH
+            .checked_sub(std::time::Duration::new(secs.unsigned_abs(), 0))
+            .and_then(|t| t.checked_add(std::time::Duration::from_nanos(u64::from(nsecs))))
+            .unwrap_or(UNIX_EPOCH)
+    }
+}
+
+#[cfg(unix)]
+fn verify_directory_identity(directory: &DirectoryLock) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let locked = directory.directory_file().metadata().map_err(|error| {
+        io_failure(
+            format!("inspect locked record directory {}", directory.path().display()),
+            error,
+        )
+    })?;
+    // Use `fs::metadata` (follows symlinks, matching `DirectoryLock::acquire`) so a symlinked
+    // `--prefix-cache-disk` directory passes while any swapped target fails closed.
+    let current = fs::metadata(directory.path()).map_err(|error| {
+        io_failure(
+            format!("verify record directory {}", directory.path().display()),
+            error,
+        )
+    })?;
+    if !current.is_dir() || (locked.dev(), locked.ino()) != (current.dev(), current.ino()) {
+        return Err(io_failure(
+            format!(
+                "record directory {} changed while locked",
+                directory.path().display()
+            ),
+            io::Error::other("locked record directory identity mismatch"),
+        ));
+    }
+    Ok(())
+}
+
 impl DirectoryLock {
     pub fn acquire(path: &Path) -> Result<Self> {
         fs::create_dir_all(path).map_err(|error| {
@@ -1096,25 +1174,7 @@ impl DirectoryLock {
                 io_failure(format!("open record directory {}", path.display()), error)
             })?;
         #[cfg(unix)]
-        loop {
-            // SAFETY: The directory descriptor remains open for the guard's lifetime.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break;
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            let message = if error.kind() == io::ErrorKind::WouldBlock {
-                format!(
-                    "host prefix cache directory {} is already in use; stop its Flare process or choose a different --prefix-cache-disk directory",
-                    path.display()
-                )
-            } else {
-                format!("lock record directory {}", path.display())
-            };
-            return Err(io_failure(message, error));
-        }
+        flock_directory(&file, path)?;
         #[cfg(windows)]
         let file = {
             use std::os::windows::fs::OpenOptionsExt;
@@ -1147,6 +1207,24 @@ impl DirectoryLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Open and exclusively lock an existing child directory relative to a pinned parent fd
+    /// without traversing the parent pathname.
+    #[cfg(unix)]
+    pub fn acquire_at(parent: &fs::File, name: &str, path: PathBuf) -> Result<Self> {
+        let file = flare_eos::dirfd_open_dir(parent, name)
+            .map_err(|error| io_failure(format!("open record directory {}", path.display()), error))?;
+        flock_directory(&file, &path)?;
+        Ok(Self {
+            path,
+            _file: std::sync::Arc::new(file),
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn directory_file(&self) -> &fs::File {
+        &self._file
     }
 }
 
@@ -1338,52 +1416,65 @@ fn scan_inner(
     #[cfg(unix)]
     use std::sync::atomic::AtomicU64;
 
-    let directory = directory.path();
     #[cfg(unix)]
-    let catalog = Catalog::load(directory);
+    verify_directory_identity(directory)?;
+    #[cfg(unix)]
+    let dir_fd = directory.directory_file();
+    let dir_path = directory.path();
+    #[cfg(unix)]
+    let catalog = Catalog::load_at(dir_fd);
     #[cfg(unix)]
     let miss_meta_bytes = AtomicU64::new(0);
     #[cfg(unix)]
     let miss_meta_budget = (!catalog.is_capped()).then_some(&miss_meta_bytes);
-    let entries = fs::read_dir(directory).map_err(|error| {
-        io_failure(
-            format!("list record directory {}", directory.display()),
-            error,
-        )
-    })?;
     let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(io_failure(
-                    format!("list record directory {}", directory.display()),
-                    error,
-                ));
+    #[cfg(unix)]
+    {
+        flare_eos::dirfd_for_each_entry(dir_fd, |ino, name| {
+            if name != catalog::CATALOG_TEMP_NAME
+                && (name.ends_with(SUFFIX) || (name.starts_with('.') && name.ends_with(".tmp")))
+            {
+                candidates.push((ino, dir_path.join(name)));
             }
-        };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        #[cfg(unix)]
-        if name == catalog::CATALOG_TEMP_NAME {
-            continue;
-        }
-        if !name.ends_with(SUFFIX) && !(name.starts_with('.') && name.ends_with(".tmp")) {
-            continue;
-        }
-        #[cfg(unix)]
-        let ino = {
-            use std::os::unix::fs::DirEntryExt;
-            entry.ino()
-        };
-        #[cfg(not(unix))]
-        let ino = 0u64;
-        candidates.push((ino, entry.path()));
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .map_err(|error| {
+            io_failure(
+                format!("list record directory {}", dir_path.display()),
+                error,
+            )
+        })?;
     }
-    // Sweep entries in inode order so `symlink_metadata` reads dense inode
+    #[cfg(not(unix))]
+    {
+        let entries = fs::read_dir(dir_path).map_err(|error| {
+            io_failure(
+                format!("list record directory {}", dir_path.display()),
+                error,
+            )
+        })?;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(io_failure(
+                        format!("list record directory {}", dir_path.display()),
+                        error,
+                    ));
+                }
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.ends_with(SUFFIX) && !(name.starts_with('.') && name.ends_with(".tmp")) {
+                continue;
+            }
+            candidates.push((0u64, entry.path()));
+        }
+    }
+    // Sweep entries in inode order so `fstatat` / `symlink_metadata` reads dense inode
     // tables sequentially on spinning platters and misses sweep monotonically.
     #[cfg(unix)]
     candidates.sort_unstable_by_key(|(ino, _)| *ino);
@@ -1406,39 +1497,38 @@ fn scan_inner(
         },
         init_scratch,
         |scratch, (_, path)| {
-            #[cfg(not(unix))]
-            let _ = scratch;
-            let metadata = match fs::symlink_metadata(path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Inspection::Absent;
-                }
-                Err(error) => {
-                    return Inspection::Unreadable(io_failure(
-                        format!("inspect record file {}", path.display()),
-                        error,
-                    ));
-                }
-            };
-            if !metadata.is_file() {
-                return Inspection::Absent;
-            }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 return Inspection::Absent;
             };
-            if !name.ends_with(SUFFIX) {
-                return Inspection::TempFile;
-            }
             #[cfg(unix)]
             {
-                let file_stamp = FileStamp::from_metadata(&metadata);
+                let st = match flare_eos::dirfd_fstatat_nofollow(dir_fd, name) {
+                    Ok(st) => st,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Inspection::Absent;
+                    }
+                    Err(error) => {
+                        return Inspection::Unreadable(io_failure(
+                            format!("inspect record file {}", path.display()),
+                            error,
+                        ));
+                    }
+                };
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Inspection::Absent;
+                }
+                if !name.ends_with(SUFFIX) {
+                    return Inspection::TempFile;
+                }
+                let file_stamp = FileStamp::from_stat(&st);
                 if let Some(key) = parse_file_name(name)
                     && let Some(meta) = catalog.lookup(key, file_stamp)
                     && let Ok(header) = meta.decode_header_into(scratch)
                     && let Some(scanned) = validate_decoded_header(
                         path,
                         name,
-                        &metadata,
+                        st.st_size as u64,
+                        stat_modified(&st),
                         header,
                         identity,
                         fingerprint,
@@ -1448,24 +1538,53 @@ fn scan_inner(
                 {
                     return Inspection::Hit(scanned);
                 }
+                inspect_with_meta(
+                    dir_fd,
+                    path,
+                    name,
+                    identity,
+                    fingerprint,
+                    page_tokens,
+                    ranks,
+                    miss_meta_budget,
+                )
             }
-            inspect_with_meta(
-                path,
-                name,
-                #[cfg(not(unix))]
-                &metadata,
-                identity,
-                fingerprint,
-                page_tokens,
-                ranks,
-                #[cfg(unix)]
-                miss_meta_budget,
-            )
+            #[cfg(not(unix))]
+            {
+                let _ = scratch;
+                let metadata = match fs::symlink_metadata(path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Inspection::Absent;
+                    }
+                    Err(error) => {
+                        return Inspection::Unreadable(io_failure(
+                            format!("inspect record file {}", path.display()),
+                            error,
+                        ));
+                    }
+                };
+                if !metadata.is_file() {
+                    return Inspection::Absent;
+                }
+                if !name.ends_with(SUFFIX) {
+                    return Inspection::TempFile;
+                }
+                inspect_with_meta(
+                    path,
+                    name,
+                    &metadata,
+                    identity,
+                    fingerprint,
+                    page_tokens,
+                    ranks,
+                )
+            }
         },
     );
 
     let mut records = Vec::new();
-    let mut removals = Vec::new();
+    let mut removals: Vec<PathBuf> = Vec::new();
     #[cfg(unix)]
     let mut miss_entries: HashMap<PrefixKey, Option<(FileStamp, CompactMeta)>> = HashMap::new();
     #[cfg(unix)]
@@ -1524,12 +1643,20 @@ fn scan_inner(
         }
     }
     for path in removals {
+        #[cfg(unix)]
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            unlinkat_in_dir(dir_fd, name, &path)?;
+        }
+        #[cfg(not(unix))]
         remove(&path)?;
     }
+    #[cfg(unix)]
+    let records = remove_orphans_in_dir(dir_fd, records)?;
+    #[cfg(not(unix))]
     let records = remove_orphans(records)?;
     #[cfg(unix)]
     {
-        catalog::cleanup_temp(directory);
+        catalog::cleanup_temp_at(dir_fd);
         if catalog.needs_rewrite(records.len(), hits, changed_misses) {
             let items: Vec<(FileStamp, &str, CompactMetaRef<'_>)> = records
                 .iter()
@@ -1544,8 +1671,9 @@ fn scan_inner(
                     }
                 })
                 .collect();
-            catalog::rewrite(directory, &items);
+            catalog::rewrite_at(dir_fd, dir_path, &items);
         }
+        verify_directory_identity(directory)?;
     }
     #[cfg(all(test, unix))]
     let stats = ScanCatalogStats { hits, misses };
@@ -1554,7 +1682,10 @@ fn scan_inner(
     Ok((records, stats))
 }
 
-pub(crate) fn remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> {
+fn remove_orphans_with(
+    mut records: Vec<Scanned>,
+    mut unlink: impl FnMut(&Scanned) -> Result<()>,
+) -> Result<Vec<Scanned>> {
     loop {
         let keys: HashSet<PrefixKey> = records.iter().map(|record| record.header.key).collect();
         let parents: HashSet<PrefixKey> = records.iter().filter_map(|r| r.header.parent).collect();
@@ -1571,11 +1702,32 @@ pub(crate) fn remove_orphans(mut records: Vec<Scanned>) -> Result<Vec<Scanned>> 
             break;
         }
         for orphan in &orphans {
-            remove(&orphan.path)?;
+            unlink(orphan)?;
         }
     }
     records.sort_by_key(|record| (record.header.key.consumed_tokens, record.header.key.digest));
     Ok(records)
+}
+
+#[cfg(unix)]
+fn remove_orphans_in_dir(dir_fd: &fs::File, records: Vec<Scanned>) -> Result<Vec<Scanned>> {
+    remove_orphans_with(records, |orphan| {
+        let name = orphan
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                io_failure(
+                    format!("remove record file {}", orphan.path.display()),
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid record file name"),
+                )
+            })?;
+        unlinkat_in_dir(dir_fd, name, &orphan.path)
+    })
+}
+
+pub(crate) fn remove_orphans(records: Vec<Scanned>) -> Result<Vec<Scanned>> {
+    remove_orphans_with(records, |orphan| remove(&orphan.path))
 }
 
 /// Outcome of inspecting a candidate directory entry (`.ckpt` or `.*.tmp`).
@@ -1605,14 +1757,14 @@ enum Inspection {
 fn validate_decoded_header(
     path: &Path,
     name: &str,
-    metadata: &fs::Metadata,
+    bytes: u64,
+    modified: SystemTime,
     header: Header,
     identity: &[u8; 32],
     fingerprint: &[u8; 16],
     page_tokens: u64,
     ranks: &[RankSizes],
 ) -> Option<Scanned> {
-    let bytes = metadata.len();
     let belongs_here = header.identity == *identity
         && header.fingerprint == *fingerprint
         && header.page_tokens == page_tokens
@@ -1628,7 +1780,7 @@ fn validate_decoded_header(
         header,
         path: path.to_path_buf(),
         bytes,
-        modified: metadata.modified().unwrap_or(UNIX_EPOCH),
+        modified,
     })
 }
 
@@ -1649,6 +1801,7 @@ pub fn open_read_nofollow_nonblock(path: &Path) -> io::Result<fs::File> {
 
 #[allow(clippy::too_many_arguments)]
 fn inspect_with_meta(
+    #[cfg(unix)] dir_fd: &fs::File,
     path: &Path,
     name: &str,
     #[cfg(not(unix))] metadata: &fs::Metadata,
@@ -1658,7 +1811,11 @@ fn inspect_with_meta(
     ranks: &[RankSizes],
     #[cfg(unix)] miss_meta_budget: Option<&std::sync::atomic::AtomicU64>,
 ) -> Inspection {
-    let mut file = match open_read_nofollow_nonblock(path) {
+    #[cfg(unix)]
+    let open_result = flare_eos::dirfd_open_read_nofollow_nonblock(dir_fd, name);
+    #[cfg(not(unix))]
+    let open_result = open_read_nofollow_nonblock(path);
+    let mut file = match open_result {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Inspection::Absent,
         #[cfg(unix)]
@@ -1708,7 +1865,8 @@ fn inspect_with_meta(
     match validate_decoded_header(
         path,
         name,
-        metadata,
+        metadata.len(),
+        metadata.modified().unwrap_or(UNIX_EPOCH),
         header,
         identity,
         fingerprint,
@@ -3041,5 +3199,81 @@ mod tests {
             );
             assert_eq!(obs.advanced.load(Ordering::Relaxed), count);
         }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn scan_anchors_all_io_to_locked_fd_and_supports_symlink_root() {
+        let base = std::env::temp_dir().join(format!(
+            "selene-record-swap-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("ns");
+        let dir_moved = base.join("ns-moved");
+        let dir_b = base.join("ns-other");
+        let symlink_root = base.join("ns-symlink");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        std::os::unix::fs::symlink(&dir_a, &symlink_root).unwrap();
+
+        // 1. Symlinked cache directory (e.g., --prefix-cache-disk symlink) must scan cleanly.
+        let sym_lock = DirectoryLock::acquire(&symlink_root).unwrap();
+        assert!(
+            scan(
+                &sym_lock,
+                &IDENTITY,
+                &FINGERPRINT,
+                64,
+                &[RankSizes {
+                    planes: vec![4096],
+                    row_bytes: 4096,
+                }],
+            )
+            .unwrap()
+            .is_empty()
+        );
+        drop(sym_lock);
+
+        // 2. Plant stale files in dir_a and decoy files (including .catalog/.catalog.tmp) in
+        //    dir_b, lock dir_a, then swap dir_b into dir_a's pathname before scanning.
+        let lock = DirectoryLock::acquire(&dir_a).unwrap();
+        fs::write(dir_a.join(".stale-a.tmp"), b"stale").unwrap();
+        fs::write(dir_a.join(".catalog.tmp"), b"stale-cat").unwrap();
+
+        let bad_name = "0000000000000040-0000000000000000000000000000000000000000000000000000000000000001.ckpt";
+        fs::write(dir_b.join(".decoy.tmp"), b"keep-tmp").unwrap();
+        fs::write(dir_b.join(".catalog.tmp"), b"keep-cat-tmp").unwrap();
+        fs::write(dir_b.join(".catalog"), b"keep-cat").unwrap();
+        fs::write(dir_b.join(bad_name), b"not-a-valid-ckpt").unwrap();
+
+        fs::rename(&dir_a, &dir_moved).unwrap();
+        fs::rename(&dir_b, &dir_a).unwrap();
+
+        let err = scan(
+            &lock,
+            &IDENTITY,
+            &FINGERPRINT,
+            64,
+            &[RankSizes {
+                planes: vec![4096],
+                row_bytes: 4096,
+            }],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("changed while locked"),
+            "expected fail-closed identity mismatch on swapped directory, got: {err}"
+        );
+
+        // Foreign directory at dir_a (including .catalog and .catalog.tmp) must remain untouched.
+        assert!(dir_moved.join(".stale-a.tmp").exists());
+        assert!(dir_moved.join(".catalog.tmp").exists());
+        assert_eq!(fs::read(dir_a.join(".decoy.tmp")).unwrap(), b"keep-tmp");
+        assert_eq!(fs::read(dir_a.join(".catalog.tmp")).unwrap(), b"keep-cat-tmp");
+        assert_eq!(fs::read(dir_a.join(".catalog")).unwrap(), b"keep-cat");
+        assert_eq!(fs::read(dir_a.join(bad_name)).unwrap(), b"not-a-valid-ckpt");
+
+        drop(lock);
+        let _ = fs::remove_dir_all(&base);
     }
 }

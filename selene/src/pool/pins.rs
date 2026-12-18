@@ -310,7 +310,85 @@ impl HostPin for FilePin {
         })
     }
 
+    fn literal_packed_offer_for(
+        &mut self,
+        record: usize,
+    ) -> Result<Option<crate::shared::wire::PackedOffer>> {
+        if let Some(offer) = self.packed_offer_for(record) {
+            return Ok(Some(offer));
+        }
+        let Some(rec) = self.chain.records.get(record).cloned() else {
+            return Ok(None);
+        };
+        let Some(span) = self.spans.get_mut(record) else {
+            return Ok(None);
+        };
+        if span.header.ranks.len() != 1 {
+            return Ok(None);
+        }
+        let path = span.path.clone();
+        let io = |what: &str, e: std::io::Error| {
+            Error::caused_by(format!("{what} {}", path.display()), e)
+        };
+        if span.open.is_none() {
+            let file = File::open(&span.path).map_err(|e| io("cannot open", e))?;
+            span.open = Some(OpenSpan { file, ahead: None });
+        }
+        let open = span.open.as_mut().expect("opened");
+        let count = rec.pages as usize;
+        let first = u64::from(rec.first_page);
+        let mut stored = vec![0u8; count * 8];
+        if count > 0 {
+            open.file
+                .read_exact_at(&mut stored, span.header.checksum_segment() + first * 8)
+                .map_err(|e| io("cannot read checksums of", e))?;
+        }
+        let record_first = span
+            .header
+            .parent
+            .map_or(0, |p| p.consumed_tokens / span.header.page_tokens);
+        let start = record_first + first;
+        let page_checksums: Vec<u64> = stored
+            .chunks_exact(8)
+            .map(|chunk| u64::from_le_bytes(chunk.try_into().expect("eight bytes")))
+            .collect();
+        Ok(Some(crate::shared::packed::literal_offer(
+            start,
+            self.page_bytes,
+            self.row_bytes,
+            &page_checksums,
+            rec.row.then_some(span.header.row_checksum),
+        )))
+    }
+
     fn read_packed(&mut self, window: &HostWindow, dst: &mut [u8]) -> Result<usize> {
+        let raw_tail_pages = {
+            let span = self
+                .spans
+                .get(window.record as usize)
+                .ok_or_else(|| Error::new("window names no record"))?;
+            span.header.packed.is_none().then_some(span.header.tail_pages)
+        };
+        if let Some(tail_pages) = raw_tail_pages {
+            let end = window
+                .first_page
+                .checked_add(window.page_count)
+                .ok_or_else(|| Error::new("packed put window exceeds record pages"))?;
+            if end > tail_pages || (window.row && end != tail_pages) {
+                return Err(Error::new("packed put window exceeds record pages"));
+            }
+            let len = window.page_count as usize * self.page_bytes as usize
+                + if window.row {
+                    self.row_bytes as usize
+                } else {
+                    0
+                };
+            let out = dst
+                .get_mut(..len)
+                .ok_or_else(|| Error::new("packed put window buffer too small"))?;
+            self.read(window, out)?;
+            return Ok(len);
+        }
         let span = self
             .spans
             .get_mut(window.record as usize)
@@ -332,7 +410,12 @@ impl HostPin for FilePin {
         let open = span.open.as_mut().expect("opened");
         let first = window.first_page as usize;
         let count = window.page_count as usize;
-        if first.checked_add(count).is_none_or(|end| end > layout.page_count()) {
+        let end = first
+            .checked_add(count)
+            .ok_or_else(|| Error::new("packed put window exceeds record pages"))?;
+        if end > layout.page_count()
+            || (window.row && (layout.row_bytes() == 0 || end != layout.page_count()))
+        {
             return Err(Error::new("packed put window exceeds record pages"));
         }
         let start_rel = if count == 0 && window.row {

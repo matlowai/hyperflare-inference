@@ -66,6 +66,10 @@ pub(super) fn compile(source: &str) -> Result<CompiledTemplate, Error> {
     Ok(compiled)
 }
 
+pub(super) fn compile_unmarked(source: &str) -> Result<CompiledTemplate, Error> {
+    CompiledTemplate::compile(source)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

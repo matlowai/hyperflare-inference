@@ -34,12 +34,54 @@ pub(super) struct DeliveryReference {
 
 #[derive(Clone, Copy)]
 pub(super) struct ServiceParticipant {
-    handle: RequestHandle,
-    token_rate: Option<f64>,
-    delivery_rate: Option<f64>,
+    pub(super) handle: RequestHandle,
+    pub(super) token_rate: Option<f64>,
+    pub(super) delivery_rate: Option<f64>,
 }
 
 impl ServiceAccounting {
+    pub fn clear_pending_delivery(&mut self) {
+        self.pending_delivery = None;
+    }
+
+    pub fn arm_pending_delivery(
+        &mut self,
+        fence: Fence,
+        duration_ms: f64,
+        delivery_rate: Option<f64>,
+    ) {
+        if let (Some(price), Some(_)) = (self.deliveries, delivery_rate) {
+            self.pending_delivery = Some(DeliveryObservation {
+                fence,
+                before: price,
+                duration_ms,
+            });
+        } else if self.deliveries.is_none() {
+            self.pending_delivery = Some(DeliveryObservation {
+                fence,
+                before: ServicePrice::initial(1.0),
+                duration_ms,
+            });
+        }
+    }
+
+    pub fn observe_interval(
+        &mut self,
+        duration_ms: f64,
+        delivered_work: f64,
+        token_rate: Option<f64>,
+        delivered_delivery_ms: f64,
+        delivery_rate: Option<f64>,
+        adaptation_ms: f64,
+    ) {
+        if let (Some(price), Some(rate)) = (&mut self.tokens, token_rate) {
+            price.observe(duration_ms, delivered_work, rate, adaptation_ms);
+        }
+        if let (Some(price), Some(_)) = (&mut self.deliveries, delivery_rate) {
+            price.observe(duration_ms, delivered_delivery_ms, 1.0, adaptation_ms);
+        }
+    }
+
     pub fn publish(&mut self, fence: Fence, adaptation_ms: f64) {
         if let Some(observation) = self.pending_delivery.take() {
             debug_assert_eq!(observation.fence, fence);
@@ -147,10 +189,11 @@ impl RequestScheduler {
                 }
             };
             if matches!(kind, GraphKind::Speculative) {
+                let spec_bin = self.active_spec_bin_for_mask(mask);
                 if self.speculative_fixed_width.is_some() {
                     let mut eligible_lanes = [(0usize, 0usize); REQUEST_LANES];
                     let mut sorted_lengths = [0usize; REQUEST_LANES];
-                    for shape in self.costs.packed_round_shapes() {
+                    for shape in self.costs.packed_round_shapes_for_bin(spec_bin) {
                         if shape.nanos == 0 {
                             continue;
                         }
@@ -213,7 +256,9 @@ impl RequestScheduler {
                 } else {
                     for &(batch, ref widths) in &self.speculative_catalog {
                         for &width in widths {
-                            if let Some(ns) = self.costs.packed_round_duration(batch, width) {
+                            if let Some(ns) =
+                                self.costs.packed_round_duration_for_bin(spec_bin, batch, width)
+                            {
                                 consider(&mut best, ns, batch, mask);
                                 consider_decode(ns, batch.min(streams));
                             }
@@ -304,7 +349,7 @@ impl RequestScheduler {
                 if work == 0 {
                     continue;
                 }
-                let first_output = start + work == request.prompt_tokens;
+                let first_output = request.prefill_emits_token(start + work);
                 let kind = self.resolve_prefill_kind_from(request, start, capacity, work, cut);
                 if terminal_only && kind == GraphKind::Prefill {
                     continue;
@@ -319,7 +364,7 @@ impl RequestScheduler {
                 }
             }
         } else {
-            let mut curve = None;
+            let mut curve: Option<(u64, Vec<f64>)> = None;
             if request.generated_tokens == 0 {
                 for &batch in self.costs.batches(GraphKind::Resume) {
                     consider(GraphKind::Resume, batch, 1, 1.0, true);
@@ -331,15 +376,18 @@ impl RequestScheduler {
                     }
                 } else {
                     for &(batch, ref widths) in &self.speculative_catalog {
+                        let alpha_bits = self.policy.alpha_for_batch(batch).to_bits();
                         for &width in widths {
                             let tokens = self.speculative_tokens(request, width);
                             if tokens > 0 {
-                                let curve = curve.get_or_insert_with(|| self.powered_curve(request, false));
+                                if curve.as_ref().is_none_or(|(bits, _)| *bits != alpha_bits) {
+                                    curve = Some((alpha_bits, self.powered_curve(request, batch, false)));
+                                }
                                 consider(
                                     GraphKind::Speculative,
                                     batch,
                                     width,
-                                    super::rounds::forecast_tokens(curve, tokens),
+                                    super::rounds::forecast_tokens(&curve.as_ref().unwrap().1, tokens),
                                     true,
                                 );
                             }
@@ -349,7 +397,7 @@ impl RequestScheduler {
             }
         }
         if !policy::terminal_cleanup(request) {
-            let mut mixed_curve = None;
+            let mut mixed_curve: Option<(u64, Vec<f64>)> = None;
             for &(batch, width, capacity) in &self.mixed_catalog {
                 let Some(predictor) = self
                     .costs
@@ -373,7 +421,7 @@ impl RequestScheduler {
                         let ns = predictor.predict(work, request.consumed_tokens);
                         if ns > 0 {
                             let per_ms = 1e6 / ns as f64;
-                            let first = start + work == request.prompt_tokens;
+                            let first = request.prefill_emits_token(start + work);
                             token_rate = token_rate.max((work as f64 + f64::from(first)) * per_ms);
                         }
                     }
@@ -388,9 +436,12 @@ impl RequestScheduler {
                         let expected = if self.speculative_widths.is_empty() {
                             1.0
                         } else {
-                            let curve = mixed_curve
-                                .get_or_insert_with(|| self.powered_curve(request, false));
-                            super::rounds::forecast_tokens(curve, tokens)
+                            let alpha_bits = self.policy.alpha_for_batch(batch).to_bits();
+                            if mixed_curve.as_ref().is_none_or(|(bits, _)| *bits != alpha_bits) {
+                                mixed_curve =
+                                    Some((alpha_bits, self.powered_curve(request, batch, false)));
+                            }
+                            super::rounds::forecast_tokens(&mixed_curve.as_ref().unwrap().1, tokens)
                         };
                         token_rate = token_rate.max(expected * per_ms);
                         delivery_rate = delivery_rate.max(per_ms);
@@ -416,78 +467,165 @@ impl RequestScheduler {
             if dt <= 0.0 {
                 continue;
             }
-            let lane = submission
-                .lanes
-                .iter()
-                .find(|l| l.request == request.handle);
-            let (tokens, delivery) = match (submission.kind, lane) {
-                (GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill, Some(l)) => (l.tokens as f64, 0.0),
-                (GraphKind::Decode | GraphKind::Speculative, Some(_)) =>
-                    (submission.expected_tokens[request.handle.slot as usize], dt),
-                _ => (0.0, 0.0),
+            let (tokens, delivery) = match &submission.payload {
+                SubmissionPayload::Text(sub) => {
+                    let lane = sub
+                        .step
+                        .lanes
+                        .iter()
+                        .find(|l| l.request == request.handle);
+                    match (sub.step.kind, lane) {
+                        (
+                            GraphKind::Prefill
+                            | GraphKind::TerminalPrefill
+                            | GraphKind::ScoredPrefill,
+                            Some(l),
+                        ) => (l.tokens as f64, 0.0),
+                        (GraphKind::Decode | GraphKind::Speculative, Some(_)) => {
+                            (sub.expected_tokens[request.handle.slot as usize], dt)
+                        }
+                        _ => (0.0, 0.0),
+                    }
+                }
+                SubmissionPayload::Diffusion(_) => (0.0, 0.0),
             };
-            if let (Some(price), Some(rate)) = (&mut service.tokens, participant.token_rate) {
-                price.observe(dt, tokens, rate, self.policy.adaptation_ms);
+            service.observe_interval(
+                dt,
+                tokens,
+                participant.token_rate,
+                delivery,
+                participant.delivery_rate,
+                self.policy.adaptation_ms,
+            );
+        }
+        service
+    }
+
+    /// Shared service-price adaptation time constant across all active slots.
+    /// Diffusion-only cores and omni cores with no active text requests use
+    /// `diff.policy.adaptation_ms` so diffusion bursts do not collapse to
+    /// round-robin under text's 100 ms timescale; when text requests are active
+    /// on an omni core, all contenders integrate GPU-time share on
+    /// `self.policy.adaptation_ms`.
+    pub(super) fn service_adaptation_ms(&self) -> f64 {
+        let has_live_text = self.text_enabled && self.slots.iter().any(|slot| slot.request.is_some());
+        if has_live_text {
+            self.policy.adaptation_ms
+        } else {
+            self.diffusion
+                .as_ref()
+                .map_or(self.policy.adaptation_ms, |diff| diff.policy.adaptation_ms)
+        }
+    }
+
+    pub(super) fn projected_diffusion_service(
+        &self,
+        request: &diffusion::LiveDiffusionRequest,
+    ) -> ServiceAccounting {
+        let mut service = request.service;
+        if self.diffusion.is_none() {
+            return service;
+        }
+        let adaptation_ms = self.service_adaptation_ms();
+        for submission in self.submissions.values() {
+            let Some(participant) = submission.participants[request.handle.slot as usize]
+                .filter(|p| p.handle == request.handle)
+            else {
+                continue;
+            };
+            let dt = submission.estimated_duration_ns as f64 / 1e6;
+            if dt <= 0.0 {
+                continue;
             }
-            if let (Some(price), Some(_)) = (&mut service.deliveries, participant.delivery_rate)
-            {
-                price.observe(dt, delivery, 1.0, self.policy.adaptation_ms);
-            }
+            let (work, delivery) = match &submission.payload {
+                SubmissionPayload::Diffusion(sub) => {
+                    let work = sub
+                        .solo_work_ms
+                        .iter()
+                        .find(|(h, _)| *h == request.handle)
+                        .map_or(0.0, |&(_, solo)| if solo > 0.0 { solo } else { dt });
+                    let delivery = if sub.step.kind == GraphKind::DiffusionDenoise && work > 0.0 {
+                        dt
+                    } else {
+                        0.0
+                    };
+                    (work, delivery)
+                }
+                SubmissionPayload::Text(_) => (0.0, 0.0),
+            };
+            service.observe_interval(
+                dt,
+                work,
+                participant.token_rate,
+                delivery,
+                participant.delivery_rate,
+                adaptation_ms,
+            );
         }
         service
     }
 
     pub(super) fn service_participants(&mut self) -> [Option<ServiceParticipant>; REQUEST_LANES] {
         let mut participants = [None; REQUEST_LANES];
-        let mut count = 0;
+        let mut text_delivery_rates = [None; REQUEST_LANES];
+        let mut count = 0usize;
         for (slot, entry) in self.slots.iter().enumerate() {
-            let Some(request) = entry
+            if let Some(request) = entry
                 .request
                 .as_ref()
                 .filter(|r| !matches!(r.phase, RequestPhase::Inbound | RequestPhase::Finishing))
-            else {
-                continue;
-            };
-            count += 1;
-            let (token_rate, delivery_rate) = self.service_rates(request);
-            participants[slot] = Some(ServiceParticipant {
-                handle: request.handle,
-                token_rate,
-                delivery_rate,
-            });
+            {
+                count += 1;
+                let (token_rate, delivery_rate) = self.service_rates(request);
+                text_delivery_rates[slot] = delivery_rate;
+                participants[slot] = Some(ServiceParticipant {
+                    handle: request.handle,
+                    token_rate,
+                    delivery_rate,
+                });
+            } else if let Some(req) = entry.diffusion.as_ref() {
+                count += 1;
+                let delivery_rate = (req.phase == diffusion::DiffusionPhase::Denoise).then_some(1.0);
+                participants[slot] = Some(ServiceParticipant {
+                    handle: req.handle,
+                    token_rate: Some(1.0),
+                    delivery_rate,
+                });
+            }
         }
-        let references = self
-            .delivery_references(&participants.map(|p| p.and_then(|p| p.delivery_rate)));
+        let references = self.delivery_references(&text_delivery_rates);
         for (slot, participant) in participants
             .iter()
             .enumerate()
             .filter_map(|(s, p)| p.map(|p| (s, p)))
         {
-            let request = self.slots[participant.handle.slot as usize]
+            if let Some(request) = self.slots[slot]
                 .request
                 .as_mut()
-                .unwrap();
-            let prefill = request.consumed_tokens < request.prompt_tokens as u64;
-            let service = &mut request.accounting.service;
-            if let Some(rate) = participant.token_rate {
-                let price = service
-                    .tokens
-                    .get_or_insert_with(|| ServicePrice::initial(rate / count as f64));
-                if prefill {
-                    if let Some(previous) = service.prefill_rate {
-                        price.rebase(previous, rate);
+                .filter(|r| r.handle == participant.handle)
+            {
+                let prefill = request.consumed_tokens < request.prompt_tokens as u64;
+                let service = &mut request.accounting.service;
+                if let Some(rate) = participant.token_rate {
+                    let price = service
+                        .tokens
+                        .get_or_insert_with(|| ServicePrice::initial(rate / count as f64));
+                    if prefill {
+                        if let Some(previous) = service.prefill_rate {
+                            price.rebase(previous, rate);
+                        }
+                        service.prefill_rate = Some(rate);
+                    } else if let Some(previous) = service.prefill_rate.take() {
+                        price.rebase_upward(previous, rate);
                     }
-                    service.prefill_rate = Some(rate);
-                } else if let Some(previous) = service.prefill_rate.take() {
-                    price.rebase_upward(previous, rate);
+                } else if !prefill {
+                    service.prefill_rate = None;
                 }
-            } else if !prefill {
-                service.prefill_rate = None;
-            }
-            if let Some(reference) = references[slot] {
-                service
-                    .deliveries
-                    .get_or_insert_with(|| ServicePrice::initial(reference.served_share));
+                if let Some(reference) = references[slot] {
+                    service
+                        .deliveries
+                        .get_or_insert_with(|| ServicePrice::initial(reference.served_share));
+                }
             }
         }
         participants
@@ -500,49 +638,115 @@ impl RequestScheduler {
         useful_tokens: &[u64; REQUEST_LANES],
         timing: ExecutionTiming,
     ) {
-        for request in self.slots.iter_mut().filter_map(|s| s.request.as_mut()) {
-            request.accounting.service.pending_delivery = None;
+        for slot in &mut self.slots {
+            if let Some(request) = slot.request.as_mut() {
+                request.accounting.service.clear_pending_delivery();
+            }
+            if let Some(req) = slot.diffusion.as_mut() {
+                req.pending_publication_fence = None;
+                req.service.clear_pending_delivery();
+            }
         }
         let Some(ns) = cost::observed_duration_ns(timing) else {
             return;
         };
         let duration_ms = ns as f64 / 1e6;
-        let adaptation_ms = self.policy.adaptation_ms;
+        let adaptation_ms = self.service_adaptation_ms();
         for participant in participants.iter().flatten() {
-            let Some(request) = self.slots[participant.handle.slot as usize]
+            let slot_idx = participant.handle.slot as usize;
+            if let Some(request) = self.slots[slot_idx]
                 .request
                 .as_mut()
                 .filter(|r| r.handle == participant.handle)
-            else {
-                continue;
-            };
-            let output = request.accounting.pending_publication_fence == Some(fence)
-                && useful_tokens[participant.handle.slot as usize] > 0;
-            let service = &mut request.accounting.service;
-            if let (Some(price), Some(rate)) = (&mut service.tokens, participant.token_rate) {
-                price.observe(
+            {
+                let output = request.accounting.pending_publication_fence == Some(fence)
+                    && useful_tokens[slot_idx] > 0;
+                let service = &mut request.accounting.service;
+                if output {
+                    service.arm_pending_delivery(fence, duration_ms, participant.delivery_rate);
+                }
+                service.observe_interval(
                     duration_ms,
-                    useful_tokens[participant.handle.slot as usize] as f64,
-                    rate,
+                    useful_tokens[slot_idx] as f64,
+                    participant.token_rate,
+                    0.0,
+                    participant.delivery_rate,
+                    adaptation_ms,
+                );
+            } else if let Some(req) = self.slots[slot_idx]
+                .diffusion
+                .as_mut()
+                .filter(|r| r.handle == participant.handle)
+            {
+                req.service.observe_interval(
+                    duration_ms,
+                    0.0,
+                    participant.token_rate,
+                    0.0,
+                    participant.delivery_rate,
                     adaptation_ms,
                 );
             }
-            if let (Some(price), Some(_)) = (&mut service.deliveries, participant.delivery_rate)
+        }
+    }
+
+    pub(super) fn observe_diffusion_service(
+        &mut self,
+        fence: Fence,
+        participants: &[Option<ServiceParticipant>; REQUEST_LANES],
+        solo_work_ms: &[(RequestHandle, f64)],
+        timing: ExecutionTiming,
+    ) {
+        for slot in &mut self.slots {
+            if let Some(request) = slot.request.as_mut() {
+                request.accounting.service.clear_pending_delivery();
+            }
+        }
+        let Some(ns) = cost::observed_duration_ns(timing) else {
+            return;
+        };
+        let duration_ms = ns as f64 / 1e6;
+        let adaptation_ms = self.service_adaptation_ms();
+        for participant in participants.iter().flatten() {
+            let slot_idx = participant.handle.slot as usize;
+            if let Some(req) = self.slots[slot_idx]
+                .diffusion
+                .as_mut()
+                .filter(|r| r.handle == participant.handle)
             {
-                if output {
-                    service.pending_delivery = Some(DeliveryObservation {
+                let delivered = solo_work_ms
+                    .iter()
+                    .find(|(h, _)| *h == participant.handle)
+                    .map_or(0.0, |&(_, work)| if work > 0.0 { work } else { duration_ms });
+                let produced_output = req.pending_publication_fence == Some(fence);
+                if produced_output {
+                    req.service.arm_pending_delivery(
                         fence,
-                        before: *price,
                         duration_ms,
-                    });
+                        participant.delivery_rate,
+                    );
                 }
-                price.observe(duration_ms, 0.0, 1.0, adaptation_ms);
-            } else if output && service.deliveries.is_none() {
-                service.pending_delivery = Some(DeliveryObservation {
-                    fence,
-                    before: ServicePrice::initial(1.0),
+                req.service.observe_interval(
                     duration_ms,
-                });
+                    delivered,
+                    participant.token_rate,
+                    0.0,
+                    participant.delivery_rate,
+                    adaptation_ms,
+                );
+            } else if let Some(request) = self.slots[slot_idx]
+                .request
+                .as_mut()
+                .filter(|r| r.handle == participant.handle)
+            {
+                request.accounting.service.observe_interval(
+                    duration_ms,
+                    0.0,
+                    participant.token_rate,
+                    0.0,
+                    participant.delivery_rate,
+                    adaptation_ms,
+                );
             }
         }
     }

@@ -1,13 +1,12 @@
 # Payload-based model cores and the Flare model cache
 
 This document specifies the runtime core format and model-cache contract.
-Helios implements the format, container conversion, derivation, and cache in
+Helios implements the format, container conversion, and cache in
 `helios/src/core/`, while `helios/src/runtime_core/` loads cores for serving;
 core and cache modules require no CUDA context and have no Python dependency.
 [Runtime cores](runtime-core-design.md) covers export and native loading;
-[TODO.txt](TODO.txt) tracks unfinished work, including full-model qualification
-of tensor-parallel resharding. Export, conversion, and signing write payload
-format version 2 (`FORMAT_VERSION` in `helios/src/core/schema.rs`).
+[TODO.txt](TODO.txt) tracks unfinished work. Export, conversion, and signing
+write payload format version 2 (`FORMAT_VERSION` in `helios/src/core/schema.rs`).
 
 The format separates immutable payload bytes, authenticated execution metadata,
 and physical container placement. Weight identity depends only on prepared
@@ -85,7 +84,12 @@ Offloaded embedding tables store each full two-plane table in
 `weights/engram-<index>-weights.safetensors` and
 `weights/engram-<index>-scales.safetensors` (single-plane encodings such as
 `BF16` and `FP8_E4M3_GLOBAL` omit `-scales`), independent of TP size so every
-host receives the full table and local ranks share one reader and row cache.
+host receives the full table. Local ranks share the resident table storage and
+row cache; when an unpartitioned GPU-request table uses compact per-rank head
+staging (`staged_heads = heads / world`, `per_rank = true`), each local rank
+owns its own staging and prefetch delivery lane (with per-rank RAM worker
+threads when RAM-resident, or coalesced multi-lane disk batching on a shared
+disk reader when disk-backed).
 Tables with rank-owned row partitions (`EngramTable.shards`) assign one or more
 contiguous row shards per rank in non-decreasing rank order covering `0..ranks-1`
 and `0..rows-1` contiguously: single-deployment exports store
@@ -111,15 +115,15 @@ published repositories for online identity verification ([signing](signing.md)).
 ### Packed form
 
 A packed `model.safetensors` embeds payload bytes directly as 1-D `U8` tensors
-(`flare.manifest`, `flare.locations`, optional `flare.derivations`,
-`frontend.tokenizer`, `frontend.chat-template`, `weights.misc`,
-`weights.layer-000`, `deployments.<id>.rank-<n>.kernels`, `.graphs`,
-`.initial-state`, and so on) rather than nested safetensors files. Tensor and
-file names are locators, never content identifiers.
+(`flare.manifest`, `flare.locations`, `frontend.tokenizer`,
+`frontend.chat-template`, `weights.misc`, `weights.layer-000`,
+`deployments.<id>.rank-<n>.kernels`, `.graphs`, `.initial-state`, and so on)
+rather than nested safetensors files. Tensor and file names are locators, never
+content identifiers.
 
 A packed core is self-contained for its exported deployments (every required
-payload is present or derivable inside the file). A ready cache entry contains
-every materialized payload needed to load its selected deployments directly.
+payload is present inside the file). A ready cache entry contains every located
+payload needed to load its selected deployments directly.
 Conversion preserves available selections unless a subset is requested, never
 silently fetches missing sources, and rejects an explicitly selected deployment
 with an incomplete closure. Unselected deployments whose closures are absent
@@ -143,7 +147,6 @@ every payload tensor begins on a 4,096-byte data offset; gaps use reserved
 | `model.safetensors` | `flare.manifest` | U8 `ProtectedCore` envelope, signed shared body, and inline or external deployment/rank body references |
 | `model.safetensors` | `flare.body.<sha256>` | Optional single-frame zstd-compressed `DeploymentBody` or `RankBody` spilled from `flare.manifest`, keyed by lowercase hex SHA-256 of the compressed frame |
 | `model.safetensors` | `flare.locations` | U8 unsigned `LocationSet` mapping payload IDs to file/tensor locations, optional `ExternalRepositoryHint` cross-commit/cross-repo references, and availability hints |
-| `model.safetensors` | `flare.derivations` | Optional U8 `DerivationSet` of bounded byte-copy/fill recipes for signed targets |
 | `model.safetensors` | `frontend.tokenizer`, `frontend.chat-template` | Referenced frontend assets |
 | `weights/*.safetensors` and nested weight files | `flare.payload` | U8 stable, tuned, or TP-specific weight payload |
 | `deployments/<id>/rank-<n>/kernels.safetensors` | `flare.payload` | U8 concatenated zstd-compressed cubin resources addressed by signed slices |
@@ -152,7 +155,10 @@ every payload tensor begins on a 4,096-byte data offset; gaps use reserved
 
 Directory companion wrappers contain only format framing and one `flare.payload`
 tensor with no deployment-specific metadata, giving deterministic bytes so one
-immutable cache blob can be hardlinked across model entries.
+immutable cache blob can be hardlinked across model entries. The primary tensor
+name `flare.derivations` (`reader::LEGACY_DERIVATIONS`) is reserved so payload
+tensors cannot collide with it; readers ignore any `flare.derivations` tensor,
+and assembly omits it.
 
 ### Semantic records
 
@@ -213,6 +219,13 @@ Metadata size bounds are checked in strict order before decompression:
    preserves external bodies and compressed catalogs without decoding them;
    consumers decompress one weight catalog at a time.
 
+Before publication reads payload sources or creates executable staging files,
+it checks cubin-before-graph order, decoded executable lengths, and lower bounds
+on signed core, deployment, and rank sizes and per-deployment rank totals.
+These bounds count at least one stored byte and one chunk digest per executable
+frame. Final rank checks use actual compressed lengths and both signed and
+reconstructed catalog sizes; passing preflight does not guarantee publication.
+
 `PreparedWeightView` records source tensor identities, half-open logical
 ranges, concatenation order, padding/fills, packing parameters, locality tiles,
 and quantization domains; `WeightSource` / `WeightPiece` (`core.proto`) allow
@@ -220,9 +233,9 @@ up to six outer affine byte axes with raw checkpoint offsets or a named
 deterministic `piece_encoding` (such as `w4a16_mma_k16_n64_v1` for 512-byte
 `16×64` W4A16 MMA tiles indexed by `(k * full_output_tiles + n) * 512` across
 whole-tile partitions). Encoded pieces assert byte identity within their named
-encoding without instructing the materializer to perform quantization, dtype
-conversion, or arithmetic. Exact target byte verification remains mandatory
-even when catalogs agree, and Helios serving ignores weight catalogs.
+encoding without performing quantization, dtype conversion, or arithmetic. Exact
+target byte verification remains mandatory, and Helios serving ignores weight
+catalogs.
 
 Allocations start zeroed, destination initializer ranges must be disjoint and
 in bounds, and source slices must fit their payloads.
@@ -250,8 +263,11 @@ Identity promotion via `ignition sign` is a signing operation, not container
 conversion.
 
 Export preserves referenced kernel and surviving global symbols in cubins,
-strips debug sections and assertion paths, and prunes unreferenced kernel
-sections and companion metadata from standard ELF64 cubins. Every executable
+strips debug sections and assertion paths, prunes unreferenced kernel
+sections and companion metadata from standard ELF64 cubins, and deduplicates
+stateless discovered modules (no module-level state sections or global/constant
+object symbols, matching parameter sizes and sticky function attributes) both
+before and after stripping/pruning. Every executable
 resource (cubin or graph) is one zstd level-3 frame addressed by
 `ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal
 to 4 MiB, and `chunk_sha256` covering each compressed chunk
@@ -262,8 +278,8 @@ each compressed chunk against its signed commitment before feeding the decoder.
 `authorize` requires the acceptance string to equal the signed publisher
 namespace verbatim; acceptance is a trust/license decision, not key material.
 
-Downloads and locally materialized payloads are hashed against signed content
-IDs before cache installation. Ordinary loading checks signed descriptors and
+Downloaded and locally staged payloads are hashed against signed content IDs
+before cache installation. Ordinary loading checks signed descriptors and
 physical bounds without rehashing cached weight bytes; `flare run
 --verify-weights` hashes every distinct referenced allocation initializer and
 embedding-table payload once across actual file bytes (including whole payloads
@@ -293,39 +309,15 @@ group's device bytes in one pass, streaming non-zero blocks directly into the
 cache's deterministic 4 KiB-prefixed companion wrapper (or validating installed
 blobs in a single scan under `--no-weights`).
 
-## Tensor-parallel deployments and materialization
+## Tensor-parallel deployments and canonical weight sharing
 
-The canonical weight set belongs to the smallest independently exported and
-validated TP size for a model and hardware target. Every served TP size still
-requires its own exported kernels, graphs, allocations, and contract. Sharing
-uses exact byte relations: identical payloads share a payload ID, contiguous
-subranges use signed `PayloadSlice` initializers (no derivation), affine
-rearrangements use bounded 3D derivations, and incompatible quantization or
-packing stores an independent TP-specific payload.
-
-When a layer combines reusable weights with shard-dependent scales or globals,
-the combiner extracts only the uncovered target ranges into a signed exception
-companion (`weights/exceptions/<deployment>/rank-<rank>/<name>-exceptions.safetensors`,
-or `exception-<ordinal>`, scoped under `weights/shared/<deployment>/rank-<rank>/`
-on path collision) and reconstructs the layer from canonical copies plus
-exception copies. Exception extraction changes the signed payload catalog,
-requires a signing key, streams bounded ranges, verifies the complete
-reconstructed target, and performs zero arithmetic or dtype conversion.
-
-### Derivation schema
-
-`flare.derivations` (`DerivationSet`, `Derivation`, `DerivationCopy`, and
-`DerivationFill` in `core.proto`) represents up to three dimensions per copy
-(one contiguous run plus up to two strided outer axes, with byte offsets/strides
-and equal-length outer-axis arrays) plus constant-pattern fills. Offsets
-address stored post-zero-elision payload bytes (fills supply stored target
-bytes, not elided allocation holes). Expanded destination ranges must be
-disjoint and cover the target exactly; bounds, operation counts, pattern sizes,
-and dependency depth are checked before execution, and cycles or arbitrary
-paths/code are rejected. Derivations are untrusted acquisition hints whose
-complete output must match the signed target length and SHA-256 before
-installation; adding hints for unchanged signed targets is keyless, and the
-serving loader never executes derivations.
+Every served TP size requires its own exported kernels, graphs, allocations,
+and contract. Cross-deployment sharing uses exact byte relations directly in
+signed descriptors and locations: identical payloads share one content-addressed
+`PayloadId`, contiguous subranges use signed `PayloadSlice` initializers, and
+incompatible quantization or packing stores an independent TP-specific payload.
+All wire tags for the deprecated `DerivationSet` message family are reserved and
+marked `deprecated = true` in `helios/proto/core.proto`.
 
 ### Unified multi-TP export and canonical LCM weight assembly
 
@@ -358,19 +350,21 @@ least-common-multiple (LCM) weight sharing:
   signed `PayloadDescriptor.id` SHA-256 and clears `external_repository_id` to
   `0` so installed cache entries are self-contained offline.
 
-Pre-existing cores carrying `flare.derivations` remain permanently supported by
-the read-only derivation, inverse-planner, and slice-synthesis readers
-(`derivation.rs`, `inverse.rs`, `synthesis.rs`, and `conversion::combine`).
+`Metadata::open` ignores any `flare.derivations` tensor in a primary container:
+located cores carrying an unused `flare.derivations` tensor open, install,
+convert, relocate (preserving the tensor byte-for-byte), and assemble (omitting
+`flare.derivations`) cleanly. Cores whose required payloads lack locations in
+`flare.locations` and rely on `flare.derivations` materialization are
+unsupported and fail acquisition cleanly without modifying cache state.
 
 Qualification status: canonical LCM weight assembly (`--tp 1,2,4`), 3D strided
 loading (`cuMemcpy2DAsync_v2` and CPU `MappedHost` parity), multi-segment
 `O_DIRECT` Engram loading, and live native serving across TP1/2/4 resident and
 pooled variants are qualified on 4× SM120; keyless relocation, `--rank R`
 acquisition, SHA-256 verification of external companions, zero-copy cache
-adoption (`AcquisitionPlan::adopt_companions`), and legacy derivation
-round-trips are qualified via CPU tests. Not qualified: arm64/GB10
-unified-export serving, live remote-Hub cross-repository downloads, and
-legacy full-model TP2 derivation resharding ([TODO.txt](TODO.txt)).
+adoption (`AcquisitionPlan::adopt_companions`), and legacy `flare.derivations`
+container handling are qualified via CPU tests. Not qualified: arm64/GB10
+unified-export serving and live remote-Hub cross-repository downloads.
 
 ### Download behavior
 
@@ -384,34 +378,24 @@ against their signed `PayloadDescriptor.id` SHA-256 before installation. The
 shared Hub transport cache tree (`<parent>/transport/hub/v1`) and reclamation
 commands are specified in [CLI download cache](cli-design.md#download-cache).
 
-Selecting multiple TP sizes builds one primary covering their union, reusing
-already-cached payloads and retaining derivation sources by default (source
-eviction preserves every selected deployment's closure). The materializer
-streams bounded buffers, overlaps acquisition/copies/writes, hashes inputs and
-final outputs, and can recover canonical regions from local alternative TP
-layouts through verified invertible affine mappings—computing coverage and
-injectivity solely from checked extents/strides (fills cannot invert).
-
-For missing weight or tuned-weight payloads not satisfied by in-core
-derivations, acquisition also probes installed cores of the same model for
-matching `PreparedWeightCatalog` views (prioritizing matching
-`checkpoint_revision` and skipping conflicting non-empty revisions). When
-donor views cover a target completely, workers coalesce contiguous donor byte
-ranges and zero-elided spans, stream them into a deterministic wrapper, and
-publish to `blobs/` only if the SHA-256 matches the target's signed
-`PayloadId`; incomplete coverage, probe failure, or digest mismatch falls back
-to normal remote download.
+Selecting multiple TP sizes builds one primary covering the union of their
+selected payload closures, reusing already-cached blobs by `PayloadId` SHA-256
+and fetching only missing located companions. Every required payload not already
+present in the cache must have a valid location in `flare.locations`; unlocated
+payloads fail acquisition planning before modifying cache state.
 
 ## One Rust-owned model cache
 
 `paths.core_cache` (default `~/.cache/flare/cores`) is owned by one Rust
-implementation (`helios/src/core/cache.rs`) used by Ignition export and Flare
-acquisition; Hugging Face's checkpoint cache is never mutated into a core
-store, and export staging is temporary workspace rather than a persistent
-store. (Orbit agents store received rank files in a separate per-rank range
-store in `flare-cli/src/core_cache.rs`; consolidating Orbit rank files into the
-shared cache is designed, not implemented.) Python implements no second serializer,
-signer, resharder, or cache manager.
+implementation (`helios/src/core/cache.rs`) used by Ignition export, Flare
+acquisition, Orbit agents, and peer serving receivers; Hugging Face's
+checkpoint cache is never mutated into a core store, and export or Orbit
+in-flight transfer staging (`staging/orbit/` via `flare-cli/src/core_cache.rs`) is temporary workspace rather
+than a persistent store. Published Orbit and peer rank entries share `blobs/`
+via verified hardlinks, and peer serving receivers reuse matching published
+entries and verified `blobs/` companions directly before transferring missing
+files over CX7. Python implements no second serializer, signer, resharder, or
+cache manager.
 
 ```text
 ~/.cache/flare/cores/
@@ -487,7 +471,7 @@ exporter's default. Under `--no-weights`, export reads captured storage to
 compute exact payload IDs, requires every referenced stable and tuned weight
 payload to exist in `blobs/` (naming missing groups on failure), and writes
 updated graphs, executables, and initial-state payloads normally without
-triggering downloads or TP materialization.
+triggering downloads.
 
 ## Loading and compatibility
 
@@ -512,5 +496,4 @@ config and active leases, and never resets a cache destructively.
 
 Explicit format tradeoffs belong to acquisition and loading measurements rather
 than serving: incompatible TP layouts store distinct bytes, per-layer files
-increase file counts, full slice verification reads whole payloads, and
-out-of-order derivation writes can require a second hashing pass.
+increase file counts, and full slice verification reads whole payloads.

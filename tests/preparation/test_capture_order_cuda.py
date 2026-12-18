@@ -5,13 +5,16 @@
 
 from contextlib import contextmanager, nullcontext
 import os
+from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from ignition.preparation.aot import ForwardCache
-from ignition.preparation.capture import capture_forwards
+from ignition.preparation.capture import capture_forwards, reset_captured_graphs
 from ignition.preparation.core_storage import CoreStorage
 from ignition.preparation.execution import GraphSignature
 
@@ -77,14 +80,30 @@ def test_capture_pool_reuses_larger_compiled_request_on_fresh_and_cached_load(tm
                         assert before[key] == after[key]
                     assert functions[name].output.item() == value
         finally:
-            for graph in graphs.values():
-                graph.reset()
+            reset_captured_graphs(graphs)
             graphs.clear()
             compiled.clear()
 
 
-@torch.no_grad()
 def test_compiled_warmup_orders_largest_allocation_first_under_retention(tmp_path):
+    """Run retention warmup ordering in an isolated subprocess against real CoreStorage."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; "
+            "from tests.preparation.test_capture_order_cuda import check_compiled_warmup_order; "
+            "check_compiled_warmup_order(Path(sys.argv[1]))",
+            str(tmp_path),
+        ],
+        check=True,
+        timeout=120,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+
+
+@torch.no_grad()
+def check_compiled_warmup_order(tmp_path):
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     mib = 1 << 20

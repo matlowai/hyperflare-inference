@@ -8,7 +8,8 @@ use crate::cuda::{DeviceBuffer, Event, LoadedModule, PinnedHost, Stream};
 use flare_selene::shared::{
     codec::{Checksum, Encoding},
     gpu_codec::{
-        CRC_BLOCKS, DeviceSpan, GpuPlan, LANE_STRIDE, MAX_PAGE_BATCH, RANS_SLOT_STRIDE,
+        CRC_BLOCKS, DeviceSpan, GpuPlan, LANE_STRIDE, MAX_PAGE_BATCH, ParsedHeader,
+        RANS_SLOT_STRIDE,
     },
     packed::crc32_chunks,
     wire::{PackedUnit, packed_unit::Representation},
@@ -17,6 +18,66 @@ use std::io::{Error, ErrorKind, Result};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
+}
+
+/// CPU-verified single-packet decode metadata prepared without holding the GPU
+/// codec mutex or [`crate::offload::CopyEngineGate`].
+pub(crate) struct PreparedDecodeUnit {
+    total: usize,
+    hdr: ParsedHeader,
+}
+
+/// CPU-verified batched page decode metadata prepared without holding the GPU
+/// codec mutex or [`crate::offload::CopyEngineGate`].
+pub(crate) struct PreparedDecodeBatch {
+    pkt_offs: Vec<u64>,
+    pkt_lens: Vec<u64>,
+    parsed: Vec<ParsedHeader>,
+    total_bytes: usize,
+}
+
+impl PreparedDecodeUnit {
+    pub(super) fn prepare(plan: &GpuPlan, chunks: &[&[u8]], stored_crc: u32) -> Result<Self> {
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        if total < plan.metadata_bytes() || total > plan.max_packet() {
+            if crc32_chunks(chunks) != stored_crc {
+                return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
+            }
+            return Err(invalid("invalid GKV1 packet length"));
+        }
+        if crc32_chunks(chunks) != stored_crc {
+            return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
+        }
+        let (parsed_total, hdr) = plan.parse_packet_header_chunks(chunks)?;
+        debug_assert_eq!(parsed_total, total);
+        Ok(Self { total, hdr })
+    }
+}
+
+impl PreparedDecodeBatch {
+    pub(super) fn prepare(plan: &GpuPlan, packets: &[(&[&[u8]], u32, u32)]) -> Result<Self> {
+        let batch = packets.len();
+        let mut pkt_offs = Vec::with_capacity(batch);
+        let mut pkt_lens = Vec::with_capacity(batch);
+        let mut parsed = Vec::with_capacity(batch);
+        let mut total_bytes = 0usize;
+        for &(chunks, stored_crc, _) in packets {
+            if crc32_chunks(chunks) != stored_crc {
+                return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
+            }
+            let (len, hdr) = plan.parse_packet_header_chunks(chunks)?;
+            pkt_offs.push(total_bytes as u64);
+            pkt_lens.push(len as u64);
+            parsed.push(hdr);
+            total_bytes += len;
+        }
+        Ok(Self {
+            pkt_offs,
+            pkt_lens,
+            parsed,
+            total_bytes,
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -86,9 +147,23 @@ mod imp {
         d_coal_len: DeviceBuffer,
         d_transforms: DeviceBuffer,
         num_transforms: usize,
+        // Retained host copies of the tiny plan tables so wake can re-upload after sleep release.
+        h_mat_offs: Vec<u8>,
+        h_chunk_offs: Vec<u8>,
+        h_chunk_sizes: Vec<u8>,
+        h_coal_trans: Vec<u8>,
+        h_coal_ans: Vec<u8>,
+        h_coal_len: Vec<u8>,
+        h_transforms: Vec<u8>,
     }
 
     impl DevicePlan {
+        fn u64s_to_le_bytes(vals: &[u64]) -> Vec<u8> {
+            let mut out = vec![0u8; vals.len() * 8];
+            write_u64s(&mut out, vals);
+            out
+        }
+
         fn upload(
             plan: &GpuPlan,
             h_stage: &mut PinnedHost,
@@ -107,39 +182,45 @@ mod imp {
                 .alloc_device(tr_n.max(1) * TRANSFORM_DESC_BYTES)
                 .map_err(io_err)?;
 
-            let upload_u64 = |dst: &DeviceBuffer, vals: &[u64], stage: &mut PinnedHost| -> Result<()> {
-                if vals.is_empty() {
+            let upload_bytes = |dst: &DeviceBuffer, bytes: &[u8], stage: &mut PinnedHost| -> Result<()> {
+                if bytes.is_empty() {
                     return Ok(());
                 }
-                let bytes = vals.len() * 8;
-                debug_assert!(bytes <= stage.bytes().len());
-                write_u64s(&mut stage.bytes_mut()[..bytes], vals);
+                debug_assert!(bytes.len() <= stage.bytes().len());
+                stage.bytes_mut()[..bytes.len()].copy_from_slice(bytes);
                 unsafe {
                     stream
-                        .copy_htod_async(dst.ptr(), stage.address() as _, bytes)
+                        .copy_htod_async(dst.ptr(), stage.address() as _, bytes.len())
                         .map_err(io_err)?;
                 }
                 sync_stream(stream, event)
             };
 
-            upload_u64(&d_mat_offs, plan.matrix_offsets(), h_stage)?;
+            let h_mat_offs = Self::u64s_to_le_bytes(plan.matrix_offsets());
             let cho: Vec<u64> = plan.chunk_offsets().iter().map(|&v| v as u64).collect();
             let chs: Vec<u64> = plan.chunk_sizes().iter().map(|&v| v as u64).collect();
-            upload_u64(&d_chunk_offs, &cho, h_stage)?;
-            upload_u64(&d_chunk_sizes, &chs, h_stage)?;
+            let h_chunk_offs = Self::u64s_to_le_bytes(&cho);
+            let h_chunk_sizes = Self::u64s_to_le_bytes(&chs);
             let ct: Vec<u64> = plan.coalesce().iter().map(|c| c.trans_offset as u64).collect();
             let ca: Vec<u64> = plan.coalesce().iter().map(|c| c.ans_offset as u64).collect();
             let cl: Vec<u64> = plan.coalesce().iter().map(|c| c.length as u64).collect();
-            upload_u64(&d_coal_trans, &ct, h_stage)?;
-            upload_u64(&d_coal_ans, &ca, h_stage)?;
-            upload_u64(&d_coal_len, &cl, h_stage)?;
+            let h_coal_trans = Self::u64s_to_le_bytes(&ct);
+            let h_coal_ans = Self::u64s_to_le_bytes(&ca);
+            let h_coal_len = Self::u64s_to_le_bytes(&cl);
 
+            upload_bytes(&d_mat_offs, &h_mat_offs, h_stage)?;
+            upload_bytes(&d_chunk_offs, &h_chunk_offs, h_stage)?;
+            upload_bytes(&d_chunk_sizes, &h_chunk_sizes, h_stage)?;
+            upload_bytes(&d_coal_trans, &h_coal_trans, h_stage)?;
+            upload_bytes(&d_coal_ans, &h_coal_ans, h_stage)?;
+            upload_bytes(&d_coal_len, &h_coal_len, h_stage)?;
+
+            let mut h_transforms = Vec::new();
             if tr_n > 0 {
                 let bytes = tr_n * TRANSFORM_DESC_BYTES;
-                debug_assert!(bytes <= h_stage.bytes().len());
-                let dst = &mut h_stage.bytes_mut()[..bytes];
+                h_transforms.resize(bytes, 0);
                 for (i, op) in plan.transforms().iter().enumerate() {
-                    let s = &mut dst[i * TRANSFORM_DESC_BYTES..(i + 1) * TRANSFORM_DESC_BYTES];
+                    let s = &mut h_transforms[i * TRANSFORM_DESC_BYTES..(i + 1) * TRANSFORM_DESC_BYTES];
                     s[0..8].copy_from_slice(&(op.offset as u64).to_le_bytes());
                     s[8..16].copy_from_slice(&(op.length as u64).to_le_bytes());
                     let (kind, block, rows, cols, stride, scale_w, planar) = match op.encoding {
@@ -167,12 +248,7 @@ mod imp {
                     s[40..44].copy_from_slice(&planar.to_le_bytes());
                     s[44..48].copy_from_slice(&0u32.to_le_bytes());
                 }
-                unsafe {
-                    stream
-                        .copy_htod_async(d_transforms.ptr(), h_stage.address() as _, bytes)
-                        .map_err(io_err)?;
-                }
-                sync_stream(stream, event)?;
+                upload_bytes(&d_transforms, &h_transforms, h_stage)?;
             }
 
             Ok(Self {
@@ -185,18 +261,78 @@ mod imp {
                 d_coal_len,
                 d_transforms,
                 num_transforms: tr_n,
+                h_mat_offs,
+                h_chunk_offs,
+                h_chunk_sizes,
+                h_coal_trans,
+                h_coal_ans,
+                h_coal_len,
+                h_transforms,
             })
         }
 
         #[cfg(test)]
+        fn device_buffers(&self) -> [&DeviceBuffer; 7] {
+            [
+                &self.d_mat_offs,
+                &self.d_chunk_offs,
+                &self.d_chunk_sizes,
+                &self.d_coal_trans,
+                &self.d_coal_ans,
+                &self.d_coal_len,
+                &self.d_transforms,
+            ]
+        }
+
+        fn device_buffers_with_host_mut(&mut self) -> [(&mut DeviceBuffer, &[u8]); 7] {
+            [
+                (&mut self.d_mat_offs, &self.h_mat_offs),
+                (&mut self.d_chunk_offs, &self.h_chunk_offs),
+                (&mut self.d_chunk_sizes, &self.h_chunk_sizes),
+                (&mut self.d_coal_trans, &self.h_coal_trans),
+                (&mut self.d_coal_ans, &self.h_coal_ans),
+                (&mut self.d_coal_len, &self.h_coal_len),
+                (&mut self.d_transforms, &self.h_transforms),
+            ]
+        }
+
+        fn release(&mut self) -> crate::Result<u64> {
+            let mut freed = 0u64;
+            for (buf, _) in self.device_buffers_with_host_mut() {
+                freed = freed.saturating_add(buf.release()?);
+            }
+            Ok(freed)
+        }
+
+        fn reallocate(&mut self) -> crate::Result<u64> {
+            let mut allocated = 0u64;
+            let result = (|| -> crate::Result<u64> {
+                for (buf, host) in self.device_buffers_with_host_mut() {
+                    allocated = allocated.saturating_add(buf.reallocate()?);
+                    buf.upload_from_host(host)?;
+                }
+                Ok(allocated)
+            })();
+            if let Err(err) = result {
+                if let Err(rollback_err) = self.release() {
+                    return Err(crate::Error::execution(
+                        crate::ExecutionError::Worker,
+                        format!(
+                            "failed to roll back GPU codec plan buffers after {err}: {rollback_err}"
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+            result
+        }
+
+        #[cfg(test)]
         fn allocated_bytes(&self) -> usize {
-            self.d_mat_offs.bytes()
-                + self.d_chunk_offs.bytes()
-                + self.d_chunk_sizes.bytes()
-                + self.d_coal_trans.bytes()
-                + self.d_coal_ans.bytes()
-                + self.d_coal_len.bytes()
-                + self.d_transforms.bytes()
+            self.device_buffers()
+                .into_iter()
+                .map(DeviceBuffer::allocated_bytes)
+                .sum()
         }
     }
 
@@ -412,23 +548,93 @@ mod imp {
         }
 
         #[cfg(test)]
-        fn allocated_device_bytes(&self) -> u64 {
+        fn workspace_buffers(&self) -> [&DeviceBuffer; 14] {
+            [
+                &self.buf_a,
+                &self.buf_b,
+                &self.buf_c,
+                &self.d_chunk_words,
+                &self.d_chunk_pkt_offs,
+                &self.d_lane_u32s,
+                &self.d_lane_offs,
+                &self.d_copy_dst,
+                &self.d_copy_src,
+                &self.d_copy_len,
+                &self.d_crc_partials,
+                &self.d_crc_part_lens,
+                &self.d_scalars,
+                &self.d_batch_meta,
+            ]
+        }
+
+        fn workspace_buffers_mut(&mut self) -> [&mut DeviceBuffer; 14] {
+            [
+                &mut self.buf_a,
+                &mut self.buf_b,
+                &mut self.buf_c,
+                &mut self.d_chunk_words,
+                &mut self.d_chunk_pkt_offs,
+                &mut self.d_lane_u32s,
+                &mut self.d_lane_offs,
+                &mut self.d_copy_dst,
+                &mut self.d_copy_src,
+                &mut self.d_copy_len,
+                &mut self.d_crc_partials,
+                &mut self.d_crc_part_lens,
+                &mut self.d_scalars,
+                &mut self.d_batch_meta,
+            ]
+        }
+
+        /// Free all non-VMM device workspace and plan buffers during GPU sleep while keeping
+        /// the loaded cubin module, kernel handles, and host-side plan tables intact.
+        pub(crate) fn release_device_buffers(&mut self) -> crate::Result<u64> {
+            let mut freed = 0u64;
+            for buf in self.workspace_buffers_mut() {
+                freed = freed.saturating_add(buf.release()?);
+            }
+            for plan in &mut self.dev_plans {
+                freed = freed.saturating_add(plan.release()?);
+            }
+            Ok(freed)
+        }
+
+        /// Re-allocate device workspace and re-upload plan tables on wake before resuming
+        /// serving. On any allocation failure, rolls back partially allocated buffers.
+        pub(crate) fn reallocate_device_buffers(&mut self) -> crate::Result<u64> {
+            let mut allocated = 0u64;
+            let result = (|| -> crate::Result<u64> {
+                for buf in self.workspace_buffers_mut() {
+                    allocated = allocated.saturating_add(buf.reallocate()?);
+                }
+                for plan in &mut self.dev_plans {
+                    allocated = allocated.saturating_add(plan.reallocate()?);
+                }
+                Ok(allocated)
+            })();
+            if let Err(err) = result {
+                if let Err(rollback_err) = self.release_device_buffers() {
+                    return Err(crate::Error::execution(
+                        crate::ExecutionError::Worker,
+                        format!(
+                            "failed to roll back GPU codec device buffers after {err}: {rollback_err}"
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
+            result
+        }
+
+        #[cfg(test)]
+        pub(crate) fn allocated_device_bytes(&self) -> u64 {
+            let workspace_bytes: usize = self
+                .workspace_buffers()
+                .into_iter()
+                .map(DeviceBuffer::allocated_bytes)
+                .sum();
             let plans_bytes: usize = self.dev_plans.iter().map(DevicePlan::allocated_bytes).sum();
-            (self.buf_a.bytes()
-                + self.buf_b.bytes()
-                + self.buf_c.bytes()
-                + self.d_chunk_words.bytes()
-                + self.d_chunk_pkt_offs.bytes()
-                + self.d_lane_u32s.bytes()
-                + self.d_lane_offs.bytes()
-                + self.d_copy_dst.bytes()
-                + self.d_copy_src.bytes()
-                + self.d_copy_len.bytes()
-                + self.d_crc_partials.bytes()
-                + self.d_crc_part_lens.bytes()
-                + self.d_scalars.bytes()
-                + self.d_batch_meta.bytes()
-                + plans_bytes) as u64
+            (workspace_bytes + plans_bytes) as u64
         }
 
         fn device_plan_index(&self, plan: &GpuPlan) -> Result<usize> {
@@ -960,66 +1166,69 @@ mod imp {
             Ok(f(unit, &self.h_pinned.bytes()[..used]))
         }
 
-        /// Verify stored CRC32 on GPU, decode a `GKV1/v2` packet on GPU, verify original CRC32 on
-        /// GPU, and scatter the verified bytes into the destination GPU cache planes.
-        #[allow(clippy::too_many_arguments)]
-        pub fn decode_to_device(
+        /// Copy a CPU-verified `GKV1/v2` packet and its header tables into pinned host
+        /// staging buffers without issuing any CUDA Copy Engine or kernel work.
+        pub fn stage_decode_unit(
             &mut self,
             plan: &GpuPlan,
+            prepared: &PreparedDecodeUnit,
             chunks: &[&[u8]],
-            spans: &[DeviceSpan],
-            stored_crc: u32,
-            original_crc: u32,
-            stream: &Stream,
-            event: &Event,
         ) -> Result<()> {
-            let total: usize = chunks.iter().map(|c| c.len()).sum();
-            if total < plan.metadata_bytes() || total > plan.max_packet() {
-                if crc32_chunks(chunks) != stored_crc {
-                    return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
-                }
-                return Err(invalid("invalid GKV1 packet length"));
-            }
             let nc = plan.num_chunks();
             let nm_usize = plan.num_mats();
             let total_lanes = nm_usize * 4;
             if nc > self.max_chunks || total_lanes > self.max_lanes {
                 return Err(invalid("GPU decode plan exceeds codec workspace capacity"));
             }
-
-            if crc32_chunks(chunks) != stored_crc {
-                return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
-            }
             {
-                let dst = &mut self.h_pinned.bytes_mut()[..total];
+                let dst = &mut self.h_pinned.bytes_mut()[..prepared.total];
                 let mut off = 0usize;
                 for c in chunks {
                     dst[off..off + c.len()].copy_from_slice(c);
                     off += c.len();
                 }
             }
-            let hdr = plan.parse_packet_header(&self.h_pinned.bytes()[..total])?;
+            let off_ch_words = nc * 4;
+            let off_lane_offs = nc * 8;
+            let off_lane_u32s = off_lane_offs + total_lanes * 4;
+            let meta = self.h_meta.bytes_mut();
+            write_u32s(&mut meta[0..nc * 4], &prepared.hdr.chunk_pkt_offs);
+            write_u32s(&mut meta[off_ch_words..off_lane_offs], &prepared.hdr.chunk_words);
+            write_u32s(&mut meta[off_lane_offs..off_lane_u32s], &prepared.hdr.lane_offs);
+            write_u16s(
+                &mut meta[off_lane_u32s..off_lane_u32s + total_lanes * 2],
+                &prepared.hdr.lane_u32s,
+            );
+            Ok(())
+        }
+
+        /// Upload a staged `GKV1/v2` packet, decode and verify original CRC32 on GPU,
+        /// and scatter verified bytes into the destination GPU cache planes.
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_staged_decode_unit(
+            &mut self,
+            plan: &GpuPlan,
+            prepared: &PreparedDecodeUnit,
+            spans: &[DeviceSpan],
+            original_crc: u32,
+            stream: &Stream,
+            event: &Event,
+        ) -> Result<()> {
+            let nc = plan.num_chunks();
+            let nm_usize = plan.num_mats();
+            let total_lanes = nm_usize * 4;
             let dp_idx = self.device_plan_index(plan)?;
+            let hdr = &prepared.hdr;
 
             unsafe {
                 stream
-                    .copy_htod_async(self.buf_a.ptr(), self.h_pinned.address() as _, total)
+                    .copy_htod_async(self.buf_a.ptr(), self.h_pinned.address() as _, prepared.total)
                     .map_err(io_err)?;
             }
 
             let off_ch_words = nc * 4;
             let off_lane_offs = nc * 8;
             let off_lane_u32s = off_lane_offs + total_lanes * 4;
-            {
-                let meta = self.h_meta.bytes_mut();
-                write_u32s(&mut meta[0..nc * 4], &hdr.chunk_pkt_offs);
-                write_u32s(&mut meta[off_ch_words..off_lane_offs], &hdr.chunk_words);
-                write_u32s(&mut meta[off_lane_offs..off_lane_u32s], &hdr.lane_offs);
-                write_u16s(
-                    &mut meta[off_lane_u32s..off_lane_u32s + total_lanes * 2],
-                    &hdr.lane_u32s,
-                );
-            }
 
             unsafe {
                 stream
@@ -1195,6 +1404,25 @@ mod imp {
             // 5. Scatter verified raw bytes from `buf_a` into destination GPU cache planes.
             self.transfer_spans(self.buf_a.ptr(), n, spans, false, stream)?;
             sync_stream(stream, event)
+        }
+
+        /// Verify stored CRC32 on CPU, decode a `GKV1/v2` packet on GPU, verify original CRC32 on
+        /// GPU, and scatter the verified bytes into the destination GPU cache planes.
+        #[cfg(all(test, feature = "runtime-core"))]
+        #[allow(clippy::too_many_arguments)]
+        pub fn decode_to_device(
+            &mut self,
+            plan: &GpuPlan,
+            chunks: &[&[u8]],
+            spans: &[DeviceSpan],
+            stored_crc: u32,
+            original_crc: u32,
+            stream: &Stream,
+            event: &Event,
+        ) -> Result<()> {
+            let prepared = PreparedDecodeUnit::prepare(plan, chunks, stored_crc)?;
+            self.stage_decode_unit(plan, &prepared, chunks)?;
+            self.execute_staged_decode_unit(plan, &prepared, spans, original_crc, stream, event)
         }
 
         fn transfer_spans_batch(
@@ -1778,12 +2006,77 @@ mod imp {
             self.encode_pages_batches_with(plan, &[(units, spans_per_page)], profile, stream, event, f)
         }
 
-        /// Verify stored CRC32 on GPU, decode a batch of `GKV1/v2` non-matrix page packets on GPU,
-        /// verify every original CRC32 on GPU, and scatter all verified pages into GPU KV cache.
-        #[allow(clippy::too_many_arguments)]
-        pub fn decode_pages_batch_to_device(
+        /// Stage a CPU-verified batch of `GKV1/v2` packets and their chunk directories
+        /// into pinned host buffers without issuing any CUDA Copy Engine or kernel work.
+        pub fn stage_decode_pages_batch(
             &mut self,
             plan: &GpuPlan,
+            prepared: &PreparedDecodeBatch,
+            packets: &[(&[&[u8]], u32, u32)],
+        ) -> Result<()> {
+            let batch = packets.len();
+            if batch == 0 {
+                return Ok(());
+            }
+            if batch != prepared.parsed.len()
+                || batch > self.page_batch_cap
+                || plan.num_mats() != 0
+                || plan.num_chunks() == 0
+            {
+                return Err(invalid("GPU page decode batch exceeds codec batch capacity"));
+            }
+            if self.batch_fns.is_none() {
+                return Err(invalid("loaded GPU codec cubin lacks batched page kernels"));
+            }
+            let nc = plan.num_chunks();
+            let total_chunks = nc * batch;
+            if total_chunks > self.max_chunks {
+                return Err(invalid("GPU batched decode exceeds chunk workspace capacity"));
+            }
+
+            for (p, &(chunks, _, _)) in packets.iter().enumerate() {
+                let start = prepared.pkt_offs[p] as usize;
+                let len = prepared.pkt_lens[p] as usize;
+                let dst = &mut self.h_pinned.bytes_mut()[start..start + len];
+                let mut pos = 0usize;
+                for c in chunks {
+                    dst[pos..pos + c.len()].copy_from_slice(c);
+                    pos += c.len();
+                }
+            }
+            {
+                let bm = self.h_batch_meta.bytes_mut();
+                write_u64s(
+                    &mut bm[BATCH_OFF_PKT_OFFS..BATCH_OFF_PKT_OFFS + batch * 8],
+                    &prepared.pkt_offs,
+                );
+                write_u64s(
+                    &mut bm[BATCH_OFF_PKT_LENS..BATCH_OFF_PKT_LENS + batch * 8],
+                    &prepared.pkt_lens,
+                );
+            }
+            let off_ch_words = total_chunks * 4;
+            {
+                let meta = self.h_meta.bytes_mut();
+                for (p, hdr) in prepared.parsed.iter().enumerate() {
+                    let base = p * nc * 4;
+                    write_u32s(&mut meta[base..base + nc * 4], &hdr.chunk_pkt_offs);
+                    write_u32s(
+                        &mut meta[off_ch_words + base..off_ch_words + base + nc * 4],
+                        &hdr.chunk_words,
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        /// Upload a staged batch of `GKV1/v2` packets, decode and verify every original
+        /// CRC32 on GPU, and scatter all verified pages into GPU KV cache.
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_staged_decode_pages_batch(
+            &mut self,
+            plan: &GpuPlan,
+            prepared: &PreparedDecodeBatch,
             packets: &[(&[&[u8]], u32, u32)],
             spans_per_page: &[Vec<DeviceSpan>],
             stream: &Stream,
@@ -1811,42 +2104,16 @@ mod imp {
             }
             let dp_idx = self.device_plan_index(plan)?;
 
-            // 1. Verify stored CRC32 on CPU before touching PCIe/VRAM, copy all `batch` packets
-            //    contiguously into `h_pinned`, and parse packet headers.
-            let mut pkt_offs = Vec::with_capacity(batch);
-            let mut pkt_lens = Vec::with_capacity(batch);
-            let mut parsed = Vec::with_capacity(batch);
-            let mut total_bytes = 0usize;
-            for &(chunks, stored_crc, _) in packets {
-                if crc32_chunks(chunks) != stored_crc {
-                    return Err(Error::new(ErrorKind::InvalidData, Checksum::Stored));
-                }
-                let len: usize = chunks.iter().map(|c| c.len()).sum();
-                if len < plan.metadata_bytes() || len > plan.max_packet() {
-                    return Err(invalid("invalid GKV1 packet length"));
-                }
-                pkt_offs.push(total_bytes as u64);
-                pkt_lens.push(len as u64);
-                let dst = &mut self.h_pinned.bytes_mut()[total_bytes..total_bytes + len];
-                let mut pos = 0usize;
-                for c in chunks {
-                    dst[pos..pos + c.len()].copy_from_slice(c);
-                    pos += c.len();
-                }
-                parsed.push(plan.parse_packet_header(&self.h_pinned.bytes()[total_bytes..total_bytes + len])?);
-                total_bytes += len;
-            }
-            {
-                let bm = self.h_batch_meta.bytes_mut();
-                write_u64s(&mut bm[BATCH_OFF_PKT_OFFS..BATCH_OFF_PKT_OFFS + batch * 8], &pkt_offs);
-                write_u64s(&mut bm[BATCH_OFF_PKT_LENS..BATCH_OFF_PKT_LENS + batch * 8], &pkt_lens);
-            }
-
-            // 2. Upload all verified packets (`buf_a`) + offsets/lens (`d_batch_meta`).
+            // Upload all staged packets (`buf_a`), batch metadata, and chunk directories.
             let d_pkt_offs = self.d_batch_meta.ptr() + BATCH_OFF_PKT_OFFS as u64;
+            let off_ch_words = total_chunks * 4;
             unsafe {
                 stream
-                    .copy_htod_async(self.buf_a.ptr(), self.h_pinned.address() as _, total_bytes)
+                    .copy_htod_async(
+                        self.buf_a.ptr(),
+                        self.h_pinned.address() as _,
+                        prepared.total_bytes,
+                    )
                     .map_err(io_err)?;
                 stream
                     .copy_htod_async(
@@ -1855,23 +2122,6 @@ mod imp {
                         BATCH_OFF_PKT_LENS + batch * 8,
                     )
                     .map_err(io_err)?;
-            }
-
-            // Pack all `batch * nc` chunk directories into `h_meta`.
-            let off_ch_words = total_chunks * 4;
-            {
-                let meta = self.h_meta.bytes_mut();
-                for (p, hdr) in parsed.into_iter().enumerate() {
-                    let base = p * nc * 4;
-                    write_u32s(&mut meta[base..base + nc * 4], &hdr.chunk_pkt_offs);
-                    write_u32s(
-                        &mut meta[off_ch_words + base..off_ch_words + base + nc * 4],
-                        &hdr.chunk_words,
-                    );
-                }
-            }
-
-            unsafe {
                 stream
                     .memset_d8_async(self.d_scalars.ptr() + 16, 0, 4)
                     .map_err(io_err)?;
@@ -2074,6 +2324,33 @@ mod imp {
             // 6. Scatter all verified pages from `buf_a` into destination GPU KV cache planes.
             self.transfer_spans_batch(self.buf_a.ptr(), n, spans_per_page, false, stream)?;
             sync_stream(stream, event)
+        }
+
+        /// Verify stored CRC32 on CPU, decode a batch of `GKV1/v2` non-matrix page packets on GPU,
+        /// verify every original CRC32 on GPU, and scatter all verified pages into GPU KV cache.
+        #[cfg(all(test, feature = "runtime-core"))]
+        #[allow(clippy::too_many_arguments)]
+        pub fn decode_pages_batch_to_device(
+            &mut self,
+            plan: &GpuPlan,
+            packets: &[(&[&[u8]], u32, u32)],
+            spans_per_page: &[Vec<DeviceSpan>],
+            stream: &Stream,
+            event: &Event,
+        ) -> Result<()> {
+            if packets.is_empty() {
+                return Ok(());
+            }
+            let prepared = PreparedDecodeBatch::prepare(plan, packets)?;
+            self.stage_decode_pages_batch(plan, &prepared, packets)?;
+            self.execute_staged_decode_pages_batch(
+                plan,
+                &prepared,
+                packets,
+                spans_per_page,
+                stream,
+                event,
+            )
         }
     }
 
@@ -2662,6 +2939,341 @@ mod imp {
                 .unwrap();
             assert_eq!(cpu_out, src);
         }
+
+        #[test]
+        fn live_cuda_gpu_codec_sleep_release_and_wake_reallocate_round_trips_bit_exact() {
+            if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+            {
+                return;
+            }
+            use std::collections::HashMap;
+            use std::sync::{Arc, Mutex};
+
+            let driver = Driver::load().expect("load CUDA driver");
+            let mut device = 0i32;
+            let mut ctx = std::ptr::null_mut();
+            let mut major = 0i32;
+            let mut minor = 0i32;
+            unsafe {
+                driver.check("cuInit", (driver.init)(0)).unwrap();
+                driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+                driver
+                    .check(
+                        "cuDeviceGetAttribute(MAJOR)",
+                        (driver.device_attribute)(&mut major, 75, device),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuDeviceGetAttribute(MINOR)",
+                        (driver.device_attribute)(&mut minor, 76, device),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuCtxCreate_v2",
+                        (driver.context_create)(&mut ctx, 0, device),
+                    )
+                    .unwrap();
+            }
+            struct CtxGuard<'a>(&'a Driver, crate::runtime_core::driver::Handle);
+            impl Drop for CtxGuard<'_> {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = (self.0.context_destroy)(self.1);
+                    }
+                }
+            }
+            let _ctx_guard = CtxGuard(&driver, ctx);
+
+            let nvcc = ["/opt/cuda/bin/nvcc", "/usr/local/cuda/bin/nvcc"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).exists())
+                .unwrap_or("nvcc");
+            let arch = if (major, minor) == (10, 3) {
+                format!("-arch=sm_{major}{minor}a")
+            } else {
+                format!("-arch=sm_{major}{minor}")
+            };
+            let unique = format!(
+                "flare-codec-sleep-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )
+            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+            let codec_cu = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../ignition/preparation/kv_codec_gpu.cu");
+            let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+            let out = std::process::Command::new(nvcc)
+                .args([
+                    "-cubin",
+                    "-O3",
+                    &arch,
+                    codec_cu.to_str().unwrap(),
+                    "-o",
+                    cubin_path.to_str().unwrap(),
+                ])
+                .output()
+                .expect("execute nvcc for kv_codec_gpu.cu");
+            assert!(
+                out.status.success(),
+                "nvcc failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let cubin = std::fs::read(&cubin_path).unwrap();
+            let _ = std::fs::remove_file(&cubin_path);
+
+            let stream = Stream::open_lowest_priority(ctx as usize, 0).unwrap();
+            let event = stream.blocking_event().unwrap();
+
+            // Distinct page_plan and row_plan so both DevicePlan tables and all 14 workspace
+            // buffers are released and re-uploaded across sleep/wake.
+            let page_fields = [
+                Field {
+                    offset: 0,
+                    length: 32_768,
+                    encoding: Encoding::Fp8Page512,
+                },
+                Field {
+                    offset: 32_768,
+                    length: 4096,
+                    encoding: Encoding::Bfloat16,
+                },
+                Field {
+                    offset: 36_864,
+                    length: 512,
+                    encoding: Encoding::Bytes,
+                },
+            ];
+            let page_total = 37_376usize.next_multiple_of(4096);
+            let page_plan = Plan::new(page_total, &page_fields).unwrap();
+            let page_gplan = GpuPlan::from_plan(&page_plan).unwrap();
+
+            let row_fields = [
+                Field {
+                    offset: 0,
+                    length: 65_536,
+                    encoding: Encoding::Float32Matrix128,
+                },
+                Field {
+                    offset: 65_536,
+                    length: 20 * 64,
+                    encoding: Encoding::Convolution20,
+                },
+            ];
+            let row_total = (65_536 + 20 * 64usize).next_multiple_of(4096);
+            let row_plan = Plan::new(row_total, &row_fields).unwrap();
+            let row_gplan = GpuPlan::from_plan(&row_plan).unwrap();
+            assert_ne!(page_gplan.id(), row_gplan.id());
+
+            let codec = Arc::new(Mutex::new(
+                GpuRankCodec::new(&page_gplan, &row_gplan, 4, &cubin, &stream, &event).unwrap(),
+            ));
+            let expected_bytes = codec.lock().unwrap().allocated_device_bytes();
+            assert!(expected_bytes > 0);
+
+            let shared: crate::offload::transfer::SharedGpuCodecs =
+                Arc::new(Mutex::new(HashMap::new()));
+            shared
+                .lock()
+                .unwrap()
+                .insert((ctx as usize, 0), Arc::downgrade(&codec));
+            let handle = crate::offload::GpuCodecSleepHandle::from_shared(shared);
+
+            let mut page_src = stream.mapped_host_buffer(page_total * 2).unwrap();
+            let mut page_dst = stream.mapped_host_buffer(page_total * 2).unwrap();
+            for (i, b) in page_src.bytes_mut().iter_mut().enumerate() {
+                *b = (((i * 7) / 13) % 29) as u8;
+            }
+            let page_src_addr = stream.mapped_address(&page_src).unwrap() as u64;
+            let page_dst_addr = stream.mapped_address(&page_dst).unwrap() as u64;
+            let page_src_spans = [
+                vec![DeviceSpan {
+                    device: page_src_addr,
+                    offset: 0,
+                    length: page_total,
+                }],
+                vec![DeviceSpan {
+                    device: page_src_addr + page_total as u64,
+                    offset: 0,
+                    length: page_total,
+                }],
+            ];
+            let page_dst_spans = [
+                vec![DeviceSpan {
+                    device: page_dst_addr,
+                    offset: 0,
+                    length: page_total,
+                }],
+                vec![DeviceSpan {
+                    device: page_dst_addr + page_total as u64,
+                    offset: 0,
+                    length: page_total,
+                }],
+            ];
+
+            let mut row_src = stream.mapped_host_buffer(row_total).unwrap();
+            let mut row_dst = stream.mapped_host_buffer(row_total).unwrap();
+            for c in 0..128 {
+                for r in 0..128 {
+                    let v = ((r as f32 * 0.019).sin() * (c as f32 * 0.011).cos()).to_bits();
+                    let idx = (c * 128 + r) * 4;
+                    row_src.bytes_mut()[idx..idx + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            for (i, b) in row_src.bytes_mut()[65_536..].iter_mut().enumerate() {
+                *b = ((i / 9) % 17) as u8;
+            }
+            let row_src_addr = stream.mapped_address(&row_src).unwrap() as u64;
+            let row_dst_addr = stream.mapped_address(&row_dst).unwrap() as u64;
+            let row_src_spans = [DeviceSpan {
+                device: row_src_addr,
+                offset: 0,
+                length: row_total,
+            }];
+            let row_dst_spans = [DeviceSpan {
+                device: row_dst_addr,
+                offset: 0,
+                length: row_total,
+            }];
+            let profile = [0x33u8; 32];
+            let units = [
+                PackedUnit {
+                    logical_index: 0,
+                    ..Default::default()
+                },
+                PackedUnit {
+                    logical_index: 1,
+                    ..Default::default()
+                },
+            ];
+
+            // 1. Pre-sleep batched page + row encode/decode round-trip.
+            let mut before_pages = Vec::new();
+            codec
+                .lock()
+                .unwrap()
+                .encode_pages_batch_with(
+                    &page_gplan,
+                    &units,
+                    &profile,
+                    &page_src_spans,
+                    &stream,
+                    &event,
+                    |u, b| before_pages.push((u, b.to_vec())),
+                )
+                .unwrap();
+            let (before_row_u, before_row_pkt) = codec
+                .lock()
+                .unwrap()
+                .encode_from_device_with(
+                    &row_gplan,
+                    PackedUnit::default(),
+                    &profile,
+                    &row_src_spans,
+                    &stream,
+                    &event,
+                    |u, b| (u, b.to_vec()),
+                )
+                .unwrap();
+            assert_eq!(before_pages.len(), 2);
+            assert_eq!(before_row_u.representation, Representation::Packet as i32);
+
+            // 2. Sleep release frees every workspace and plan buffer and stays idempotent.
+            let freed = handle.release_device_buffers().unwrap();
+            assert_eq!(freed, expected_bytes);
+            assert_eq!(codec.lock().unwrap().allocated_device_bytes(), 0);
+            assert_eq!(handle.release_device_buffers().unwrap(), 0);
+
+            // 3. Wake reallocation restores every workspace and plan table and stays idempotent.
+            let restored = handle.reallocate_device_buffers().unwrap();
+            assert_eq!(restored, expected_bytes);
+            assert_eq!(codec.lock().unwrap().allocated_device_bytes(), expected_bytes);
+            assert_eq!(handle.reallocate_device_buffers().unwrap(), 0);
+
+            // 4. Post-wake encode/decode matches pre-sleep bit-exact across both plans.
+            let mut after_pages = Vec::new();
+            codec
+                .lock()
+                .unwrap()
+                .encode_pages_batch_with(
+                    &page_gplan,
+                    &units,
+                    &profile,
+                    &page_src_spans,
+                    &stream,
+                    &event,
+                    |u, b| after_pages.push((u, b.to_vec())),
+                )
+                .unwrap();
+            assert_eq!(after_pages.len(), 2);
+            for i in 0..2 {
+                assert_eq!(after_pages[i].0.stored_crc, before_pages[i].0.stored_crc);
+                assert_eq!(after_pages[i].0.original_crc, before_pages[i].0.original_crc);
+                assert_eq!(after_pages[i].1, before_pages[i].1);
+            }
+            page_dst.bytes_mut().fill(0xA5);
+            let p0 = [after_pages[0].1.as_slice()];
+            let p1 = [after_pages[1].1.as_slice()];
+            let packets = [
+                (
+                    p0.as_slice(),
+                    after_pages[0].0.stored_crc,
+                    after_pages[0].0.original_crc,
+                ),
+                (
+                    p1.as_slice(),
+                    after_pages[1].0.stored_crc,
+                    after_pages[1].0.original_crc,
+                ),
+            ];
+            codec
+                .lock()
+                .unwrap()
+                .decode_pages_batch_to_device(&page_gplan, &packets, &page_dst_spans, &stream, &event)
+                .unwrap();
+            assert_eq!(page_dst.bytes(), page_src.bytes());
+
+            let (after_row_u, after_row_pkt) = codec
+                .lock()
+                .unwrap()
+                .encode_from_device_with(
+                    &row_gplan,
+                    PackedUnit::default(),
+                    &profile,
+                    &row_src_spans,
+                    &stream,
+                    &event,
+                    |u, b| (u, b.to_vec()),
+                )
+                .unwrap();
+            assert_eq!(after_row_u.stored_crc, before_row_u.stored_crc);
+            assert_eq!(after_row_u.original_crc, before_row_u.original_crc);
+            assert_eq!(after_row_pkt, before_row_pkt);
+            row_dst.bytes_mut().fill(0x5A);
+            codec
+                .lock()
+                .unwrap()
+                .decode_to_device(
+                    &row_gplan,
+                    &[&after_row_pkt],
+                    &row_dst_spans,
+                    after_row_u.stored_crc,
+                    after_row_u.original_crc,
+                    &stream,
+                    &event,
+                )
+                .unwrap();
+            assert_eq!(row_dst.bytes(), row_src.bytes());
+
+            // 5. Dropping the strong Arc prunes weak entries so GpuCodecSleepHandle does not extend
+            // codec lifetime past store teardown.
+            drop(codec);
+            assert_eq!(handle.release_device_buffers().unwrap(), 0);
+            assert_eq!(handle.reallocate_device_buffers().unwrap(), 0);
+        }
     }
 }
 
@@ -2670,6 +3282,16 @@ mod imp {
     use super::*;
     pub struct GpuRankCodec;
     impl GpuRankCodec {
+        pub(crate) fn release_device_buffers(&mut self) -> crate::Result<u64> {
+            Ok(0)
+        }
+        pub(crate) fn reallocate_device_buffers(&mut self) -> crate::Result<u64> {
+            Ok(0)
+        }
+        #[cfg(test)]
+        pub(crate) fn allocated_device_bytes(&self) -> u64 {
+            0
+        }
         pub fn new(
             _: &GpuPlan,
             _: &GpuPlan,
@@ -2723,6 +3345,33 @@ mod imp {
                 "GPU KV codec requires Linux",
             ))
         }
+        pub fn stage_decode_unit(
+            &mut self,
+            _: &GpuPlan,
+            _: &PreparedDecodeUnit,
+            _: &[&[u8]],
+        ) -> Result<()> {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_staged_decode_unit(
+            &mut self,
+            _: &GpuPlan,
+            _: &PreparedDecodeUnit,
+            _: &[DeviceSpan],
+            _: u32,
+            _: &Stream,
+            _: &Event,
+        ) -> Result<()> {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[cfg(test)]
         #[allow(clippy::too_many_arguments)]
         pub fn decode_to_device(
             &mut self,
@@ -2781,6 +3430,33 @@ mod imp {
                 "GPU KV codec requires Linux",
             ))
         }
+        pub fn stage_decode_pages_batch(
+            &mut self,
+            _: &GpuPlan,
+            _: &PreparedDecodeBatch,
+            _: &[(&[&[u8]], u32, u32)],
+        ) -> Result<()> {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_staged_decode_pages_batch(
+            &mut self,
+            _: &GpuPlan,
+            _: &PreparedDecodeBatch,
+            _: &[(&[&[u8]], u32, u32)],
+            _: &[Vec<DeviceSpan>],
+            _: &Stream,
+            _: &Event,
+        ) -> Result<()> {
+            Err(Error::new(
+                ErrorKind::Unsupported,
+                "GPU KV codec requires Linux",
+            ))
+        }
+        #[cfg(test)]
         #[allow(clippy::too_many_arguments)]
         pub fn decode_pages_batch_to_device(
             &mut self,
@@ -2799,3 +3475,5 @@ mod imp {
 }
 
 pub(crate) use imp::GpuRankCodec;
+pub(super) use PreparedDecodeBatch as PreparedGpuDecodeBatch;
+pub(super) use PreparedDecodeUnit as PreparedGpuDecodeUnit;

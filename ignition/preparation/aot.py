@@ -63,6 +63,7 @@ _NON_EXECUTION_B12X_ENV = frozenset({
     "B12X_ROCE_CACHE_DIR",
     "B12X_ROCE_GID_INDEX",
     "B12X_ROCE_HCA",
+    "B12X_ROCE_TRAFFIC_CLASS",
     "B12X_TIMING",
     "B12X_TIMING_THRESHOLD_MS",
 })
@@ -114,6 +115,42 @@ def _save_compiled_function(artifact, path):
         temporary.unlink(missing_ok=True)
 
 
+def _materialize_frozen_bundle(bundle, materialize_cubin):
+    """Atomically recover missing bundled companion files and publish selected cubins."""
+    from torch._inductor.triton_bundler import TritonBundler, TritonKernelArtifacts
+
+    real_artifacts = [
+        artifact for artifact in bundle.kernel_artifacts
+        if isinstance(artifact, TritonKernelArtifacts)
+    ]
+    if real_artifacts:
+        from torch._inductor.runtime.triton_heuristics import triton_cache_dir
+
+        from ignition.runtime_patches.static_triton import write_cubin_atomic
+        from .inductor_tuning import _cubin_location
+
+        selected_paths = {
+            Path(_cubin_location(result))
+            for tuner in bundle.static_autotuners
+            for result in tuner.kernel.compile_results
+        }
+        for artifacts in real_artifacts:
+            directory = Path(triton_cache_dir(artifacts.device)) / artifacts.kernel_hash
+            for artifact in artifacts.artifacts:
+                target = directory / artifact.filename
+                if target in selected_paths:
+                    continue
+                payload = artifact.payload
+                if artifact.filename.endswith(".json"):
+                    payload = payload.replace(
+                        TritonBundler._REPLACE_BYTES, str(directory).encode()
+                    )
+                write_cubin_atomic(target, payload)
+    for tuner in bundle.static_autotuners:
+        for result in tuner.kernel.compile_results:
+            materialize_cubin(result)
+
+
 def _load_inductor(data, original, *, frozen=False):
     runtime_patches.apply()
     from torch._functorch._aot_autograd.aot_autograd_result import deserialize_bundled_cache_entry
@@ -142,9 +179,7 @@ def _load_inductor(data, original, *, frozen=False):
 
         _sanitize_static_bundle(bundle, frozen=frozen)
         if frozen:
-            for tuner in bundle.static_autotuners:
-                for result in tuner.kernel.compile_results:
-                    _materialize_selected_cubin(result)
+            _materialize_frozen_bundle(bundle, _materialize_selected_cubin)
     serialized = (
         zlib.compress(pickle.dumps((entry, kernels, constants)), level=1)
         if _RETAIN_SERIALIZED.get()
@@ -973,8 +1008,17 @@ class BoundForward:
             release_unused(generation=0)
 
 
-def _composite_carry_bytes(stages, templates) -> int:
-    """Estimate peak persistent carry bytes live across stage boundaries."""
+_CACHING_ALLOCATOR_SMALL_SIZE = 1 << 20
+_CACHING_ALLOCATOR_BLOCK_ALIGN = 512
+
+
+def _composite_carry_bytes(stages, templates, *, large_only: bool = False) -> int:
+    """Estimate peak persistent carry bytes live across stage boundaries.
+
+    When ``large_only`` is True, exclude allocations ``<= 1 MiB`` (routed to PyTorch's
+    disjoint small-block pool) after dropping one largest allocation per multi-pool stage
+    so small-pool carries neither trigger nor inflate large-pool carry priming.
+    """
     begin_out = 0
     stem_out = 0
     max_body_out = 0
@@ -987,9 +1031,17 @@ def _composite_carry_bytes(stages, templates) -> int:
         if not allocs:
             continue
         if len(allocs) > 1:
-            out_bytes = sum(allocs) - max(allocs)
+            max_alloc = max(allocs)
+            if large_only:
+                out_bytes = (
+                    sum(size for size in allocs if size > _CACHING_ALLOCATOR_SMALL_SIZE)
+                    - (max_alloc if max_alloc > _CACHING_ALLOCATOR_SMALL_SIZE else 0)
+                )
+            else:
+                out_bytes = sum(allocs) - max_alloc
         else:
-            out_bytes = allocs[0] if allocs[0] <= (32 << 20) else 0
+            low = _CACHING_ALLOCATOR_SMALL_SIZE if large_only else 0
+            out_bytes = allocs[0] if low < allocs[0] <= (32 << 20) else 0
         if index == 0:
             begin_out = out_bytes
         elif index == 1:
@@ -1000,8 +1052,39 @@ def _composite_carry_bytes(stages, templates) -> int:
     total = begin_out + stem_out + max_body_out
     if total < (16 << 20):
         return total
-    # Add 2 MiB alignment slack; stream-local 32 MiB workspace is primed separately in capture.py.
+    # Add 2 MiB alignment slack; capture.py handles cuBLAS workspace isolation separately.
     return total + (2 << 20)
+
+
+def _composite_single_segment_bytes(stages, templates) -> int:
+    """Upper bound on one large-pool segment fitting a staged forward without a separate carry segment.
+
+    PyTorch's CUDACachingAllocator routes requests ``<= 1 MiB`` to a disjoint small-block pool
+    and splits large blocks from the front with 512-byte alignment. Even if every large-pool
+    allocation of every carry-producing stage remains pinned without coalescing, the suffix
+    ``[prefix, W)`` stays contiguously free for every subsequent stage whenever ``W`` is at
+    least the returned byte count. Covers Inductor-planned ``AllocationPool``s recorded in
+    ``_flare_pool_sizes`` under default single-stream ``CUDACachingAllocator`` settings
+    (``roundup_power2_divisions`` and ``max_split_size_mb`` unset), excluding unplanned
+    custom-op or side-stream allocations.
+    """
+    prefix = 0
+    peak = 0
+    last = len(stages) - 1
+    for index, stage in enumerate(stages):
+        allocs = templates[stage.template_key].capture_allocation_sizes
+        large_bytes = sum(
+            ((size + _CACHING_ALLOCATOR_BLOCK_ALIGN - 1) // _CACHING_ALLOCATOR_BLOCK_ALIGN)
+            * _CACHING_ALLOCATOR_BLOCK_ALIGN
+            for size in allocs
+            if size > _CACHING_ALLOCATOR_SMALL_SIZE
+        )
+        if not large_bytes:
+            continue
+        peak = max(peak, prefix + large_bytes)
+        if index < last and stage.writes != ():
+            prefix += large_bytes
+    return peak
 
 
 @dataclass
@@ -1015,6 +1098,8 @@ class CompiledCompositeForward:
     capture_allocation_sizes: tuple[int, ...]
     execution_identity: str | None = None
     carry_allocation_bytes: int = 0
+    large_carry_allocation_bytes: int | None = None
+    single_segment_allocation_bytes: int | None = None
 
     def __call__(self):
         slots = {}
@@ -1125,6 +1210,8 @@ class DeferredCompositeForward:
     before_run: object = None
     execution_identity: str | None = None
     carry_allocation_bytes: int = 0
+    large_carry_allocation_bytes: int | None = None
+    single_segment_allocation_bytes: int | None = None
 
     def prepare_capture(self):
         return 0
@@ -1162,6 +1249,8 @@ class DeferredCompositeForward:
             capture_allocation_sizes=self.capture_allocation_sizes,
             execution_identity=self.execution_identity,
             carry_allocation_bytes=self.carry_allocation_bytes,
+            large_carry_allocation_bytes=self.large_carry_allocation_bytes,
+            single_segment_allocation_bytes=self.single_segment_allocation_bytes,
         )
 
 
@@ -1935,6 +2024,8 @@ class ForwardCache:
                     size for tkey in grouped for size in templates[tkey].capture_allocation_sizes
                 )
             carry_bytes = _composite_carry_bytes(stages, templates)
+            large_carry_bytes = _composite_carry_bytes(stages, templates, large_only=True)
+            single_segment_bytes = _composite_single_segment_bytes(stages, templates)
             composite = CompiledCompositeForward(
                 owner=forward,
                 stages=stages,
@@ -1942,6 +2033,8 @@ class ForwardCache:
                 cache_hit=all_cached,
                 capture_allocation_sizes=composite_sizes,
                 carry_allocation_bytes=carry_bytes,
+                large_carry_allocation_bytes=large_carry_bytes,
+                single_segment_allocation_bytes=single_segment_bytes,
             )
             unique_bounds = tuple(templates.values())
             try:
@@ -1980,6 +2073,8 @@ class ForwardCache:
                 before_run=before_run,
                 execution_identity=composite.execution_identity,
                 carry_allocation_bytes=carry_bytes,
+                large_carry_allocation_bytes=large_carry_bytes,
+                single_segment_allocation_bytes=single_segment_bytes,
             )
             for bound in unique_bounds:
                 selections.release(bound)
@@ -2343,6 +2438,8 @@ class ForwardCache:
                     selections._check(failure)
                     coordinator.barrier(f"compiled warmup {name}", ranks)
                     carry_bytes = _composite_carry_bytes(stages, templates)
+                    large_carry_bytes = _composite_carry_bytes(stages, templates, large_only=True)
+                    single_segment_bytes = _composite_single_segment_bytes(stages, templates)
                     composite = CompiledCompositeForward(
                         owner=forward,
                         stages=stages,
@@ -2350,6 +2447,8 @@ class ForwardCache:
                         cache_hit=all_cached,
                         capture_allocation_sizes=sizes[name],
                         carry_allocation_bytes=carry_bytes,
+                        large_carry_allocation_bytes=large_carry_bytes,
+                        single_segment_allocation_bytes=single_segment_bytes,
                     )
                     unique_bounds = tuple(templates.values())
                     try:
@@ -2387,6 +2486,8 @@ class ForwardCache:
                                 before_run=call_before_run,
                                 execution_identity=composite.execution_identity,
                                 carry_allocation_bytes=carry_bytes,
+                                large_carry_allocation_bytes=large_carry_bytes,
+                                single_segment_allocation_bytes=single_segment_bytes,
                             )
                             for bound in unique_bounds:
                                 selections.release(bound)

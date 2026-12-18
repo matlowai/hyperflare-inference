@@ -279,6 +279,7 @@ fn images_preserve_reference_order_feature_spans_and_message_endpoints() {
     inkling.config.contract.vision = crate::model::VisionCapabilities {
         feature_slots: 4, max_images: 4, features_per_request: 16384,
         patches_per_feature: 4, patch_capacities: vec![65536],
+        patch_features: 0,
     };
     let processor = ImageProcessor::load(ImageSettings::PaddedGrid {}, ImageLimits {
         max_images: 4, max_patches_per_image: 65536, max_total_patches: 65536,
@@ -413,4 +414,234 @@ fn thinking_budget_prepares_content_headers_cut() {
         .unwrap();
     assert!(uncapped.prompt.reasoning_cut.is_none());
     assert_eq!(uncapped.prompt.max_new_tokens, 64);
+}
+
+#[test]
+fn prepare_validated_inference_configures_tml_frame_guard_from_effort_and_ignore_eos() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SERIAL: AtomicUsize = AtomicUsize::new(0);
+    let directory = std::env::temp_dir().join(format!(
+        "flare-tml-req-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    // Byte-level BPE tokenizer covering ASCII printable bytes (with ByteLevel space 'Ġ') + TMLv0 specials.
+    let vocab: tokenizers::models::bpe::Vocab = (0x21u8..=0x7eu8)
+        .map(|byte| (byte as char).to_string())
+        .chain(["Ġ".to_owned(), "Ċ".to_owned(), "ĉ".to_owned()])
+        .enumerate()
+        .map(|(id, token)| (token, id as u32))
+        .collect();
+    let mut tokenizer = tokenizers::Tokenizer::new(
+        tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap(),
+    );
+    tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+    let specials = [
+        "<|begin_of_text|>",
+        "<|message_system|>",
+        "<|message_user|>",
+        "<|message_model|>",
+        "<|message_tool|>",
+        "<|content_text|>",
+        "<|content_thinking|>",
+        "<|content_invoke_tool_json|>",
+        "<|content_invoke_tool_text|>",
+        "<|content_tool_error|>",
+        "<|content_xml|>",
+        "<|content_image|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+        "<|extra_eos|>",
+    ];
+    tokenizer
+        .add_special_tokens(
+            specials
+                .iter()
+                .map(|&s| tokenizers::AddedToken::from(s, true)),
+        )
+        .unwrap();
+    let extra_eos = tokenizer.token_to_id("<|extra_eos|>").unwrap();
+    let turn_end = tokenizer
+        .token_to_id("<|content_model_end_sampling|>")
+        .unwrap();
+    let model_tok = tokenizer.token_to_id("<|message_model|>").unwrap();
+    let think_tok = tokenizer.token_to_id("<|content_thinking|>").unwrap();
+    let text_tok = tokenizer.token_to_id("<|content_text|>").unwrap();
+
+    let tok_path = directory.join("tokenizer.json");
+    let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+    std::fs::write(&tok_path, &tok_bytes).unwrap();
+    let sha256 = format!("{:x}", Sha256::digest(&tok_bytes));
+    let settings: FrontendSettings = serde_json::from_value(json!({
+        "prompt_encoder": 3,
+        "tokenizer": {},
+        "eos_token_ids": [turn_end, extra_eos],
+    }))
+    .unwrap();
+    let frontend = Frontend::load_with_settings(
+        FrontendAssets {
+            tokenizer: Asset {
+                path: tok_path.clone(),
+                sha256: sha256.clone(),
+                range: None,
+            },
+            tokens: Default::default(),
+            chat_template: None,
+        },
+        json!({"add_generation_prompt": true})
+            .as_object()
+            .unwrap()
+            .clone(),
+        &settings,
+    )
+    .unwrap();
+    let frontend_think_off = Frontend::load_with_settings(
+        FrontendAssets {
+            tokenizer: Asset {
+                path: tok_path,
+                sha256,
+                range: None,
+            },
+            tokens: Default::default(),
+            chat_template: None,
+        },
+        json!({"add_generation_prompt": true, "enable_thinking": false})
+            .as_object()
+            .unwrap()
+            .clone(),
+        &settings,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&directory).unwrap();
+
+    let mut config = support::model_config(crate::model::testing::metadata());
+    config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+    config.contract.input_vocabulary = config.contract.vocabulary;
+    config.contract.vision.max_images = 0;
+    let contracts =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/contracts");
+    let frontend_contracts: Value =
+        serde_json::from_slice(&std::fs::read(contracts.join("inkling2_frontend.json")).unwrap())
+            .unwrap();
+    config.contract.frontend = serde_json::from_value(frontend_contracts["text"].clone()).unwrap();
+    config.contract.frontend.rejected_tokens.clear();
+    config.eos_token_ids = vec![turn_end, extra_eos];
+    let compiler = crate::grammar::GrammarCompiler::new(
+        frontend.tokenizer(),
+        config.contract.vocabulary,
+        &config.eos_token_ids,
+        &crate::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend).unwrap(),
+    )
+    .unwrap();
+    let prepare = |mut body: Value| {
+        body["model"] = json!(config.model_id);
+        let decoded = decode(Protocol::Chat, body, false).unwrap();
+        prepare_validated_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+            None,
+        )
+        .unwrap()
+    };
+
+    // 1. Default effort (0.9) with no tools -> allow_thinking=true, allow_tools=false.
+    let default_req = prepare(json!({
+        "messages": [{"role": "user", "content": "hi"}]
+    }));
+    let guard = default_req.prompt.tml_guard.as_ref().unwrap();
+    assert!(guard.allows_thinking());
+    assert!(!guard.allows_tools());
+
+    // 2. enable_thinking: false -> allow_thinking=false, singleton InjectToken(TEXT) on THINK.
+    let no_think = prepare(json!({
+        "chat_template_kwargs": {"enable_thinking": false},
+        "messages": [{"role": "user", "content": "hi"}]
+    }));
+    let mut guard = no_think.prompt.tml_guard.unwrap();
+    assert!(!guard.allows_thinking());
+    assert!(!guard.allows_tools());
+    assert_eq!(guard.check(model_tok), crate::output::tml::TmlGuardDecision::Allow);
+    assert_eq!(
+        guard.check(think_tok),
+        crate::output::tml::TmlGuardDecision::InjectToken(text_tok)
+    );
+
+    // 3. reasoning_effort: "none" with tools -> allow_thinking=false, allow_tools=true.
+    let tools = json!([{"type": "function", "function": {"name": "lookup",
+        "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]);
+    let none_effort = prepare(json!({
+        "chat_template_kwargs": {"reasoning_effort": "none"},
+        "tools": tools,
+        "messages": [{"role": "user", "content": "hi"}]
+    }));
+    let guard = none_effort.prompt.tml_guard.as_ref().unwrap();
+    assert!(!guard.allows_thinking());
+    assert!(guard.allows_tools());
+
+    // 4. tool_choice: "none" disables tools in the guard.
+    let tc_none = prepare(json!({
+        "tools": tools,
+        "tool_choice": "none",
+        "messages": [{"role": "user", "content": "hi"}]
+    }));
+    assert!(!tc_none.prompt.tml_guard.as_ref().unwrap().allows_tools());
+
+    // 5. ignore_eos: true passes empty eos_ids so extra EOS does not close the guard.
+    let ignore_eos_req = prepare(json!({
+        "ignore_eos": true,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "messages": [{"role": "user", "content": "hi"}]
+    }));
+    let mut guard = ignore_eos_req.prompt.tml_guard.unwrap();
+    assert_eq!(guard.check(model_tok), crate::output::tml::TmlGuardDecision::Allow);
+    // extra_eos is NOT treated as EOS when ignore_eos=true, so it is caught as an illegal header!
+    assert_eq!(
+        guard.check(extra_eos),
+        crate::output::tml::TmlGuardDecision::InjectToken(text_tok)
+    );
+
+    // 6. Structured grammar requests do not attach a TML frame guard.
+    let structured = prepare(json!({
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "user", "content": "hi"}]
+    }));
+    assert!(structured.prompt.grammar.is_some());
+    assert!(structured.prompt.tml_guard.is_none());
+
+    // 7. Server template_defaults enable_thinking: false propagates into TmlFrameGuard
+    //    even when the per-request payload omits thinking options.
+    let mut default_off_body = json!({
+        "model": config.model_id,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    default_off_body["model"] = json!(config.model_id);
+    let decoded_off = decode(Protocol::Chat, default_off_body, false).unwrap();
+    let default_off_req = prepare_validated_inference(
+        &frontend_think_off,
+        None,
+        &compiler,
+        &config,
+        &decoded_off.request,
+        0,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut guard = default_off_req.prompt.tml_guard.unwrap();
+    assert!(!guard.allows_thinking());
+    assert_eq!(guard.check(model_tok), crate::output::tml::TmlGuardDecision::Allow);
+    assert_eq!(
+        guard.check(think_tok),
+        crate::output::tml::TmlGuardDecision::InjectToken(text_tok)
+    );
 }

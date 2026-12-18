@@ -346,6 +346,7 @@ impl ModelRuntime {
                 Vec::new()
             },
             spans: Vec::new(),
+            ..Default::default()
         };
         let prompt = Prompt {
             tokens,
@@ -367,7 +368,9 @@ impl ModelRuntime {
             stop_strings: Vec::new(),
             grammar: None,
             grammar_reasoning: None,
+            tml_guard: None,
             ignore_eos: true,
+            cache_salt: None,
             logprobs: false,
             internal_logprobs: false,
             logprob_token_ids: Vec::new(),
@@ -853,6 +856,7 @@ impl<'a> Worker<'a> {
                         prompt_score_end: 0,
                         prompt_scored: 0,
                         prompt,
+                        derived_cache_salt: None,
                         events,
                         admission: Mutex::new(Some(admission)),
                         first_token: std::cell::Cell::new(Some(first_token)),
@@ -861,6 +865,7 @@ impl<'a> Worker<'a> {
                         outcome,
                         metrics,
                         observation: None,
+                        timings: std::cell::Cell::new(super::RequestTimings::default()),
                         host_lookup: false,
                         readmitted: false,
                         blocked: None,
@@ -872,6 +877,8 @@ impl<'a> Worker<'a> {
                         restore_wait: RestoreWait::default(),
                         grammar_reasoning_mode: None,
                         parked_synthetic_handle: None,
+                        one_shot_mask: None,
+                        fanout_leader: None,
                         pending_extract: Some(PendingKvExtract {
                             brick_id,
                             primer_len,
@@ -2541,14 +2548,17 @@ impl<'a> Worker<'a> {
                     .prompt
                     .grammar
                     .is_some();
-            self.park_with_tokens(
+            self.park_with_tokens_inner(
                 slot,
                 tokens,
+                None,
                 park.emitted,
                 remaining,
                 false,
                 close_grammar.then_some(false),
                 drop_reasoning,
+                false,
+                None,
             )?;
         }
         Ok(())
@@ -2601,6 +2611,7 @@ impl<'a> Worker<'a> {
             None,
             false,
             true,
+            None,
         )?;
         Ok(rebased)
     }
@@ -2663,6 +2674,7 @@ impl<'a> Worker<'a> {
             None,
             false,
             true,
+            None,
         )?;
         Ok(rewound)
     }
@@ -2713,14 +2725,17 @@ impl<'a> Worker<'a> {
         }
         let mut tokens = live.tokens()[..park.exact_len].to_vec();
         tokens.push(park.replacement);
-        self.park_with_tokens(
+        self.park_with_tokens_inner(
             slot,
             tokens,
+            None,
             park.emitted,
             park.remaining,
             publish_terminal,
             None,
             false,
+            false,
+            None,
         )
     }
 
@@ -3400,6 +3415,7 @@ impl<'a> Worker<'a> {
             let total_generated = active.carried.generated_tokens + generated;
             incoming.prompt.sampling.seed = continuation_seed(seed, total_generated);
             let parked = Parked {
+                swapped: None,
                 checkpoint_accounting,
                 last_token: active.last_token,
                 stops: active.stops,
@@ -3787,6 +3803,7 @@ impl<'a> Worker<'a> {
         let total_generated = active.carried.generated_tokens + generated;
         incoming.prompt.sampling.seed = continuation_seed(seed, total_generated);
         let parked = Parked {
+            swapped: None,
             checkpoint_accounting,
             last_token: active.last_token,
             stops: active.stops,

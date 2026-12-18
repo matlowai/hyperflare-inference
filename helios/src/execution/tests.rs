@@ -165,6 +165,8 @@ pub(super) fn manifest() -> ExecutionManifest {
         },
     ];
     let graph = GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: 0, packed_token_capacity: 0,
+        output_bindings: vec![],
+        grammar_delivery: false,
         name: "decode4".into(),
         kind: GraphKind::Decode,
         sampling_mode: SamplingMode::General,
@@ -193,7 +195,9 @@ pub(super) fn manifest() -> ExecutionManifest {
     };
     ExecutionManifest { completion_token_capacity: 16, tuning_graphs: vec![], persistent_workers: vec![],
         engram: None,
+        grammar_delivery: None,
         collectives: None,
+        async_transfers: None,
         cache: None,
         offload: None,
         abi_version: ABI_VERSION,
@@ -203,7 +207,9 @@ pub(super) fn manifest() -> ExecutionManifest {
         input_frame_bytes: 48,
         buffers,
         graphs: vec![graph],
-        peer_copy_graphs: vec![],
+        async_transfer_channels: 0,
+        queued_upload_module: None,
+        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
     }
 }
 
@@ -1024,7 +1030,7 @@ fn packed_combined_peer_agreement_checks_the_complete_committed_vector() {
     vector.offered_drafts = 1;
     let record = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(vector), ..Default::default() };
-    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let completion = || FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], video_outputs: Vec::new(), fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![record.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     for mutation in 0..5 {
         let root = completion(); let mut peer = completion();
@@ -1046,7 +1052,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
     let active = CompletionRecord { generation: 1, submission_sequence: 1, consumed_tokens: 65,
         token_id: -1, status: 1, vector: Some(TokenVector { verification_width: 6, tokens: vec![-1; 16], ..Default::default() }),
         ..Default::default() };
-    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, fence: crate::cache::Fence(1), graph_index: 0,
+    let mut root = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], video_outputs: Vec::new(), fence: crate::cache::Fence(1), graph_index: 0,
         records: vec![active.clone(); 4].into(), timing: Default::default(), logprobs: None, proposal_confidence: None };
     root.records[3].status = 0;
     let mut peer_records = root.records.clone();
@@ -1060,7 +1066,7 @@ fn packed_combined_peer_agreement_ignores_only_undefined_inactive_vector_payload
         let bytes: Vec<_> = records.iter().flat_map(|r| r.fields()).flat_map(i64::to_le_bytes).collect();
         transport::decode_records(&bytes, crate::cache::Fence(1), 4, VECTOR_RECORD_FIELDS).unwrap();
     }
-    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, records: peer_records, fence: root.fence, graph_index: root.graph_index,
+    let mut peer = FrameCompletion { speculative_survival: None, prompt_logprobs: None, outputs: vec![], video_outputs: Vec::new(), records: peer_records, fence: root.fence, graph_index: root.graph_index,
         timing: Default::default(), logprobs: None, proposal_confidence: None };
     parallel::agree_speculative(&root, &peer).unwrap();
     peer.records[3].generation += 1;
@@ -1506,4 +1512,808 @@ fn packed_prefill_manifest_validation_enforces_geometry_and_excludes_scored_pref
             "expected invalid packed prefill ({kind:?}, B={batch}, W={width}, P={packed}, D={drafts}) to fail"
         );
     }
+}
+
+#[test]
+fn output_readback_manifest_validation_checks_generic_bindings_drain_and_overlaps() {
+    assert_eq!(GraphKind::try_from("diffusion_encode").unwrap(), GraphKind::DiffusionEncode);
+    assert_eq!(GraphKind::try_from("diffusion_denoise").unwrap(), GraphKind::DiffusionDenoise);
+    assert_eq!(GraphKind::try_from("diffusion_decode").unwrap(), GraphKind::DiffusionDecode);
+    assert!(GraphKind::DiffusionEncode.is_diffusion());
+    assert!(GraphKind::DiffusionDenoise.is_diffusion());
+    assert!(GraphKind::DiffusionDecode.is_diffusion());
+    assert!(!GraphKind::Decode.is_diffusion());
+    assert!(!GraphKind::DiffusionEncode.pipelines());
+    assert!(GraphKind::DiffusionDenoise.pipelines());
+    assert!(!GraphKind::DiffusionDecode.pipelines());
+    assert!(crate::model::contract::GraphOperation::try_from(GraphKind::DiffusionEncode).is_ok());
+    assert!(crate::model::contract::GraphOperation::try_from(GraphKind::DiffusionDenoise).is_ok());
+    assert!(crate::model::contract::GraphOperation::try_from(GraphKind::DiffusionDecode).is_ok());
+    assert_eq!(checked_output_readback_bytes(1024, 2), Some(2048));
+    assert_eq!(checked_output_readback_bytes(0, 2), None);
+    assert_eq!(checked_output_readback_bytes(1024, 0), None);
+    assert_eq!(checked_output_readback_bytes(usize::MAX, 2), None);
+
+    let mut base = manifest();
+    let payload_bytes = 2 * 64 * 64 * 3;
+    let sidecar_bytes = 2 * 32 * 4;
+    base.buffers.push(BufferDescriptor {
+        name: "out_primary".into(),
+        address: 0x10_0000,
+        nbytes: payload_bytes,
+        dtype: Dtype::Uint8,
+        shape: vec![2, 64, 64, 3],
+        strides: vec![64 * 64 * 3, 64 * 3, 3, 1],
+    });
+    base.buffers.push(BufferDescriptor {
+        name: "out_sidecar".into(),
+        address: 0x20_0000,
+        nbytes: sidecar_bytes,
+        dtype: Dtype::Float32,
+        shape: vec![2, 32],
+        strides: vec![32, 1],
+    });
+    let reserved = base.graphs[0].input_bindings[..2].to_vec();
+    base.graphs = vec![
+        GraphDescriptor {
+            name: "encode_b2".into(),
+            kind: GraphKind::DiffusionEncode,
+            handle: 1,
+            batch_capacity: 2,
+            token_capacity: 128,
+            output_bindings: vec![],
+            input_bindings: reserved.clone(),
+            ..base.graphs[0].clone()
+        },
+        GraphDescriptor {
+            name: "denoise_b2_t1024".into(),
+            kind: GraphKind::DiffusionDenoise,
+            handle: 2,
+            batch_capacity: 2,
+            token_capacity: 1024,
+            output_bindings: vec![],
+            input_bindings: reserved.clone(),
+            ..base.graphs[0].clone()
+        },
+        GraphDescriptor {
+            name: "decode_b2_t1024".into(),
+            kind: GraphKind::DiffusionDecode,
+            handle: 3,
+            batch_capacity: 2,
+            token_capacity: 1024,
+            output_bindings: vec![
+                OutputReadback {
+                    buffer_name: "out_primary".into(),
+                    rank_zero_only: true,
+                },
+                OutputReadback {
+                    buffer_name: "out_sidecar".into(),
+                    rank_zero_only: false,
+                },
+            ],
+            input_bindings: reserved.clone(),
+            ..base.graphs[0].clone()
+        },
+    ];
+    base.validate().unwrap();
+    assert!(base.graphs[1].can_pipeline());
+    assert!(!base.graphs[2].can_pipeline());
+    assert_eq!(base.max_output_readback_bytes(true).unwrap(), payload_bytes + sidecar_bytes);
+    assert_eq!(base.max_output_readback_bytes(false).unwrap(), sidecar_bytes);
+
+    // Non-decode graphs (including DiffusionDenoise) may declare output_bindings and lose pipelining structurally.
+    let mut preview = base.clone();
+    preview.graphs[1].output_bindings.push(OutputReadback {
+        buffer_name: "out_sidecar".into(),
+        rank_zero_only: true,
+    });
+    preview.validate().unwrap();
+    assert!(!preview.graphs[1].can_pipeline());
+
+    // DiffusionDecode requires at least one output binding.
+    let mut bad = base.clone();
+    bad.graphs[2].output_bindings.clear();
+    assert!(bad.validate().is_err());
+
+    // Duplicate or empty output bindings are rejected.
+    let mut bad = base.clone();
+    bad.graphs[2].output_bindings.push(OutputReadback {
+        buffer_name: "out_primary".into(),
+        rank_zero_only: true,
+    });
+    assert!(bad.validate().is_err());
+
+    let mut bad = base.clone();
+    bad.graphs[2].output_bindings[0].buffer_name.clear();
+    assert!(bad.validate().is_err());
+
+    // Leading dimension of any output binding must equal graph.batch_capacity.
+    let mut bad = base.clone();
+    bad.buffers.push(BufferDescriptor {
+        name: "out_wrong_batch".into(),
+        address: 0x30_0000,
+        nbytes: 64 * 64 * 3,
+        dtype: Dtype::Uint8,
+        shape: vec![1, 64, 64, 3],
+        strides: vec![64 * 64 * 3, 64 * 3, 3, 1],
+    });
+    bad.graphs[2].output_bindings = vec![OutputReadback {
+        buffer_name: "out_wrong_batch".into(),
+        rank_zero_only: true,
+    }];
+    assert!(bad.validate().is_err());
+
+    // Reserved transport buffers cannot be bound as output readbacks.
+    let mut bad = base.clone();
+    bad.graphs[2].output_bindings = vec![OutputReadback {
+        buffer_name: "completion_records".into(),
+        rank_zero_only: true,
+    }];
+    assert!(bad.validate().is_err());
+
+    // Host input bindings cannot reference an output readback buffer.
+    let mut bad = base.clone();
+    bad.input_frame_bytes = 64 + payload_bytes;
+    bad.graphs[0].input_bindings.push(InputBinding {
+        buffer_name: "out_primary".into(),
+        host_offset: 64,
+        nbytes: payload_bytes,
+    });
+    assert!(bad.validate().is_err());
+
+    // Tuning outputs cannot overlap an output readback buffer.
+    let mut bad = base.clone();
+    bad.buffers.push(BufferDescriptor {
+        name: "tune_status".into(),
+        address: 0x40_0000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    bad.tuning_graphs.push(TuningGraphDescriptor {
+        name: "tuner".into(),
+        handle: 0x50_0000,
+        outputs: vec!["out_primary".into()],
+        status_buffer: "tune_status".into(),
+    });
+    assert!(bad.validate().is_err());
+
+    // Parallel wire layout distinguishes output_bindings names and rank_zero_only flags.
+    let layout_base = parallel::wire::layout(&base);
+    let mut changed_flag = base.clone();
+    changed_flag.graphs[2].output_bindings[0].rank_zero_only = false;
+    assert_ne!(layout_base, parallel::wire::layout(&changed_flag));
+    let mut changed_buf = base.clone();
+    changed_buf.graphs[2].output_bindings[0].buffer_name = "out_other".into();
+    assert_ne!(layout_base, parallel::wire::layout(&changed_buf));
+
+    // Bindings copied on every rank are distinct from those only rank zero copies.
+    assert_eq!(
+        base.graphs[2]
+            .all_rank_output_bindings()
+            .map(|binding| binding.buffer_name.as_str())
+            .collect::<Vec<_>>(),
+        ["out_sidecar"]
+    );
+}
+
+#[test]
+fn mixed_graph_sampling_rows_and_grammar_delivery_validation_cover_decode_only_cohorts() {
+    let mut base = manifest();
+    let req_cap = base.request_capacity();
+    let commit_cap = base.completion_token_capacity;
+    let mask_words = 4;
+
+    // Mixed(B=4, W=6, prefill=64): decode-only cohorts need B * W = 24 sampling rows,
+    // not 1 + (B - 1) * W = 19.
+    let mut mixed = base.graphs[0].clone();
+    mixed.name = "mixed_b4_w6_p64".into();
+    mixed.handle = 0x7777;
+    mixed.kind = GraphKind::Mixed;
+    mixed.batch_capacity = 4;
+    mixed.token_capacity = 6;
+    mixed.draft_tokens = 0;
+    mixed.prefill_capacity = 64;
+    mixed.packed_token_capacity = 0;
+    mixed.grammar_delivery = true;
+    assert_eq!(mixed.sampling_rows(), 24);
+
+    base.buffers.push(BufferDescriptor {
+        name: "prefill_row".into(),
+        address: 0x30_0000,
+        nbytes: 4,
+        dtype: Dtype::Int32,
+        shape: vec![1],
+        strides: vec![1],
+    });
+    let prefill_row_offset = base.input_frame_bytes;
+    mixed.input_bindings.push(InputBinding {
+        buffer_name: "prefill_row".into(),
+        host_offset: prefill_row_offset,
+        nbytes: 4,
+    });
+    base.input_frame_bytes = prefill_row_offset + 8;
+    base.graphs.push(mixed);
+
+    let attach_grammar = |m: &mut ExecutionManifest, max_packed_rows: usize| {
+        let controller = crate::grammar_delivery::Controller::new_for_test(
+            crate::grammar_delivery::Descriptor {
+                mailbox_buffer: "grammar_proposal_mailbox".into(),
+                row_mask_index_buffer: "grammar_row_mask_index".into(),
+                masks_buffer: "grammar_masks".into(),
+                ready_event: "grammar_ready".into(),
+                max_packed_rows,
+                mask_words,
+                commit_token_capacity: commit_cap,
+                readiness_interval: None,
+            },
+            req_cap,
+            commit_cap,
+        )
+        .unwrap();
+        m.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller,
+            event: 0x1234,
+        });
+        let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_proposal_mailbox".into(),
+            address: 0x40_0000,
+            nbytes: mb_words * 8,
+            dtype: Dtype::Int64,
+            shape: vec![mb_words],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_row_mask_index".into(),
+            address: 0x50_0000,
+            nbytes: max_packed_rows * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_masks".into(),
+            address: 0x60_0000,
+            nbytes: max_packed_rows * mask_words * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows, mask_words],
+            strides: vec![mask_words, 1],
+        });
+    };
+
+    // max_packed_rows = 19 (1 + 3 * 6) must be rejected.
+    let mut undersized = base.clone();
+    attach_grammar(&mut undersized, 19);
+    let err = undersized
+        .validate()
+        .expect_err("Mixed grammar_delivery graph must reject max_packed_rows < B * W")
+        .to_string();
+    assert!(err.contains("24"), "unexpected error: {err}");
+
+    // max_packed_rows = 24 (4 * 6) is accepted.
+    let mut sized = base;
+    attach_grammar(&mut sized, 24);
+    sized.validate().unwrap();
+}
+
+#[test]
+fn grammar_delivery_manifest_rejects_overlapping_engram_readiness_interval() {
+    use crate::engram::{Binding, Index, Plane, Shared, Table};
+
+    let make_manifest = |readiness_intervals: usize, grammar_interval: usize| {
+        let mut m = manifest();
+        let req_cap = m.request_capacity();
+        let commit_cap = m.completion_token_capacity;
+        let max_packed_rows = 8;
+        let mask_words = 4;
+        let shared = Shared::layout_fixture(
+            Index {
+                tables: vec![Table {
+                    layer: 1,
+                    planes: crate::engram::Planes::two(
+                        Plane::single(0, 0, 25600, 256),
+                        Plane::single(0, 0, 800, 8),
+                    ),
+                    partition: None,
+                    heads: 24,
+                    per_rank: false,
+                    weights: "weights".into(),
+                    scales: Some("scales".into()),
+                    hashes: "hashes".into(),
+                    event: "ready".into(),
+                    request: Some("requests".into()),
+                    prefetch: None,
+                }],
+            },
+            1,
+        );
+        m.engram = Some(Binding {
+            shared,
+            rank: 0,
+            events: vec![0x5555],
+        });
+        let controller = crate::grammar_delivery::Controller::new_for_test(
+            crate::grammar_delivery::Descriptor {
+                mailbox_buffer: "grammar_proposal_mailbox".into(),
+                row_mask_index_buffer: "grammar_row_mask_index".into(),
+                masks_buffer: "grammar_masks".into(),
+                ready_event: "grammar_ready".into(),
+                max_packed_rows,
+                mask_words,
+                commit_token_capacity: commit_cap,
+                readiness_interval: Some(grammar_interval),
+            },
+            req_cap,
+            commit_cap,
+        )
+        .unwrap();
+        m.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller,
+            event: 0x1234,
+        });
+        let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_proposal_mailbox".into(),
+            address: 0x40_0000,
+            nbytes: mb_words * 8,
+            dtype: Dtype::Int64,
+            shape: vec![mb_words],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_row_mask_index".into(),
+            address: 0x50_0000,
+            nbytes: max_packed_rows * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows],
+            strides: vec![1],
+        });
+        m.buffers.push(BufferDescriptor {
+            name: "grammar_masks".into(),
+            address: 0x60_0000,
+            nbytes: max_packed_rows * mask_words * 4,
+            dtype: Dtype::Int32,
+            shape: vec![max_packed_rows, mask_words],
+            strides: vec![mask_words, 1],
+        });
+        let cols = readiness_intervals * 3;
+        m.buffers.push(BufferDescriptor {
+            name: "readiness_timestamps".into(),
+            address: 0x70_0000,
+            nbytes: 2 * cols * 8,
+            dtype: Dtype::Int64,
+            shape: vec![2, cols],
+            strides: vec![cols, 1],
+        });
+        m
+    };
+
+    // Overlapping interval 0 (engram uses interval 0) must be rejected.
+    let err = make_manifest(2, 0)
+        .validate()
+        .expect_err("grammar readiness_interval overlapping engram must fail")
+        .to_string();
+    assert!(err.contains("engram"), "unexpected error: {err}");
+
+    // Extra unused intervals beyond engram + grammar must be rejected.
+    assert!(make_manifest(3, 1).validate().is_err());
+
+    // Interval 1 with 2 total intervals (1 engram + 1 grammar) is accepted.
+    make_manifest(2, 1).validate().unwrap();
+}
+
+#[test]
+fn video_outputs_require_rank_zero_output_binding_and_bypass_host_readback_budget() {
+    use crate::model::contract::{GraphContract, GraphOperation, OutputBinding, OutputKind};
+
+    let width = 64usize;
+    let height = 32usize;
+    let nv12_h = height * 3 / 2;
+    let frames = 8usize;
+    let video_bytes = frames * nv12_h * width;
+    let audio_samples = 8_000usize;
+    let audio_bytes = 2 * audio_samples * 4;
+
+    let mut base = manifest();
+    base.buffers.push(BufferDescriptor {
+        name: "video_nv12".into(),
+        address: 0x30_0000,
+        nbytes: video_bytes,
+        dtype: Dtype::Uint8,
+        shape: vec![1, frames, nv12_h, width],
+        strides: vec![video_bytes, nv12_h * width, width, 1],
+    });
+    base.buffers.push(BufferDescriptor {
+        name: "audio_pcm".into(),
+        address: 0x40_0000,
+        nbytes: audio_bytes,
+        dtype: Dtype::Float32,
+        shape: vec![1, 2, audio_samples],
+        strides: vec![2 * audio_samples, audio_samples, 1],
+    });
+    base.graphs.push(GraphDescriptor {
+        name: "decode_video".into(),
+        kind: GraphKind::DiffusionDecode,
+        sampling_mode: SamplingMode::General,
+        handle: 0x104,
+        batch_capacity: 1,
+        token_capacity: 64,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        confidence_width: 0,
+        draft_tokens: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![
+            InputBinding {
+                buffer_name: "frame_index".into(),
+                host_offset: 0,
+                nbytes: 4,
+            },
+            InputBinding {
+                buffer_name: "submission_sequence".into(),
+                host_offset: 8,
+                nbytes: 8,
+            },
+        ],
+        tuned_bindings: vec![],
+        output_bindings: vec![
+            OutputReadback {
+                buffer_name: "video_nv12".into(),
+                rank_zero_only: true,
+            },
+            OutputReadback {
+                buffer_name: "audio_pcm".into(),
+                rank_zero_only: true,
+            },
+        ],
+        grammar_delivery: false,
+    });
+
+    let mut contract = crate::model::testing::metadata();
+    contract.graphs.push(GraphContract {
+        graph: "decode_video".into(),
+        kind: GraphOperation::DiffusionDecode,
+        inputs: vec![],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+        outputs: vec![
+            OutputBinding {
+                buffer: "video_nv12".into(),
+                kind: OutputKind::VideoNv12U8,
+                rate_hz: 24,
+                default_variant: true,
+            },
+            OutputBinding {
+                buffer: "audio_pcm".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: false,
+            },
+        ],
+    });
+
+    // Valid rank_zero_only binding binds cleanly and excludes NV12 bytes from pinned readback.
+    let mut valid = base.clone();
+    valid.bind_video_outputs(&contract).unwrap();
+    valid.validate().unwrap();
+    assert_eq!(valid.video_outputs.len(), 1);
+    assert_eq!(valid.max_output_readback_bytes(true).unwrap(), audio_bytes);
+    assert_eq!(valid.max_output_readback_bytes(false).unwrap(), 0);
+
+    // rank_zero_only = false must be rejected by both bind_video_outputs and validate().
+    let mut not_rank_zero = base.clone();
+    not_rank_zero.graphs.last_mut().unwrap().output_bindings[0].rank_zero_only = false;
+    assert!(not_rank_zero.bind_video_outputs(&contract).is_err());
+
+    let mut tampered = valid.clone();
+    tampered.graphs.last_mut().unwrap().output_bindings[0].rank_zero_only = false;
+    assert!(tampered.validate().is_err());
+
+    // Missing output_bindings entry must be rejected by both bind_video_outputs and validate().
+    let mut missing = base.clone();
+    missing.graphs.last_mut().unwrap().output_bindings.remove(0);
+    assert!(missing.bind_video_outputs(&contract).is_err());
+
+    let mut tampered_missing = valid.clone();
+    tampered_missing.graphs.last_mut().unwrap().output_bindings.remove(0);
+    assert!(tampered_missing.validate().is_err());
+
+    // batch_capacity != 1 must be rejected by both bind_video_outputs and validate().
+    let mut batched = base.clone();
+    batched.graphs.last_mut().unwrap().batch_capacity = 2;
+    if let Some(buf) = batched.buffers.iter_mut().find(|b| b.name == "video_nv12") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    if let Some(buf) = batched.buffers.iter_mut().find(|b| b.name == "audio_pcm") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    assert!(batched.bind_video_outputs(&contract).is_err());
+
+    let mut tampered_batch = valid.clone();
+    tampered_batch.graphs.last_mut().unwrap().batch_capacity = 2;
+    if let Some(buf) = tampered_batch.buffers.iter_mut().find(|b| b.name == "video_nv12") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    if let Some(buf) = tampered_batch.buffers.iter_mut().find(|b| b.name == "audio_pcm") {
+        buf.shape[0] = 2;
+        buf.nbytes *= 2;
+    }
+    assert!(tampered_batch.validate().is_err());
+}
+
+#[test]
+fn decode_records_scopes_nonzero_reserved_to_active_audio_lanes_and_validates_sample_bounds() {
+    let encode = |rows: &[CompletionRecord]| -> Vec<u8> {
+        rows.iter()
+            .flat_map(|row| row.fields())
+            .flat_map(i64::to_le_bytes)
+            .collect()
+    };
+    let make_row = |status: i64, reserved: i64| CompletionRecord {
+        generation: if status == 0 { 0 } else { 1 },
+        submission_sequence: if status == 0 { 0 } else { 9 },
+        consumed_tokens: if status == 0 { 0 } else { 4 },
+        generated_tokens: if status == 0 { 0 } else { 1 },
+        token_id: if matches!(status, 1 | 2) { 5 } else { -1 },
+        status,
+        error_code: if status == 3 { 2 } else { 0 },
+        reserved,
+        vector: Some(TokenVector {
+            emitted_count: if matches!(status, 1 | 2) { 1 } else { 0 },
+            offered_drafts: 0,
+            accepted_drafts: 0,
+            copy_offered_mask: 0,
+            model_reserved: -1,
+            draft_cache_consumed: -1,
+            verification_width: 1,
+            tokens: {
+                let mut t = vec![-1; 16];
+                if matches!(status, 1 | 2) {
+                    t[0] = 5;
+                }
+                t
+            },
+        }),
+    };
+
+    // Non-audio decode_records strictly requires reserved == 0 even on active status 1/2 lanes.
+    let active_nonzero = vec![make_row(1, 32), make_row(0, 0)];
+    assert!(
+        transport::decode_records(&encode(&active_nonzero), Fence(9), 2, VECTOR_RECORD_FIELDS)
+            .is_err()
+    );
+
+    // Audio-enabled decoding allows non-negative reserved on status 1 and 2, rejects negative,
+    // and still strictly requires reserved == 0 on inactive (0) and error (3) lanes.
+    let decoded = transport::decode_records_with_options(
+        &encode(&active_nonzero),
+        Fence(9),
+        2,
+        VECTOR_RECORD_FIELDS,
+        true,
+    )
+    .unwrap();
+    assert_eq!(decoded[0].reserved, 32);
+    assert_eq!(decoded[0].validate_audio_output_samples(64).unwrap(), 32);
+    assert!(
+        decoded[0].validate_audio_output_samples(31).is_err(),
+        "validate_audio_output_samples must enforce max_samples"
+    );
+
+    let finished_nonzero = vec![make_row(2, 16), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&finished_nonzero),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_ok()
+    );
+
+    let negative = vec![make_row(1, -1), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&negative),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_err()
+    );
+
+    let inactive_nonzero = vec![make_row(0, 1), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&inactive_nonzero),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_err()
+    );
+
+    let error_nonzero = vec![make_row(3, 1), make_row(0, 0)];
+    assert!(
+        transport::decode_records_with_options(
+            &encode(&error_nonzero),
+            Fence(9),
+            2,
+            VECTOR_RECORD_FIELDS,
+            true,
+        )
+        .is_err()
+    );
+
+    // validate_audio_output_samples boundary checks.
+    assert_eq!(make_row(1, 0).validate_audio_output_samples(64).unwrap(), 0);
+    assert_eq!(make_row(1, 64).validate_audio_output_samples(64).unwrap(), 64);
+    assert!(make_row(1, 65).validate_audio_output_samples(64).is_err());
+    assert!(make_row(1, -1).validate_audio_output_samples(64).is_err());
+}
+
+#[test]
+fn bind_audio_outputs_scopes_allows_audio_output_samples_strictly_to_ar_audio_graphs() {
+    use crate::model::contract::{GraphContract, GraphOperation, OutputBinding, OutputKind};
+
+    let mut m = manifest();
+    // Graph 0: non-diffusion decode with AUDIO_PCM_F32 output binding.
+    m.graphs[0].name = "ar_audio_decode".into();
+    m.graphs[0].kind = GraphKind::Decode;
+    m.graphs[0].output_bindings = vec![OutputReadback {
+        buffer_name: "ar_audio".into(),
+        rank_zero_only: true,
+    }];
+    // Graph 1: non-diffusion decode with non-audio ImageRgbU8 bulk output binding.
+    let mut non_audio_ar = m.graphs[0].clone();
+    non_audio_ar.name = "ar_image_decode".into();
+    non_audio_ar.output_bindings = vec![OutputReadback {
+        buffer_name: "ar_rgb".into(),
+        rank_zero_only: true,
+    }];
+    // Graph 2: diffusion decode with AUDIO_PCM_F32 output binding.
+    let mut diffusion_audio = m.graphs[0].clone();
+    diffusion_audio.name = "diff_audio_decode".into();
+    diffusion_audio.kind = GraphKind::DiffusionDecode;
+    diffusion_audio.output_bindings = vec![OutputReadback {
+        buffer_name: "diff_audio".into(),
+        rank_zero_only: true,
+    }];
+    // Graph 3: non-diffusion decode co-declaring VIDEO_NV12_U8 + AUDIO_PCM_F32.
+    let mut av_ar = m.graphs[0].clone();
+    av_ar.name = "ar_video_audio_decode".into();
+    av_ar.output_bindings = vec![
+        OutputReadback {
+            buffer_name: "ar_video".into(),
+            rank_zero_only: true,
+        },
+        OutputReadback {
+            buffer_name: "ar_co_audio".into(),
+            rank_zero_only: true,
+        },
+    ];
+    m.graphs = vec![m.graphs[0].clone(), non_audio_ar, diffusion_audio, av_ar];
+
+    let mut contract = crate::model::testing::metadata();
+    let mk_graph = |name: &str, kind: GraphOperation, outputs: Vec<OutputBinding>| GraphContract {
+        graph: name.into(),
+        kind,
+        inputs: vec![],
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+        outputs,
+    };
+    contract.graphs = vec![
+        mk_graph(
+            "ar_audio_decode",
+            GraphOperation::Decode,
+            vec![OutputBinding {
+                buffer: "ar_audio".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: true,
+            }],
+        ),
+        mk_graph(
+            "ar_image_decode",
+            GraphOperation::Decode,
+            vec![OutputBinding {
+                buffer: "ar_rgb".into(),
+                kind: OutputKind::ImageRgbU8,
+                rate_hz: 0,
+                default_variant: false,
+            }],
+        ),
+        mk_graph(
+            "diff_audio_decode",
+            GraphOperation::DiffusionDecode,
+            vec![OutputBinding {
+                buffer: "diff_audio".into(),
+                kind: OutputKind::AudioPcmF32,
+                rate_hz: 24_000,
+                default_variant: false,
+            }],
+        ),
+        mk_graph(
+            "ar_video_audio_decode",
+            GraphOperation::Decode,
+            vec![
+                OutputBinding {
+                    buffer: "ar_video".into(),
+                    kind: OutputKind::VideoNv12U8,
+                    rate_hz: 24,
+                    default_variant: false,
+                },
+                OutputBinding {
+                    buffer: "ar_co_audio".into(),
+                    kind: OutputKind::AudioPcmF32,
+                    rate_hz: 24_000,
+                    default_variant: false,
+                },
+            ],
+        ),
+    ];
+
+    m.bind_audio_outputs(&contract);
+    assert!(m.allows_audio_output_samples(0));
+    assert!(!m.allows_audio_output_samples(1));
+    assert!(!m.allows_audio_output_samples(2));
+    assert!(!m.allows_audio_output_samples(3));
+    assert!(!m.allows_audio_output_samples(99));
+
+    // Manifest validation rejects out-of-range, duplicate, diffusion, or unbound audio_output_graphs.
+    let mut base = manifest();
+    let mut oob = base.clone();
+    oob.audio_output_graphs = vec![99];
+    assert!(oob.validate().is_err());
+
+    let mut no_bindings = base.clone();
+    no_bindings.audio_output_graphs = vec![0];
+    assert!(no_bindings.validate().is_err());
+
+    let audio_buf = BufferDescriptor {
+        name: "audio_out".into(),
+        address: 0x900000,
+        nbytes: 4 * 16 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![4, 1, 16],
+        strides: vec![16, 16, 1],
+    };
+    base.buffers.push(audio_buf);
+    base.graphs[0].output_bindings = vec![OutputReadback {
+        buffer_name: "audio_out".into(),
+        rank_zero_only: true,
+    }];
+    let mut valid_audio = base.clone();
+    valid_audio.audio_output_graphs = vec![0];
+    valid_audio.validate().unwrap();
+
+    let mut dup = base.clone();
+    dup.audio_output_graphs = vec![0, 0];
+    assert!(dup.validate().is_err());
+
+    let mut diffusion = base;
+    diffusion.graphs[0].kind = GraphKind::DiffusionDecode;
+    diffusion.graphs[0].batch_capacity = 1;
+    diffusion.graphs[0].token_capacity = 1;
+    diffusion.buffers.last_mut().unwrap().shape = vec![1, 1, 16];
+    diffusion.buffers.last_mut().unwrap().nbytes = 16 * 4;
+    diffusion.audio_output_graphs = vec![0];
+    assert!(diffusion.validate().is_err());
 }

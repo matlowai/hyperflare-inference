@@ -8,6 +8,8 @@ import ast
 import inspect
 import linecache
 import pickle
+import subprocess
+import sys
 import textwrap
 from pathlib import Path
 from types import CodeType, FunctionType, SimpleNamespace
@@ -225,7 +227,22 @@ def test_unsupported_launch_attributes_are_rejected(patched, monkeypatch, device
     assert kernel._cubin_path == '/tmp/kernel.cubin'
 
 
-def test_installation_does_not_write_dependency_sources(monkeypatch):
+def test_installation_does_not_write_dependency_sources():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.preparation.test_runtime_static_triton import "
+            "check_installation_does_not_write_dependency_sources; "
+            "check_installation_does_not_write_dependency_sources()",
+        ],
+        check=True,
+        timeout=60,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+
+
+def check_installation_does_not_write_dependency_sources():
     import builtins
     import io
 
@@ -240,9 +257,10 @@ def test_installation_does_not_write_dependency_sources(monkeypatch):
             return opener(file, mode, *args, **kwargs)
         return open_file
 
-    monkeypatch.setattr(builtins, 'open', checked_open(original_open))
-    monkeypatch.setattr(io, 'open', checked_open(original_io_open))
-    _install(monkeypatch, static_triton.replacements())
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(builtins, 'open', checked_open(original_open))
+        monkeypatch.setattr(io, 'open', checked_open(original_io_open))
+        _install(monkeypatch, static_triton.replacements())
     assert not torch.cuda.is_initialized()
 
 
@@ -341,3 +359,43 @@ def test_cooperative_run_fails_closed_on_occupancy_query_failure_during_capture(
                 static_triton.record_cooperative_grid_policy(666, 'fixed')
                 static_triton.record_cooperative_grid_policy(555, 'clamp_largest_axis')
         assert outer == {555: 'fixed'}
+
+
+def test_raw_cubin_reloads_use_atomic_writes_instead_of_in_place_open(patched, tmp_path, monkeypatch):
+    import builtins
+
+    target = tmp_path / "hash-key" / "kernel.cubin"
+    direct_writes = []
+    atomic_calls = []
+    original_open = builtins.open
+    original_write_atomic = static_triton.write_cubin_atomic
+
+    def guarded_open(file, mode="r", *args, **kwargs):
+        if isinstance(file, (str, Path)) and Path(file) == target and any(ch in mode for ch in "wax+"):
+            direct_writes.append((str(file), mode))
+        return original_open(file, mode, *args, **kwargs)
+
+    def tracked_write_atomic(path, data):
+        atomic_calls.append((str(path), data))
+        return original_write_atomic(path, data)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(static_triton, "write_cubin_atomic", tracked_write_atomic)
+
+    kernel = launcher.StaticallyLaunchedCudaKernel(_kernel())
+    kernel.cubin_path = None
+    reloaded = kernel.reload_cubin_from_raw(str(target))
+    assert reloaded == str(target)
+    assert kernel.cubin_path == str(target)
+    assert target.read_bytes() == b"cubin"
+    assert direct_writes == []
+    assert atomic_calls == [(str(target), b"cubin")]
+    assert list(target.parent.glob("*.tmp")) == []
+
+    target.unlink()
+    agnostic = kernel._agnostic_cubin_path()
+    assert agnostic == str(target)
+    assert target.read_bytes() == b"cubin"
+    assert direct_writes == []
+    assert atomic_calls == [(str(target), b"cubin"), (str(target), b"cubin")]
+    assert list(target.parent.glob("*.tmp")) == []

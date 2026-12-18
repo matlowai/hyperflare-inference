@@ -78,6 +78,7 @@ fn jpeg_and_oriented_png_use_actual_checkpoint_request_preparation() {
         speculative_fixed_width: None,
         speculative_token_capacity: 0,
         decode_weight_bytes: 0,
+        device_pages: None,
     };
     let compiler = flare_helios::grammar::GrammarCompiler::new(
         frontend.tokenizer(),

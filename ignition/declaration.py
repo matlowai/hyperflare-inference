@@ -194,8 +194,8 @@ class RankCosts:
     """Device bytes one tensor-parallel rank spends per unit of capacity."""
 
     state_row_bytes: int
-    page_bytes: int
-    graph_bytes: int
+    page_bytes: int = 0
+    graph_bytes: int = 0
     # Global positions per page when ranks share each page's context; the recipe's page size otherwise.
     page_tokens: int | None = None
     # Additional costs of a plan with image slots, for a recipe whose language-only
@@ -265,9 +265,10 @@ class Recipe:
     unregistered checkpoint directory or Hugging Face repository so the recipe
     can inspect alternate weight container metadata and return an adjusted
     `Checkpoint` (or `None` to keep the default scaled estimate).
-    `metadata_dir` is the directory holding `config.json`: the checkpoint root
-    for plain checkpoints, `metadata/` for MXFP4-CSF containers, and
-    `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
+    `metadata_dir` is the directory holding `config.json` (or `model_index.json`
+    for plain Diffusers checkpoints without a root `config.json`): the
+    checkpoint root for plain checkpoints, `metadata/` for MXFP4-CSF containers,
+    and `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
     """
 
@@ -279,8 +280,9 @@ class Recipe:
     ranks: Mapping[int, RankCosts]
     prepare: Callable
     usage: Callable
-    sampling_defaults: SamplingDefaults
+    sampling_defaults: SamplingDefaults | None = None
     parameters: RecipeParameters = field(default_factory=RecipeParameters)
+    preparation_capabilities: tuple[tuple[int, int], ...] | None = field(default=None, kw_only=True)
     mapped_host_name: str = ""
     max_images: int = 0
     image_bytes: int = 0
@@ -296,12 +298,21 @@ class Recipe:
     # Whether standalone benchmark preparation prepares text-only graphs without a vision encoder.
     benchmark_language_model_only: bool = False
     inspect_replacement: Callable[[Path, Checkpoint], Checkpoint | None] | None = None
+    # Bytes per rank that the recipe parks in device-visible host memory instead of VRAM,
+    # subtracted from the planner's resident-weight estimate. Called with the world size.
+    host_offload_bytes: Callable[[int], int] | None = None
 
     def __post_init__(self):
+        if type(self.page_tokens) is not int or self.page_tokens < 0:
+            raise ValueError("recipe page_tokens must be a nonnegative integer")
+        if self.sampling_defaults is not None and not isinstance(self.sampling_defaults, SamplingDefaults):
+            raise TypeError("recipe sampling_defaults must be a SamplingDefaults instance or None")
         if not isinstance(self.parameters, RecipeParameters):
             raise TypeError("recipe parameters must be a RecipeParameters instance")
         if self.inspect_replacement is not None and not callable(self.inspect_replacement):
             raise TypeError("recipe inspect_replacement must be callable")
+        if self.host_offload_bytes is not None and not callable(self.host_offload_bytes):
+            raise TypeError("recipe host_offload_bytes must be callable")
         if self.export_repository:
             import re
             if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository)
@@ -330,7 +341,7 @@ class Recipe:
             if (checkpoint.ranks is None) != (checkpoint.plain_ranks is None) or (
                     checkpoint.ranks is not None and set(checkpoint.ranks) != set(checkpoint.plain_ranks)):
                 raise ValueError(f"{checkpoint.alias} declares costs with and without speculation for different sizes")
-            if checkpoint.context is not None and checkpoint.context % self.page_tokens:
+            if self.page_tokens > 0 and checkpoint.context is not None and checkpoint.context % self.page_tokens:
                 raise ValueError(f"{checkpoint.alias} context must be a multiple of the recipe page size ({self.page_tokens})")
 
     @property
@@ -401,8 +412,16 @@ class Recipe:
         method = None if speculation is None else self.speculative_methods.get(speculation.method)
         if method is not None and method.draft_bytes is not None:
             draft_bytes = method.draft_bytes
-        return -(-(total_device + checkpoint.expansion_bytes - checkpoint.draft_bytes
-                   + (draft_bytes if learned else 0)) // world_size)
+        per_rank = -(-(total_device + checkpoint.expansion_bytes - checkpoint.draft_bytes
+                       + (draft_bytes if learned else 0)) // world_size)
+        if self.host_offload_bytes is None:
+            return per_rank
+        parked = self.host_offload_bytes(world_size)
+        if type(parked) is not int or parked < 0:
+            raise ValueError(
+                f"recipe host_offload_bytes({world_size}) must return a nonnegative int, got {parked!r}"
+            )
+        return max(0, per_rank - parked)
 
     def weights_bytes(self, checkpoint: Checkpoint, world_size: int,
                       parameters: RecipeParameters | None = None) -> int:

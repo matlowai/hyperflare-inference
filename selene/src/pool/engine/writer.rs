@@ -14,8 +14,9 @@
 //! its source has drained; windows left unfilled stay leased to it until the
 //! fence acknowledgment that follows a refusal, a cancel or a failure.
 
+use prost::Message as _;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -33,8 +34,8 @@ use super::{
     },
     Engine,
     coverage::Coverage,
-    hostfill::FillOwner,
-    outbound::Outbound,
+    hostfill::{FillOwner, MetaJob, MetaOwner},
+    outbound::{Outbound, PackedGather},
     requester::ExpectedRecord,
 };
 
@@ -43,9 +44,18 @@ pub const PUT_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(PartialEq, Eq)]
 enum Phase {
+    GatheringPacked,
+    /// Ready to emit `PutBegin`, waiting behind an earlier client put ID in `begin_order`.
+    WaitingBegin,
     Begun,
     Accepted,
     Committed,
+}
+
+struct GatherPut {
+    core: PackedGather,
+    begin: wire::PutBegin,
+    suffix_records: Vec<(usize, crate::pool::HostRecord)>,
 }
 
 struct Put {
@@ -78,12 +88,16 @@ struct Put {
     deadline: Instant,
     /// Windows go to the manager over the data channel (no shared memory).
     via_channel: bool,
+    gather: Option<GatherPut>,
+    pending_begin: Option<wire::PutBegin>,
     out: Outbound,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     puts: HashMap<u64, Put>,
+    /// Preserves increasing client put-ID order when emitting `PutBegin` across async gathers.
+    begin_order: VecDeque<u64>,
 }
 
 impl State {
@@ -96,7 +110,9 @@ impl State {
     }
 
     pub(crate) fn busy(&self) -> bool {
-        self.puts.values().any(|p| p.out.jobs_outstanding > 0)
+        self.puts.values().any(|p| {
+            p.out.jobs_outstanding > 0 || p.gather.as_ref().is_some_and(|g| g.core.local_pending)
+        })
     }
 }
 
@@ -125,6 +141,7 @@ impl Engine {
         &mut self,
         id: u64,
         pages: u32,
+        packed: Option<wire::PackedOffer>,
         rank_channels: &[wire::RankChannel],
     ) -> std::result::Result<(), String> {
         let Some(put) = self.writer.puts.get(&id) else {
@@ -140,7 +157,7 @@ impl Engine {
             kind: wire::rank_fence::Kind::Put as i32,
             fence_id: id,
             records: vec![wire::Record {
-                packed: None,
+                packed,
                 key: Some(codec::key_to(put.key)),
                 first_page: 0,
                 pages,
@@ -182,7 +199,10 @@ impl Engine {
         if request.tail_pages > request.chain_pages {
             return fail(self, "the put does not describe a consistent record");
         }
-        self.emit(Out::PutBegin(wire::PutBegin {
+        let (min_first_page, source) = match request.source {
+            PutSource::Host(bytes) => (bytes.min_first_page(), Arc::new(Mutex::new(bytes))),
+        };
+        let begin = wire::PutBegin {
             put_id: id,
             key: Some(codec::key_to(request.key)),
             chain_pages: request.chain_pages,
@@ -195,7 +215,8 @@ impl Engine {
             published_parent: request.parent.map(codec::key_to),
             ancestor_keys: request
                 .ancestor_keys
-                .into_iter()
+                .iter()
+                .copied()
                 .map(codec::key_to)
                 .collect(),
             bucket: request.bucket.to_vec(),
@@ -206,41 +227,462 @@ impl Engine {
                 wire::CopyMode::SharedWindows
             } as i32,
             packed: request.packed.clone(),
-        }));
-        let (min_first_page, source) = match request.source {
-            PutSource::Host(bytes) => (bytes.min_first_page(), Arc::new(Mutex::new(bytes))),
         };
-        self.writer.puts.insert(
-            id,
-            Put {
-                capture_role: request.capture_role,
-                child_paths: request.child_paths,
-                key: request.key,
-                bucket: request.bucket,
-                chain_pages: request.chain_pages,
-                row: request.row,
-                packed_offer: request.packed,
-                packed_accepted: false,
-                min_first_page,
-                source,
-                phase: Phase::Begun,
-                first_page: 0,
-                parent: None,
-                coverage: None,
-                sums: Vec::new(),
-                row_sum: None,
-                windows: HashMap::new(),
-                failed: None,
-                cancelled: false,
-                cancel_sent: false,
-                refused: None,
-                stored: None,
-                fence_sent: false,
-                deadline: now + PUT_DEADLINE,
-                via_channel: self.dial.is_some(),
-                out: Outbound::default(),
-            },
+        let world_ranks: Vec<_> = self
+            .st
+            .scope
+            .geometry
+            .ranks
+            .iter()
+            .map(|r| crate::record::RankSizes {
+                planes: r.plane_bytes.clone(),
+                row_bytes: r.row_bytes,
+            })
+            .collect();
+        let session_codec = self.sess.as_ref().is_some_and(|s| s.codec.is_some());
+        if request.packed.is_some() && !session_codec {
+            return fail(
+                self,
+                "cannot submit a packed put on a session without negotiated codec support",
+            );
+        }
+        let already_world_packed = request.packed.as_ref().is_some_and(|offer| {
+            let replica_free =
+                self.ranks.is_none() || offer.units.iter().all(|u| u.replicas.is_empty());
+            let tail = request.chain_pages.saturating_sub(offer.first_page) as u32;
+            replica_free
+                && crate::shared::packed::Layout::new(
+                    offer.clone(),
+                    &world_ranks,
+                    offer.first_page,
+                    tail,
+                )
+                .is_ok_and(|layout| request.row == (layout.row_bytes() != 0))
+        });
+        let want_peer_query = self.ranks.is_some() && !already_world_packed && session_codec;
+        let chain_records = if want_peer_query {
+            source.lock().unwrap().chain_records()
+        } else {
+            None
+        };
+        if let Some(chain_records) = chain_records {
+            let page_tokens = self.st.scope.geometry.page_tokens;
+            let mut suffix_records = Vec::new();
+            let mut rank0_entries = Vec::new();
+            let mut query_records = Vec::new();
+            let last_idx = chain_records.len().saturating_sub(1);
+            for (idx, mut rec) in chain_records.into_iter().enumerate() {
+                let rec_pages = u64::from(rec.pages);
+                let rec_end = rec.key.consumed_tokens / page_tokens;
+                let Some(rec_base) = rec_end.checked_sub(rec_pages) else {
+                    return fail(self, "invalid packed put record page offset");
+                };
+                if rec_end > min_first_page || (request.row && idx == last_idx) {
+                    if rec_base < min_first_page && min_first_page < rec_end {
+                        return fail(
+                            self,
+                            "packed put suffix boundary must align with a record boundary",
+                        );
+                    }
+                    rec.row = request.row && idx == last_idx;
+                    match source.lock().unwrap().record_packed_offer(idx) {
+                        Some(mut offer) => {
+                            if !rec.row {
+                                offer.units.retain(|u| {
+                                    u.kind != wire::packed_unit::Kind::Row as i32
+                                });
+                            }
+                            rank0_entries.push((true, Some(offer)));
+                        }
+                        None => rank0_entries.push((false, None)),
+                    }
+                    query_records.push(wire::Record {
+                        packed: None,
+                        key: Some(codec::key_to(rec.key)),
+                        first_page: rec.first_page,
+                        pages: rec.pages,
+                        row: rec.row,
+                    });
+                    suffix_records.push((idx, rec));
+                }
+            }
+            if !suffix_records.is_empty() {
+                let world = self.ranks.as_ref().unwrap().world();
+                let query = match self
+                    .ranks
+                    .as_mut()
+                    .unwrap()
+                    .send_packed_query(super::ranks::XferOwner::Put(id), query_records)
+                {
+                    Ok(query) => query,
+                    Err(why) => return fail(self, &why),
+                };
+                let gather = GatherPut {
+                    core: PackedGather::new(query, world, rank0_entries),
+                    begin,
+                    suffix_records,
+                };
+                let put = Self::make_put(
+                    request.capture_role,
+                    request.child_paths,
+                    request.key,
+                    request.bucket,
+                    request.chain_pages,
+                    request.row,
+                    None,
+                    min_first_page,
+                    source,
+                    Phase::GatheringPacked,
+                    now,
+                    self.dial.is_some(),
+                    Some(gather),
+                    None,
+                );
+                self.writer.puts.insert(id, put);
+                self.writer.begin_order.push_back(id);
+                return;
+            }
+        }
+        let queued = !self.writer.begin_order.is_empty();
+        let (phase, pending_begin, immediate_begin) = if queued {
+            (Phase::WaitingBegin, Some(begin), None)
+        } else {
+            (Phase::Begun, None, Some(begin))
+        };
+        let put = Self::make_put(
+            request.capture_role,
+            request.child_paths,
+            request.key,
+            request.bucket,
+            request.chain_pages,
+            request.row,
+            request.packed,
+            min_first_page,
+            source,
+            phase,
+            now,
+            self.dial.is_some(),
+            None,
+            pending_begin,
         );
+        self.writer.puts.insert(id, put);
+        if let Some(begin) = immediate_begin {
+            self.emit(Out::PutBegin(begin));
+        } else {
+            self.writer.begin_order.push_back(id);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_put(
+        capture_role: crate::CaptureRole,
+        child_paths: u32,
+        key: PrefixKey,
+        bucket: [u8; 16],
+        chain_pages: u64,
+        row: bool,
+        packed_offer: Option<wire::PackedOffer>,
+        min_first_page: u64,
+        source: Arc<Mutex<Box<dyn PutBytes>>>,
+        phase: Phase,
+        now: Instant,
+        via_channel: bool,
+        gather: Option<GatherPut>,
+        pending_begin: Option<wire::PutBegin>,
+    ) -> Put {
+        Put {
+            capture_role,
+            child_paths,
+            key,
+            bucket,
+            chain_pages,
+            row,
+            packed_offer,
+            packed_accepted: false,
+            min_first_page,
+            source,
+            phase,
+            first_page: 0,
+            parent: None,
+            coverage: None,
+            sums: Vec::new(),
+            row_sum: None,
+            windows: HashMap::new(),
+            failed: None,
+            cancelled: false,
+            cancel_sent: false,
+            refused: None,
+            stored: None,
+            fence_sent: false,
+            deadline: now + PUT_DEADLINE,
+            via_channel,
+            gather,
+            pending_begin,
+            out: Outbound::default(),
+        }
+    }
+
+    fn flush_put_begins(&mut self) {
+        while let Some(&front) = self.writer.begin_order.front() {
+            let Some(put) = self.writer.puts.get_mut(&front) else {
+                self.writer.begin_order.pop_front();
+                continue;
+            };
+            if put.cancelled || put.failed.is_some() {
+                self.writer.begin_order.pop_front();
+                continue;
+            }
+            match put.phase {
+                Phase::GatheringPacked => break,
+                Phase::WaitingBegin => {
+                    self.writer.begin_order.pop_front();
+                    if let Some(begin) = put.pending_begin.take() {
+                        put.phase = Phase::Begun;
+                        self.emit(Out::PutBegin(begin));
+                    }
+                }
+                Phase::Begun | Phase::Accepted | Phase::Committed => {
+                    self.writer.begin_order.pop_front();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn on_put_packed_reply(
+        &mut self,
+        id: u64,
+        rank: usize,
+        query: u64,
+        result: std::result::Result<Vec<(bool, Option<wire::PackedOffer>)>, String>,
+    ) {
+        let Some(put) = self.writer.puts.get_mut(&id) else {
+            return;
+        };
+        if put.phase != Phase::GatheringPacked || put.cancelled || put.failed.is_some() {
+            return;
+        }
+        let Some(gather) = put.gather.as_mut() else {
+            return;
+        };
+        let Some(step) = gather.core.record_peer_reply(rank, query, result) else {
+            return;
+        };
+        match step {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(why) => {
+                if let Some(ranks) = &mut self.ranks {
+                    ranks.finish_query(query);
+                }
+                return self.fail_put(id, Error::new(why));
+            }
+        }
+        if let Some(ranks) = &mut self.ranks {
+            ranks.finish_query(query);
+        }
+        let world = self.st.scope.geometry.ranks.len();
+        let put = self.writer.puts.get_mut(&id).expect("present");
+        let gather = put.gather.as_mut().expect("gather present");
+        let missing = gather.core.missing_rank0_indices(world, true);
+        if !missing.is_empty() {
+            let source = put.source.clone();
+            let pin_indices: Vec<(usize, usize, bool)> = missing
+                .into_iter()
+                .map(|i| (i, gather.suffix_records[i].0, gather.suffix_records[i].1.row))
+                .collect();
+            gather.core.local_pending = true;
+            let job = MetaJob {
+                owner: MetaOwner::Put(id),
+                query,
+                work: Box::new(move || {
+                    let mut guard = source.lock().unwrap();
+                    let mut offers = Vec::with_capacity(pin_indices.len());
+                    for (i, pin_idx, row) in pin_indices {
+                        let mut offer = guard
+                            .record_literal_offer(pin_idx)?
+                            .ok_or_else(|| Error::new("rank 0 lacks a packed offer"))?;
+                        // Raw-v3 literal synthesis follows the stored record's row, but the
+                        // merge negotiates the put's requested row: strip `Kind::Row` when
+                        // the put does not carry it, as the packed-offer path above does.
+                        if !row {
+                            offer
+                                .units
+                                .retain(|u| u.kind != wire::packed_unit::Kind::Row as i32);
+                        }
+                        offers.push((i, offer));
+                    }
+                    Ok(offers)
+                }),
+            };
+            if !self.submit_meta_job(job) {
+                if let Some(put) = self.writer.puts.get_mut(&id)
+                    && let Some(gather) = put.gather.as_mut()
+                {
+                    gather.core.local_pending = false;
+                }
+                return self.fail_put(
+                    id,
+                    Error::new("rank zero packed metadata worker could not accept job"),
+                );
+            }
+            return;
+        }
+        self.finish_put_gather(id);
+    }
+
+    pub(super) fn on_put_meta_done(
+        &mut self,
+        id: u64,
+        query: u64,
+        result: crate::Result<Vec<(usize, wire::PackedOffer)>>,
+    ) {
+        let Some(put) = self.writer.puts.get_mut(&id) else {
+            return;
+        };
+        if put.phase != Phase::GatheringPacked || put.cancelled || put.failed.is_some() {
+            return;
+        }
+        let Some(gather) = put.gather.as_mut() else {
+            return;
+        };
+        if gather.core.query != query || !gather.core.local_pending {
+            return;
+        }
+        gather.core.local_pending = false;
+        match result {
+            Ok(offers) => gather.core.apply_rank0_literals(offers),
+            Err(error) => return self.fail_put(id, error),
+        }
+        self.finish_put_gather(id);
+    }
+
+    fn finish_put_gather(&mut self, id: u64) {
+        let put = self.writer.puts.get_mut(&id).expect("present");
+        let gather = put.gather.take().expect("gather present");
+        let put_row = put.row;
+        let chain_pages = put.chain_pages;
+        let world_ranks: Vec<_> = self
+            .st
+            .scope
+            .geometry
+            .ranks
+            .iter()
+            .map(|r| crate::record::RankSizes {
+                planes: r.plane_bytes.clone(),
+                row_bytes: r.row_bytes,
+            })
+            .collect();
+        let world = world_ranks.len();
+        let world_offer = if !gather.core.any_packed(world) {
+            None
+        } else {
+            let page_tokens = self.st.scope.geometry.page_tokens;
+            let mut kept_rev: Vec<(u64, wire::PackedOffer)> = Vec::new();
+            let mut cum_units = 0usize;
+            let mut cum_encoded = wire::PackedOffer {
+                first_page: 0,
+                units: Vec::new(),
+            }
+            .encoded_len();
+            // Walk from leaf toward root so if a multi-record chain exceeds MAX_UNITS or
+            // MAX_DIRECTORY, we still offer the longest fitting child suffix for spilling.
+            for (i, (_, rec)) in gather.suffix_records.iter().enumerate().rev() {
+                let Some(first_page) = (rec.key.consumed_tokens / page_tokens)
+                    .checked_sub(u64::from(rec.pages))
+                else {
+                    return self.fail_put(id, Error::new("invalid packed put page offset"));
+                };
+                let rec_units = (rec.pages as usize)
+                    .saturating_add(usize::from(rec.row))
+                    .saturating_mul(world);
+                if !crate::shared::packed::fits_units(rec.pages as usize, rec.row, world)
+                    || cum_units.saturating_add(rec_units) > crate::shared::packed::MAX_UNITS
+                {
+                    if kept_rev.is_empty() {
+                        return self.fail_put(
+                            id,
+                            Error::new("packed put record exceeds MAX_UNITS"),
+                        );
+                    }
+                    break;
+                }
+                let merged = match gather.core.merge_record(
+                    i,
+                    &world_ranks,
+                    first_page,
+                    rec.pages,
+                    rec.row,
+                ) {
+                    Ok(offer) => offer,
+                    Err(error) => return self.fail_put(id, error),
+                };
+                let offer_encoded = merged.encoded_len();
+                if cum_encoded.saturating_add(offer_encoded) > crate::shared::packed::MAX_DIRECTORY {
+                    if kept_rev.is_empty() {
+                        return self.fail_put(
+                            id,
+                            Error::new("packed put record exceeds MAX_DIRECTORY"),
+                        );
+                    }
+                    break;
+                }
+                cum_units += rec_units;
+                cum_encoded += offer_encoded;
+                kept_rev.push((first_page, merged));
+            }
+            kept_rev.reverse();
+            let suffix_first = kept_rev.first().map_or(0, |(fp, _)| *fp);
+            let mut combined_units = Vec::with_capacity(cum_units);
+            for (_, offer) in kept_rev {
+                combined_units.extend(offer.units);
+            }
+            let combined = wire::PackedOffer {
+                first_page: suffix_first,
+                units: combined_units,
+            };
+            let tail = chain_pages.saturating_sub(suffix_first) as u32;
+            let validated = match crate::shared::packed::Layout::new(
+                combined,
+                &world_ranks,
+                suffix_first,
+                tail,
+            )
+            .and_then(|layout| {
+                if put_row == (layout.row_bytes() != 0) {
+                    Ok(layout.into_offer())
+                } else {
+                    Err(Error::new("merged packed put disagrees on row presence"))
+                }
+            }) {
+                Ok(offer) => offer,
+                Err(error) => return self.fail_put(id, error),
+            };
+            Some(validated)
+        };
+        let suffix_floor = world_offer.as_ref().map(|o| o.first_page);
+        let mut begin = gather.begin;
+        begin.packed = world_offer.clone();
+        let put = self.writer.puts.get_mut(&id).expect("present");
+        if let Some(floor) = suffix_floor {
+            put.min_first_page = put.min_first_page.max(floor);
+        }
+        put.packed_offer = world_offer;
+        put.pending_begin = Some(begin);
+        put.phase = Phase::WaitingBegin;
+        self.flush_put_begins();
+    }
+
+    pub(crate) fn abort_gathering_puts(&mut self) {
+        let gathering: Vec<u64> = self
+            .writer
+            .puts
+            .iter()
+            .filter(|(_, p)| p.phase == Phase::GatheringPacked)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in gathering {
+            self.fail_put(id, Error::new("a peer rank detached"));
+        }
     }
 
     /// Stop a put that has not been committed. It ends `Cancelled` once its
@@ -258,7 +700,7 @@ impl Engine {
         let Some(put) = self.writer.puts.get_mut(&id) else {
             return;
         };
-        if put.phase != Phase::Committed && !put.cancel_sent {
+        if !matches!(put.phase, Phase::GatheringPacked | Phase::WaitingBegin | Phase::Committed) && !put.cancel_sent {
             put.cancel_sent = true;
             self.emit(Out::PutCancel(wire::PutCancel { put_id: id }));
         }
@@ -427,17 +869,24 @@ impl Engine {
             pages: pages as u32,
             row: put.row,
         }]);
-        if put.packed_accepted
+        coverage.outbound = true;
+        coverage.channel_rank = (put.via_channel && self.ranks.is_some()).then_some(0);
+        let peer_packed = if put.packed_accepted
             && let Some(layout) = final_header.packed
         {
+            let offer = layout.offer().clone();
             coverage.set_packed_layout(0, (*layout).clone());
-        }
+            Some(offer)
+        } else {
+            None
+        };
         let put = self.writer.puts.get_mut(&id).expect("present");
         put.coverage = Some(coverage);
         put.sums = vec![0; pages as usize];
         put.phase = Phase::Accepted;
         if self.ranks.is_some()
-            && let Err(why) = self.open_put_peers(id, pages as u32, &accept.rank_channels)
+            && let Err(why) =
+                self.open_put_peers(id, pages as u32, peer_packed, &accept.rank_channels)
         {
             return self.fail_put(id, Error::new(why));
         }
@@ -528,6 +977,7 @@ impl Engine {
         let first = put.first_page + dest;
         put.windows.insert(spec.index, (spec.clone(), dest));
         let bytes = put.source.clone();
+        let is_packed = put.packed_accepted;
         let job = put.out.fill_host(
             FillOwner::Put(id),
             spec.clone(),
@@ -535,10 +985,27 @@ impl Engine {
             slot,
             self.ranks.as_ref(),
             Box::new(move |dst| {
-                bytes
-                    .lock()
-                    .unwrap()
-                    .fill(first, spec.page_count, spec.row, dst)
+                if is_packed {
+                    let written = bytes
+                        .lock()
+                        .unwrap()
+                        .fill_packed(first, spec.page_count, spec.row, dst)?;
+                    if written != dst.len() {
+                        return Err(Error::new(format!(
+                            "packed put wrote {written} bytes, expected {}",
+                            dst.len()
+                        )));
+                    }
+                    Ok(Checksums {
+                        pages: Vec::new(),
+                        row: None,
+                    })
+                } else {
+                    bytes
+                        .lock()
+                        .unwrap()
+                        .fill(first, spec.page_count, spec.row, dst)
+                }
             }),
         );
         let fan_out = put.out.fan_out(self.ranks.as_mut(), spec.clone());
@@ -698,7 +1165,15 @@ impl Engine {
         if put.out.peers.parts.iter().any(|peer| peer.done.is_none()) {
             return;
         }
-        let fenced = put.stored.is_some() || put.phase == Phase::Begun || put.fence_sent;
+        if let Some(gather) = put.gather.take()
+            && let Some(ranks) = &mut self.ranks
+        {
+            ranks.finish_query(gather.core.query);
+        }
+        let put = self.writer.puts.get_mut(&id).expect("present");
+        let fenced = put.stored.is_some()
+            || matches!(put.phase, Phase::GatheringPacked | Phase::WaitingBegin | Phase::Begun)
+            || put.fence_sent;
         if !fenced {
             put.fence_sent = true;
             self.emit(Out::FenceAck(wire::FenceAck {
@@ -707,6 +1182,7 @@ impl Engine {
             }));
         }
         let put = self.writer.puts.remove(&id).expect("present");
+        self.flush_put_begins();
         let outcome = if let Some(bytes) = put.stored {
             PutOutcome::Stored {
                 bytes,
@@ -776,6 +1252,9 @@ impl Engine {
     }
 
     pub(crate) fn writer_close(&mut self) {
+        // Clear the begin queue first so cancelling an earlier gather never flushes a
+        // later waiting put just to emit PutBegin followed immediately by PutCancel.
+        self.writer.begin_order.clear();
         let ids: Vec<u64> = self.writer.puts.keys().copied().collect();
         for id in ids {
             self.cancel_put(id);
@@ -790,6 +1269,7 @@ impl Engine {
                 outcome: wire::FenceOutcome::Quarantined as i32,
             }));
         }
+        self.writer.begin_order.clear();
         std::mem::forget(std::mem::take(&mut self.writer.puts));
     }
 }

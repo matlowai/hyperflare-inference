@@ -157,9 +157,19 @@ pub(crate) struct Memory {
     split: Option<Split>,
 }
 
+fn check_intake(intake_slots: usize, slot_count: usize) -> Result<()> {
+    if intake_slots > slot_count {
+        return Err(invalid(format!(
+            "intake reserve ({intake_slots} slots) exceeds slab pool size ({slot_count} slots)"
+        )));
+    }
+    Ok(())
+}
+
 impl SlabPool {
     /// Map equal, page-record-sized slots.
     pub fn new(page_bytes: u64, count: usize, intake_slots: usize) -> Result<Self> {
+        check_intake(intake_slots, count)?;
         let mapping_bytes = region_bytes(page_bytes, count)?;
         let base = flare_eos::map_host(mapping_bytes)
             .map_err(|error| invalid(format!("allocate host slots: {error}")))?;
@@ -203,6 +213,7 @@ impl SlabPool {
             )));
         }
         let slot_count = slot_count(layout, bytes);
+        check_intake(intake_slots, slot_count)?;
         let page_region = region_bytes(layout.page_record_bytes, slot_count)?;
         let shares: Vec<usize> = (0..layout.ranks.len())
             .map(|rank| layout.page_share(rank) as usize)
@@ -640,6 +651,96 @@ mod tests {
         assert!(SlabPool::new(4000, 1, 0).is_err());
         assert!(SlabPool::new(0, 1, 0).is_err());
         assert!(SlabPool::new(8192, usize::MAX, 0).is_err());
+    }
+
+    #[test]
+    fn intake_slots_exceeding_capacity_are_rejected_before_mapping() {
+        let layout = Layout::new(&[geometry(64, &[("kv", 8192)], 4096)]).unwrap();
+        assert!(
+            SlabPool::new(8192, 6, 7)
+                .err()
+                .expect("expected intake reserve error")
+                .to_string()
+                .contains("intake reserve")
+        );
+        assert!(
+            SlabPool::new(8192, 6, usize::MAX)
+                .err()
+                .expect("expected intake reserve error")
+                .to_string()
+                .contains("intake reserve")
+        );
+        assert_eq!(SlabPool::new(8192, 6, 6).unwrap().intake_slots(), 6);
+        let registrar = crate::testing::TrackingRegistrar::default();
+        assert!(
+            SlabPool::try_sized_by_rank(&layout, 3 * 8192, 4, &[(0, 0)], &registrar)
+                .err()
+                .expect("expected intake reserve error")
+                .to_string()
+                .contains("intake reserve")
+        );
+        assert!(
+            SlabPool::try_sized_by_rank(&layout, 3 * 8192, usize::MAX, &[(0, 0)], &registrar)
+                .err()
+                .expect("expected intake reserve error")
+                .to_string()
+                .contains("intake reserve")
+        );
+        assert!(
+            SlabPool::sized_by_rank(&layout, 3 * 8192, 4, &[(0, 0)], &registrar)
+                .err()
+                .expect("expected intake reserve error")
+                .to_string()
+                .contains("intake reserve")
+        );
+        assert!(
+            SlabPool::sized_by_rank(&layout, 3 * 8192, usize::MAX, &[(0, 0)], &registrar)
+                .err()
+                .expect("expected intake reserve error")
+                .to_string()
+                .contains("intake reserve")
+        );
+        assert!(registrar.calls.lock().unwrap().is_empty());
+        struct SplitBuf(Vec<u8>);
+        impl crate::SplitMapping for SplitBuf {
+            fn address(&self) -> usize {
+                self.0.as_ptr() as usize
+            }
+            fn nbytes(&self) -> usize {
+                self.0.len()
+            }
+            fn part_address(&self, _index: usize) -> usize {
+                self.0.as_ptr() as usize
+            }
+        }
+        struct SplitRegistrar;
+        impl crate::HostRegistrar for SplitRegistrar {
+            fn register(
+                &self,
+                _context: usize,
+                _address: usize,
+                _bytes: usize,
+            ) -> Result<Box<dyn crate::Registration>> {
+                unreachable!()
+            }
+            fn map_split(
+                &self,
+                requests: &[(usize, i32, usize)],
+            ) -> Result<Box<dyn crate::SplitMapping>> {
+                let total: usize = requests.iter().map(|(_, _, bytes)| *bytes).sum();
+                Ok(Box::new(SplitBuf(vec![0u8; total])))
+            }
+        }
+        let split_registrar = SplitRegistrar;
+        let ranked = SlabPool::try_sized_by_rank(&layout, 3 * 8192, 3, &[(0, 0)], &split_registrar)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ranked.slot_count(), 3);
+        assert_eq!(ranked.intake_slots(), 3);
+        let ranked_strict =
+            SlabPool::sized_by_rank(&layout, 3 * 8192, 3, &[(0, 0)], &split_registrar).unwrap();
+        assert_eq!(ranked_strict.slot_count(), 3);
+        assert_eq!(ranked_strict.intake_slots(), 3);
     }
 
     #[test]

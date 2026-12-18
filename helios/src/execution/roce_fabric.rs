@@ -10,6 +10,9 @@
 //! hosts are cabled differ between clusters and even between launches. Each rank discovers its
 //! active RoCEv2 devices, ranks exchange those endpoint lists at the rendezvous, and every rank
 //! plans the same routes from them: which local and remote device carries each rail to each peer.
+//! A host can restrict discovery to named devices (`Selection`), for example to keep collectives
+//! off a port cabled to a separate best-effort network. Its endpoint list then holds only those
+//! devices, so every rank plans over the same restricted lists without exchanging the selection.
 //!
 //! Routing follows b12x's `_routes.py`. On a switched fabric rail `h` pairs device `h` at both
 //! ends. Hosts cabled point to point (three Sparks in a ring) reach a neighbour only through
@@ -218,6 +221,42 @@ pub fn ipv4_subnet_mask(prefix: u8) -> u32 {
     u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
 }
 
+/// A host's restriction of discovery to named RDMA devices, and the IP traffic class of the
+/// packets its queue pairs send. Device names and switch QoS are properties of each host and its
+/// fabric, so every host supplies its own selection rather than following another rank's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// The devices this host may use. Empty selects every eligible device, as discovery does
+    /// without a selection.
+    pub devices: Vec<String>,
+    /// The IP traffic class byte (DSCP in the upper six bits, ECN in the lower two) of every queue
+    /// pair's packets. Zero sends best-effort traffic.
+    pub traffic_class: u8,
+}
+
+impl Selection {
+    /// Checks the device list alone, before any device is opened: at most `MAX_DEVICES` names,
+    /// each a nonempty bare device name, none twice. Discovery checks the rest against the host.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let devices = &self.devices;
+        if devices.len() > MAX_DEVICES {
+            return Err(format!(
+                "names {} devices; a host opens at most {MAX_DEVICES}",
+                devices.len()
+            ));
+        }
+        for (index, name) in devices.iter().enumerate() {
+            if name.is_empty() || name.trim() != name || name.contains('/') {
+                return Err(format!("{name:?} is not an RDMA device name"));
+            }
+            if devices[..index].contains(name) {
+                return Err(format!("names {name} twice"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// This host's RoCE devices in name order, and the per-device RoCEv2 GID indices and traffic class
 /// they use.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,6 +335,18 @@ impl Shape {
         }
     }
 
+    /// Decompose `self` into `(ring, chain, proxy, hairpin)` booleans matching
+    /// [`Shape::from_flags`] and [`Shape::from_persisted`].
+    pub fn to_flags(self) -> (bool, bool, bool, bool) {
+        match self {
+            Shape::Mesh => (false, false, false, false),
+            Shape::Ring => (true, false, true, false),
+            Shape::Chain => (false, true, true, false),
+            Shape::HairpinRing => (true, false, false, true),
+            Shape::HairpinChain => (false, true, false, true),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Shape::Mesh => "mesh",
@@ -326,7 +377,7 @@ impl Shape {
         }
         if self.is_hairpin() && world > 4 {
             return Err(failure(
-                "hardware-hairpin RoCE ring/chain supports at most 4 ranks with current per-peer pacing; use --roce-proxy for 5..16 ranks",
+                "hardware-hairpin RoCE ring/chain supports at most 4 ranks; use --roce-proxy for 5..16 ranks",
             ));
         }
         Ok(())
@@ -334,7 +385,7 @@ impl Shape {
 
     /// Validate that a core's captured RoCE collectives can replay under this shape.
     /// Closed-ring 1-hop kernels (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) require
-    /// `Shape::Ring` (`c->ring != NULL && !c->ring_open` in `roce_proxy.c`).
+    /// `Shape::Ring` (`ring.is_some() && !ring_open` in `helios::execution::roce_proxy`).
     pub fn validate_serving_collectives(self, requires_closed_ring_proxy: bool) -> Result<()> {
         if requires_closed_ring_proxy && self != Shape::Ring {
             return Err(failure(format!(
@@ -463,12 +514,16 @@ fn has_rocev2_ipv4_gid(device: &Path, index: u32) -> bool {
 }
 
 /// Discover the RoCE devices under `root` (normally /sys/class/infiniband): every device whose
-/// port 1 is active and holds a RoCEv2 IPv4 GID. Each active device selects index 3 when it has a
-/// RoCEv2 IPv4 GID there, otherwise its own lowest index with a RoCEv2 IPv4 GID. `prefix` gives a
-/// network device's prefix length for an address it holds, and `lldp` the LLDP neighbor MAC
-/// addresses of each listed network device (see `parse_lldp`).
+/// port 1 is active and holds a RoCEv2 IPv4 GID, restricted to `selection.devices` when it names
+/// any. A named device that does not exist, whose port 1 is not active, or that holds no RoCEv2
+/// IPv4 GID is an error naming it rather than a device silently left out. Each active device
+/// selects index 3 when it has a RoCEv2 IPv4 GID there, otherwise its own lowest index with a
+/// RoCEv2 IPv4 GID. The fabric carries `selection.traffic_class`. `prefix` gives a network
+/// device's prefix length for an address it holds, and `lldp` the LLDP neighbor MAC addresses of
+/// each listed network device (see `parse_lldp`).
 pub fn discover_in(
     root: &Path,
+    selection: &Selection,
     prefix: impl Fn(&str, Ipv4Addr) -> Option<u8>,
     lldp: impl Fn(&[String]) -> std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<Fabric> {
@@ -484,7 +539,6 @@ pub fn discover_in(
                 .ok()
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
         })
-        .filter(|name| port1_active(&root.join(name)).unwrap_or(false))
         .collect();
     names.sort();
     let roce_v2_ipv4 = |name: &str, index: u32| has_rocev2_ipv4_gid(&root.join(name), index);
@@ -495,6 +549,25 @@ pub fn discover_in(
             (0..GID_TABLE).find(|&index| roce_v2_ipv4(name, index))
         }
     };
+    selection
+        .validate()
+        .map_err(|problem| failure(format!("the RoCE device selection {problem}")))?;
+    for name in &selection.devices {
+        let problem = if !names.contains(name) {
+            "is not an RDMA device on this host"
+        } else if !port1_active(&root.join(name)).unwrap_or(false) {
+            "has no active port 1"
+        } else if pick_gid_index(name).is_none() {
+            "has no RoCEv2 IPv4 GID"
+        } else {
+            continue;
+        };
+        return Err(failure(format!("selected RoCE device {name} {problem}")));
+    }
+    names.retain(|name| {
+        (selection.devices.is_empty() || selection.devices.contains(name))
+            && port1_active(&root.join(name)).unwrap_or(false)
+    });
     let devices: Vec<(&String, u32, Option<String>)> = names
         .iter()
         .filter_map(|name| {
@@ -552,7 +625,7 @@ pub fn discover_in(
         .collect();
     Ok(Fabric {
         gid_indices,
-        traffic_class: 0,
+        traffic_class: u32::from(selection.traffic_class),
         endpoints,
     })
 }
@@ -594,11 +667,12 @@ fn interface_prefix(device: &str, address: Ipv4Addr) -> Option<u8> {
     }
 }
 
-/// Discover this host's RoCE devices.
+/// Discover this host's RoCE devices within `selection`.
 #[cfg(target_os = "linux")]
-pub fn discover() -> Result<Fabric> {
+pub fn discover(selection: &Selection) -> Result<Fabric> {
     discover_in(
         Path::new("/sys/class/infiniband"),
+        selection,
         interface_prefix,
         lldp_neighbors,
     )
@@ -1275,7 +1349,8 @@ fn plan_hairpin_chain_routes(
     Ok((routes, transit))
 }
 
-fn plan_shape_routes_with_transit(
+/// Plan every peer route and mark the ones that require NIC transit rather than a direct link.
+pub fn plan_shape_routes_with_transit(
     endpoints: &[Vec<Endpoint>],
     rank: usize,
     rails: usize,
@@ -1328,6 +1403,56 @@ pub fn plan_shape_routes(
     plan_shape_routes_with_transit(endpoints, rank, rails, shape, links).map(|(routes, _)| routes)
 }
 
+/// Number of rails opened by every rank during serving bootstrap.
+pub fn serving_rails(endpoints: &[Vec<Endpoint>]) -> usize {
+    endpoints.iter().map(Vec::len).min().unwrap_or(0).min(MAX_RAILS)
+}
+
+/// Infer the RoCE fabric shape and relay mode from rendezvous RDMA endpoints and core
+/// collective requirements, delegating policy rules to `runtime_core::policy::infer_roce_shape`.
+#[cfg(feature = "runtime-core")]
+pub fn infer_shape(
+    endpoints: &[Vec<Endpoint>],
+    links: Links,
+    requires_closed_ring_proxy: bool,
+    explicit_shape: Option<Shape>,
+) -> Result<Shape> {
+    let world = endpoints.len();
+    if world < 2 {
+        return Ok(Shape::Mesh);
+    }
+    if endpoints.iter().any(Vec::is_empty) {
+        return Err(failure("every rank needs at least one RoCE device"));
+    }
+    let rails = serving_rails(endpoints);
+    let planner = Planner::new(endpoints, rails, links)?;
+    let mut reachable = vec![vec![false; world]; world];
+    for (u, row) in reachable.iter_mut().enumerate() {
+        for (v, cell) in row.iter_mut().enumerate() {
+            if u == v || planner.peer(u, v).is_ok() {
+                *cell = true;
+            }
+        }
+    }
+    let hairpin_ring_capable = world <= 4
+        && (0..world).all(|r| {
+            plan_shape_routes_with_transit(endpoints, r, rails, Shape::HairpinRing, links).is_ok()
+        });
+    let hairpin_chain_capable = world <= 4
+        && (0..world).all(|r| {
+            plan_shape_routes_with_transit(endpoints, r, rails, Shape::HairpinChain, links).is_ok()
+        });
+    crate::runtime_core::policy::infer_roce_shape(
+        world,
+        requires_closed_ring_proxy,
+        explicit_shape,
+        &reachable,
+        hairpin_ring_capable,
+        hairpin_chain_capable,
+    )
+    .map_err(failure)
+}
+
 impl Fabric {
     /// The first selected device's RoCEv2 GID index, or `PREFERRED_GID_INDEX` when empty.
     pub fn gid_index(&self) -> u32 {
@@ -1361,7 +1486,7 @@ impl Fabric {
                 self.endpoints.len()
             )));
         }
-        let rails = endpoints.iter().map(Vec::len).min().unwrap().min(MAX_RAILS);
+        let rails = serving_rails(endpoints);
         let (routes, hairpin_transit) =
             plan_shape_routes_with_transit(endpoints, rank, rails, shape, links)?;
         Ok(Topology {
@@ -1417,6 +1542,16 @@ mod tests {
         }
     }
 
+    /// Discovery without a selection, with every network device holding `prefix`-bit subnets.
+    fn discover_every(root: &Path, prefix: u8) -> Result<Fabric> {
+        discover_in(
+            root,
+            &Selection::default(),
+            |_, _| Some(prefix),
+            |_| Default::default(),
+        )
+    }
+
     fn scratch(label: &str) -> std::path::PathBuf {
         let root =
             std::env::temp_dir().join(format!("helios-fabric-{label}-{}", std::process::id()));
@@ -1462,6 +1597,7 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let fabric = discover_in(
             &root,
+            &Selection::default(),
             |device, _| (device != "net-rocep1s0f0").then_some(24),
             |netdevs| {
                 asked.borrow_mut().extend_from_slice(netdevs);
@@ -1507,12 +1643,12 @@ mod tests {
             "4: ACTIVE",
             &[(1, "RoCE v2", a), (3, "IB/RoCE v1", a)],
         );
-        let fabric = discover_in(&root, |_, _| Some(16), |_| Default::default()).unwrap();
+        let fabric = discover_every(&root, 16).unwrap();
         assert_eq!((fabric.gid_index(), fabric.endpoints.len()), (1, 1));
         assert_eq!(fabric.gid_indices, vec![1]);
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::create_dir_all(&root).unwrap();
-        assert!(discover_in(&root, |_, _| Some(16), |_| Default::default()).is_err());
+        assert!(discover_every(&root, 16).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1533,7 +1669,7 @@ mod tests {
         std::fs::write(port.join("gid_attrs/types/3"), "RoCE v2\n").unwrap();
         std::fs::write(port.join("gid_attrs/ndevs/3"), "net-rocep1s0f0\n").unwrap();
 
-        let fabric = discover_in(&root, |_, _| Some(24), |_| Default::default()).unwrap();
+        let fabric = discover_every(&root, 24).unwrap();
         assert_eq!(fabric.endpoints.len(), 2);
         assert_eq!(fabric.gid_index(), 3);
         assert_eq!(fabric.gid_indices, vec![3, 5]);
@@ -1576,7 +1712,7 @@ mod tests {
         );
         // Sibling HCA only has its RoCE v2 IPv4 GID at index 5.
         device(&root, "rocep1s0f0", "4: ACTIVE", &[(5, "RoCE v2", a)]);
-        let fabric = discover_in(&root, |_, _| Some(24), |_| Default::default()).unwrap();
+        let fabric = discover_every(&root, 24).unwrap();
         assert_eq!(fabric.gid_indices, vec![3, 5]);
         assert_eq!(fabric.endpoints[0].ipv4, Some((b, 24)));
         assert_eq!(fabric.endpoints[1].ipv4, Some((a, 24)));
@@ -2679,8 +2815,9 @@ mod tests {
                 }
             }
         }
-        // Per-peer hairpin pacing bounds ConnectX-7 hairpin RQ SRAM safely up to 4 ranks; larger
-        // rings and chains are rejected so operators use --roce-proxy until per-HCA pacing lands.
+        // Hardware hairpin is capped at 4 ranks (the qualified multi-hop envelope; larger rings and
+        // chains route distinct origin ranks through shared intermediate hairpin RQs and require
+        // --roce-proxy).
         for world in [5, 8] {
             let switched: Vec<Vec<Endpoint>> = (0..world)
                 .map(|rank| {
@@ -2983,5 +3120,283 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The RDMA tree of DGX Spark `host` whose cage B port (p1) joins a lossless RoCE switch with
+    /// both PCIe functions, on 10.77.1.0/24 and 10.77.3.0/24, and whose cage A port (p0) joins a
+    /// separate best-effort transfer network through the function behind PCIe domain 0002, on
+    /// 10.77.2.0/24. The cage A function behind domain 0000 has no IPv4 address, so its only RoCEv2
+    /// GID is IPv6 link-local. Both ports report the adapter's switch ID, as mlx5 does.
+    #[cfg(target_os = "linux")]
+    fn spark_host(root: &Path, host: u8) {
+        for (name, function, port, subnet) in [
+            ("rocep1s0f0", "0000:01:00.0", "p0", None),
+            ("rocep1s0f1", "0000:01:00.1", "p1", Some(1)),
+            ("roceP2p1s0f0", "0002:01:00.0", "p0", Some(2)),
+            ("roceP2p1s0f1", "0002:01:00.1", "p1", Some(3)),
+        ] {
+            match subnet {
+                Some(subnet) => device(
+                    root,
+                    name,
+                    "4: ACTIVE",
+                    &[(3, "RoCE v2", Ipv4Addr::new(10, 77, subnet, host))],
+                ),
+                None => {
+                    device(root, name, "4: ACTIVE", &[]);
+                    let gids = root.join(name).join("ports/1");
+                    std::fs::write(
+                        gids.join("gids/3"),
+                        "fe80:0000:0000:0000:7979:6812:f611:848a\n",
+                    )
+                    .unwrap();
+                    std::fs::write(gids.join("gid_attrs/types/3"), "RoCE v2\n").unwrap();
+                }
+            }
+            let function = root.join("pci").join(function);
+            let net = function.join(format!("net/net-{name}"));
+            std::fs::create_dir_all(&net).unwrap();
+            let switch_id = format!("f96bc0000399c5{host:02x}\n");
+            std::fs::write(net.join("phys_switch_id"), switch_id).unwrap();
+            std::fs::write(net.join("phys_port_name"), format!("{port}\n")).unwrap();
+            std::os::unix::fs::symlink(&function, root.join(name).join("device")).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn names(endpoints: &[Endpoint]) -> Vec<&str> {
+        endpoints.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_selection_keeps_rails_off_a_best_effort_port_that_planning_otherwise_uses() {
+        let roots: Vec<_> = (0..4u8)
+            .map(|rank| {
+                let root = scratch(&format!("spark-host-{rank}"));
+                spark_host(&root, 15 + rank);
+                root
+            })
+            .collect();
+        let discover = |selection: &Selection| -> Vec<Fabric> {
+            roots
+                .iter()
+                .map(|root| discover_in(root, selection, |_, _| Some(24), |_| Default::default()))
+                .collect::<Result<_>>()
+                .unwrap()
+        };
+        let every_rank = |fabrics: &[Fabric]| -> Vec<Vec<Endpoint>> {
+            fabrics.iter().map(|f| f.endpoints.clone()).collect()
+        };
+
+        // Every rank holds the transfer subnet, so it is as eligible as the switch's subnets. Rails
+        // behind separate PCIe links on separate physical ports put one rail of every peer on it.
+        let unselected = discover(&Selection::default());
+        let endpoints = every_rank(&unselected);
+        assert_eq!(names(&endpoints[0]), ["roceP2p1s0f0", "roceP2p1s0f1", "rocep1s0f1"]);
+        let plans: Vec<_> = (0..4)
+            .map(|rank| {
+                let topology = unselected[rank]
+                    .topology(&endpoints, rank, Shape::Mesh, Links::All)
+                    .unwrap();
+                assert_eq!(topology.traffic_class, 0);
+                topology.routes
+            })
+            .collect();
+        assert_both_ends_agree(&plans, "unselected");
+        for rank in 0..4 {
+            for peer in (0..4).filter(|&p| p != rank) {
+                assert_eq!(
+                    route_devices(&endpoints, rank, &plans[rank][peer]),
+                    sorted(["roceP2p1s0f0", "rocep1s0f1"]),
+                    "rank {rank} to {peer}"
+                );
+            }
+        }
+        // Without physical port records, the lower transfer subnet (10.77.2.0/24 before
+        // 10.77.3.0/24) breaks the tie the same way.
+        let portless: Vec<Vec<Endpoint>> = endpoints
+            .iter()
+            .map(|devices| {
+                devices
+                    .iter()
+                    .map(|e| Endpoint {
+                        port: None,
+                        ..e.clone()
+                    })
+                    .collect()
+            })
+            .collect();
+        let routes = plan_routes(&portless, 0, 2, Links::All).unwrap();
+        for peer in 1..4 {
+            assert_eq!(
+                route_devices(&portless, 0, &routes[peer]),
+                sorted(["roceP2p1s0f0", "rocep1s0f1"])
+            );
+        }
+
+        // Selecting both functions of the switch port removes the transfer port from every
+        // endpoint list, so every rank plans both rails over the switch, with the selected class.
+        let selection = Selection {
+            devices: vec!["rocep1s0f1".into(), "roceP2p1s0f1".into()],
+            traffic_class: 106,
+        };
+        let selected = discover(&selection);
+        let endpoints = every_rank(&selected);
+        for devices in &endpoints {
+            assert_eq!(names(devices), ["roceP2p1s0f1", "rocep1s0f1"]);
+            assert!(devices.iter().all(|e| e.ipv4.unwrap().0.octets()[2] != 2));
+        }
+        let plans: Vec<_> = (0..4)
+            .map(|rank| {
+                let topology = selected[rank]
+                    .topology(&endpoints, rank, Shape::Mesh, Links::All)
+                    .unwrap();
+                assert_eq!((topology.rails, topology.traffic_class), (2, 106));
+                assert_eq!(topology.hcas, ["roceP2p1s0f1", "rocep1s0f1"]);
+                topology.routes
+            })
+            .collect();
+        assert_both_ends_agree(&plans, "selected");
+        for rank in 0..4 {
+            for peer in (0..4).filter(|&p| p != rank) {
+                assert_eq!(
+                    route_devices(&endpoints, rank, &plans[rank][peer]),
+                    sorted(["roceP2p1s0f1", "rocep1s0f1"]),
+                    "rank {rank} to {peer}"
+                );
+            }
+        }
+        for root in roots {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_selection_names_the_device_it_cannot_use_instead_of_dropping_it() {
+        let root = scratch("selection-errors");
+        spark_host(&root, 15);
+        device(
+            &root,
+            "rocep9s0f0",
+            "1: DOWN",
+            &[(3, "RoCE v2", Ipv4Addr::new(10, 77, 9, 15))],
+        );
+        let discover = |devices: &[&str]| {
+            let selection = Selection {
+                devices: devices.iter().map(|&name| name.to_owned()).collect(),
+                traffic_class: 106,
+            };
+            discover_in(&root, &selection, |_, _| Some(24), |_| Default::default())
+        };
+        for (name, problem) in [
+            ("mlx5_7", "is not an RDMA device on this host"),
+            ("rocep9s0f0", "has no active port 1"),
+            ("rocep1s0f0", "has no RoCEv2 IPv4 GID"),
+        ] {
+            let error = discover(&["rocep1s0f1", name]).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("selected RoCE device {name} {problem}")),
+                "{error}"
+            );
+        }
+        let error = discover(&["a", "b", "c", "d", "e"]).unwrap_err().to_string();
+        assert!(error.contains("names 5 devices; a host opens at most 4"), "{error}");
+        // Discovery checks the list as the configuration file does, for callers that skip it.
+        for (devices, problem) in [
+            (&["rocep1s0f1", "rocep1s0f1"][..], "names rocep1s0f1 twice"),
+            (&[" rocep1s0f1"][..], "\" rocep1s0f1\" is not an RDMA device name"),
+            (&["mlx5/0"][..], "\"mlx5/0\" is not an RDMA device name"),
+            (&[""][..], "\"\" is not an RDMA device name"),
+        ] {
+            let error = discover(devices).unwrap_err().to_string();
+            assert!(error.contains(&format!("the RoCE device selection {problem}")), "{error}");
+        }
+        let fabric = discover(&["rocep1s0f1"]).unwrap();
+        assert_eq!(names(&fabric.endpoints), ["rocep1s0f1"]);
+        assert_eq!((fabric.gid_indices.as_slice(), fabric.traffic_class), (&[3][..], 106));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shape_to_flags_round_trips_cli_and_persisted_forms() {
+        for shape in [
+            Shape::Mesh,
+            Shape::Ring,
+            Shape::Chain,
+            Shape::HairpinRing,
+            Shape::HairpinChain,
+        ] {
+            let (ring, chain, proxy, hairpin) = shape.to_flags();
+            assert_eq!(Shape::from_flags(ring, chain, proxy), shape);
+            assert_eq!(Shape::from_persisted(ring, chain, hairpin).unwrap(), shape);
+        }
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn infer_shape_falls_back_to_proxy_ring_when_hairpin_ring_fails_but_hairpin_chain_passes() {
+        // 4-rank closed ring with 2 link-local LLDP-paired rails per neighbor edge where rank 2's
+        // CW and CCW rail indices are inverted relative to rank 0. `HairpinRing` fails equal-arc
+        // HCA disjointness while `HairpinChain` still plans every rank on the open chain.
+        let ll = |name: &str, host: u8, mac: &str, neighbors: &[&str]| Endpoint {
+            name: name.into(),
+            ipv4: Some((Ipv4Addr::new(169, 254, 1, host), 16)),
+            mac: Some(mac.into()),
+            neighbors: neighbors.iter().map(|s| (*s).into()).collect(),
+            ..Endpoint::default()
+        };
+        let endpoints = vec![
+            vec![
+                ll("r0d0", 1, "00:00:00:00:00:00", &["00:00:00:00:00:10", "00:00:00:00:00:30"]),
+                ll("r0d1", 2, "00:00:00:00:00:01", &["00:00:00:00:00:11", "00:00:00:00:00:31"]),
+            ],
+            vec![
+                ll("r1d0", 3, "00:00:00:00:00:10", &["00:00:00:00:00:00", "00:00:00:00:00:21"]),
+                ll("r1d1", 4, "00:00:00:00:00:11", &["00:00:00:00:00:01", "00:00:00:00:00:20"]),
+            ],
+            vec![
+                ll("r2d0", 5, "00:00:00:00:00:20", &["00:00:00:00:00:11", "00:00:00:00:00:30"]),
+                ll("r2d1", 6, "00:00:00:00:00:21", &["00:00:00:00:00:10", "00:00:00:00:00:31"]),
+            ],
+            vec![
+                ll("r3d0", 7, "00:00:00:00:00:30", &["00:00:00:00:00:20", "00:00:00:00:00:00"]),
+                ll("r3d1", 8, "00:00:00:00:00:31", &["00:00:00:00:00:21", "00:00:00:00:00:01"]),
+            ],
+        ];
+        assert!(
+            plan_shape_routes_with_transit(&endpoints, 0, 2, Shape::HairpinRing, Links::All)
+                .is_err(),
+            "HairpinRing must fail equal-arc disjointness on inverted CW/CCW pairs"
+        );
+        assert!(
+            (0..4).all(|r| {
+                plan_shape_routes_with_transit(&endpoints, r, 2, Shape::HairpinChain, Links::All)
+                    .is_ok()
+            }),
+            "HairpinChain must still succeed on the underlying open chain"
+        );
+        assert_eq!(
+            infer_shape(&endpoints, Links::All, false, None).unwrap(),
+            Shape::Ring
+        );
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    fn infer_shape_propagates_empty_rank_device_error() {
+        let ep = Endpoint {
+            name: "r0d0".into(),
+            ipv4: Some((Ipv4Addr::new(10, 0, 0, 1), 24)),
+            ..Endpoint::default()
+        };
+        let err = infer_shape(&[vec![ep], Vec::new()], Links::All, false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("every rank needs at least one RoCE device"),
+            "{err}"
+        );
     }
 }

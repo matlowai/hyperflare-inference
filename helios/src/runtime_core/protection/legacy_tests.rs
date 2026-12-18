@@ -660,3 +660,92 @@ fn fixture_aad(core: &[u8], offset: u64, length: u64, chunk: u64) -> Vec<u8> {
         &chunk.to_le_bytes(),
     ])
 }
+
+#[test]
+fn authenticate_legacy_envelope_distinguishes_valid_mismatch_and_corrupt() {
+    let fixture = Fixture::new(4, 256);
+    let expected: [u8; 32] = sha256(&fixture.envelope.encode_to_vec())
+        .try_into()
+        .unwrap();
+
+    // Valid matching publisher succeeds with explicit expected digest and with None.
+    assert_eq!(
+        authenticate_legacy_envelope(&fixture.path, Some(expected), &fixture.publisher),
+        Ok(expected)
+    );
+    assert_eq!(
+        authenticate_legacy_envelope(&fixture.path, None, &fixture.publisher),
+        Ok(expected)
+    );
+
+    // Wrong expected digest is classified as StaleOrCorrupt even when the publisher matches.
+    let mut wrong_digest = expected;
+    wrong_digest[0] ^= 0xFF;
+    assert!(matches!(
+        authenticate_legacy_envelope(&fixture.path, Some(wrong_digest), &fixture.publisher),
+        Err(LegacyEnvelopeAuthError::StaleOrCorrupt(_))
+    ));
+
+    // Wrong publisher key is classified as PublisherMismatch.
+    let mut wrong_key = fixture.publisher.clone();
+    wrong_key.public_key[0] ^= 0xFF;
+    assert!(matches!(
+        authenticate_legacy_envelope(&fixture.path, Some(expected), &wrong_key),
+        Err(LegacyEnvelopeAuthError::PublisherMismatch(_))
+    ));
+
+    // Matching key with wrong namespace is classified as PublisherMismatch.
+    let mut wrong_ns = fixture.publisher.clone();
+    wrong_ns.namespace = "other-namespace".into();
+    assert!(matches!(
+        authenticate_legacy_envelope(&fixture.path, Some(expected), &wrong_ns),
+        Err(LegacyEnvelopeAuthError::PublisherMismatch(_))
+    ));
+
+    // Signed "flare-snapshot" primary authenticates without opening its companion blob.
+    let snap_dir = fixture.path.with_extension("snap-auth");
+    std::fs::create_dir_all(&snap_dir).unwrap();
+    let snap_primary = snap_dir.join("model.safetensors");
+    let snap_envelope = fixture.envelope.encode_to_vec();
+    let snap_layout = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "files": {"": [[fixture.payload.len(), format!("{}.safetensors", "b".repeat(64))]]},
+    }))
+    .unwrap();
+    let mut snap_header = serde_json::to_vec(&serde_json::json!({
+        "__metadata__": {"format": "flare-snapshot"},
+        "flare.payload": {"dtype": "U8", "shape": [0], "data_offsets": [0, 0]},
+        "flare.metadata": {"dtype": "U8", "shape": [snap_envelope.len()], "data_offsets": [0, snap_envelope.len()]},
+        "flare.layout": {"dtype": "U8", "shape": [snap_layout.len()], "data_offsets": [snap_envelope.len(), snap_envelope.len() + snap_layout.len()]},
+    }))
+    .unwrap();
+    snap_header.resize(4088, b' ');
+    {
+        let mut f = File::create(&snap_primary).unwrap();
+        f.write_all(&(snap_header.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&snap_header).unwrap();
+        f.write_all(&snap_envelope).unwrap();
+        f.write_all(&snap_layout).unwrap();
+    }
+    assert_eq!(
+        authenticate_legacy_envelope(&snap_primary, Some(expected), &fixture.publisher),
+        Ok(expected)
+    );
+    assert!(matches!(
+        authenticate_legacy_envelope(&snap_primary, Some(expected), &wrong_key),
+        Err(LegacyEnvelopeAuthError::PublisherMismatch(_))
+    ));
+    let _ = std::fs::remove_dir_all(&snap_dir);
+
+    // Tampered signature with matching signer key is classified as StaleOrCorrupt.
+    let mut tampered = Fixture::new(4, 256);
+    tampered.envelope.groups[0].signature[0] ^= 0xFF;
+    tampered.write();
+    let tampered_digest: [u8; 32] = sha256(&tampered.envelope.encode_to_vec())
+        .try_into()
+        .unwrap();
+    assert!(matches!(
+        authenticate_legacy_envelope(&tampered.path, Some(tampered_digest), &tampered.publisher),
+        Err(LegacyEnvelopeAuthError::StaleOrCorrupt(_))
+    ));
+}

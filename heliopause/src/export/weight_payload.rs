@@ -583,71 +583,71 @@ fn number_payload(spans: Vec<PayloadSpan>) -> Vec<PayloadSpan> {
 
 /// Element extent of a view, validating shape, stride, and element width.
 fn element_extent(view: &WeightViewInput) -> Result<u64> {
-    if view.element_bytes == 0 {
-        return Err(invalid(format!("weight view {:?} has no element width", view.name)));
+    element_extent_for_layout(&view.name, view.element_bytes, &view.shape, &view.stride)
+}
+
+fn element_extent_for_layout(
+    name: &str,
+    element_bytes: u64,
+    shape: &[u64],
+    stride: &[u64],
+) -> Result<u64> {
+    if element_bytes == 0 {
+        return Err(invalid(format!("weight view {name:?} has no element width")));
     }
-    if view.shape.len() != view.stride.len() {
+    if shape.len() != stride.len() {
         return Err(invalid(format!(
-            "weight view {:?} shape and stride ranks differ",
-            view.name
+            "weight view {name:?} shape and stride ranks differ"
         )));
     }
-    if view.shape.iter().any(|size| *size == 0) {
-        return Err(invalid(format!("weight view {:?} has an empty dimension", view.name)));
+    if shape.iter().any(|size| *size == 0) {
+        return Err(invalid(format!(
+            "weight view {name:?} has an empty dimension"
+        )));
     }
-    let extent = view
-        .shape
+    let extent = shape
         .iter()
-        .zip(&view.stride)
+        .zip(stride)
         .try_fold(1u64, |extent, (&size, &stride)| {
             (size - 1)
                 .checked_mul(stride)
                 .and_then(|span| extent.checked_add(span))
         })
-        .and_then(|extent| extent.checked_mul(view.element_bytes))
-        .ok_or_else(|| invalid(format!("weight view {:?} extent overflow", view.name)))?;
+        .and_then(|extent| extent.checked_mul(element_bytes))
+        .ok_or_else(|| invalid(format!("weight view {name:?} extent overflow")))?;
     Ok(extent)
 }
 
 /// Exact occupied byte intervals of a view, relative to its own address.
 /// A strided dimension contributes separate runs; a view never owns its holes.
 pub(crate) fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
-    if view.element_bytes == 0 {
-        return Err(invalid(format!(
-            "weight view {:?} has no element width",
-            view.name
-        )));
-    }
-    if view.shape.len() != view.stride.len() {
-        return Err(invalid(format!(
-            "weight view {:?} shape and stride ranks differ",
-            view.name
-        )));
-    }
-    if view.shape.iter().any(|size| *size == 0) {
-        return Err(invalid(format!(
-            "weight view {:?} has an empty dimension",
-            view.name
-        )));
-    }
-    let element = view.element_bytes;
-    let mut dimensions: Vec<(u64, u64)> = view
-        .shape
+    occupied_runs_for_layout(&view.name, view.element_bytes, &view.shape, &view.stride)
+}
+
+/// Exact occupied byte intervals of a tensor layout, relative to offset 0.
+/// A strided dimension contributes separate runs; a view never owns its holes.
+pub(crate) fn occupied_runs_for_layout(
+    name: &str,
+    element_bytes: u64,
+    shape: &[u64],
+    stride: &[u64],
+) -> Result<Vec<(u64, u64)>> {
+    let _ = element_extent_for_layout(name, element_bytes, shape, stride)?;
+    let mut dimensions: Vec<(u64, u64)> = shape
         .iter()
         .copied()
-        .zip(view.stride.iter().copied())
+        .zip(stride.iter().copied())
         .filter(|(size, _)| *size > 1)
         .collect();
     for (size, stride) in &dimensions {
         if *stride == 0 {
             return Err(invalid(format!(
-                "weight view {:?} broadcasts dimension {size} over one address",
-                view.name
+                "weight view {name:?} broadcasts dimension {size} over one address"
             )));
         }
     }
     if dimensions.is_empty() {
-        return Ok(vec![(0, element)]);
+        return Ok(vec![(0, element_bytes)]);
     }
     // Fold dimensions by byte stride so a transposed or permuted contiguous
     // view becomes one run instead of one run per element.
@@ -665,7 +665,7 @@ pub(crate) fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
         folded += 1;
     }
     let run = run_elements
-        .checked_mul(element)
+        .checked_mul(element_bytes)
         .ok_or_else(|| invalid("weight view run overflow"))?;
     let outer = &dimensions[folded..];
     if outer.is_empty() {
@@ -678,8 +678,7 @@ pub(crate) fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
     })?;
     if count > MAX_RUNS as u64 {
         return Err(invalid(format!(
-            "weight view {:?} needs {count} runs, above the {MAX_RUNS} run limit",
-            view.name
+            "weight view {name:?} needs {count} runs, above the {MAX_RUNS} run limit"
         )));
     }
     let mut runs = Vec::with_capacity(count as usize);
@@ -696,9 +695,12 @@ pub(crate) fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
                 .ok_or_else(|| invalid("weight view offset overflow"))?;
         }
         let begin = start
-            .checked_mul(element)
+            .checked_mul(element_bytes)
             .ok_or_else(|| invalid("weight view offset overflow"))?;
-        runs.push((begin, begin + run));
+        let end = begin
+            .checked_add(run)
+            .ok_or_else(|| invalid("weight view offset overflow"))?;
+        runs.push((begin, end));
         let mut dimension = 0;
         loop {
             if dimension == outer.len() {
@@ -854,11 +856,37 @@ fn complement(ranges: &[(u64, u64)], low: u64, high: u64) -> Vec<(u64, u64)> {
     pieces
 }
 
-fn interval_covered(occupied: &[(u64, u64)], start: u64, end: u64) -> bool {
-    let idx = occupied.partition_point(|&(_, run_end)| run_end <= start);
-    occupied
-        .get(idx)
-        .is_some_and(|&(run_start, run_end)| run_start <= start && end <= run_end)
+fn first_uncovered_row(
+    occupied: &[(u64, u64)],
+    part: &PartitionPart,
+    inner_span: u64,
+    part_end: u64,
+) -> Option<u64> {
+    let mut start = part.byte_offset;
+    let first = occupied.partition_point(|&(_, end)| end <= start);
+    for &(lo, hi) in &occupied[first..] {
+        if hi <= start {
+            continue;
+        }
+        if start < lo || start + part.atom_row_bytes > hi {
+            break;
+        }
+        if part_end <= hi {
+            return None;
+        }
+
+        // The checked strides order rows by address. Skip every row that fits in
+        // this occupied run, even when a slab contains millions of inner rows.
+        let last_fit = hi - part.atom_row_bytes;
+        let phase = (last_fit - part.byte_offset) % part.outer_stride_bytes;
+        let slab = last_fit - phase;
+        start = if phase >= inner_span - part.atom_row_bytes {
+            slab + part.outer_stride_bytes
+        } else {
+            slab + (phase / part.inner_stride_bytes + 1) * part.inner_stride_bytes
+        };
+    }
+    Some(start)
 }
 
 fn parts_pairwise_disjoint(parts: &[PartitionPart]) -> bool {
@@ -1092,35 +1120,17 @@ pub(crate) fn validate_partition_spec(
             ))
         })?;
 
-        if !interval_covered(occupied, part.byte_offset, part_end) {
+        if let Some(start) = first_uncovered_row(occupied, part, inner_span, part_end) {
             if occupied.len() == 1 {
                 return Err(invalid(format!(
                     "weight view {view_name:?} partition part {part_idx} span [{}..{part_end}) exceeds occupied view bytes",
                     part.byte_offset
                 )));
             }
-            let total_runs = part.outer_rows.checked_mul(part.inner_count).ok_or_else(|| {
-                invalid(format!(
-                    "weight view {view_name:?} partition part {part_idx} run count overflow"
-                ))
-            })?;
-            if total_runs > MAX_RUNS as u64 {
-                return Err(invalid(format!(
-                    "weight view {view_name:?} partition part {part_idx} exceeds occupied view bytes"
-                )));
-            }
-            for o in 0..part.outer_rows {
-                let outer_base = part.byte_offset + o * part.outer_stride_bytes;
-                for i in 0..part.inner_count {
-                    let start = outer_base + i * part.inner_stride_bytes;
-                    let end = start + part.atom_row_bytes;
-                    if !interval_covered(occupied, start, end) {
-                        return Err(invalid(format!(
-                            "weight view {view_name:?} partition part {part_idx} run [{start}..{end}) lies outside occupied view bytes"
-                        )));
-                    }
-                }
-            }
+            let end = start + part.atom_row_bytes;
+            return Err(invalid(format!(
+                "weight view {view_name:?} partition part {part_idx} run [{start}..{end}) lies outside occupied view bytes"
+            )));
         }
     }
     if !parts_pairwise_disjoint(parts) {
@@ -1683,6 +1693,44 @@ mod tests {
         let mut partial_views = vec![partial];
         let err = exclude_covered_views(&mut partial_views, &[(0x1000, 16)]).unwrap_err();
         assert!(err.to_string().contains("partially overlaps"));
+    }
+
+    #[test]
+    fn padded_lcm_partition_covers_interleaved_columns_without_claiming_padding() {
+        // Two interleaved BF16 columns with padding between slabs and optionally between rows.
+        for (slabs, rows, stride) in [(2, 1, 4), (2, 3, 8), (128, 12_288, 4)] {
+            let pitch = rows * stride + 256;
+            let weights = allocation("weights", 0x1000, slabs * pitch);
+            let mut scales = view(
+                "scales",
+                0x1000,
+                vec![slabs, rows, 2],
+                vec![pitch / 2, stride / 2, 1],
+            );
+            scales.partition = Some(PartitionSpec::Partitioned {
+                lcm_shards: 2,
+                parts: (0..2)
+                    .map(|shard_index| PartitionPart {
+                        shard_index,
+                        byte_offset: u64::from(shard_index) * 2,
+                        outer_rows: slabs,
+                        outer_stride_bytes: pitch,
+                        atom_row_bytes: 2,
+                        inner_count: rows,
+                        inner_stride_bytes: if rows == 1 { 0 } else { stride },
+                    })
+                    .collect(),
+            });
+            let mut input = request(vec![weights], vec![scales]);
+            let catalog = extract(&input).unwrap();
+            assert_eq!(catalog.groups[0].nbytes, slabs * rows * 4);
+            assert_eq!(catalog.state.nbytes, slabs * (pitch - rows * 4));
+
+            // The byte count still matches, but the second shard slab starts in a gap.
+            input.views[0].stride[0] += 1;
+            let error = extract(&input).unwrap_err().to_string();
+            assert!(error.contains("outside occupied view bytes"), "{error}");
+        }
     }
 
     #[test]

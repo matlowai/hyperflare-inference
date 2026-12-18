@@ -73,7 +73,7 @@ impl super::protection::LegacyVerified {
 struct DescribeSections<'a> {
     contract: &'a wire::ServingContract,
     frontend: &'a wire::FrontendSettings,
-    sampling: &'a wire::DefaultSamplingParameters,
+    sampling: Option<&'a wire::DefaultSamplingParameters>,
     preparation: Option<&'a wire::PreparationManifest>,
     rebuild: Option<&'a wire::RebuildManifest>,
     first_rank_max_active: Option<u64>,
@@ -134,7 +134,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "fixed_width": contract.speculative_fixed_width,
             "token_capacity": contract.speculative_token_capacity,
         },
-        "sampling_defaults": {
+        "sampling_defaults": sampling.map(|sampling| json!({
             "seed": sampling.seed,
             "temperature": sampling.temperature,
             "top_k": sampling.top_k,
@@ -144,7 +144,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "presence_penalty": sampling.presence_penalty,
             "frequency_penalty": sampling.frequency_penalty,
             "ranges": sampling.ranges,
-        },
+        })),
         "frontend": frontend_json(frontend, model.frontend.as_ref()),
         "vision": vision_json(
             model.vision.as_ref(), frontend,
@@ -366,10 +366,15 @@ pub(super) fn describe_index(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let sampling = index
-        .sampling_defaults
+    let diffusion_only = contract
+        .model_contract
         .as_ref()
-        .ok_or_else(|| invalid("model core lacks sampling defaults"))?;
+        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let sampling = match index.sampling_defaults.as_ref() {
+        Some(sampling) => Some(sampling),
+        None if diffusion_only => None,
+        None => return Err(invalid("model core lacks sampling defaults")),
+    };
     let mut kv_page_bytes = 0u64;
     let mut state_row_bytes = 0u64;
     let mut max_pages = None::<u64>;
@@ -457,10 +462,15 @@ pub(super) fn describe_payload(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let sampling = core
-        .sampling_defaults
+    let diffusion_only = contract
+        .model_contract
         .as_ref()
-        .ok_or_else(|| invalid("model core lacks sampling defaults"))?;
+        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let sampling = match core.sampling_defaults.as_ref() {
+        Some(sampling) => Some(sampling),
+        None if diffusion_only => None,
+        None => return Err(invalid("model core lacks sampling defaults")),
+    };
     let mut kv_page_bytes = 0u64;
     let mut state_row_bytes = 0u64;
     let mut max_pages = None::<u64>;
@@ -564,6 +574,12 @@ pub(super) fn frontend_json(
                 obj.insert("open".into(), json!(t.open));
                 obj.insert("close".into(), json!(t.close));
             }
+            if !t.args_marker.is_empty() {
+                obj.insert("args_marker".into(), json!(t.args_marker));
+            }
+            if !t.call_id_marker.is_empty() {
+                obj.insert("call_id_marker".into(), json!(t.call_id_marker));
+            }
             serde_json::Value::Object(obj)
         }),
         "reasoning": contract.and_then(|c| c.reasoning.as_ref()).map(|r| json!({
@@ -608,11 +624,15 @@ pub(super) fn vision_json(
             Profile::Radio(_) => json!({"profile": "radio"}),
             Profile::PatchMerge(c) => json!({"profile": "patch_merge", "patch_size": c.patch_size,
                 "min_pixels": c.min_pixels, "max_pixels": c.max_pixels}),
+            Profile::AreaBudget(c) => json!({"profile": "area_budget", "patch_size": c.patch_size,
+                "pooling_kernel_size": c.pooling_kernel_size, "max_soft_tokens": c.max_soft_tokens}),
+            Profile::MaxSidePatchMerge(c) => json!({"profile": "max_side_patch_merge", "patch_size": c.patch_size,
+                "spatial_merge_size": c.spatial_merge_size, "max_image_size": c.max_image_size}),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
         }
     });
-    json!({
+    let mut value = json!({
         "feature_slots": vision.feature_slots,
         "max_image_tokens_per_prompt": context_tokens,
         "max_images": context_tokens,
@@ -620,7 +640,11 @@ pub(super) fn vision_json(
         "patches_per_feature": vision.patches_per_feature,
         "patch_capacities": vision.patch_capacities,
         "image": profile,
-    })
+    });
+    if vision.patch_features != 0 {
+        value["patch_features"] = json!(vision.patch_features);
+    }
+    value
 }
 
 fn engram_json(engram: &wire::Engram) -> Value {
@@ -657,14 +681,18 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
         .iter()
         .filter_map(|a| {
             let sizing = a.sizing.as_ref()?;
-            Some(json!({
+            let mut entry = json!({
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
                 "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": Memory::try_from(a.memory).map_or("UNKNOWN", |m| m.as_str_name()),
-            }))
+            });
+            if sizing.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Some(entry)
         })
         .collect();
     let execution = bundle.execution.as_ref();
@@ -768,10 +796,16 @@ fn allocation_json(a: &wire::Allocation, bundle: &wire::BundleIndex) -> Result<V
         .map(|s| -> Result<Value> {
             let capacity = wire::Capacity::try_from(s.capacity)
                 .map_err(|_| invalid("unknown allocation capacity"))?;
-            Ok(
-                json!({"capacity": capacity.as_str_name(), "unit_bytes": s.unit_bytes,
-            "minimum": s.minimum, "maximum": s.maximum}),
-            )
+            let mut entry = json!({
+                "capacity": capacity.as_str_name(),
+                "unit_bytes": s.unit_bytes,
+                "minimum": s.minimum,
+                "maximum": s.maximum,
+            });
+            if s.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Ok(entry)
         })
         .transpose()?;
     Ok(json!({
@@ -989,14 +1023,18 @@ fn payload_rank_json(
         .iter()
         .filter_map(|a| {
             let sizing = a.sizing.as_ref()?;
-            Some(json!({
+            let mut entry = json!({
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
                 "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": core_memory_wire(a.memory).as_str_name(),
-            }))
+            });
+            if sizing.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Some(entry)
         })
         .collect();
     let rebuild_weights = payload_rebuild_weights_json(body, options)?;
@@ -1124,12 +1162,16 @@ fn payload_allocation_json(
         .map(|s| -> Result<Value> {
             let capacity = wire::Capacity::try_from(s.capacity)
                 .map_err(|_| invalid("unknown allocation capacity"))?;
-            Ok(json!({
+            let mut entry = json!({
                 "capacity": capacity.as_str_name(),
                 "unit_bytes": s.unit_bytes,
                 "minimum": s.minimum,
                 "maximum": s.maximum,
-            }))
+            });
+            if s.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Ok(entry)
         })
         .transpose()?;
     Ok(json!({
@@ -1342,6 +1384,7 @@ mod tests {
                         unit_bytes: 4096,
                         minimum: 0,
                         maximum: 1000,
+                        pin_in_device: false,
                     }),
                 ),
                 allocation("host", 1 << 10, Memory::MappedHost, None),
@@ -1355,6 +1398,7 @@ mod tests {
                 tuning_graphs: vec![],
                 persistent_workers: vec![],
                 async_transfers: vec![],
+                grammar_delivery: None,
                 abi_version: 9,
                 completion_token_capacity: 0,
                 max_active: 32,
@@ -1376,6 +1420,8 @@ mod tests {
                     estimated_duration_ns: 0,
                     prefill_capacity: 0,
                     packed_token_capacity: 0,
+                    output_bindings: vec![],
+                    grammar_delivery: false,
                 }],
             }),
             context: None,
@@ -1400,6 +1446,39 @@ mod tests {
         assert_eq!(value["peer_bytes"], 1 << 8);
         assert_eq!(value["capacity_allocations"][0]["capacity"], "KV_PAGES");
         assert_eq!(value["capacity_allocations"][0]["unit_bytes"], 4096);
+        assert!(value["capacity_allocations"][0].get("pin_in_device").is_none());
+        let kv_mm = value["memory_map"]["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "kv")
+            .unwrap();
+        assert!(kv_mm["sizing"].get("pin_in_device").is_none());
+
+        // When pin_in_device is true, both capacity_allocations and memory_map.allocations[].sizing emit it.
+        let mut pinned_bundle = bundle.clone();
+        pinned_bundle.allocations[1]
+            .sizing
+            .as_mut()
+            .unwrap()
+            .pin_in_device = true;
+        let pinned_val = rank_json(
+            2,
+            &pinned_bundle,
+            InspectionOptions {
+                all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pinned_val["capacity_allocations"][0]["pin_in_device"], true);
+        let pinned_mm = pinned_val["memory_map"]["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "kv")
+            .unwrap();
+        assert_eq!(pinned_mm["sizing"]["pin_in_device"], true);
         assert_eq!(value["execution_graphs"][0]["packed_tokens"], 32);
         assert_eq!(value["execution_graphs"][0]["draft_source"], "NO_DRAFT");
         assert_eq!(value["abi_version"], 9);
@@ -1423,6 +1502,7 @@ mod tests {
             max_images: 0,
             patches_per_feature: 0,
             patch_capacities: vec![],
+            patch_features: 0,
         };
         assert_eq!(
             vision_json(Some(&disabled), &settings, Some(131072)),
@@ -1434,6 +1514,7 @@ mod tests {
             max_images: 4096,
             patches_per_feature: 9,
             patch_capacities: vec![3456],
+            patch_features: 0,
         };
         let value = vision_json(Some(&enabled), &settings, Some(131072));
         assert_eq!(value["max_image_tokens_per_prompt"], 131072);
@@ -1499,6 +1580,7 @@ mod tests {
                             unit_bytes: 2_752_512,
                             maximum: 24_576,
                             minimum: 0,
+                            pin_in_device: false,
                         }),
                     },
                     wire::Allocation {
@@ -1515,6 +1597,7 @@ mod tests {
                             unit_bytes: 1_048_576,
                             maximum: 1_024,
                             minimum: 0,
+                            pin_in_device: false,
                         }),
                     },
                 ],

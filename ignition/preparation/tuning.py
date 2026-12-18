@@ -66,10 +66,14 @@ def _prepare_compiler_toolchain():
 
 
 def with_autotune_effort(prepare):
-    """Apply the preparation config's effort throughout bootstrap declarations."""
+    """Apply the rank's tuning effort and bind its recipe architectures to captured bundles."""
+    from .graphs import capture_capabilities
+
     @wraps(prepare)
     def scoped(snapshot, config, *args, **kwargs):
-        with b12x_autotune_effort(config.autotune_effort):
+        with b12x_autotune_effort(config.autotune_effort), capture_capabilities(
+            getattr(config, "preparation_capabilities", None)
+        ):
             return prepare(snapshot, config, *args, **kwargs)
 
     return scoped
@@ -134,7 +138,38 @@ class RecordedPreparationSession(PreparationSession):
         self._sharded = False
         self._workload_schema = workload_schema
         self._search_limits = dict(search_limits or {})
+        self._extra_auxiliary_streams = []
+        self._skip_arena_aux_cublas_seed = False
         self.tuning_report = None
+
+    def set_skip_arena_aux_cublas_seed(self, skip: bool = True) -> None:
+        """Control whether ``_scratch_arena._auxiliary_stream`` is seeded with a cuBLAS workspace."""
+        if not isinstance(skip, bool):
+            raise TypeError(f"skip must be a bool, got {type(skip).__name__}")
+        self._skip_arena_aux_cublas_seed = skip
+
+    def add_auxiliary_streams(self, streams) -> None:
+        """Register auxiliary CUDA streams whose cuBLAS workspaces stay outside transient pools."""
+        extra = getattr(self, "_extra_auxiliary_streams", None)
+        if extra is None:
+            extra = []
+            self._extra_auxiliary_streams = extra
+        if isinstance(streams, (list, tuple, set)):
+            items = streams
+        elif hasattr(streams, "__iter__") and not isinstance(streams, (str, bytes)):
+            items = tuple(streams)
+        else:
+            items = (streams,)
+        for stream in items:
+            if stream is None:
+                continue
+            handle = getattr(stream, "cuda_stream", None)
+            if type(handle) is not int or not callable(getattr(stream, "synchronize", None)):
+                raise TypeError(f"auxiliary stream must be a CUDA stream object, got {type(stream).__name__}")
+            if handle <= 0:
+                raise ValueError(f"auxiliary stream requires a non-default positive CUDA stream handle, got {handle}")
+            if stream not in extra:
+                extra.append(stream)
 
     def _require_collecting(self):
         self.check_thread()
@@ -556,24 +591,29 @@ class RecordedPreparationSession(PreparationSession):
                     and (self._sharded or self._coordinator.spans_hosts)):
                 self._coordinator.agree_selections(selections)
             self._tune_status = "finalizing"
-            if self._scratch_arena is not None:
-                if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
-                    raise RuntimeError("candidate binding exceeded the planned scratch envelope")
-                self.synchronize()
-                selected = MemoryRequirements.sequential(request.plan.memory_requirements() for request in requests)
-                parallel = self._scratch_arena.parallel_nbytes(lambda plan:
-                    plan.memory_requirements().scratch_nbytes)
-                required = max(selected.scratch_nbytes, parallel)
-                self._scratch_arena.trim(required)
-                if self._coordinator is None:
+            from .persistent import active_core_storage
+
+            storage = active_core_storage()
+            finalizing_pool = nullcontext() if storage is None else storage.retained_storage()
+            with finalizing_pool:
+                if self._scratch_arena is not None:
+                    if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
+                        raise RuntimeError("candidate binding exceeded the planned scratch envelope")
+                    self.synchronize()
+                    selected = MemoryRequirements.sequential(request.plan.memory_requirements() for request in requests)
+                    parallel = self._scratch_arena.parallel_nbytes(lambda plan:
+                        plan.memory_requirements().scratch_nbytes)
+                    required = max(selected.scratch_nbytes, parallel)
+                    self._scratch_arena.trim(required, reallocate=storage is not None)
+                    if self._coordinator is None:
+                        self._scratch_arena.freeze()
+                    self._scratch_arena.finalize(group=None if self._coordinator is None else self._coordinator.group)
                     self._scratch_arena.freeze()
-                self._scratch_arena.finalize(group=None if self._coordinator is None else self._coordinator.group)
-                self._scratch_arena.freeze()
-                scratch_arena.update(selected_scratch_bytes=required,
-                                     parallel_selected_scratch_bytes=parallel,
-                                     reserved_bytes=self._scratch_arena.nbytes)
-            for callback in self._finalizers:
-                callback()
+                    scratch_arena.update(selected_scratch_bytes=required,
+                                         parallel_selected_scratch_bytes=parallel,
+                                         reserved_bytes=self._scratch_arena.nbytes)
+                for callback in self._finalizers:
+                    callback()
             self.synchronize()
             self.tuning_report = {
                 "workload_schema": self._workload_schema, "namespace": self.namespace.to_dict(),

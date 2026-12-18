@@ -9,10 +9,15 @@ fn main() {
         let mut build = cc::Build::new();
         build.cpp(true).std("c++17");
         if build.get_compiler().is_like_msvc() {
-            // Match esaxx-rs (transitive via tokenizers) and WinUI's static MSVC CRT.
+            // Match WinUI and release CLI static MSVC CRT linkage.
             build.flag("/fp:strict").static_crt(true);
         } else {
-            build.flag("-fno-fast-math").flag("-ffp-contract=off");
+            build
+                .cpp_link_stdlib(None)
+                .flag("-fno-exceptions")
+                .flag("-fno-rtti")
+                .flag("-fno-fast-math")
+                .flag("-ffp-contract=off");
         }
         build
             .file("native/kv_codec/cpu.cpp")

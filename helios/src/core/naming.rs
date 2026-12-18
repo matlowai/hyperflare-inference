@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Platforms a core may be named for. These are the NVIDIA device
 /// identifiers Flare uses for revisions, not SM architecture names.
-pub const PLATFORMS: [&str; 19] = [
-    "ga100", "ga102", "ga103", "ga104", "ga106", "ga107", "ga10b", "gb10", "gb100", "gb102",
+pub const PLATFORMS: [&str; 20] = [
+    "ad102", "ga100", "ga102", "ga103", "ga104", "ga106", "ga107", "ga10b", "gb10", "gb100", "gb102",
     "gb10b", "gb112", "gb120", "gb202", "gb203", "gb205", "gb206", "gb207", "gb300",
 ];
 
@@ -114,6 +114,7 @@ pub const GB300_DEVICES: [u32; 9] = [
 ];
 
 const PCI_PLATFORMS: &[(&str, &[u32])] = &[
+    ("ad102", &[0x2684]),
     ("ga100", &GA100_DEVICES),
     ("ga102", &GA102_DEVICES),
     ("ga103", &GA103_DEVICES),

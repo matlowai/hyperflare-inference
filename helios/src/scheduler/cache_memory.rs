@@ -252,24 +252,6 @@ impl<'a> SnapshotQuotePool<'a> {
         }
     }
 
-    fn simulate_quote(
-        self,
-        rows: usize,
-        keep_pages: usize,
-        rank: crate::cache::RetentionRank,
-        protected_token_budget: Option<u64>,
-        allowed: Option<&BTreeSet<SnapshotId>>,
-    ) -> Option<SnapshotQuote> {
-        self.simulate_quote_after_check(
-            rows,
-            keep_pages,
-            rank,
-            protected_token_budget,
-            allowed,
-            false,
-        )
-    }
-
     fn simulate_quote_after_check(
         mut self,
         rows: usize,
@@ -337,12 +319,14 @@ impl<'a> SnapshotQuotePool<'a> {
                     Some(rank),
                     true,
                     remaining_budget,
-                    |node, role_preserving| {
+                    |node, role_preserving, spends_protected_budget| {
                         page_pressure_victim_priority(
+                            &self.cache,
                             &scheduler.snapshot_pages,
                             freeable_prefix,
                             node,
                             role_preserving,
+                            spends_protected_budget,
                         )
                     },
                 )?
@@ -613,30 +597,41 @@ fn fill_freeable_page_prefix(
 /// Under page pressure, prefer victims that can release at least one usable KV page
 /// (leaf tail pages, or snapshot-backing pages not held by any non-evictable owner)
 /// over rows whose entire backing span is blocked by non-evictable owners. Among
-/// candidates with equal page-release potential, preserve reuse protection and demand
-/// recency (`use_epoch`), and within the same protection tier and epoch prefer
-/// role-preserving single-child compactions that retain all KV pages.
+/// candidates with equal page-release potential, preserve zero-budget-cost preference
+/// for optional Endpoint captures, then order by GDSF priority using the exact
+/// freeable snapshot-page count.
+fn freeable_snapshot_pages_for(
+    snapshot_pages: &[std::ops::Range<u32>],
+    freeable_prefix: Option<&[i32]>,
+    snapshot: SnapshotId,
+) -> usize {
+    snapshot_pages
+        .get(snapshot.0 as usize)
+        .map_or(0usize, |range| {
+            if range.start >= range.end {
+                0
+            } else if let Some(prefix) = freeable_prefix {
+                (prefix[range.end as usize] - prefix[range.start as usize]).max(0) as usize
+            } else {
+                range.len()
+            }
+        })
+}
+
 fn page_pressure_victim_priority(
+    cache: &crate::cache::PrefixCheckpointCache,
     snapshot_pages: &[std::ops::Range<u32>],
     freeable_prefix: Option<&[i32]>,
     node: &crate::cache::Checkpoint,
     role_preserving_compaction: bool,
-) -> (bool, bool, u64, bool) {
+    spends_protected_budget: bool,
+) -> (bool, bool, u128) {
+    let freeable_snap =
+        freeable_snapshot_pages_for(snapshot_pages, freeable_prefix, node.snapshot());
     let can_free_page = (node.child_count() == 0 && !node.tail_pages().is_empty())
-        || snapshot_pages
-            .get(node.snapshot().0 as usize)
-            .is_some_and(|range| {
-                range.start < range.end
-                    && freeable_prefix.is_none_or(|prefix| {
-                        prefix[range.end as usize] - prefix[range.start as usize] > 0
-                    })
-            });
-    (
-        !can_free_page,
-        node.is_protected(),
-        node.retention_rank().use_epoch,
-        !role_preserving_compaction,
-    )
+        || freeable_snap > 0;
+    let priority = cache.gdsf_priority(node, role_preserving_compaction, Some(freeable_snap));
+    (!can_free_page, spends_protected_budget, priority)
 }
 
 fn compute_unaliased_page_ranges(
@@ -709,7 +704,7 @@ impl RequestScheduler {
         assert!(self.free_snapshots.remove(&id));
         if let Some(range) = self.snapshot_pages.get(id.0 as usize) {
             for page in range.clone() {
-                self.free_pages.remove(&PageId(page));
+                self.remove_free_page(PageId(page));
                 if self.page_snapshot_refs[page as usize] == 0 {
                     self.stats.snapshot_backing_pages += 1;
                 }
@@ -860,12 +855,54 @@ impl RequestScheduler {
         protected_token_budget: Option<u64>,
         allowed: Option<&BTreeSet<SnapshotId>>,
     ) -> Option<SnapshotQuote> {
-        self.snapshot_quote_pool().simulate_quote(
+        #[cfg(test)]
+        STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get() + 1);
+        let keep_pages = keep_pages.max(self.decode_growth_pages());
+        let backing = self.free_backing();
+        let available_pages = self.free_pages.len();
+        // Fast path: check zero-eviction selection against `&self` BEFORE cloning
+        // `self.cache`, `self.free_snapshots`, and `self.page_snapshot_refs`.
+        let initial_candidates =
+            allowed.map(|allowed| self.free_snapshots.intersection(allowed).copied().collect());
+        let initial_active = initial_candidates.as_ref().unwrap_or(&self.free_snapshots);
+        if available_pages >= keep_pages
+            && initial_active.len() >= rows
+            && let Some(snapshots) = select_snapshots(
+                &backing,
+                &self.page_snapshot_refs,
+                &self.snapshot_pages,
+                initial_active,
+                keep_pages,
+                rows,
+            )
+        {
+            return Some(SnapshotQuote {
+                witness: snapshots.clone(),
+                snapshots,
+                victims: Vec::new(),
+                planned_rows: rows,
+                keep_pages,
+                rank,
+                protected_token_budget,
+            });
+        }
+        let pool = SnapshotQuotePool {
+            scheduler: self,
+            cache: self.cache.clone(),
+            backing,
+            available_pages,
+            free_snapshots: self.free_snapshots.clone(),
+            refs: self.page_snapshot_refs.clone(),
+        };
+        #[cfg(test)]
+        STORAGE_SIMULATIONS.set(STORAGE_SIMULATIONS.get().saturating_sub(1));
+        pool.simulate_quote_after_check(
             rows,
             keep_pages,
             rank,
             protected_token_budget,
             allowed,
+            true,
         )
     }
 
@@ -880,6 +917,48 @@ impl RequestScheduler {
             }
         }
         backing
+    }
+
+    /// Apply a quote that was just computed on the current scheduler state without
+    /// intervening mutation, skipping redundant re-simulation.
+    pub(super) fn apply_fresh_snapshot_quote(
+        &mut self,
+        quote: &SnapshotQuote,
+    ) -> Result<Vec<SnapshotId>> {
+        debug_assert!(
+            !quote.victims.is_empty()
+                || quote
+                    .snapshots
+                    .iter()
+                    .all(|id| self.free_snapshots.contains(id)),
+            "stale zero-eviction snapshot quote applied after intervening scheduler mutation"
+        );
+        let mut report = EvictionReport::default();
+        for id in &quote.victims {
+            let retired = self.cache.evict_checkpoint(*id)?;
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+        }
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += report.retired.len() as u64;
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        for id in &quote.snapshots {
+            debug_assert!(
+                self.free_snapshots.contains(id),
+                "stale snapshot quote applied after intervening scheduler mutation: snapshot {:?} is not free",
+                id
+            );
+            self.reserve_snapshot_id(*id);
+        }
+        debug_assert!(
+            self.free_pages.len() >= quote.keep_pages,
+            "stale snapshot quote applied after intervening scheduler mutation: {} free pages < keep_pages {}",
+            self.free_pages.len(),
+            quote.keep_pages
+        );
+        Ok(quote.snapshots.clone())
     }
 
     pub(super) fn apply_snapshot_quote(
@@ -899,21 +978,7 @@ impl RequestScheduler {
         {
             return Ok(None);
         }
-        let mut report = EvictionReport::default();
-        for id in &quote.victims {
-            let retired = self.cache.evict_checkpoint(*id)?;
-            report.pages_scheduled += retired.pages.len();
-            report.snapshots_scheduled += 1;
-            report.retired.push(retired);
-        }
-        self.record_evictions(&report);
-        self.stats.snapshot_evictions += report.retired.len() as u64;
-        let update = self.cache.advance_completed(self.completed)?;
-        self.apply_completion(update);
-        for id in &quote.snapshots {
-            self.reserve_snapshot_id(*id);
-        }
-        Ok(Some(quote.snapshots.clone()))
+        self.apply_fresh_snapshot_quote(quote).map(Some)
     }
 
     /// Atomically reserve an immediately usable snapshot row for early finish or
@@ -935,8 +1000,9 @@ impl RequestScheduler {
             return Ok(None);
         };
         Ok(self
-            .apply_snapshot_quote(&quote)?
-            .and_then(|rows| rows.first().copied()))
+            .apply_fresh_snapshot_quote(&quote)?
+            .first()
+            .copied())
     }
 
     /// Populate `scratch` with pages free now or once every retired owner and `extra`
@@ -1281,17 +1347,22 @@ impl RequestScheduler {
             None,
             false,
             None,
-            |node, role_preserving| {
+            |node, role_preserving, spends_protected_budget| {
                 page_pressure_victim_priority(
+                    &self.cache,
                     &self.snapshot_pages,
                     freeable_prefix,
                     node,
                     role_preserving,
+                    spends_protected_budget,
                 )
             },
         ) else {
             return EvictionReport::default();
         };
+        let freeable_snap = self.cache.checkpoint(id).ok().map(|node| {
+            freeable_snapshot_pages_for(&self.snapshot_pages, freeable_prefix, node.snapshot())
+        });
         // Retiring a leaf whose parent drops from 2 -> 1 children can make the parent newly
         // evictable, shrinking the set of blocked snapshot owners.
         if self.cache.checkpoint(id).is_ok_and(|node| {
@@ -1303,7 +1374,10 @@ impl RequestScheduler {
         }) {
             *prefix_state = None;
         }
-        let retired = self.cache.evict_checkpoint(id).unwrap();
+        let retired = self
+            .cache
+            .evict_checkpoint_with_freeable_snapshot_pages(id, freeable_snap)
+            .unwrap();
         let mut report = EvictionReport::default();
         report.pages_scheduled += retired.pages.len();
         report.snapshots_scheduled += 1;
@@ -1320,7 +1394,7 @@ impl RequestScheduler {
                 *count = count.checked_sub(1).expect("snapshot alias ownership");
                 if *count == 0 {
                     self.stats.snapshot_backing_pages -= 1;
-                    assert!(self.free_pages.insert(PageId(page)));
+                    assert!(self.insert_free_page(PageId(page)));
                 }
             }
         }
@@ -1918,20 +1992,22 @@ mod tests {
                         Some(rank),
                         true,
                         None,
-                        |node, role_preserving| {
+                        |node, role_preserving, spends_protected_budget| {
+                            let freeable_snap = s
+                                .snapshot_pages
+                                .get(node.snapshot().0 as usize)
+                                .map_or(0usize, |range| {
+                                    (range.start..range.end)
+                                        .filter(|&page| blocked_owners[page as usize] == 0)
+                                        .count()
+                                });
                             let can_free_page = (node.child_count() == 0
                                 && !node.tail_pages().is_empty())
-                                || s.snapshot_pages
-                                    .get(node.snapshot().0 as usize)
-                                    .is_some_and(|range| {
-                                        (range.start..range.end)
-                                            .any(|page| blocked_owners[page as usize] == 0)
-                                    });
+                                || freeable_snap > 0;
                             (
                                 !can_free_page,
-                                node.is_protected(),
-                                node.retention_rank().use_epoch,
-                                !role_preserving,
+                                spends_protected_budget,
+                                cache.gdsf_priority(node, role_preserving, Some(freeable_snap)),
                             )
                         },
                     )?
@@ -2373,9 +2449,11 @@ mod tests {
                     max_images: 4,
                     patches_per_feature: 4,
                     patch_capacities: vec![256, 1024, 4096, 16384],
+                    patch_features: 0,
                 },
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -2556,8 +2634,12 @@ mod tests {
         role: crate::cache::RetentionRole,
         epoch: u64,
     ) -> CheckpointId {
+        let parent_tokens = parent
+            .and_then(|id| s.cache.checkpoint(id).ok())
+            .map_or(0, |node| node.prefix().consumed_tokens);
+        let cost = s.checkpoint_cost(snapshot, parent_tokens, consumed_tokens, None);
         s.cache
-            .publish_with_retention(
+            .publish_with_retention_and_cost(
                 history,
                 &Publication {
                     parent,
@@ -2571,6 +2653,8 @@ mod tests {
                 },
                 role,
                 epoch,
+                true,
+                cost,
             )
             .unwrap()
             .id()
@@ -2901,22 +2985,25 @@ mod tests {
         );
 
         let held = std::mem::take(&mut s.free_pages);
-        // Step 1: older epoch 1 leaf must be evicted before epoch 2 entries (recency preserved).
+        // Step 1: cost-zero role-preserving compaction (Message -> Anchor) releasing unique
+        // backing pages is preferred over destroying old_leaf's KV pages.
         let first = s.evict_for_pressure(1, 0, true);
-        assert_eq!(first.retired[0].checkpoint, old_leaf);
-        let update = s.cache.advance_completed(s.completed).unwrap();
-        s.apply_completion(update);
-
-        // Step 2: within epoch 2, role-preserving compaction (Message -> Anchor) releasing
-        // unique backing pages is preferred over destroying same_epoch_leaf's KV pages.
-        let second = s.evict_for_pressure(1, 0, true);
-        assert_eq!(second.retired[0].checkpoint, new_parent);
-        assert_eq!(second.retired[0].heir, Some(new_child));
+        assert_eq!(first.retired[0].checkpoint, new_parent);
+        assert_eq!(first.retired[0].heir, Some(new_child));
+        assert!(s.cache.checkpoint(old_leaf).is_ok());
         assert!(s.cache.checkpoint(same_epoch_leaf).is_ok());
         assert_eq!(
             s.cache.page_chain(new_child).unwrap(),
             [PageId(1), PageId(2)]
         );
+        let update = s.cache.advance_completed(s.completed).unwrap();
+        s.apply_completion(update);
+
+        // Step 2: among remaining equal-density leaves, older epoch 1 leaf evicts before
+        // epoch 2 leaf (recency preserved).
+        let second = s.evict_for_pressure(1, 0, true);
+        assert_eq!(second.retired[0].checkpoint, old_leaf);
+        assert!(s.cache.checkpoint(same_epoch_leaf).is_ok());
         s.free_pages.extend(held);
     }
 
@@ -3295,6 +3382,9 @@ mod tests {
             RetentionRole::Endpoint,
             1,
         );
+        // Give `newer_leaf` 3 pages (192 tokens -> 3 tail + 2 backing) and reuse protection
+        // so its GDSF density exceeds `child_a` (64 tokens / 1 page), ensuring `child_a`
+        // retires first and drops `root` from 2 -> 1 children.
         let newer_leaf = publish_at(
             &mut s,
             &history_fill(5, 64),
@@ -3305,6 +3395,7 @@ mod tests {
             RetentionRole::Endpoint,
             10,
         );
+        s.cache.touch_hit(newer_leaf, 10).unwrap();
 
         let held = std::mem::take(&mut s.free_pages);
         // Prime scratch once and record its backing allocation pointer & capacity.
@@ -3323,22 +3414,22 @@ mod tests {
         let update = s.cache.advance_completed(s.completed).unwrap();
         s.apply_completion(update);
 
-        // Next eviction must observe s0 is now evictable (8..10 unblocked), so older_shared
-        // (epoch 1) is chosen before newer_leaf (epoch 10) while reusing the exact same scratch.
+        // Next eviction must observe s0 is now evictable (8..10 unblocked): cost-zero
+        // role-preserving compaction of `root` runs first while reusing the exact same scratch.
         let second = s.evict_for_pressure_cached(4, 0, true, &mut prefix_state);
-        assert_eq!(second.retired[0].checkpoint, older_shared);
+        assert_eq!(second.retired[0].checkpoint, root);
         assert_eq!(
             prefix_state,
             Some(true),
-            "retiring a root leaf must keep the cached prefix valid for the next victim"
+            "compacting root must keep the cached prefix valid for the next victim"
         );
         let update = s.cache.advance_completed(s.completed).unwrap();
         s.apply_completion(update);
 
-        // Third eviction hits the cached prefix directly and compacts root (epoch 5, freeing
-        // 8..10) ahead of newer_leaf (epoch 10), still reusing the exact same scratch buffer.
+        // Third eviction hits the cached prefix directly and evicts `older_shared` (epoch 1)
+        // ahead of `newer_leaf` (reused, epoch 10), still reusing the exact same scratch buffer.
         let third = s.evict_for_pressure_cached(4, 0, true, &mut prefix_state);
-        assert_eq!(third.retired[0].checkpoint, root);
+        assert_eq!(third.retired[0].checkpoint, older_shared);
         assert!(s.cache.checkpoint(newer_leaf).is_ok());
         {
             let scratch = s.freeable_prefix_scratch.borrow();
@@ -3700,6 +3791,7 @@ mod tests {
                             .collect();
                         s.retired.push(RetiredRequest {
                             image_slot: None,
+                            audio_slot: None,
                             pages: tail,
                             snapshots: [Some(snap), None, None, None, None],
                             slot: 0,
@@ -4237,5 +4329,108 @@ mod tests {
             on / nn,
         );
         s.free_pages.extend(held);
+    }
+
+    #[test]
+    fn pinned_eviction_pressure_latches_on_pinned_shortfall_and_clears_on_unpin() {
+        let mut s = super::super::tests::scheduler(2, 2, 2);
+        s.reserve_snapshot_id(SnapshotId(0));
+        assert!(s.free_pages.remove(&PageId(0)));
+        assert!(s.free_pages.remove(&PageId(1)));
+        let id = publish_at(
+            &mut s,
+            &history_fill(7, 128),
+            None,
+            128,
+            vec![PageId(0), PageId(1)],
+            SnapshotId(0),
+            RetentionRole::Endpoint,
+            1,
+        );
+        assert!(!s.has_pinned_checkpoints());
+        assert!(!s.has_pinned_eviction_pressure());
+
+        // Pin the only cached checkpoint so eviction cannot reclaim its pages.
+        s.pin_checkpoint(id).unwrap();
+        assert!(s.has_pinned_checkpoints());
+        assert!(!s.has_pinned_eviction_pressure());
+
+        assert!(s.ensure_resources(1, 0).is_err());
+        assert!(
+            s.has_pinned_eviction_pressure(),
+            "empty eviction under pinned checkpoints must latch pinned_eviction_pressure"
+        );
+
+        // Unpinning clears the latch and lets subsequent ensure_resources evict normally.
+        s.unpin_checkpoint(id).unwrap();
+        assert!(!s.has_pinned_checkpoints());
+        assert!(!s.has_pinned_eviction_pressure());
+        s.ensure_resources(1, 0).unwrap();
+        assert!(!s.has_pinned_eviction_pressure());
+    }
+
+    #[test]
+    fn page_pressure_protects_preserved_boundary_anchor_ahead_of_same_epoch_endpoint() {
+        use crate::cache::RetentionRole;
+
+        for preserve in [false, true] {
+            let mut s = super::super::tests::scheduler(2, 16, 3);
+            s.share_snapshot_pages(&[8..10, 10..12, 0..0]).unwrap();
+            for snap in 0..3u32 {
+                s.reserve_snapshot_id(SnapshotId(snap));
+                s.free_pages.remove(&PageId(snap));
+            }
+
+            let hist_chain = history_fill(2, 128);
+            let parent_anchor = publish_at(
+                &mut s,
+                &hist_chain,
+                None,
+                64,
+                vec![PageId(0)],
+                SnapshotId(0),
+                RetentionRole::Anchor,
+                2,
+            );
+            if preserve {
+                s.cache.preserve_boundary(parent_anchor).unwrap();
+            }
+            let child_anchor = publish_at(
+                &mut s,
+                &hist_chain,
+                Some(parent_anchor),
+                128,
+                vec![PageId(1)],
+                SnapshotId(2),
+                RetentionRole::Anchor,
+                2,
+            );
+            s.cache.pin(child_anchor).unwrap();
+
+            let hist_leaf = history_fill(3, 64);
+            let same_epoch_leaf = publish_at(
+                &mut s,
+                &hist_leaf,
+                None,
+                64,
+                vec![PageId(2)],
+                SnapshotId(1),
+                RetentionRole::Endpoint,
+                2,
+            );
+
+            let held = std::mem::take(&mut s.free_pages);
+            let report = s.evict_for_pressure(1, 0, true);
+            assert_eq!(report.retired.len(), 1);
+            let expected = if preserve {
+                (same_epoch_leaf, None)
+            } else {
+                (parent_anchor, Some(child_anchor))
+            };
+            assert_eq!((report.retired[0].checkpoint, report.retired[0].heir), expected);
+            assert_eq!(s.cache.checkpoint(parent_anchor).is_ok(), preserve);
+            assert_eq!(s.cache.checkpoint(same_epoch_leaf).is_ok(), !preserve);
+            s.free_pages.extend(held);
+        }
     }
 }

@@ -33,34 +33,79 @@ class StudySignature:
 class SpeculationStudy:
     def __init__(self, owner, width):
         self.owner, self.width = owner, width
+        self.device = owner.requests.generation.device
         self.name = f"speculation-study-w{width}-block{owner.block_size}"
         self.signature = StudySignature(width, owner.block_size)
         self.forward = owner.round(1, width, self.name, target_token_capacity=width)
         self.observer = ObservationForward(self.forward, rows=self.forward.batch,
-            device=owner.requests.generation.device, draft=self.forward.draft is not None, acceptance_width=width)
+            device=self.device, draft=self.forward.draft is not None, acceptance_width=width)
         self.observation_name = self.name + "-observations"
         self.graphs, self.compiled = {}, {}
+        self._pending_reset_graphs = {}
+        self._release_capture_stream = None
+        self._closing = False
+        self.closed = False
 
     def capture(self, *, cache_root, **kwargs):
-        from ignition.preparation.capture import capture_forwards
+        from ignition.preparation.capture import _canonical_device, capture_forwards, isolated_capture_stream
 
+        if self.closed or self._closing:
+            raise RuntimeError("speculation study is closed")
+        if self.graphs or self._pending_reset_graphs or self.compiled or self._release_capture_stream is not None:
+            raise RuntimeError("speculation study graphs or capture stream are still active")
+        owner_device = _canonical_device(self.device)
+        if "device" in kwargs and _canonical_device(kwargs["device"]) != owner_device:
+            raise ValueError(
+                f"speculation study capture device {kwargs['device']!r} does not match {owner_device!r}"
+            )
+        caller_stream = kwargs.get("stream")
         root = None if cache_root is None else Path(cache_root) / self.name
-        self.graphs, self.compiled = capture_forwards(
-            {self.name: self.forward, self.observation_name: self.observer},
-            {self.name: self.signature, self.observation_name: self.signature}, cache_root=root,
-            report_catalog=False, label="Capture speculative depth study", **kwargs)
-        self.observation_source = ("compiled_untimed_diagnostic_graph" if kwargs.get("compile_decoder", True)
-                                   else "untimed_diagnostic_graph")
+        self.device = owner_device
+        with isolated_capture_stream(owner_device, caller_stream) as (capture_stream, release_stream):
+            capture_kwargs = kwargs if capture_stream is None else {**kwargs, "stream": capture_stream}
+            graphs, compiled = capture_forwards(
+                {self.name: self.forward, self.observation_name: self.observer},
+                {self.name: self.signature, self.observation_name: self.signature}, cache_root=root,
+                report_catalog=False, label="Capture speculative depth study", **capture_kwargs)
+            self._pending_reset_graphs = graphs
+            self.compiled = compiled
+            self.observation_source = ("compiled_untimed_diagnostic_graph" if kwargs.get("compile_decoder", True)
+                                       else "untimed_diagnostic_graph")
+        self.graphs = self._pending_reset_graphs
+        self._pending_reset_graphs = {}
+        self._release_capture_stream = release_stream
 
     def close(self):
-        import torch
+        from ignition.preparation.capture import close_captured_graphs
 
-        torch.cuda.synchronize(self.owner.requests.generation.device)
-        for graph in self.graphs.values():
-            graph.reset()
+        if self.closed:
+            return
+
+        def clear_owners():
+            self._closing = True
+            self.compiled.clear()
+            self.observer.outputs.clear()
+
+        active_graphs = self._pending_reset_graphs if self._pending_reset_graphs else self.graphs
+
+        def retire_stream():
+            self._closing = True
+            self._release_capture_stream = None
+            if self.graphs:
+                self._pending_reset_graphs.update(self.graphs)
+                self.graphs.clear()
+
+        close_captured_graphs(
+            self.device,
+            active_graphs,
+            clear_owners=clear_owners,
+            release_stream=self._release_capture_stream,
+            on_reset_error=retire_stream,
+        )
         self.graphs.clear()
-        self.compiled.clear()
-        self.observer.outputs.clear()
+        self._pending_reset_graphs.clear()
+        self._release_capture_stream = None
+        self.closed = True
 
 
 class StudyModel:

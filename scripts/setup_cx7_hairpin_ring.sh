@@ -65,8 +65,9 @@
 #     and preserves any other handles, chains, or pre-existing routes/neighbors.
 #     Conflicting occupants are rejected before any host mutation.
 #   - No PFC or DSCP QoS changes are required: Flare's native RoCE proxy paces
-#     multi-hop pipelined/varlen writes to 128 KiB in-flight per (HCA, peer),
-#     keeping intermediate hairpin RQ occupancy below ConnectX-7's 512 KiB SRAM.
+#     multi-hop pipelined, varlen, and over-budget one-shot writes to 128 KiB
+#     in-flight per egress HCA across all multi-hop peers and lanes, keeping
+#     intermediate hairpin RQ occupancy below ConnectX-7's 512 KiB SRAM.
 
 set -euo pipefail
 

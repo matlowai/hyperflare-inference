@@ -210,6 +210,7 @@ fn pack_slices_into_slabs(
 pub struct MemoryRecord {
     pub capture_role: crate::CaptureRole,
     pub pages: Vec<Slot>,
+    pub(crate) page_slots: usize,
     pub row: Option<Vec<Slot>>,
     pub durable: bool,
     pub replication: crate::record::Replication,
@@ -218,6 +219,14 @@ pub struct MemoryRecord {
 }
 
 impl MemoryRecord {
+    pub(crate) fn count_page_slots(pages: &[Slot]) -> usize {
+        pages.chunk_by(|a, b| a == b).count()
+    }
+
+    pub(crate) fn refresh_page_slots(&mut self) {
+        self.page_slots = Self::count_page_slots(&self.pages);
+    }
+
     pub(crate) fn page_count(&self) -> usize {
         self.packed
             .as_ref()
@@ -225,7 +234,7 @@ impl MemoryRecord {
     }
 
     pub(crate) fn slots(&self) -> usize {
-        self.pages.chunk_by(|a, b| a == b).count() + self.row.as_ref().map_or(0, Vec::len)
+        self.page_slots + self.row.as_ref().map_or(0, Vec::len)
     }
 
     pub(crate) fn page_addresses(
@@ -359,11 +368,18 @@ struct Core {
     pool: SlabPool,
     /// Ready, unpinned, durable slots eligible for local eviction.
     clean_slots: usize,
-    /// Clean slots whose subtrees contain no un-evictable descendants (maintained when `!flat && spill`).
+    /// Clean slots whose subtrees contain no un-evictable descendants (maintained when `!flat`).
     reclaimable_clean_slots: usize,
     /// Per-node count of direct children whose subtree contains a `!locally_evictable` node
-    /// (maintained when `!flat && spill`; empty otherwise).
+    /// (maintained when `!flat`; empty otherwise).
     blocked_children: HashMap<PrefixKey, u32>,
+    /// Monotonic counter incremented when any memory record's pin count transitions `1 -> 0`.
+    unpin_epoch: u64,
+    /// Monotonic counter incremented whenever indexed record presence, readiness,
+    /// or row presence changes (used by `CompositeStore` to cache `startable_spill_state`).
+    record_epoch: u64,
+    #[cfg(test)]
+    ancestry_walk_steps: std::cell::Cell<usize>,
     layout: Arc<Layout>,
     identity: [u8; 32],
     /// Every node is a root; the composite's disk index owns the tree.
@@ -440,6 +456,10 @@ impl Core {
             clean_slots: 0,
             reclaimable_clean_slots: 0,
             blocked_children: HashMap::new(),
+            unpin_epoch: 0,
+            record_epoch: 0,
+            #[cfg(test)]
+            ancestry_walk_steps: std::cell::Cell::new(0),
             layout: Arc::new(layout),
             identity,
             flat,
@@ -727,9 +747,11 @@ impl Core {
             return Ok(None);
         };
         let row_slots = slots.split_off(tail_pages);
+        let page_slots = MemoryRecord::count_page_slots(&slots);
         let record = MemoryRecord {
             capture_role: crate::CaptureRole::Endpoint,
             pages: slots,
+            page_slots,
             row: row.then_some(row_slots),
             durable,
             replication: Default::default(),
@@ -751,6 +773,7 @@ impl Core {
             self.release(&record);
             return Err(error);
         }
+        self.record_epoch = self.record_epoch.wrapping_add(1);
         if self.pool_spill_policy.is_some() {
             let (parent_cov, parent_has_row) = parent
                 .and_then(|p| self.pool_coverage.get(&p))
@@ -783,7 +806,7 @@ impl Core {
         if self.spill && self.retire_for(self.shortfall(needed)) {
             return None;
         }
-        while self.pool.free_slots() < needed + self.pool.intake_slots() {
+        while self.pool.free_slots() < needed.saturating_add(self.pool.intake_slots()) {
             let Some(candidate) = self.index.candidate(row, |node| {
                 self.evictable(node)
                     && (node.children() == 0
@@ -800,6 +823,7 @@ impl Core {
                 let pool_coverage = &self.pool_coverage;
                 let layout = &self.layout;
                 let policy = self.pool_spill_policy;
+                self.record_epoch = self.record_epoch.wrapping_add(1);
                 let Ok(nodes) = self.index.remove(&candidate, |node| {
                     let can_persist = pool_coverage
                         .get(&node.key)
@@ -868,6 +892,7 @@ impl Core {
         self.assert_clean_slots_invariant();
         let addresses = self.pool.addresses(&slots);
         self.index[&key].location.row = Some(slots);
+        self.record_epoch = self.record_epoch.wrapping_add(1);
         let id = self.next_job();
         let mut queued = windows(
             id,
@@ -1193,7 +1218,7 @@ impl Core {
     }
 
     fn propagate_subtree_dirty(&mut self, mut parent: Option<PrefixKey>, delta: i32) {
-        if self.flat || !self.spill || delta == 0 {
+        if self.flat || delta == 0 {
             return;
         }
         while let Some(key) = parent {
@@ -1259,7 +1284,7 @@ impl Core {
         }
         self.clean_slots = self.index.nodes().map(|node| self.clean_slots(node)).sum();
         self.blocked_children.clear();
-        if self.flat || !self.spill {
+        if self.flat {
             self.reclaimable_clean_slots = self.clean_slots;
             return;
         }
@@ -1297,6 +1322,7 @@ impl Core {
         }
         self.pool_spill_policy = policy;
         self.recompute_clean_slots();
+        self.stats.progress += 1;
     }
 
     fn evictable_with_persist(&self, node: &Node<MemoryRecord>, can_persist: bool) -> bool {
@@ -1385,7 +1411,7 @@ impl Core {
             let after_clean = self.clean_slots(node);
             let after_dirty = !self.locally_evictable(node);
             self.clean_slots = self.clean_slots - before_clean + after_clean;
-            if !self.flat && self.spill {
+            if !self.flat {
                 if !blocked {
                     self.reclaimable_clean_slots =
                         self.reclaimable_clean_slots - before_clean + after_clean;
@@ -1442,7 +1468,7 @@ impl Core {
                     )
                 });
             self.clean_slots = self.clean_slots - before_clean + after_clean;
-            if !self.flat && self.spill {
+            if !self.flat {
                 if !blocked {
                     self.reclaimable_clean_slots =
                         self.reclaimable_clean_slots - before_clean + after_clean;
@@ -1498,7 +1524,7 @@ impl Core {
             };
             let node_dirty = !locally_evictable;
             self.clean_slots -= node_clean;
-            if !self.flat && self.spill && !was_blocked {
+            if !self.flat && !was_blocked {
                 self.reclaimable_clean_slots -= node_clean;
             }
             if idx + 1 == nodes.len() {
@@ -1576,6 +1602,7 @@ impl Core {
         }
         node.location.capture_role = merged;
         self.refresh_handover(key);
+        self.stats.progress += 1;
         #[cfg(any(debug_assertions, test))]
         self.assert_clean_slots_invariant();
     }
@@ -1652,13 +1679,20 @@ impl Core {
                 "pool_coverage must be empty without a pool_spill_policy"
             );
         }
+        for node in self.index.nodes() {
+            assert_eq!(
+                node.location.page_slots,
+                MemoryRecord::count_page_slots(&node.location.pages),
+                "MemoryRecord::page_slots drifted from pages run count"
+            );
+        }
         let scanned: usize = self.index.nodes().map(|node| self.clean_slots(node)).sum();
         assert_eq!(
             self.clean_slots, scanned,
             "clean_slots counter ({}) drifted from index scan ({scanned})",
             self.clean_slots
         );
-        let scanned_reclaimable = if self.flat || !self.spill || scanned == 0 {
+        let scanned_reclaimable = if self.flat || scanned == 0 {
             scanned
         } else {
             let mut blocked = HashSet::new();
@@ -1698,7 +1732,7 @@ impl Core {
     /// Clean slots whose subtrees contain no un-evictable descendants, so local
     /// leaf-first eviction can actually reclaim them without waiting for a pool put.
     fn reclaimable_clean_slots(&self) -> usize {
-        if self.flat || !self.spill || self.clean_slots == 0 {
+        if self.flat || self.clean_slots == 0 {
             return self.clean_slots;
         }
         self.reclaimable_clean_slots
@@ -1716,6 +1750,9 @@ impl Core {
             return Err(invalid("the retirement still holds this host record"));
         }
         self.update_clean_slots(key, |core| core.index.unpin(key))?;
+        if self.index.node(key).is_none_or(|node| !node.pinned()) {
+            self.unpin_epoch += 1;
+        }
         #[cfg(any(debug_assertions, test))]
         self.assert_clean_slots_invariant();
         Ok(())
@@ -1727,21 +1764,449 @@ impl Core {
         }
         self.spill = enabled;
         self.recompute_clean_slots();
+        self.stats.progress += 1;
     }
 
     fn fits(&self, slots: usize) -> bool {
-        slots + self.pool.intake_slots() <= self.pool.slot_count()
+        self.pool
+            .slot_count()
+            .checked_sub(self.pool.intake_slots())
+            .is_some_and(|avail| slots <= avail)
     }
 
     fn shortfall(&self, slots: usize) -> usize {
-        self.reserve(slots + self.pool.intake_slots())
+        self.reserve(slots.saturating_add(self.pool.intake_slots()))
     }
 
     fn reserve(&self, slots: usize) -> usize {
         if self.pool.free_slots() >= slots {
             return 0;
         }
-        slots.saturating_sub(self.pool.free_slots() + self.reclaimable_clean_slots())
+        slots.saturating_sub(
+            self.pool
+                .free_slots()
+                .saturating_add(self.reclaimable_clean_slots()),
+        )
+    }
+
+    /// Precomputed strict-ancestor map (`parent -> direct_child_toward_target`)
+    /// built in one O(depth) upward walk from `target`, so every fork and
+    /// ancestor query during a retry probe runs in O(1).
+    fn pinned_ancestry(&self, pinned: Option<PrefixKey>) -> HashMap<PrefixKey, PrefixKey> {
+        let mut child_toward_pinned = HashMap::new();
+        let Some(mut child) = pinned else {
+            return child_toward_pinned;
+        };
+        while let Some(parent) = self.index.node(&child).and_then(|n| n.parent) {
+            #[cfg(test)]
+            self.ancestry_walk_steps
+                .set(self.ancestry_walk_steps.get() + 1);
+            child_toward_pinned.insert(parent, child);
+            child = parent;
+        }
+        child_toward_pinned
+    }
+
+    /// Reclaimable clean slots that pinning `target` for the duration of
+    /// `allocate_slots` temporarily removes from `reclaimable_clean_slots()`.
+    fn reclaimable_slots_pinned_by(&self, target: PrefixKey) -> usize {
+        let Some(node) = self.index.node(&target) else {
+            return 0;
+        };
+        if !self.locally_evictable(node) {
+            return 0;
+        }
+        if self.flat {
+            return self.clean_slots(node);
+        }
+        if self.is_blocked(&target) {
+            return 0;
+        }
+        let mut removed = self.clean_slots(node);
+        let mut cursor = node.parent;
+        while let Some(anc_key) = cursor {
+            let Some(anc) = self.index.node(&anc_key) else {
+                break;
+            };
+            if self.is_blocked(&anc_key) {
+                break;
+            }
+            removed += self.clean_slots(anc);
+            if !self.locally_evictable(anc) {
+                break;
+            }
+            cursor = anc.parent;
+        }
+        removed
+    }
+
+    fn is_thinnable_row_node(&self, key: &PrefixKey, pinned: Option<PrefixKey>) -> bool {
+        if pinned == Some(*key) {
+            return false;
+        }
+        let Some(node) = self.index.node(key) else {
+            return false;
+        };
+        node.ready
+            && !node.pinned()
+            && node.row
+            && node.location.row.is_some()
+            && node.location.capture_role == crate::CaptureRole::Endpoint
+            && self.index.row_redundant(key, false)
+            && node.ready_children() == 1
+            && self.index.has_row_below(key, |n| n.ready && n.row)
+    }
+
+    /// Whether `thin_rows_for` can irreversibly drop at least one row whose
+    /// slots are not already counted in the remaining reclaimable clean slots.
+    /// Walks `pinned`'s ancestors once (avoiding repeated `is_ancestor_of` calls
+    /// inside `self.thinning`), with `is_thinnable_row_node` checking
+    /// `Index::has_row_below` in O((depth + |thinning|) * suffix_depth) worst case.
+    fn has_uncounted_thinnable_row(&self, pinned: Option<PrefixKey>) -> bool {
+        if !self.flat {
+            let mut cursor = pinned.and_then(|key| self.index.node(&key).and_then(|n| n.parent));
+            while let Some(anc) = cursor {
+                if self.thinning.contains(&anc) && self.is_thinnable_row_node(&anc, pinned) {
+                    return true;
+                }
+                cursor = self.index.node(&anc).and_then(|n| n.parent);
+            }
+        }
+        self.thinning.iter().any(|key| {
+            self.index.node(key).is_some_and(|node| {
+                (!self.locally_evictable(node) || (!self.flat && self.is_blocked(key)))
+                    && self.is_thinnable_row_node(key, pinned)
+            })
+        })
+    }
+
+    fn has_prunable_drain_leaf(&self, pinned: Option<PrefixKey>) -> bool {
+        if !self.draining || !self.spill || self.flat {
+            return false;
+        }
+        self.index
+            .candidate(false, |node| {
+                pinned != Some(node.key)
+                    && self.locally_evictable(node)
+                    && !self.spill_eligible_pool_node(node)
+            })
+            .is_some()
+    }
+
+    fn retire_eligible_node(&self, node: &Node<MemoryRecord>, pinned: Option<PrefixKey>) -> bool {
+        pinned != Some(node.key)
+            && node.ready
+            && !node.pinned()
+            && node.location.durable
+            && self.announced.contains(&node.key)
+            && self.can_persist_in_pool(node)
+            && self.spill_eligible_pool_node(node)
+            && (!self.persisted_in_pool.contains_key(&node.key)
+                || self.has_unpersisted_ancestor(&node.key))
+    }
+
+    fn has_retireable_candidate(&self, pinned: Option<PrefixKey>) -> bool {
+        self.index
+            .candidate(false, |node| self.retire_eligible_node(node, pinned))
+            .is_some()
+    }
+
+    /// Whether local leaf eviction in `allocate_slots` (reached only when
+    /// `self.held.is_empty()`) can strip a clean-only subtree under a
+    /// retireable non-leaf ancestor, exposing that ancestor as a retireable
+    /// leaf on the next retry.
+    #[cfg(test)]
+    fn has_eviction_exposed_retireable(&self, pinned: Option<PrefixKey>) -> bool {
+        let ancestry = self.pinned_ancestry(pinned);
+        self.has_eviction_exposed_retireable_with(pinned, &ancestry)
+    }
+
+    fn has_eviction_exposed_retireable_with(
+        &self,
+        pinned: Option<PrefixKey>,
+        ancestry: &HashMap<PrefixKey, PrefixKey>,
+    ) -> bool {
+        if self.flat || !self.spill {
+            return false;
+        }
+        self.announced.iter().any(|key| {
+            let Some(node) = self.index.node(key) else {
+                return false;
+            };
+            node.children() > 0
+                && !self.is_blocked(key)
+                && self.retire_eligible_node(node, pinned)
+                && !ancestry.contains_key(key)
+        })
+    }
+
+    /// Whether stripping clean-only subtrees under `key` can leave a
+    /// single-child chain (`Index::has_row_below`) whose direct child is ready
+    /// and that reaches a ready row-bearing descendant, accounting for `pinned`
+    /// as an additional surviving branch.
+    #[cfg(test)]
+    fn has_row_below_after_clean_eviction(
+        &self,
+        key: PrefixKey,
+        pinned: Option<PrefixKey>,
+    ) -> bool {
+        let ancestry = self.pinned_ancestry(pinned);
+        self.has_row_below_after_clean_eviction_with(key, pinned, &ancestry)
+    }
+
+    fn has_row_below_after_clean_eviction_with(
+        &self,
+        key: PrefixKey,
+        pinned: Option<PrefixKey>,
+        ancestry: &HashMap<PrefixKey, PrefixKey>,
+    ) -> bool {
+        let Some(node) = self.index.node(&key) else {
+            return false;
+        };
+        // Check the current tree first: `Index::candidate(true, ...)` can compact
+        // `key` before evicting a newer clean descendant below a pinned ancestor
+        // (e.g. `root -> A -> B(pinned, rowless) -> C(clean, row)`).
+        if node.children() == 1
+            && node.ready_children() == 1
+            && self.index.has_row_below(&key, |n| n.ready && n.row)
+        {
+            return true;
+        }
+        if self.blocked_children.get(&key).copied().unwrap_or(0) > 1 {
+            return false;
+        }
+        // `ancestry` maps every strict ancestor of `pinned` to its direct child
+        // toward `pinned`, giving O(1) branch lookup at every nested fork.
+        let mut pinned_in_subtree = ancestry.contains_key(&key);
+        let mut cur_key = key;
+        let mut first_step = true;
+        loop {
+            let Some(cur) = self.index.node(&cur_key) else {
+                return false;
+            };
+            if self.blocked_children.get(&cur_key).copied().unwrap_or(0) > 1 {
+                return false;
+            }
+            let children = cur.child_keys();
+            let pinned_branch = if pinned_in_subtree {
+                ancestry.get(&cur_key).copied()
+            } else {
+                None
+            };
+            let mut survivor: Option<&Node<MemoryRecord>> = None;
+            for child_key in children {
+                let Some(child) = self.index.node(child_key) else {
+                    continue;
+                };
+                let survives = !self.locally_evictable(child)
+                    || self.is_blocked(child_key)
+                    || pinned_branch == Some(*child_key);
+                if survives {
+                    if survivor.is_some() {
+                        // At least two branches survive clean eviction -> fork persists.
+                        return false;
+                    }
+                    survivor = Some(child);
+                }
+            }
+            let Some(next) = survivor else {
+                // Strictly below the candidate (`!first_step`), every child of `cur_key` is
+                // locally evictable: clean eviction can leave any single chain to a ready
+                // row-bearing descendant before compacting the candidate's row (e.g.
+                // `root -> A -> { D(clean), B(pinned, rowless) -> C(clean, row) }`).
+                return !first_step && self.clean_subtree_has_ready_row(cur_key);
+            };
+            if first_step && !next.ready {
+                // `allocate_slots(..., true)` requires `node.ready_children() == 1`.
+                return false;
+            }
+            first_step = false;
+            if next.ready && next.row {
+                return true;
+            }
+            if pinned_branch != Some(next.key) || pinned == Some(next.key) {
+                pinned_in_subtree = false;
+            }
+            cur_key = next.key;
+        }
+    }
+
+    /// Iterative DFS checking whether any strict descendant of `root` is a
+    /// ready row-bearing node. Runs in O(n) worst-case time without recursion
+    /// and allocates stack frames only when descending past a non-leaf child.
+    fn clean_subtree_has_ready_row(&self, root: PrefixKey) -> bool {
+        let mut current = root;
+        let mut child_idx = 0usize;
+        let mut stack: Vec<(PrefixKey, usize)> = Vec::new();
+        loop {
+            let Some(node) = self.index.node(&current) else {
+                return false;
+            };
+            if let Some(&child) = node.child_keys().get(child_idx) {
+                if let Some(child_node) = self.index.node(&child) {
+                    if child_node.ready && child_node.row {
+                        return true;
+                    }
+                    if !child_node.child_keys().is_empty() {
+                        stack.push((current, child_idx + 1));
+                        current = child;
+                        child_idx = 0;
+                        continue;
+                    }
+                }
+                child_idx += 1;
+                continue;
+            }
+            let Some((parent, next_idx)) = stack.pop() else {
+                return false;
+            };
+            current = parent;
+            child_idx = next_idx;
+        }
+    }
+
+    fn blocked_evictable_row_node(
+        &self,
+        node: &Node<MemoryRecord>,
+        pinned: Option<PrefixKey>,
+        ancestry: &HashMap<PrefixKey, PrefixKey>,
+    ) -> bool {
+        // Matches `allocate_slots(..., true)` / `Index::candidate(true, ...)`:
+        // interior Endpoint rows (`parent.is_some()`) require a single surviving
+        // ready child chain reaching a ready row-bearing descendant.
+        if pinned == Some(node.key)
+            || !node.ready
+            || node.pinned()
+            || !node.row
+            || node.parent.is_none()
+            || node.children() == 0
+            || node.location.capture_role != crate::CaptureRole::Endpoint
+            || !self.evictable(node)
+        {
+            return false;
+        }
+        self.has_row_below_after_clean_eviction_with(node.key, pinned, ancestry)
+    }
+
+    /// Whether leaf-and-row eviction in `allocate_slots(..., true)` can drop a
+    /// row on an interior node whose slots are excluded from
+    /// `reclaimable_clean_slots()` by a blocked or temporarily pinned
+    /// descendant (unblocked evictable interior rows are already counted in
+    /// `reclaimable_clean_slots()`).
+    #[cfg(test)]
+    fn has_blocked_evictable_row(&self, pinned: Option<PrefixKey>) -> bool {
+        let ancestry = self.pinned_ancestry(pinned);
+        self.has_blocked_evictable_row_with(pinned, &ancestry)
+    }
+
+    fn has_blocked_evictable_row_with(
+        &self,
+        pinned: Option<PrefixKey>,
+        ancestry: &HashMap<PrefixKey, PrefixKey>,
+    ) -> bool {
+        if self.flat {
+            return false;
+        }
+        // Inspect strict ancestors of `pinned` (at most `depth` candidates).
+        for anc_key in ancestry.keys() {
+            if let Some(anc) = self.index.node(anc_key)
+                && self.blocked_evictable_row_node(anc, pinned, ancestry)
+            {
+                return true;
+            }
+        }
+        // Inspect already-blocked interior nodes (`|blocked_children|` candidates).
+        self.blocked_children.keys().any(|key| {
+            !ancestry.contains_key(key)
+                && self
+                    .index
+                    .node(key)
+                    .is_some_and(|node| self.blocked_evictable_row_node(node, pinned, ancestry))
+        })
+    }
+
+    fn can_retry_slabs(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        if self.copying_out(&checkpoint.key) {
+            return true;
+        }
+        let (needed, row, pinned) = if let Some(node) = self.index.node(&checkpoint.key) {
+            if node.location.capture_role.merge(checkpoint.capture_role)
+                != node.location.capture_role
+                || (checkpoint.prefill_saved_ns > 0 && node.prefill_saved_ns == 0)
+            {
+                return true;
+            }
+            let covered = !self.needs_row(checkpoint, node.parent);
+            if (node.ready && (node.row || covered)) || node.pinned() {
+                return true;
+            }
+            (self.layout.row_slots(), true, Some(checkpoint.key))
+        } else {
+            if checkpoint.tail_pages > checkpoint.chain_pages.len() {
+                return true;
+            }
+            let (parent, tail, waiting) = match self.select_parent(checkpoint) {
+                ParentChoice::Ready(parent, tail) => (Some(parent), tail, false),
+                ParentChoice::Waiting(_) => (None, checkpoint.chain_pages.as_slice(), true),
+                ParentChoice::Root => (None, checkpoint.chain_pages.as_slice(), false),
+            };
+            let row = self.needs_row(checkpoint, parent);
+            let needed = self.layout.record_slots(tail.len(), row);
+            if !self.flat && waiting && self.fits(needed) {
+                return true;
+            }
+            let indexed_parent = if self.flat { None } else { parent };
+            (needed, row, indexed_parent)
+        };
+        if needed == 0 || !self.fits(needed) {
+            return true;
+        }
+        let required = needed.saturating_add(self.pool.intake_slots());
+        let free = self.pool.free_slots();
+        if free >= required {
+            return true;
+        }
+        // Account for `start_record`/`refill_row` pinning `pinned` before `allocate_slots`.
+        let reclaimable = self
+            .reclaimable_clean_slots()
+            .saturating_sub(pinned.map_or(0, |target| self.reclaimable_slots_pinned_by(target)));
+        let short = required.saturating_sub(free.saturating_add(reclaimable));
+        if short == 0 {
+            return true;
+        }
+        // `allocate_slots` runs `thin_rows_for(needed)` irreversibly before `retire_for`.
+        if self.has_uncounted_thinnable_row(pinned) {
+            return true;
+        }
+        if self.spill {
+            if self.has_prunable_drain_leaf(pinned) {
+                return true;
+            }
+            let held_slots: usize = self.held.values().sum();
+            if self.held.len() < crate::pool::cascade::MOVES_MAX
+                && held_slots < short
+                && self.has_retireable_candidate(pinned)
+            {
+                return true;
+            }
+            // In `allocate_slots`, `if self.spill && self.retire_for(...) { return None; }`
+            // returns early whenever `!self.held.is_empty()`, before local eviction/compaction.
+            if !self.held.is_empty() {
+                return false;
+            }
+            // With no held moves, local leaf eviction can expose a retireable parent whose
+            // entire descendant subtree is locally evictable.
+            let ancestry = self.pinned_ancestry(pinned);
+            if self.has_eviction_exposed_retireable_with(pinned, &ancestry) {
+                return true;
+            }
+            return row && self.has_blocked_evictable_row_with(pinned, &ancestry);
+        }
+        if !row {
+            return false;
+        }
+        let ancestry = self.pinned_ancestry(pinned);
+        self.has_blocked_evictable_row_with(pinned, &ancestry)
     }
 
     /// The move of a held record ended: retain cleanly in L1 on warm handover,
@@ -1840,6 +2305,7 @@ impl Core {
             }
             if node.children() == 0 {
                 if let Ok(removed) = self.index.remove(key, |_| false) {
+                    self.record_epoch = self.record_epoch.wrapping_add(1);
                     if self.draining {
                         for pruned in &removed {
                             if pruned.key != *key
@@ -1916,6 +2382,7 @@ impl Core {
         if success {
             if !self.index[key].ready {
                 self.update_clean_slots(key, |core| core.index.set_ready(key, true))?;
+                self.record_epoch = self.record_epoch.wrapping_add(1);
             }
             if let Some(parent) = self.index[key].parent {
                 self.thinning.insert(parent);
@@ -1943,6 +2410,7 @@ impl Core {
             for (i, slot) in record.pages.iter_mut().enumerate() {
                 *slot = original[i / per_slot];
             }
+            record.refresh_page_slots();
             for (source, destination) in
                 addresses.iter().zip(record.page_addresses(pool, layout, 0))
             {
@@ -1957,6 +2425,7 @@ impl Core {
                     .skip(record.pages.len().div_ceil(per_slot)),
             );
         }
+        let packed = record.replication.pages || record.replication.row;
         if record.replication.row {
             let row = record.row.as_mut().unwrap();
             let addresses = pool.addresses(row);
@@ -1966,6 +2435,9 @@ impl Core {
                 &crate::record::replicated_row_layout(layout),
             );
             pool.release(row.drain((layout.row_share(0) as usize).div_ceil(pool.page_bytes())..));
+        }
+        if packed {
+            self.record_epoch = self.record_epoch.wrapping_add(1);
         }
     }
 
@@ -1984,6 +2456,7 @@ impl Core {
         self.thinning.remove(key);
         let row = self.update_clean_slots(key, |core| {
             core.index.drop_row(key);
+            core.record_epoch = core.record_epoch.wrapping_add(1);
             let record = &mut core.index.node_mut(key).unwrap().location;
             let row = record.row.take();
             record.replication.row = false;
@@ -2076,6 +2549,7 @@ impl Core {
 
     fn remove_record(&mut self, key: &PrefixKey) -> Result<()> {
         let removed = self.index.remove(key, |_| false)?;
+        self.record_epoch = self.record_epoch.wrapping_add(1);
         self.release_removed(&removed);
         Ok(())
     }
@@ -2131,6 +2605,7 @@ impl Core {
                 .index
                 .remove_nodes(&removable)
                 .expect("validated removable memory batch");
+            self.record_epoch = self.record_epoch.wrapping_add(1);
             let mut surviving_parents = HashSet::new();
             let mut dirty_removed_per_parent: HashMap<PrefixKey, usize> = HashMap::new();
             for node in &nodes {
@@ -2138,7 +2613,7 @@ impl Core {
                 let was_blocked = self.blocked_children.remove(&node.key).unwrap_or(0) > 0;
                 let (node_clean, node_dirty) = pre[&node.key];
                 self.clean_slots -= node_clean;
-                if !self.flat && self.spill && !was_blocked {
+                if !self.flat && !was_blocked {
                     self.reclaimable_clean_slots -= node_clean;
                 }
                 if let Some(parent) = node.parent
@@ -2173,6 +2648,7 @@ impl Core {
 
     fn remove_single_record(&mut self, key: &PrefixKey) -> Result<()> {
         let node = self.index.remove_node(key)?;
+        self.record_epoch = self.record_epoch.wrapping_add(1);
         self.release_removed(std::slice::from_ref(&node));
         Ok(())
     }
@@ -2195,7 +2671,7 @@ impl Core {
             bytes,
             tier: Tier::Dram,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
             chain,
         })
     }
@@ -2603,6 +3079,7 @@ impl Core {
                                 self.index
                                     .set_ready(&key, true)
                                     .expect("refill holds the indexed record");
+                                self.record_epoch = self.record_epoch.wrapping_add(1);
                                 self.unpin_record(&key).expect("refill owns a pin");
                                 events.push(StoreEvent::Stored {
                                     checkpoint,
@@ -2631,6 +3108,7 @@ impl Core {
             self.index
                 .set_ready(&key, true)
                 .expect("refill holds the indexed record");
+            self.record_epoch = self.record_epoch.wrapping_add(1);
             self.unpin_record(&key).expect("refill owns a pin");
             #[cfg(any(debug_assertions, test))]
             self.assert_clean_slots_invariant();
@@ -2674,6 +3152,7 @@ impl Core {
                                 Ok((page_dir, page_keep, row_dir, row_keep)) => {
                                     if page_keep < record.pages.len() {
                                         self.pool.release(record.pages.drain(page_keep..));
+                                        record.refresh_page_slots();
                                     }
                                     let row_dir = record.row.as_mut().map(|row_slots| {
                                         if row_keep < row_slots.len() {
@@ -2687,6 +3166,7 @@ impl Core {
                                         pages: page_dir,
                                         row: row_dir,
                                     }));
+                                    self.record_epoch = self.record_epoch.wrapping_add(1);
                                 }
                                 Err(msg) => {
                                     direct_err = Some(invalid(msg));
@@ -2858,7 +3338,7 @@ impl Core {
             .sum();
         StoreStats {
             retirement_pinned_bytes: slots as u64 * self.pool.page_bytes() as u64,
-            outbound_in_flight: self.outbound.len() + self.deferred.len(),
+            outbound_in_flight: self.outbound.len() + self.deferred.len() + self.compressing.len(),
             inbound_in_flight: self.inbound.len(),
             memory_records: self.index.len(),
             slots_used: self.pool.slot_count() - self.pool.free_slots(),
@@ -2869,6 +3349,7 @@ impl Core {
                 .saturating_mul(self.pool.page_bytes() as u64),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
+            active_inbound_rate: self.active_inbound_rate.get(),
             ..self.stats
         }
     }
@@ -3014,6 +3495,7 @@ struct CompressedRecord {
 
 #[cfg(feature = "codec")]
 struct AsyncCompressor {
+    pool: &'static rayon::ThreadPool,
     encoder: crate::codec_copy::HostEncoder,
     layout: Arc<Layout>,
     slab_bytes: usize,
@@ -3026,9 +3508,17 @@ struct AsyncCompressor {
 
 #[cfg(feature = "codec")]
 impl AsyncCompressor {
-    fn new(encoder: crate::codec_copy::HostEncoder, layout: Arc<Layout>, slab_bytes: usize) -> Self {
+    fn new(
+        encoder: crate::codec_copy::HostEncoder,
+        layout: Arc<Layout>,
+        slab_bytes: usize,
+    ) -> Result<Self> {
+        // Initialize the shared KV-codec pool while the caller still holds the full
+        // process CPU affinity mask, before the model worker narrows to high-capacity cores.
+        let pool = host_compress_pool()?;
         let (tx, rx) = mpsc::channel();
-        Self {
+        Ok(Self {
+            pool,
             encoder,
             layout,
             slab_bytes,
@@ -3037,7 +3527,7 @@ impl AsyncCompressor {
             active: Arc::new((Mutex::new(0), Condvar::new())),
             scratch: Some(CompressScratch::default()),
             queue: VecDeque::new(),
-        }
+        })
     }
 
     fn is_idle(&self) -> bool {
@@ -3053,20 +3543,7 @@ impl AsyncCompressor {
             self.scratch = Some(scratch);
             return;
         };
-        let Ok(pool) = host_compress_pool() else {
-            self.scratch = Some(scratch);
-            let _ = self.tx.send(CompressedRecord {
-                checkpoint: task.checkpoint,
-                key: task.key,
-                refill: task.refill,
-                raw_bytes: task.raw_bytes,
-                first_page: task.first_page,
-                tail_pages: task.tail_pages,
-                scratch: CompressScratch::default(),
-                result: Err("host KV compression pool unavailable".into()),
-            });
-            return;
-        };
+        let pool = self.pool;
         {
             let mut active = self.active.0.lock().unwrap_or_else(PoisonError::into_inner);
             *active += 1;
@@ -3380,11 +3857,13 @@ impl MemoryStore {
         #[cfg(feature = "codec")]
         let compressor = {
             let slab_bytes = core.pool.page_bytes();
-            async_encoder.map(|enc| {
-                core.async_host_codec = true;
-                core.pack_shares = false;
-                AsyncCompressor::new(enc, core.layout.clone(), slab_bytes)
-            })
+            async_encoder
+                .map(|enc| {
+                    core.async_host_codec = true;
+                    core.pack_shares = false;
+                    AsyncCompressor::new(enc, core.layout.clone(), slab_bytes)
+                })
+                .transpose()?
         };
         Ok(Self {
             core,
@@ -3479,6 +3958,7 @@ impl MemoryStore {
                 }
             };
             let _ = self.core.index.set_ready(&rec.key, true);
+            self.core.record_epoch = self.core.record_epoch.wrapping_add(1);
             let _ = self.core.unpin_record(&rec.key);
             #[cfg(any(debug_assertions, test))]
             self.core.assert_clean_slots_invariant();
@@ -3497,6 +3977,7 @@ impl MemoryStore {
                     let record = &mut node.location;
                     if dirs.page_keep < record.pages.len() {
                         self.core.pool.release(record.pages.drain(dirs.page_keep..));
+                        record.refresh_page_slots();
                     }
                     let row_dir = match (record.row.as_mut(), dirs.row_dir) {
                         (Some(row_slots), Some((dir, keep))) => {
@@ -3514,6 +3995,7 @@ impl MemoryStore {
                         row: row_dir,
                     }));
                 }
+                self.core.record_epoch = self.core.record_epoch.wrapping_add(1);
                 match self.core.complete_record(&rec.key, true) {
                     Ok(()) => {
                         self.core.stats.stored += 1;
@@ -3544,6 +4026,7 @@ impl MemoryStore {
     }
 
     pub(crate) fn index_mut(&mut self) -> &mut Index<MemoryRecord> {
+        self.core.record_epoch = self.core.record_epoch.wrapping_add(1);
         &mut self.core.index
     }
 
@@ -3698,6 +4181,7 @@ impl MemoryStore {
             .ok_or_else(|| invalid("cannot complete an unindexed packed host record"))?;
         let record = &mut node.location;
         let page_dir = pack_slices_into_slabs(&self.core.pool, &mut record.pages, &page_slices);
+        record.refresh_page_slots();
         let row_dir = if row {
             let row_slots = record
                 .row
@@ -3713,6 +4197,7 @@ impl MemoryStore {
             pages: page_dir,
             row: row_dir,
         }));
+        self.core.record_epoch = self.core.record_epoch.wrapping_add(1);
         self.core.complete_record(key, true)
     }
 
@@ -3742,6 +4227,7 @@ impl MemoryStore {
             self.core.update_clean_slots(key, |core| {
                 core.index.set_prefill_saved_ns(key, prefill_saved_ns);
             });
+            self.core.stats.progress += 1;
             #[cfg(any(debug_assertions, test))]
             self.core.assert_clean_slots_invariant();
         }
@@ -3834,6 +4320,14 @@ impl MemoryStore {
         self.core.unpin_record(key)?;
         self.core.stats.progress += 1;
         Ok(())
+    }
+
+    pub(crate) fn unpin_epoch(&self) -> u64 {
+        self.core.unpin_epoch
+    }
+
+    pub(crate) fn record_epoch(&self) -> u64 {
+        self.core.record_epoch
     }
 
     /// Copy a chain of resident records into the ticket's ids. An error means
@@ -3973,6 +4467,7 @@ impl MemoryStore {
                             self.core.update_clean_slots(&key, |core| {
                                 core.announced.insert(key);
                             });
+                            self.core.stats.progress += 1;
                         }
                         continue;
                     }
@@ -4177,6 +4672,7 @@ impl HostStore for MemoryStore {
                     core.index
                         .set_prefill_saved_ns(&checkpoint.key, checkpoint.prefill_saved_ns);
                 });
+                self.core.stats.progress += 1;
             }
             let node = &self.core.index[&checkpoint.key];
             if node.ready && (node.row || covered) {
@@ -4211,6 +4707,14 @@ impl HostStore for MemoryStore {
         } else {
             StoreOutcome::Retry(StoreReason::Slabs)
         })
+    }
+
+    fn inbound_in_flight(&self) -> usize {
+        self.core.inbound.len()
+    }
+
+    fn can_retry_slabs(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        self.core.can_retry_slabs(checkpoint)
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -4322,7 +4826,8 @@ impl crate::store::TierStore for MemoryStore {
         if self.core.flat || self.announce.is_none() {
             return None;
         }
-        self.core.draining = true;
+        let was_draining = std::mem::replace(&mut self.core.draining, true);
+        self.core.stats.progress += u64::from(!was_draining);
         self.core.prune_unprofitable_drain_leaves();
         self.core.count_unprofitable_drain_skips();
         let mut count = 0usize;
@@ -4384,7 +4889,6 @@ impl crate::store::TierStore for MemoryStore {
     }
     fn set_spill(&mut self, enabled: bool) {
         let enabled = enabled && !self.core.flat && self.announce.is_some();
-        self.core.stats.progress += u64::from(self.core.spill != enabled);
         self.core.set_spill(enabled);
     }
     fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
@@ -7441,6 +7945,67 @@ mod tests {
 
     #[cfg(feature = "codec")]
     #[test]
+    fn async_host_codec_initializes_cpu_pool_during_open() {
+        use crate::shared::codec::Plan;
+        use crate::testing::{CodecCopier, GpuMemory};
+
+        let geometry = vec![geometry(PT, &[("kv", PAGE)], PAGE)];
+        let layout = Layout::new(&geometry).unwrap();
+        let plan = Arc::new(Plan::new(PAGE as usize, &[]).unwrap());
+        let copier =
+            CodecCopier::new(layout.clone(), [9; 32], plan.clone(), plan, GpuMemory::default())
+                .with_async_host_codec(true)
+                .shared();
+        let pool = SlabPool::new(layout.page_record_bytes, 4, 0).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+
+        let compressor = store
+            .compressor
+            .as_ref()
+            .expect("async host codec compressor should be initialized on open");
+        let shared_pool = crate::shared::codec::cpu_pool().unwrap();
+        assert!(std::ptr::eq(compressor.pool, shared_pool));
+        assert!(compressor.pool.current_num_threads() >= 1);
+        store.close().unwrap();
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
+    fn async_host_codec_counts_outbound_records_until_stored() {
+        use crate::shared::codec::Plan;
+        use crate::testing::{CodecCopier, GpuMemory};
+
+        let layout = Layout::new(&[geometry(PT, &[("kv", PAGE)], PAGE)]).unwrap();
+        let gpu = GpuMemory::default();
+        let plan = Arc::new(Plan::new(PAGE as usize, &[]).unwrap());
+        let copier = CodecCopier::new(layout, [9; 32], plan.clone(), plan, gpu.clone())
+            .with_async_host_codec(true)
+            .shared();
+        let pool = SlabPool::new(PAGE, 4, 0).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+        for id in 1..=2 {
+            gpu.pages.lock().unwrap().insert(id, vec![1; PAGE as usize]);
+            gpu.rows.lock().unwrap().insert(id, vec![2; PAGE as usize]);
+            let checkpoint = published(&history(PT, id), PT, None, id, id);
+            assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        while events.len() < 2 {
+            assert!(Instant::now() < deadline, "{events:?}");
+            store.poll(&mut events).unwrap();
+            assert_eq!(store.stats().outbound_in_flight + events.len(), 2);
+            std::thread::yield_now();
+        }
+        for event in events {
+            assert!(matches!(event, StoreEvent::Stored { result: Ok(_), .. }));
+        }
+        store.close().unwrap();
+    }
+
+    #[cfg(feature = "codec")]
+    #[test]
     fn async_host_codec_encodes_off_transfer_thread_and_cascades_packed() {
         use crate::shared::codec::Plan;
         use crate::store::TierStore;
@@ -8217,24 +8782,61 @@ mod tests {
         events.clear();
         core.settle(&mut events);
         let wall_rate = core.stats().inbound_rate;
-        let active_rate = core.active_inbound_rate.get();
+        let active_rate = core.stats().active_inbound_rate;
         assert!(wall_rate != INITIAL_MEMORY_RATE);
         assert!(
             active_rate > wall_rate * 100.0,
             "active_inbound_rate ({active_rate}) should track active_elapsed independently of wall inbound_rate ({wall_rate})"
         );
-        // Online hit pricing still uses wall-clock inbound_rate (not active_inbound_rate).
+        // Online hit pricing uses active_inbound_rate so gate/queue wait does not cause false
+        // cost rejections against idle-GPU prefill estimates, while stats().inbound_rate keeps wall time.
         let priced_hit = core.lookup(&full, 0, u64::MAX).unwrap();
         let expected_wall_seconds = priced_hit.bytes as f64 / wall_rate.max(1.0);
-        let active_seconds = priced_hit.bytes as f64 / active_rate.max(1.0);
+        let expected_active_seconds = priced_hit.bytes as f64 / active_rate.max(1.0);
         assert!(
-            priced_hit.estimated_seconds >= expected_wall_seconds * 0.95
-                && priced_hit.estimated_seconds <= expected_wall_seconds * 1.01
-                && priced_hit.estimated_seconds > active_seconds * 100.0,
-            "MemoryStore::lookup must keep wall-clock inbound_rate pricing: estimated={}, expected_wall={}, active={}",
+            priced_hit.estimated_seconds >= expected_active_seconds * 0.95
+                && priced_hit.estimated_seconds <= expected_active_seconds * 1.05
+                && expected_wall_seconds > priced_hit.estimated_seconds * 100.0,
+            "MemoryStore::lookup must price with active_inbound_rate: estimated={}, expected_active={}, wall={}",
             priced_hit.estimated_seconds,
-            expected_wall_seconds,
-            active_seconds
+            expected_active_seconds,
+            expected_wall_seconds
+        );
+        assert!(crate::worth_restore(priced_hit.estimated_seconds, 0.020));
+        assert!(!crate::worth_restore(expected_wall_seconds, 0.020));
+
+        // Genuinely slow active transfers (zero excluded wait) still raise estimated_seconds
+        // and reject unprofitable restores.
+        for slot_idx in 9..12u32 {
+            let h = core.lookup(&full, 0, u64::MAX).unwrap();
+            let t = InboundTicket {
+                key: cp.key,
+                pages: vec![PageId(slot_idx * 2), PageId(slot_idx * 2 + 1)],
+                slot: StateSlotId(slot_idx),
+            };
+            core.fetch_chain(&h.chain, t).unwrap();
+            submitted.clear();
+            core.pump(&mut |job| {
+                submitted.push(job);
+                Ok(())
+            });
+            core.absorb(Reply {
+                id: submitted[0].id,
+                window: submitted[0].window,
+                direction: Direction::In,
+                result: Ok(()),
+                bytes: 2 * PAGE + ROW,
+                elapsed: Duration::from_millis(50),
+                active_elapsed: Some(Duration::from_millis(50)),
+            });
+            events.clear();
+            core.settle(&mut events);
+        }
+        let slow_hit = core.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(slow_hit.estimated_seconds, 0.020),
+            "genuinely slow active transfer must still reject restore: estimated={}s",
+            slow_hit.estimated_seconds
         );
     }
 
@@ -9275,6 +9877,1587 @@ mod tests {
         PackedLayout::new(offer, &rank_sizes, 0, 8).unwrap();
         drop(pin);
         assert_clean_slots(&store.core);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn can_retry_slabs_gates_saturated_standalone_store_and_preserves_liveness() {
+        let geometry = [geometry(PT, &[("kv", PAGE)], ROW)];
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        // 10 retention slots (+ intake reserve): parent(4 pages + 1 row = 5) -> child(2 pages + 1 row = 3)
+        // leaves 2 free slots.
+        let mut store = MemoryStore::new(IDENTITY, host_pool(10), copier).unwrap();
+        let chain = history(8 * PT, 1);
+        let parent = published(&chain, 4 * PT, None, 0, 1);
+        let child = published(&chain, 6 * PT, Some(4 * PT), 0, 2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for cp in [&parent, &child] {
+            assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+            });
+        }
+
+        // Pin `child` so `parent` is blocked behind a pinned descendant and 0 clean slots are
+        // reclaimable.
+        store.pin_record(&child.key).unwrap();
+        assert_eq!(store.core.reclaimable_clean_slots(), 0);
+
+        let other = history(12 * PT, 2);
+        let large = published(&other, 4 * PT, None, 20, 3); // needs 5 slots (> 2 free)
+        let small = published(&other, PT, None, 30, 4); // needs 2 slots (<= 2 free)
+        let oversize = published(&other, 10 * PT, None, 40, 5); // needs 11 slots (> 10 pool)
+
+        // Saturated store gates unfit large publication, but allows small, present, and oversize.
+        assert!(!store.can_retry_slabs(&large));
+        assert_eq!(
+            store.store(&large).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+        assert!(store.can_retry_slabs(&small));
+        assert!(store.can_retry_slabs(&parent));
+        assert!(store.can_retry_slabs(&oversize));
+
+        // Extending `child` (which needs 2 + 1 = 3 > 2 free) is also gated while `child` is pinned.
+        let grand = published(&chain, 8 * PT, Some(6 * PT), 0, 6);
+        assert!(!store.can_retry_slabs(&grand));
+
+        // Unpinning `child` advances progress and flips `can_retry_slabs(&large)` back to true.
+        let progress_before = store.stats().progress;
+        store.unpin_record(&child.key).unwrap();
+        assert!(store.stats().progress > progress_before);
+        assert!(store.can_retry_slabs(&large));
+        assert_eq!(store.store(&large).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == large.key)
+        });
+
+        // Self-pinning check: when `large` (5 slots) + `fill_cp` (5 slots, pinned) fill the
+        // 10-slot pool, extending `large` temporarily pins `large` during allocation so `large`'s
+        // own clean slots cannot fund its child.
+        let fill = history(4 * PT, 3);
+        let fill_cp = published(&fill, 4 * PT, None, 50, 7);
+        assert_eq!(store.store(&fill_cp).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == fill_cp.key)
+        });
+        store.pin_record(&fill_cp.key).unwrap();
+        let child_of_large = published(&other, 6 * PT, Some(4 * PT), 20, 8);
+        assert!(
+            !store.can_retry_slabs(&child_of_large),
+            "extending a clean parent whose own slots are the only clean slots must be gated"
+        );
+        assert_eq!(
+            store.store(&child_of_large).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+        store.unpin_record(&fill_cp.key).unwrap();
+        assert!(store.can_retry_slabs(&child_of_large));
+        assert_eq!(store.store(&child_of_large).unwrap(), StoreOutcome::Queued);
+
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn can_retry_slabs_gates_pooled_spill_saturation_and_wakes_on_policy_and_retirement() {
+        let moves_max = crate::pool::cascade::MOVES_MAX;
+        // Each leaf takes 2 slots (1 page + 1 row); capacity holds moves_max + 2 leaves cleanly
+        // with 0 free slots left.
+        let leaf_count = moves_max + 2;
+        let mut core = Core::new(
+            IDENTITY,
+            host_pool(leaf_count * 2),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        core.set_spill(true);
+        let mut leaves = Vec::new();
+        for i in 0..leaf_count {
+            let h = history(PT, 100 + i as u32);
+            let cp = published(&h, PT, None, i as u32, 1 + i as u32);
+            assert!(core.store(&cp).unwrap());
+            finish(&mut core);
+            leaves.push(cp);
+        }
+
+        let incoming_h = history(3 * PT, 999);
+        let incoming = published(&incoming_h, 3 * PT, None, 200, 200); // needs 4 slots
+
+        // Announce all leaves so pool spill holds them instead of evicting locally.
+        announce_all(&mut core);
+        assert_eq!(core.reclaimable_clean_slots(), 0);
+
+        // With `held` empty and announced leaves eligible, `can_retry_slabs` is true so `store`
+        // launches pool retirements.
+        assert!(core.can_retry_slabs(&incoming));
+        assert!(!core.store(&incoming).unwrap()); // launches retirements covering 4 slots (2 leaves)
+        assert_eq!(core.held.len(), 2);
+        let held_slots: usize = core.held.values().sum();
+        assert_eq!(held_slots, 4);
+
+        // Now `held_slots >= short` (4 >= 4): another retry would launch 0 retirements -> gated!
+        assert!(
+            !core.can_retry_slabs(&incoming),
+            "can_retry_slabs must return false when held_slots already cover shortfall"
+        );
+
+        // A larger publication needing 6 slots (> 4 held) CAN launch another retirement since
+        // `held.len() < MOVES_MAX`.
+        let larger_h = history(5 * PT, 998);
+        let larger = published(&larger_h, 5 * PT, None, 210, 201); // needs 6 slots
+        assert!(core.can_retry_slabs(&larger));
+
+        // Saturate `held` to `MOVES_MAX` leaves (2 * MOVES_MAX slots).
+        let huge_need = (moves_max + 1) * 2;
+        assert!(core.retire_for(huge_need));
+        assert_eq!(core.held.len(), moves_max);
+        let huge_h = history((huge_need as u64 - 1) * PT, 997);
+        let huge = published(&huge_h, (huge_need as u64 - 1) * PT, None, 220, 202);
+        assert!(
+            !core.can_retry_slabs(&huge),
+            "can_retry_slabs must return false when held.len() == MOVES_MAX"
+        );
+
+        // Completing a retirement advances progress and re-opens the retry gate.
+        let progress_before = core.stats().progress;
+        let retiring = core.retiring.remove(0);
+        let retired_key = retiring.key;
+        core.retired(&retired_key, Retirement::Dropped, &[retiring]);
+        assert!(core.stats().progress > progress_before);
+        assert!(core.can_retry_slabs(&huge));
+
+        // Policy updates must also advance progress so waiting stores re-evaluate eligibility.
+        let progress_before_policy = core.stats().progress;
+        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        assert_eq!(
+            core.stats().progress,
+            progress_before_policy + 1,
+            "changing pool spill policy must advance progress"
+        );
+        // Setting an identical policy is a no-op and must not spuriously advance progress.
+        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        assert_eq!(core.stats().progress, progress_before_policy + 1);
+    }
+
+    #[test]
+    fn can_retry_slabs_allows_blocked_interior_row_compaction_and_uncounted_thinning() {
+        // 8 slots: root(2) -> mid(2) -> leaf(2) = 6 slots, leaving 2 free.
+        // Pin `leaf` so `root` and `mid` are blocked (`reclaimable_clean_slots == 0`),
+        // then request a 3-slot publication (`short == 1`): `mid` is an unpinned
+        // interior `Endpoint` with a row above ready-row `leaf`, so `allocate_slots(..., true)`
+        // can compact `mid`'s row to free 1 slot and satisfy the publication.
+        let mut core = Core::new(
+            IDENTITY,
+            host_pool(8),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        let chain = history(3 * PT, 77);
+        let root = published(&chain, PT, None, 0, 1);
+        let mid = published(&chain, 2 * PT, Some(PT), 0, 2);
+        let leaf = published(&chain, 3 * PT, Some(2 * PT), 0, 3);
+        for cp in [&root, &mid, &leaf] {
+            assert!(core.store(cp).unwrap());
+            finish(&mut core);
+        }
+        core.pin_record(&leaf.key).unwrap();
+        assert_eq!(core.reclaimable_clean_slots(), 0);
+        // Clear `thinning` first to test `has_blocked_evictable_row` in isolation.
+        core.thinning.clear();
+
+        let other = history(2 * PT, 78);
+        let need_three = published(&other, 2 * PT, None, 10, 4); // 2 pages + 1 row = 3 slots
+        assert!(
+            core.can_retry_slabs(&need_three),
+            "blocked interior row compaction must keep can_retry_slabs open when row is needed"
+        );
+        // Storing `need_three` must succeed by dropping `mid`'s row!
+        assert!(core.store(&need_three).unwrap());
+        finish(&mut core);
+        assert!(!core.index[&mid.key].row);
+        core.pin_record(&need_three.key).unwrap();
+        assert_eq!(core.reclaimable_clean_slots(), 0);
+
+        // Now neither `mid` nor any other blocked interior node has a row; a further 2-slot
+        // publication with 0 free slots and 0 reclaimable slots must be gated.
+        let other2 = history(PT, 79);
+        let blocked = published(&other2, PT, None, 20, 5);
+        assert!(
+            !core.can_retry_slabs(&blocked),
+            "once blocked interior row is already dropped, saturated store must gate retries"
+        );
+        assert!(!core.store(&blocked).unwrap());
+
+        // Now verify `has_uncounted_thinnable_row` directly when `mid` has a row and is in
+        // `thinning` (e.g. under `spill = true` with unpersisted `mid`). Give 10 slots so
+        // `finish` leaves > 2*row_slots headroom (keeping `mid` unthinned in `thinning`), then
+        // occupy 2 more slots with a pinned filler so 2 free slots remain while `need_three`
+        // needs 3 (`short == 1`).
+        let mut spill_core = Core::new(
+            IDENTITY,
+            host_pool(10),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        spill_core.set_spill(true);
+        for cp in [&root, &mid, &leaf] {
+            assert!(spill_core.store(cp).unwrap());
+            finish(&mut spill_core);
+        }
+        // Pin `mid` briefly while `filler` finishes so `thin_rows()` keeps `mid` queued in
+        // `thinning` with its row intact, then unpin `mid` to observe uncounted thinning.
+        spill_core.pin_record(&mid.key).unwrap();
+        let filler_h = history(PT, 80);
+        let filler = published(&filler_h, PT, None, 30, 6);
+        assert!(spill_core.store(&filler).unwrap());
+        finish(&mut spill_core);
+        spill_core.unpin_record(&mid.key).unwrap();
+        announce_all(&mut spill_core);
+        spill_core.pin_record(&leaf.key).unwrap();
+        spill_core.pin_record(&filler.key).unwrap();
+        assert_eq!(spill_core.reclaimable_clean_slots(), 0);
+        assert!(spill_core.index[&mid.key].row);
+        assert!(spill_core.thinning.contains(&mid.key));
+        assert!(
+            spill_core.has_uncounted_thinnable_row(None),
+            "unpersisted thinnable parent row must be recognized as uncounted thinnable capacity"
+        );
+        // Both leaves (`leaf` and `filler`) are pinned, so no retirement candidate exists;
+        // `can_retry_slabs` is open strictly via `has_uncounted_thinnable_row`.
+        assert!(!spill_core.has_retireable_candidate(None));
+        assert!(spill_core.can_retry_slabs(&need_three));
+        // Calling `store(&need_three)` actually thins `mid`'s uncounted row and succeeds!
+        assert!(spill_core.store(&need_three).unwrap());
+        finish(&mut spill_core);
+        assert!(!spill_core.index[&mid.key].row);
+    }
+
+    #[test]
+    fn can_retry_slabs_exposes_retireable_parent_under_clean_child_without_stall() {
+        // Mixed parent/child pooled case: full non-draining `spill = true` store with
+        // `held.is_empty()`. `parent` (3 slots) is announced and profitable (retireable); its
+        // child `child` (2 slots) is unprofitable under policy (locally evictable, non-retireable).
+        // `pinned_fill` (3 slots) is pinned, leaving 0 free slots in an 8-slot pool.
+        // An incoming 4-slot publication has `short = 4 - 2 = 2 > 0`, no current retireable
+        // leaf, and no thinnable/compactable row. `can_retry_slabs` must stay open so local
+        // eviction drops `child`, exposing `parent` as a retireable leaf without any external tick.
+        let mut core = Core::new(
+            IDENTITY,
+            host_pool(8),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        core.set_spill(true);
+        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        let chain = history(3 * PT, 91);
+        let mut parent = published(&chain, 2 * PT, None, 0, 1); // 3 slots, profitable -> retireable
+        parent.capture_role = crate::CaptureRole::Message;
+        parent.prefill_saved_ns = 10_000_000_000;
+        let mut child = published(&chain, 3 * PT, Some(2 * PT), 0, 2); // 2 slots, 1 ns -> unprofitable clean leaf
+        child.prefill_saved_ns = 1;
+        let fill_h = history(2 * PT, 92);
+        let pinned_fill = published(&fill_h, 2 * PT, None, 10, 3); // 3 slots
+        for cp in [&parent, &child, &pinned_fill] {
+            assert!(core.store(cp).unwrap());
+            finish(&mut core);
+        }
+        announce_all(&mut core);
+        core.pin_record(&pinned_fill.key).unwrap();
+        assert_clean_slots(&core);
+        assert!(core.spill_eligible_pool(parent.key));
+        assert!(!core.spill_eligible_pool(child.key));
+        assert!(core.held.is_empty());
+        assert_eq!(core.reclaimable_clean_slots(), 2); // `child` only
+        core.thinning.clear();
+        assert!(!core.has_retireable_candidate(None));
+        assert!(!core.has_uncounted_thinnable_row(None));
+        assert!(!core.has_blocked_evictable_row(None));
+        assert!(core.has_eviction_exposed_retireable(None));
+
+        let incoming_h = history(3 * PT, 93);
+        let incoming = published(&incoming_h, 3 * PT, None, 20, 4); // 4 slots -> short = 2
+        assert!(
+            core.can_retry_slabs(&incoming),
+            "must remain open when evicting a clean leaf exposes a retireable parent"
+        );
+        let progress_before = core.stats().progress;
+        // First retry evicts `child` locally, advancing progress and exposing `parent` as a leaf.
+        assert!(!core.store(&incoming).unwrap());
+        assert!(core.stats().progress > progress_before);
+        assert!(!core.index.contains(&child.key));
+        assert_eq!(core.index[&parent.key].children(), 0);
+        assert!(core.has_retireable_candidate(None));
+        assert!(core.can_retry_slabs(&incoming));
+        // Second retry launches retirement of `parent` without needing any unrelated tick.
+        assert!(!core.store(&incoming).unwrap());
+        assert!(core.held.contains_key(&parent.key));
+        assert_eq!(core.held.len(), 1);
+    }
+
+    #[test]
+    fn can_retry_slabs_handles_refill_waiting_drain_and_stops_storm() {
+        use crate::store::TierStore;
+
+        let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, host_pool(6), copier).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Store `base` (2 pages + 1 row = 3 slots) and `other` (2 pages + 1 row = 3 slots).
+        let h1 = history(4 * PT, 121);
+        let base = published(&h1, 2 * PT, None, 0, 1);
+        let h2 = history(3 * PT, 122);
+        let other = published(&h2, 2 * PT, None, 10, 2);
+        for cp in [&base, &other] {
+            assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+            });
+        }
+        // Pin `other` (3 slots): `base` has 3 clean slots, so a 4-slot publication has short = 1.
+        // Verify 0 store calls and 0 `store_skipped` churn across 1,000 gated ticks via `dyn HostStore`.
+        store.pin_record(&other.key).unwrap();
+        let h_big = history(3 * PT, 124);
+        let big = published(&h_big, 3 * PT, None, 30, 4); // 4 slots (> 3 clean)
+        let mut boxed: Box<dyn HostStore> = Box::new(store);
+        let skipped_before = boxed.stats().store_skipped;
+        let mut store_calls = 0usize;
+        for _ in 0..1000 {
+            if boxed.can_retry_slabs(&big) {
+                store_calls += 1;
+                let _ = boxed.store(&big).unwrap();
+            }
+        }
+        assert_eq!(store_calls, 0, "gated retry loop must make 0 store calls");
+        assert_eq!(
+            boxed.stats().store_skipped,
+            skipped_before,
+            "gated retry loop must add 0 store_skipped churn across 1000 ticks"
+        );
+        boxed.close().unwrap();
+
+        // Row-refill self-pinning: row_slots = 2 (PAGE * 2), pool = 6 slots.
+        let row2_geom = [geometry(PT, &[("kv", PAGE)], PAGE * 2)];
+        let (copier_refill, _gpu_refill) =
+            crate::testing::SimulatedGpu::shared_mapped(&row2_geom).unwrap();
+        let mut store_refill = MemoryStore::new(IDENTITY, host_pool(6), copier_refill).unwrap();
+        let r_h1 = history(2 * PT, 128);
+        let r_target = published(&r_h1, PT, None, 0, 1); // 1 page + 2 row = 3 slots
+        let r_h2 = history(2 * PT, 129);
+        let r_fill = published(&r_h2, PT, None, 10, 2); // 1 page + 2 row = 3 slots
+        for cp in [&r_target, &r_fill] {
+            assert_eq!(store_refill.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store_refill, deadline, |e| {
+                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+            });
+        }
+        assert!(store_refill.core.drop_row(&r_target.key)); // `r_target` holds 1 page, 2 free slots
+        // Hold 1 free slot so 1 free retention slot remains (< 2 row_slots) while `r_target` is
+        // clean (1 slot): free(1) + clean(1) == 2 without self-pinning, vs 1 < 2 with self-pinning.
+        let held_slot = store_refill.core.pool.allocate(1).unwrap();
+        store_refill.pin_record(&r_fill.key).unwrap();
+        assert_eq!(store_refill.core.free_retention_slots(), 1);
+        assert_eq!(store_refill.core.reclaimable_clean_slots(), 1);
+        assert!(
+            !store_refill.can_retry_slabs(&r_target),
+            "refill_row self-pinning must exclude target's own clean slot and gate retries"
+        );
+        assert_eq!(
+            store_refill.store(&r_target).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+        store_refill.core.pool.release(held_slot);
+        store_refill.unpin_record(&r_fill.key).unwrap();
+        assert!(store_refill.can_retry_slabs(&r_target));
+        store_refill.close().unwrap();
+
+        // Verify `begin_pool_drain()` wakes a gated store with an unprofitable leaf, and
+        // `ParentChoice::Waiting` returns true even at 0 free slots.
+        let (copier2, _gpu2) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let mut store2 = MemoryStore::new(IDENTITY, host_pool(6), copier2).unwrap();
+        store2.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
+        store2.set_spill(true);
+        store2.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1.0,
+        }));
+        let h_a = history(2 * PT, 130);
+        let a = published(&h_a, 2 * PT, None, 0, 1); // 3 slots
+        let h_b = history(2 * PT, 131);
+        let mut b = published(&h_b, 2 * PT, None, 10, 2); // 3 slots, 1 ns -> unprofitable under policy
+        b.prefill_saved_ns = 1;
+        for cp in [&a, &b] {
+            assert_eq!(store2.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut store2, deadline, |e| {
+                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+            });
+        }
+        // Let the real announcement worker finish hashing `a` and `b` so both are
+        // unpinned and announced without synthetic helpers.
+        let mut flush_events = Vec::new();
+        while Instant::now() < deadline
+            && !(store2.core.announced.contains(&a.key) && store2.core.announced.contains(&b.key))
+        {
+            store2.poll(&mut flush_events).unwrap();
+            std::thread::yield_now();
+        }
+        assert!(store2.core.announced.contains(&b.key));
+        assert!(!store2.core.index[&b.key].pinned());
+        store2.pin_record(&a.key).unwrap();
+        let need_four = published(&h_big, 3 * PT, None, 40, 5); // 4 slots
+        assert!(!store2.can_retry_slabs(&need_four));
+        let prog_before = store2.stats().progress;
+        let _ = store2.begin_pool_drain();
+        assert!(
+            store2.stats().progress > prog_before,
+            "begin_pool_drain must advance progress"
+        );
+        assert!(
+            !store2.core.index.contains(&b.key),
+            "begin_pool_drain prunes unprofitable leaf `b`"
+        );
+        // After pruning `b`, 3 free slots are available so a 3-slot request is retryable.
+        let h_three = history(2 * PT, 133);
+        let need_three_drain = published(&h_three, 2 * PT, None, 45, 8);
+        assert!(store2.can_retry_slabs(&need_three_drain));
+
+        let h_c = history(4 * PT, 132);
+        let c_parent = published(&h_c, 2 * PT, None, 50, 6); // fills remaining 3 free slots -> 0 free
+        let c_child = published(&h_c, 4 * PT, Some(2 * PT), 50, 7);
+        assert_eq!(store2.store(&c_parent).unwrap(), StoreOutcome::Queued);
+        assert_eq!(store2.core.free_retention_slots(), 0);
+        assert!(
+            store2.can_retry_slabs(&c_child),
+            "checkpoint waiting on an in-flight parent queues without slab allocation"
+        );
+        assert_eq!(store2.store(&c_child).unwrap(), StoreOutcome::Queued);
+
+        store2.close().unwrap();
+    }
+
+    #[test]
+    fn can_retry_slabs_wakes_false_to_true_on_policy_change_and_drain_and_3child_fork() {
+        use crate::store::TierStore;
+
+        // 1. Policy false -> true wakeup: fill pool with `MOVES_MAX + 2` announced profitable
+        //    leaves, saturate `held` at `MOVES_MAX`, so `can_retry_slabs` is `false`. Then
+        //    tighten `PoolSpillPolicy` so the 2 idle unheld leaves become unprofitable (locally
+        //    evictable -> 4 clean slots), advancing progress and flipping `can_retry_slabs`
+        //    from `false` -> `true` so `store()` immediately accepts!
+        let moves_max = crate::pool::cascade::MOVES_MAX;
+        let leaf_count = moves_max + 2;
+        let mut core = Core::new(
+            IDENTITY,
+            host_pool(leaf_count * 2),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        core.set_spill(true);
+        for i in 0..leaf_count {
+            let h = history(PT, 300 + i as u32);
+            let mut cp = published(&h, PT, None, i as u32, 1 + i as u32);
+            cp.prefill_saved_ns = if i < moves_max { 10_000_000_000 } else { 1 };
+            assert!(core.store(&cp).unwrap());
+            finish(&mut core);
+        }
+        announce_all(&mut core);
+        assert!(core.retire_for((moves_max + 2) * 2));
+        assert_eq!(core.held.len(), moves_max);
+
+        let incoming_h = history(3 * PT, 399);
+        let incoming = published(&incoming_h, 3 * PT, None, 200, 200); // needs 4 slots
+        assert!(
+            !core.can_retry_slabs(&incoming),
+            "MOVES_MAX held moves with 0 reclaimable slots must gate incoming publication"
+        );
+        let prog_before = core.stats().progress;
+        core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        assert_eq!(core.stats().progress, prog_before + 1);
+        assert_eq!(core.reclaimable_clean_slots(), 4);
+        assert!(
+            core.can_retry_slabs(&incoming),
+            "tightening policy must flip can_retry_slabs false -> true when idle leaves become clean"
+        );
+        assert!(core.store(&incoming).unwrap());
+        finish(&mut core);
+
+        // 2. Drain-bit transition advances progress even when ZERO leaves are prunable, AND
+        //    `has_prunable_drain_leaf()` keeps `can_retry_slabs` open when draining can prune.
+        let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let mut drain_store = MemoryStore::new(IDENTITY, host_pool(6), copier).unwrap();
+        drain_store.announce_to(Announcer::new(Arc::new(tokio::sync::Notify::new())));
+        drain_store.set_spill(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let h_p = history(2 * PT, 401);
+        let p = published(&h_p, 2 * PT, None, 0, 1);
+        assert_eq!(drain_store.store(&p).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut drain_store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == p.key)
+        });
+        drain_store.pin_record(&p.key).unwrap();
+        let prog_drain = drain_store.stats().progress;
+        let _ = drain_store.begin_pool_drain();
+        assert_eq!(
+            drain_store.stats().progress,
+            prog_drain + 1,
+            "begin_pool_drain must advance progress on false -> true even with 0 leaves pruned"
+        );
+        // Repeated call when already draining must not spuriously bump progress.
+        let _ = drain_store.begin_pool_drain();
+        assert_eq!(drain_store.stats().progress, prog_drain + 1);
+        drain_store.close().unwrap();
+
+        // 3a. Two-child fork (`mid -> { c_pinned(ready, row), c_clean }` in a 9-slot pool):
+        //     root(2) + mid(2) + c_pinned(2) + c_clean(2) = 8 slots, 1 free.
+        //     Before eviction, `mid.children() == 2` so `Index::has_row_below(&mid.key)` is
+        //     false; after evicting `c_clean`, `mid.children() == 1` so `has_row_below` becomes
+        //     true and `allocate_slots` compacts `mid`'s row to satisfy a 4-slot request!
+        let mut fork2 = Core::new(
+            IDENTITY,
+            host_pool(9),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        let h_main = history(3 * PT, 501);
+        let root = published(&h_main, PT, None, 0, 1);
+        let mid = published(&h_main, 2 * PT, Some(PT), 0, 2);
+        let c_pinned = published(&h_main, 3 * PT, Some(2 * PT), 0, 3);
+        for cp in [&root, &mid, &c_pinned] {
+            assert!(fork2.store(cp).unwrap());
+            finish(&mut fork2);
+        }
+        let mut h_clean = history(2 * PT, 501);
+        h_clean.append(&vec![7777u32; PT as usize], &[]).unwrap();
+        let c_clean = published(&h_clean, 3 * PT, Some(2 * PT), 10, 4);
+        assert!(fork2.store(&c_clean).unwrap());
+        finish(&mut fork2);
+        fork2.pin_record(&c_pinned.key).unwrap();
+        fork2.thinning.clear();
+
+        assert_eq!(fork2.blocked_children.get(&mid.key).copied(), Some(1));
+        assert_eq!(fork2.index[&mid.key].children(), 2);
+        assert!(!fork2.index.has_row_below(&mid.key, |n| n.ready && n.row));
+        let h_need = history(3 * PT, 599);
+        let need_four = published(&h_need, 3 * PT, None, 40, 6); // 4 slots -> short == 1
+        assert!(
+            fork2.can_retry_slabs(&need_four),
+            "2-child fork with 1 pinned + 1 clean sibling must stay open for post-eviction row compaction"
+        );
+        assert!(
+            fork2.store(&need_four).unwrap(),
+            "store must succeed by evicting clean sibling and then compacting mid's row"
+        );
+        assert!(!fork2.index.contains(&c_clean.key));
+        assert!(!fork2.index[&mid.key].row);
+
+        // 3b. Three-child fork (`mid -> { c_pinned, c_inflight(!ready), c_clean }` in 11-slot pool):
+        //     even after evicting `c_clean`, `mid` still has 2 children (`c_pinned`, `c_inflight`),
+        //     so `Index::has_row_below` still returns false and `allocate_slots` CANNOT compact
+        //     `mid`'s row; `can_retry_slabs` must return `false` and `store()` must fail!
+        let mut fork3 = Core::new(
+            IDENTITY,
+            host_pool(11),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        for cp in [&root, &mid, &c_pinned, &c_clean] {
+            assert!(fork3.store(cp).unwrap());
+            finish(&mut fork3);
+        }
+        let mut h_inflight = history(2 * PT, 501);
+        h_inflight.append(&vec![8888u32; PT as usize], &[]).unwrap();
+        let c_inflight = published(&h_inflight, 3 * PT, Some(2 * PT), 20, 5);
+        assert!(fork3.store(&c_inflight).unwrap()); // leave `!ready` (in flight)!
+        fork3.pin_record(&c_pinned.key).unwrap();
+        fork3.thinning.clear();
+
+        assert_eq!(fork3.blocked_children.get(&mid.key).copied(), Some(2));
+        assert_eq!(fork3.index[&mid.key].ready_children(), 2);
+        assert_eq!(fork3.reclaimable_clean_slots(), 2);
+        assert_eq!(fork3.free_retention_slots(), 1);
+        assert!(
+            !fork3.can_retry_slabs(&need_four),
+            "3-child fork with 2 dirty branches cannot reach single-child has_row_below after eviction"
+        );
+        assert!(!fork3.store(&need_four).unwrap());
+        assert!(fork3.index[&mid.key].row);
+
+        // 3c. Nested fork below a 1-child candidate (`root -> a(row) -> f(rowless) -> { c_pin(row),
+        //     c_clean }`): `a.children() == 1` yet `Index::has_row_below(&a.key)` is initially false
+        //     because of the fork at `f`. After evicting `c_clean`, `a -> f -> c_pin` becomes a
+        //     single-child chain with a ready row so `allocate_slots` compacts `a`'s row!
+        //     Pool = 10 slots: root(2) + a(2) + f(1, rowless) + c_pin(2) + c_clean(2) = 9, 1 free.
+        let mut nested = Core::new(
+            IDENTITY,
+            host_pool(10),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        let h_nest = history(4 * PT, 520);
+        let n_root = published(&h_nest, PT, None, 0, 1);
+        let n_a = published(&h_nest, 2 * PT, Some(PT), 0, 2);
+        let n_f = published(&h_nest, 3 * PT, Some(2 * PT), 0, 3);
+        let n_pin = published(&h_nest, 4 * PT, Some(3 * PT), 0, 4);
+        for cp in [&n_root, &n_a] {
+            assert!(nested.store(cp).unwrap());
+            finish(&mut nested);
+        }
+        nested.pin_record(&n_a.key).unwrap(); // keep `a`'s row intact during setup
+        for cp in [&n_f, &n_pin] {
+            assert!(nested.store(cp).unwrap());
+            finish(&mut nested);
+        }
+        assert!(nested.drop_row(&n_f.key)); // `f` is now rowless (1 page slot)
+        let mut h_nest_clean = history(3 * PT, 520);
+        h_nest_clean.append(&vec![9999u32; PT as usize], &[]).unwrap();
+        let n_clean = published(&h_nest_clean, 4 * PT, Some(3 * PT), 10, 5);
+        assert!(nested.store(&n_clean).unwrap());
+        finish(&mut nested);
+        nested.unpin_record(&n_a.key).unwrap();
+        nested.pin_record(&n_pin.key).unwrap();
+        nested.thinning.clear();
+
+        assert_eq!(nested.index[&n_a.key].children(), 1);
+        assert!(nested.index[&n_a.key].row);
+        assert!(!nested.index[&n_f.key].row);
+        assert!(!nested.index.has_row_below(&n_a.key, |n| n.ready && n.row));
+        assert_eq!(nested.free_retention_slots(), 1);
+        assert_eq!(nested.reclaimable_clean_slots(), 2);
+        assert!(
+            nested.can_retry_slabs(&need_four),
+            "nested fork below 1-child candidate must stay open when clean eviction restores a row chain"
+        );
+        assert!(
+            nested.store(&need_four).unwrap(),
+            "store must evict clean leaf under f and then compact a's row"
+        );
+        assert!(!nested.index.contains(&n_clean.key));
+        assert!(!nested.index[&n_a.key].row);
+
+        // 3d. Wrong-branch fork (`mid -> { c_pinned(rowless), c_clean(row) }`): the clean sibling
+        //     has a row but must be evicted, while the surviving pinned branch has NO row -> gate
+        //     must return `false` and `store()` must fail to compact `mid`!
+        let mut wrong_branch = Core::new(
+            IDENTITY,
+            host_pool(8),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        for cp in [&root, &mid] {
+            assert!(wrong_branch.store(cp).unwrap());
+            finish(&mut wrong_branch);
+        }
+        wrong_branch.pin_record(&mid.key).unwrap(); // keep `mid`'s row intact during setup
+        for cp in [&c_pinned, &c_clean] {
+            assert!(wrong_branch.store(cp).unwrap());
+            finish(&mut wrong_branch);
+        }
+        wrong_branch.unpin_record(&mid.key).unwrap();
+        assert!(wrong_branch.drop_row(&c_pinned.key)); // surviving branch has no row; 1 free slot
+        wrong_branch.pin_record(&c_pinned.key).unwrap();
+        wrong_branch.thinning.clear();
+        assert_eq!(wrong_branch.free_retention_slots(), 1);
+        assert_eq!(wrong_branch.reclaimable_clean_slots(), 2);
+        assert!(
+            !wrong_branch.can_retry_slabs(&need_four),
+            "row only on the clean sibling to be evicted must not open the compaction gate"
+        );
+        assert!(!wrong_branch.store(&need_four).unwrap());
+        assert!(wrong_branch.index[&mid.key].row);
+
+        // 4. Same-role re-store on a pinned or present key must NOT spuriously advance progress
+        //    (preventing `Retry(Inflight)` self-wakeup loops via `promote_role()`).
+        let (copier3, _gpu3) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let mut noop_store = MemoryStore::new(IDENTITY, host_pool(6), copier3).unwrap();
+        assert_eq!(noop_store.store(&p).unwrap(), StoreOutcome::Queued);
+        poll_until(&mut noop_store, deadline, |e| {
+            matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == p.key)
+        });
+        let prog_present = noop_store.stats().progress;
+        assert_eq!(noop_store.store(&p).unwrap(), StoreOutcome::Present);
+        assert_eq!(
+            noop_store.stats().progress,
+            prog_present,
+            "same-role Present re-store must not advance progress"
+        );
+        assert!(noop_store.core.drop_row(&p.key));
+        noop_store.pin_record(&p.key).unwrap();
+        let prog_inflight = noop_store.stats().progress;
+        assert_eq!(
+            noop_store.store(&p).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+        assert_eq!(
+            noop_store.stats().progress,
+            prog_inflight,
+            "same-role Retry(Inflight) re-store must not advance progress"
+        );
+        let mut promoted = p.clone();
+        promoted.capture_role = crate::CaptureRole::Message;
+        assert_eq!(
+            noop_store.store(&promoted).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+        assert_eq!(
+            noop_store.stats().progress,
+            prog_inflight + 1,
+            "actual role promotion must advance progress by +1"
+        );
+        noop_store.close().unwrap();
+
+        // 5. Compaction before leaf eviction (`root -> a(row, older) -> b(pinned, rowless) ->
+        //    c(clean leaf, row, newer)`): `Index::candidate(true, ...)` inspects LRU order,
+        //    compacts `a`'s row using `c` as the row witness, and then evicts `c` to satisfy a
+        //    3-slot (`c`'s 2 slots + 1 row slot) publication at 0 free retention slots!
+        let mut pre_compact = Core::new(
+            IDENTITY,
+            host_pool(7),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        let h_pc = history(4 * PT, 540);
+        let pc_root = published(&h_pc, PT, None, 0, 1); // 2 slots
+        let pc_a = published(&h_pc, 2 * PT, Some(PT), 0, 2); // 2 slots (older LRU)
+        let pc_b = published(&h_pc, 3 * PT, Some(2 * PT), 0, 3); // 1 slot after drop_row
+        let pc_c = published(&h_pc, 4 * PT, Some(3 * PT), 0, 4); // 2 slots (newer clean leaf)
+        for cp in [&pc_root, &pc_a] {
+            assert!(pre_compact.store(cp).unwrap());
+            finish(&mut pre_compact);
+        }
+        pre_compact.pin_record(&pc_a.key).unwrap();
+        assert!(pre_compact.store(&pc_b).unwrap());
+        finish(&mut pre_compact);
+        assert!(pre_compact.drop_row(&pc_b.key));
+        assert!(pre_compact.store(&pc_c).unwrap());
+        finish(&mut pre_compact);
+        pre_compact.unpin_record(&pc_a.key).unwrap();
+        pre_compact.pin_record(&pc_b.key).unwrap();
+        pre_compact.thinning.clear();
+        assert_eq!(pre_compact.free_retention_slots(), 0);
+        assert_eq!(pre_compact.reclaimable_clean_slots(), 2); // `pc_c` only
+        let h_need3 = history(2 * PT, 541);
+        let need_three = published(&h_need3, 2 * PT, None, 30, 5); // 3 slots -> short == 1
+        assert!(
+            pre_compact.can_retry_slabs(&need_three),
+            "must stay open when candidate compacts older interior row using newer clean descendant before evicting it"
+        );
+        assert!(
+            pre_compact.store(&need_three).unwrap(),
+            "store must compact a's row and evict c to succeed"
+        );
+        assert!(!pre_compact.index[&pc_a.key].row);
+        assert!(!pre_compact.index.contains(&pc_c.key));
+
+        // 5b. Forked pre-eviction compaction (`root -> A -> { D(clean, oldest), B(pinned, rowless)
+        //     -> C(clean, row, newest) }`): `A` forks initially so current-tree `has_row_below(A)`
+        //     is false, and `C` is clean below pinned `B`. Evicting `D` first leaves `A -> B -> C`,
+        //     where `A` precedes `C` in LRU order so `allocate_slots` compacts `A`'s row before
+        //     evicting `C`, satisfying a request needing `slots(D) + slots(C) + row_slots` = 5 slots!
+        let mut forked_pc = Core::new(
+            IDENTITY,
+            host_pool(9),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        let h_fpc = history(4 * PT, 545);
+        let f_root = published(&h_fpc, PT, None, 0, 1); // 2 slots
+        let f_a = published(&h_fpc, 2 * PT, Some(PT), 0, 2); // 2 slots
+        let f_b = published(&h_fpc, 3 * PT, Some(2 * PT), 0, 3); // 1 slot after drop_row
+        let f_c = published(&h_fpc, 4 * PT, Some(3 * PT), 0, 4); // 2 slots (newest clean leaf)
+        let mut h_fpc_d = history(2 * PT, 545);
+        h_fpc_d.append(&vec![6666u32; PT as usize], &[]).unwrap();
+        let f_d = published(&h_fpc_d, 3 * PT, Some(2 * PT), 10, 5); // 2 slots (oldest clean leaf)
+        for cp in [&f_root, &f_a] {
+            assert!(forked_pc.store(cp).unwrap());
+            finish(&mut forked_pc);
+        }
+        forked_pc.pin_record(&f_a.key).unwrap();
+        // Store `f_d` before `f_b`/`f_c` so `f_d` is evicted first, then `f_a` precedes `f_c`.
+        assert!(forked_pc.store(&f_d).unwrap());
+        finish(&mut forked_pc);
+        assert!(forked_pc.store(&f_b).unwrap());
+        finish(&mut forked_pc);
+        assert!(forked_pc.drop_row(&f_b.key));
+        assert!(forked_pc.store(&f_c).unwrap());
+        finish(&mut forked_pc);
+        forked_pc.unpin_record(&f_a.key).unwrap();
+        forked_pc.pin_record(&f_b.key).unwrap();
+        forked_pc.thinning.clear();
+        // Make LRU order explicitly: f_d (oldest) < f_a < f_c (newest).
+        forked_pc.index.access(&f_a.key);
+        forked_pc.index.access(&f_c.key);
+        assert_eq!(forked_pc.free_retention_slots(), 0);
+        assert_eq!(forked_pc.reclaimable_clean_slots(), 4); // `f_d` (2) + `f_c` (2)
+        assert_eq!(forked_pc.index[&f_a.key].children(), 2);
+        assert!(!forked_pc.index.has_row_below(&f_a.key, |n| n.ready && n.row));
+        let h_need5 = history(4 * PT, 546);
+        let need_five = published(&h_need5, 4 * PT, None, 30, 6); // 5 slots -> short == 1
+        assert!(
+            forked_pc.can_retry_slabs(&need_five),
+            "forked tree with clean sibling D and clean row-bearing leaf C below pinned B must stay open"
+        );
+        assert!(
+            forked_pc.store(&need_five).unwrap(),
+            "store must evict D, compact A using C, then evict C to satisfy 5-slot request"
+        );
+        assert!(!forked_pc.index.contains(&f_d.key));
+        assert!(!forked_pc.index[&f_a.key].row);
+        assert!(!forked_pc.index.contains(&f_c.key));
+
+        // 5c. Reversed-LRU forked pre-eviction compaction (`C` older than `D`):
+        //     `has_row_below_after_clean_eviction()` intentionally over-approximates across
+        //     eviction order so it returns `true`, performing at most one speculative eviction
+        //     pass that evicts `C` then `D` (`Retry(Slabs)`), after which `reclaimable == 0`
+        //     and `can_retry_slabs()` immediately closes (`false`, no retry storm).
+        let mut rev_pc = Core::new(
+            IDENTITY,
+            host_pool(9),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        for cp in [&f_root, &f_a] {
+            assert!(rev_pc.store(cp).unwrap());
+            finish(&mut rev_pc);
+        }
+        rev_pc.pin_record(&f_a.key).unwrap();
+        assert!(rev_pc.store(&f_b).unwrap());
+        finish(&mut rev_pc);
+        assert!(rev_pc.drop_row(&f_b.key));
+        assert!(rev_pc.store(&f_c).unwrap());
+        finish(&mut rev_pc);
+        assert!(rev_pc.store(&f_d).unwrap());
+        finish(&mut rev_pc);
+        rev_pc.unpin_record(&f_a.key).unwrap();
+        rev_pc.pin_record(&f_b.key).unwrap();
+        rev_pc.thinning.clear();
+        // Make LRU order explicitly: f_c (oldest) < f_a < f_d (newest).
+        rev_pc.index.access(&f_a.key);
+        rev_pc.index.access(&f_d.key);
+        assert_eq!(rev_pc.free_retention_slots(), 0);
+        assert_eq!(rev_pc.reclaimable_clean_slots(), 4);
+        assert!(rev_pc.can_retry_slabs(&need_five));
+        assert!(
+            !rev_pc.store(&need_five).unwrap(),
+            "reversed LRU order evicts C before D so A cannot compact and store returns Retry(Slabs)"
+        );
+        assert!(!rev_pc.index.contains(&f_c.key));
+        assert!(!rev_pc.index.contains(&f_d.key));
+        assert!(rev_pc.index[&f_a.key].row);
+        assert_eq!(rev_pc.reclaimable_clean_slots(), 0);
+        assert!(
+            !rev_pc.can_retry_slabs(&need_five),
+            "after one speculative eviction pass, gate must close with no retry storm"
+        );
+
+        // 5d. Reversed-LRU linear pre-eviction compaction (`root -> A(row) -> B(pinned, rowless)
+        //     -> C(clean, row)` with `C` older than `A`): the gate intentionally over-approximates
+        //     across LRU order, so `store()` evicts `C` in one speculative pass (`Retry(Slabs)`)
+        //     and `can_retry_slabs()` immediately closes (`false`, no retry storm).
+        let mut rev_lin = Core::new(
+            IDENTITY,
+            host_pool(7),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        for cp in [&pc_root, &pc_a] {
+            assert!(rev_lin.store(cp).unwrap());
+            finish(&mut rev_lin);
+        }
+        rev_lin.pin_record(&pc_a.key).unwrap();
+        assert!(rev_lin.store(&pc_b).unwrap());
+        finish(&mut rev_lin);
+        assert!(rev_lin.drop_row(&pc_b.key));
+        assert!(rev_lin.store(&pc_c).unwrap());
+        finish(&mut rev_lin);
+        rev_lin.unpin_record(&pc_a.key).unwrap();
+        rev_lin.pin_record(&pc_b.key).unwrap();
+        rev_lin.thinning.clear();
+        // Make LRU order explicitly: pc_c (oldest) < pc_a (newer).
+        rev_lin.index.access(&pc_a.key);
+        assert_eq!(rev_lin.free_retention_slots(), 0);
+        assert_eq!(rev_lin.reclaimable_clean_slots(), 2);
+        assert!(rev_lin.can_retry_slabs(&need_three));
+        assert!(
+            !rev_lin.store(&need_three).unwrap(),
+            "reversed linear LRU order evicts C before A can compact and store returns Retry(Slabs)"
+        );
+        assert!(!rev_lin.index.contains(&pc_c.key));
+        assert!(rev_lin.index[&pc_a.key].row);
+        assert_eq!(rev_lin.reclaimable_clean_slots(), 0);
+        assert!(
+            !rev_lin.can_retry_slabs(&need_three),
+            "after one linear speculative eviction pass, gate must close with no retry storm"
+        );
+
+        // 6. Direct `has_prunable_drain_leaf()` true path: draining store with a held move and an
+        //    unprofitable clean leaf (`short > 0`) opens `can_retry_slabs` and prunes the leaf on `store()`.
+        let mut drain_core = Core::new(
+            IDENTITY,
+            host_pool(6),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        drain_core.set_spill(true);
+        drain_core.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        let h_d1 = history(2 * PT, 550);
+        let mut d1 = published(&h_d1, 2 * PT, None, 0, 1); // 3 slots, profitable -> held
+        d1.prefill_saved_ns = 10_000_000_000;
+        let h_d2 = history(2 * PT, 551);
+        let mut d2 = published(&h_d2, 2 * PT, None, 10, 2); // 3 slots, unprofitable clean leaf
+        d2.prefill_saved_ns = 1;
+        for cp in [&d1, &d2] {
+            assert!(drain_core.store(cp).unwrap());
+            finish(&mut drain_core);
+        }
+        announce_all(&mut drain_core);
+        assert!(drain_core.retire_for(3)); // holds `d1` (3 slots)
+        assert_eq!(drain_core.held.len(), 1);
+        let h_d_big = history(3 * PT, 552);
+        let d_big = published(&h_d_big, 3 * PT, None, 20, 3); // 4 slots -> short == 1 (covered by held=3)
+        assert!(!drain_core.can_retry_slabs(&d_big));
+        drain_core.draining = true;
+        assert!(drain_core.has_prunable_drain_leaf(None));
+        assert!(
+            drain_core.can_retry_slabs(&d_big),
+            "has_prunable_drain_leaf must open can_retry_slabs during drain"
+        );
+        // `store` runs `retire_for` which prunes unprofitable leaf `d2`, freeing 3 slots.
+        assert!(!drain_core.store(&d_big).unwrap());
+        assert!(!drain_core.index.contains(&d2.key));
+
+        // 7. `set_spill()` toggling advances progress only on real transitions and flips
+        //    `can_retry_slabs` from false -> true when disabling spill makes announced leaves clean.
+        let mut toggle_core = Core::new(
+            IDENTITY,
+            host_pool(6),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        toggle_core.set_spill(true);
+        let h_t1 = history(2 * PT, 560);
+        let t1 = published(&h_t1, 2 * PT, None, 0, 1); // 3 slots
+        let h_t2 = history(2 * PT, 561);
+        let t2 = published(&h_t2, 2 * PT, None, 10, 2); // 3 slots
+        for cp in [&t1, &t2] {
+            assert!(toggle_core.store(cp).unwrap());
+            finish(&mut toggle_core);
+        }
+        announce_all(&mut toggle_core);
+        assert!(toggle_core.retire_for(6)); // holds both leaves (`t1` + `t2`)
+        let h_t_in = history(2 * PT, 562);
+        let t_in = published(&h_t_in, 2 * PT, None, 20, 3); // 3 slots -> gated while held covers short
+        assert!(!toggle_core.can_retry_slabs(&t_in));
+        let prog_noop = toggle_core.stats().progress;
+        toggle_core.set_spill(true);
+        assert_eq!(toggle_core.stats().progress, prog_noop);
+        // Release `t2`'s retirement hold as Failed (stays unpersisted & non-evictable while spill=true).
+        let ret = toggle_core.retiring.pop().unwrap();
+        let ret_key = ret.key;
+        toggle_core.retired(&ret_key, Retirement::Failed, &[ret]);
+        // `t1` is still held (3 slots >= short 3), so `t_in` remains gated.
+        assert!(!toggle_core.can_retry_slabs(&t_in));
+        let prog_before_off = toggle_core.stats().progress;
+        toggle_core.set_spill(false);
+        assert_eq!(toggle_core.stats().progress, prog_before_off + 1);
+        assert!(
+            toggle_core.can_retry_slabs(&t_in),
+            "disabling spill makes unheld announced leaf clean and opens can_retry_slabs"
+        );
+        assert!(toggle_core.store(&t_in).unwrap());
+
+        // 8. Iterative `clean_subtree_has_ready_row()` handles deep rowless clean chains,
+        //    wide unsuccessful clean forks, and deep pinned paths with real row backing,
+        //    and `Core::fits(usize::MAX)` never overflows.
+        let depth = 24usize;
+        // 24 one-page+row records (48 slots) + 16 wide-fork nodes (32 slots) = 80 slots.
+        let mut deep_core = Core::new(
+            IDENTITY,
+            host_pool(96),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        assert!(!deep_core.fits(usize::MAX));
+        let h_deep = history((depth as u64) * PT, 570);
+        let mut deep_keys = Vec::with_capacity(depth);
+        for step in 1..=depth {
+            let parent = (step > 1).then_some(((step - 1) as u64) * PT);
+            let cp = published(&h_deep, (step as u64) * PT, parent, 0, step as u32);
+            assert!(deep_core.store(&cp).unwrap());
+            finish(&mut deep_core);
+            assert!(deep_core.index[&cp.key].row);
+            if step > 1 {
+                assert_eq!(deep_core.index[&cp.key].parent, Some(deep_keys[step - 2]));
+            }
+            deep_keys.push(cp.key);
+        }
+        // Keep only the deepest leaf's real row-backed storage -> iterative DFS finds it.
+        for key in &deep_keys[1..depth - 1] {
+            assert!(deep_core.index[key].location.row.is_some());
+            assert!(deep_core.drop_row(key));
+        }
+        assert!(deep_core.index[&deep_keys[depth - 1]].location.row.is_some());
+        assert!(deep_core.clean_subtree_has_ready_row(deep_keys[0]));
+        // Deep pinned path with real row on the pinned leaf: `has_row_below_after_clean_eviction`
+        // finds the row along the linear pinned chain.
+        assert!(deep_core.has_row_below_after_clean_eviction(
+            deep_keys[0],
+            Some(deep_keys[depth - 1]),
+        ));
+        // Drop the deepest leaf's real row -> iterative DFS returns false.
+        assert!(deep_core.drop_row(&deep_keys[depth - 1]));
+        assert!(!deep_core.clean_subtree_has_ready_row(deep_keys[0]));
+        assert!(!deep_core.has_row_below_after_clean_eviction(
+            deep_keys[0],
+            Some(deep_keys[depth - 1]),
+        ));
+        // Wide unsuccessful fork under `deep_keys[0]`: 8 non-leaf rowless children, each with
+        // a rowless leaf child -> iterative DFS returns false across all branches.
+        for branch in 0u32..8 {
+            let mut h_branch = history(PT, 570);
+            h_branch.append(&vec![7000 + branch; PT as usize], &[]).unwrap();
+            let b_cp = published(&h_branch, 2 * PT, Some(PT), 100 + branch, 1);
+            assert!(deep_core.store(&b_cp).unwrap());
+            finish(&mut deep_core);
+            h_branch.append(&vec![8000 + branch; PT as usize], &[]).unwrap();
+            let g_cp = published(&h_branch, 3 * PT, Some(2 * PT), 100 + branch, 2);
+            assert!(deep_core.store(&g_cp).unwrap());
+            finish(&mut deep_core);
+            assert!(deep_core.drop_row(&b_cp.key));
+            assert!(deep_core.drop_row(&g_cp.key));
+        }
+        assert!(!deep_core.clean_subtree_has_ready_row(deep_keys[0]));
+
+        // 9. Zero-slot clean leaf sibling (`reclaimable_clean_slots() == 0` while clean leaf is
+        //    still evictable): `root -> A(row) -> { B(pinned, row), Z(clean, 0 slots) }`.
+        //    `can_retry_slabs()` must stay open so `store()` evicts `Z` and compacts `A`'s row!
+        let mut zero_leaf = Core::new(
+            IDENTITY,
+            host_pool(7),
+            Layout::new(&[geometry(PT, &[("kv", PAGE)], ROW)]).unwrap(),
+            false,
+        );
+        let h_zl = history(3 * PT, 580);
+        let zl_root = published(&h_zl, PT, None, 0, 1); // 2 slots
+        let zl_a = published(&h_zl, 2 * PT, Some(PT), 0, 2); // 2 slots (interior Endpoint with row)
+        let zl_b = published(&h_zl, 3 * PT, Some(2 * PT), 0, 3); // 2 slots (pinned ready row witness)
+        // Same-page child of `zl_a` (`2 * PT + 1` tokens): 0 tail pages, 1 row slot initially;
+        // after `drop_row()`, it is a clean 0-slot leaf sibling of pinned `zl_b`.
+        let mut h_zl_z = history(2 * PT, 580);
+        h_zl_z.append(&[9123u32], &[]).unwrap();
+        let zl_z = published(&h_zl_z, 2 * PT + 1, Some(2 * PT), 10, 4);
+        assert_eq!(zl_z.tail_pages, 0);
+        for cp in [&zl_root, &zl_a] {
+            assert!(zero_leaf.store(cp).unwrap());
+            finish(&mut zero_leaf);
+        }
+        zero_leaf.pin_record(&zl_root.key).unwrap();
+        zero_leaf.pin_record(&zl_a.key).unwrap();
+        for cp in [&zl_b, &zl_z] {
+            assert!(zero_leaf.store(cp).unwrap());
+            finish(&mut zero_leaf);
+        }
+        assert!(zero_leaf.drop_row(&zl_z.key));
+        assert_eq!(zero_leaf.index[&zl_z.key].location.slots(), 0);
+        // Fill the remaining 1 retention slot with a pinned 0-page/1-row root so free == 0 and reclaimable == 0.
+        let h_zl_fill = history(1, 582);
+        let zl_fill = published(&h_zl_fill, 1, None, 15, 5);
+        assert_eq!(zl_fill.tail_pages, 0);
+        assert!(zero_leaf.store(&zl_fill).unwrap());
+        finish(&mut zero_leaf);
+        zero_leaf.unpin_record(&zl_a.key).unwrap();
+        zero_leaf.pin_record(&zl_fill.key).unwrap();
+        zero_leaf.pin_record(&zl_b.key).unwrap();
+        assert_eq!(zero_leaf.index[&zl_a.key].children(), 2);
+        assert_eq!(zero_leaf.free_retention_slots(), 0);
+        assert_eq!(zero_leaf.reclaimable_clean_slots(), 0);
+        zero_leaf.thinning.clear();
+        let h_need1 = history(1, 581);
+        let need_one = published(&h_need1, 1, None, 20, 6);
+        assert_eq!(need_one.tail_pages, 0);
+        assert_eq!(zero_leaf.layout.record_slots(0, true), 1);
+        assert!(
+            zero_leaf.can_retry_slabs(&need_one),
+            "zero-slot clean leaf sibling must keep can_retry_slabs open even when reclaimable == 0"
+        );
+        assert!(
+            zero_leaf.store(&need_one).unwrap(),
+            "store must evict zero-slot sibling Z and compact A's row to satisfy 1-slot request"
+        );
+        assert!(!zero_leaf.index.contains(&zl_z.key));
+        assert!(!zero_leaf.index[&zl_a.key].row);
+    }
+
+    #[test]
+    fn can_retry_slabs_false_never_makes_progress_in_store_differential() {
+        // Differential soundness check across standalone, pooled, draining, and held-move states
+        // (with non-zero intake reserve from `host_pool`), testing new-key roots, children, and
+        // existing-key row refills: whenever `can_retry_slabs(&cp)` is `false`, `MemoryStore::store`
+        // returns `Retry(Slabs)` without queuing, retiring, or compacting (and leaves all state
+        // unchanged when `reclaimable == 0`).
+        let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (spill, draining, with_held) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+            let mut store = MemoryStore::new(IDENTITY, host_pool(8), copier).unwrap();
+            if spill {
+                store.core.set_spill(true);
+            }
+            if draining {
+                store.core.draining = true;
+            }
+            let chain = history(4 * PT, 600);
+            let r1 = published(&chain, 2 * PT, None, 0, 1); // 3 slots
+            let c1 = published(&chain, 3 * PT, Some(2 * PT), 0, 2); // 2 slots
+            let h2 = history(2 * PT, 601);
+            let r2 = published(&h2, 2 * PT, None, 10, 3); // 3 slots
+            for cp in [&r1, &c1, &r2] {
+                assert_eq!(store.store(cp).unwrap(), StoreOutcome::Queued);
+                poll_until(&mut store, deadline, |e| {
+                    matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+                });
+            }
+            if spill {
+                announce_all(&mut store.core);
+            }
+            if with_held {
+                // Pin `c1` (2 slots) first so `retire_for(3)` holds only `r2` (3 slots).
+                store.pin_record(&c1.key).unwrap();
+                assert!(store.core.retire_for(3));
+                assert_eq!(store.core.held.len(), 1);
+            } else {
+                store.pin_record(&c1.key).unwrap();
+                store.pin_record(&r2.key).unwrap();
+            }
+            assert!(store.core.drop_row(&r1.key));
+            let held_one = store.core.pool.allocate(1).unwrap(); // keep 0 free retention slots
+            assert_eq!(store.core.free_retention_slots(), 0);
+            assert_eq!(store.core.reclaimable_clean_slots(), 0);
+
+            let h_probe = history(4 * PT, 602);
+            let candidates = [
+                published(&h_probe, PT, None, 20, 10),
+                published(&h_probe, 2 * PT, None, 20, 11),
+                published(&h_probe, 3 * PT, None, 20, 12),
+                published(&chain, 4 * PT, Some(3 * PT), 0, 13),
+                r1.clone(), // existing-key row-refill probe!
+            ];
+            let mut gated_indices = Vec::new();
+            for (probe_idx, cp) in candidates.iter().enumerate() {
+                if !store.can_retry_slabs(cp) {
+                    gated_indices.push(probe_idx);
+                    let rows_before: usize =
+                        store.core.index.nodes().filter(|node| node.row).count();
+                    let snap = (
+                        store.core.pool.free_slots(),
+                        store.core.reclaimable_clean_slots(),
+                        store.core.held.len(),
+                        store.core.retiring.len(),
+                        store.core.index.nodes().count(),
+                        store.core.thinning.len(),
+                        rows_before,
+                        store.stats().progress,
+                    );
+                    assert_eq!(
+                        store.store(cp).unwrap(),
+                        StoreOutcome::Retry(StoreReason::Slabs),
+                        "can_retry_slabs == false diverged from MemoryStore::store() (spill={spill}, draining={draining}, held={with_held}, probe={probe_idx})"
+                    );
+                    let rows_after: usize =
+                        store.core.index.nodes().filter(|node| node.row).count();
+                    assert_eq!(
+                        (
+                            store.core.pool.free_slots(),
+                            store.core.reclaimable_clean_slots(),
+                            store.core.held.len(),
+                            store.core.retiring.len(),
+                            store.core.index.nodes().count(),
+                            store.core.thinning.len(),
+                            rows_after,
+                            store.stats().progress,
+                        ),
+                        snap,
+                        "MemoryStore::store() mutated tracked snapshot fields (free_slots/reclaimable/held/retiring/nodes/thinning/rows/progress) despite can_retry_slabs == false"
+                    );
+                }
+            }
+            assert_eq!(
+                gated_indices,
+                vec![0, 1, 2, 3, 4],
+                "expected all 5 probes (including existing-key row-refill probe 4) gated false (spill={spill}, draining={draining}, held={with_held})"
+            );
+            store.core.pool.release(held_one);
+            store.close().unwrap();
+        }
+
+        // Positive-reclaimable differential check: with `reclaimable > 0` below the request
+        // size and no row compaction possible (root-only clean leaf + pinned leaf), `can_retry_slabs`
+        // returns `false` and a forced `MemoryStore::store()` still returns `Retry(Slabs)` without
+        // queuing, retiring, or dropping any interior row.
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let mut pos_store = MemoryStore::new(IDENTITY, host_pool(6), copier).unwrap();
+        let h_p1 = history(2 * PT, 610);
+        let p1 = published(&h_p1, 2 * PT, None, 0, 1); // 3 slots (pinned)
+        let h_p2 = history(2 * PT, 611);
+        let p2 = published(&h_p2, 2 * PT, None, 10, 2); // 3 slots (clean leaf)
+        for cp in [&p1, &p2] {
+            assert_eq!(pos_store.store(cp).unwrap(), StoreOutcome::Queued);
+            poll_until(&mut pos_store, deadline, |e| {
+                matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == cp.key)
+            });
+        }
+        pos_store.pin_record(&p1.key).unwrap();
+        assert_eq!(pos_store.core.reclaimable_clean_slots(), 3);
+        let h_need4 = history(3 * PT, 612);
+        let need_four = published(&h_need4, 3 * PT, None, 20, 3); // 4 slots > 3 reclaimable
+        assert!(!pos_store.can_retry_slabs(&need_four));
+        assert_eq!(
+            pos_store.store(&need_four).unwrap(),
+            StoreOutcome::Retry(StoreReason::Slabs)
+        );
+        assert!(pos_store.core.index[&p1.key].row);
+        pos_store.close().unwrap();
+    }
+
+    #[test]
+    fn clean_subtree_has_ready_row_handles_wide_rowless_fork_iteratively() {
+        let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let fanout = 256usize;
+        // 1 root + fanout * 2 descendants (each 1 page slot, plus 1 row slot on the last leaf).
+        let mut store = MemoryStore::new(IDENTITY, host_pool(fanout * 2 + 8), copier).unwrap();
+
+        let root_key = PrefixKey {
+            digest: [1u8; 16],
+            consumed_tokens: PT,
+        };
+        assert!(
+            store
+                .core
+                .allocate(root_key, None, [0u8; 16], 1, false, false)
+                .unwrap()
+                .is_some()
+        );
+        store.core.index.set_ready(&root_key, true).unwrap();
+
+        let mut last_mid = root_key;
+        for i in 0..fanout {
+            let mut mid_hash = [0u8; 16];
+            mid_hash[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            let mid_key = PrefixKey {
+                digest: mid_hash,
+                consumed_tokens: 2 * PT,
+            };
+            assert!(
+                store
+                    .core
+                    .allocate(mid_key, Some(root_key), [0u8; 16], 1, false, false)
+                    .unwrap()
+                    .is_some()
+            );
+            store.core.index.set_ready(&mid_key, true).unwrap();
+
+            let mut leaf_hash = [0u8; 16];
+            leaf_hash[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            leaf_hash[8] = 1;
+            let leaf_key = PrefixKey {
+                digest: leaf_hash,
+                consumed_tokens: 3 * PT,
+            };
+            assert!(
+                store
+                    .core
+                    .allocate(leaf_key, Some(mid_key), [0u8; 16], 1, false, false)
+                    .unwrap()
+                    .is_some()
+            );
+            store.core.index.set_ready(&leaf_key, true).unwrap();
+            last_mid = mid_key;
+        }
+
+        // Every one of the 256 non-leaf branches is rowless: full DFS returns false.
+        assert!(!store.core.clean_subtree_has_ready_row(root_key));
+
+        // Adding a not-yet-ready row leaf under the last branch must still return false.
+        let mut tail_hash = [0xEEu8; 16];
+        tail_hash[0] = 1;
+        let tail_key = PrefixKey {
+            digest: tail_hash,
+            consumed_tokens: 3 * PT,
+        };
+        assert!(
+            store
+                .core
+                .allocate(tail_key, Some(last_mid), [0u8; 16], 1, true, false)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!store.core.clean_subtree_has_ready_row(root_key));
+
+        // Marking that deepest rightmost row leaf ready flips the result to true.
+        store.core.index.set_ready(&tail_key, true).unwrap();
+        assert!(store.core.clean_subtree_has_ready_row(root_key));
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn nested_forks_probe_walks_target_ancestry_once_in_linear_time() {
+        const DEPTH: usize = 128;
+        let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, host_pool(DEPTH * 3 + 32), copier).unwrap();
+
+        let insert_clean = |store: &mut MemoryStore,
+                            key: PrefixKey,
+                            parent: Option<PrefixKey>,
+                            row: bool| {
+            assert!(
+                store
+                    .core
+                    .allocate(key, parent, [0u8; 16], 1, row, true)
+                    .unwrap()
+                    .is_some()
+            );
+            store.core.update_clean_slots(&key, |core| {
+                core.index.set_ready(&key, true).unwrap();
+            });
+            store.unpin_record(&key).unwrap();
+        };
+
+        // Grandparent -> compactable interior Endpoint `top` (with row) -> D nested forks
+        // `n_0 -> n_1 -> ... -> n_{D-1} -> target(ready, row)`, where each fork `n_i`
+        // is rowless and has a clean side leaf `side_i`.
+        let gp_key = PrefixKey {
+            digest: [0xA0; 16],
+            consumed_tokens: PT,
+        };
+        insert_clean(&mut store, gp_key, None, true);
+
+        let top_key = PrefixKey {
+            digest: [0xA1; 16],
+            consumed_tokens: 2 * PT,
+        };
+        insert_clean(&mut store, top_key, Some(gp_key), true);
+
+        let mut parent = top_key;
+        for d in 0..DEPTH {
+            let mut h = [0u8; 16];
+            h[..8].copy_from_slice(&(d as u64 + 1).to_le_bytes());
+            let node_key = PrefixKey {
+                digest: h,
+                consumed_tokens: (d as u64 + 3) * PT,
+            };
+            insert_clean(&mut store, node_key, Some(parent), false);
+
+            // Clean side leaf hanging off `parent` to create a fork at every level.
+            let mut side_h = [0x55u8; 16];
+            side_h[..8].copy_from_slice(&(d as u64 + 1).to_le_bytes());
+            let side_key = PrefixKey {
+                digest: side_h,
+                consumed_tokens: (d as u64 + 3) * PT,
+            };
+            insert_clean(&mut store, side_key, Some(parent), false);
+
+            parent = node_key;
+        }
+
+        let target_key = PrefixKey {
+            digest: [0xFF; 16],
+            consumed_tokens: (DEPTH as u64 + 3) * PT,
+        };
+        insert_clean(&mut store, target_key, Some(parent), true);
+
+        // Probe `has_blocked_evictable_row(Some(target_key))`: builds `pinned_ancestry`
+        // ONCE in O(DEPTH) steps and reuses it in O(1) across all `DEPTH` nested forks.
+        store.core.ancestry_walk_steps.set(0);
+        assert!(store.core.has_blocked_evictable_row(Some(target_key)));
+        let steps = store.core.ancestry_walk_steps.get();
+        assert_eq!(
+            steps,
+            DEPTH + 2,
+            "nested-fork probe must walk target parent links once (expected {}, got {steps})",
+            DEPTH + 2
+        );
+
+        // Negative control: dropping the row on `target_key` makes the nested-fork chain
+        // have no ready row below `top_key`.
+        assert!(store.core.drop_row(&target_key));
+        store.core.ancestry_walk_steps.set(0);
+        assert!(!store.core.has_blocked_evictable_row(Some(target_key)));
+        assert_eq!(store.core.ancestry_walk_steps.get(), DEPTH + 2);
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn standalone_long_root_short_child_pin_unpin_keeps_constant_time_page_slots() {
+        const ROOT_PAGES: usize = 256;
+        let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+        let layout = Layout::new(&geom).unwrap();
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, host_pool(512), copier).unwrap();
+
+        let root_key = PrefixKey {
+            digest: [0x11; 16],
+            consumed_tokens: ROOT_PAGES as u64 * PT,
+        };
+        assert!(
+            store
+                .core
+                .allocate(root_key, None, [0u8; 16], ROOT_PAGES, true, true)
+                .unwrap()
+                .is_some()
+        );
+        store.core.update_clean_slots(&root_key, |core| {
+            core.index.set_ready(&root_key, true).unwrap();
+        });
+        store.unpin_record(&root_key).unwrap();
+        let root_slots = store.core.index.node(&root_key).unwrap().location.slots();
+        assert_eq!(
+            store.core.index.node(&root_key).unwrap().location.page_slots,
+            ROOT_PAGES
+        );
+        assert_eq!(root_slots, ROOT_PAGES + layout.row_slots());
+
+        let child_key = PrefixKey {
+            digest: [0x22; 16],
+            consumed_tokens: (ROOT_PAGES as u64 + 1) * PT,
+        };
+        assert!(
+            store
+                .core
+                .allocate(child_key, Some(root_key), [0u8; 16], 1, true, true)
+                .unwrap()
+                .is_some()
+        );
+        store.core.update_clean_slots(&child_key, |core| {
+            core.index.set_ready(&child_key, true).unwrap();
+        });
+        store.unpin_record(&child_key).unwrap();
+        let child_slots = store.core.index.node(&child_key).unwrap().location.slots();
+        assert_eq!(store.core.reclaimable_clean_slots(), root_slots + child_slots);
+
+        // Pinning the short child blocks the long root cleanly using O(1) `page_slots`.
+        store.pin_record(&child_key).unwrap();
+        assert_eq!(store.core.reclaimable_clean_slots(), 0);
+        // Unpinning restores full reclaimable count without scanning the 256-page vector.
+        store.unpin_record(&child_key).unwrap();
+        assert_eq!(store.core.reclaimable_clean_slots(), root_slots + child_slots);
+
+        // Verify `page_slots` stays exact across `pack_shares` replication packing and row drop.
+        let rep_geom = [
+            geometry(PT, &[("kv", PAGE)], ROW),
+            geometry(PT, &[("kv", PAGE)], ROW),
+        ];
+        let rep_layout = Layout::new(&rep_geom).unwrap();
+        let (rep_copier, _rep_gpu) =
+            crate::testing::SimulatedGpu::shared_mapped(&rep_geom).unwrap();
+        let intake = crate::offload::intake_slots(&rep_layout, 1);
+        let rep_pool =
+            SlabPool::new(rep_layout.page_record_bytes, 64 + intake, intake).unwrap();
+        let mut rep_store = MemoryStore::new(IDENTITY, rep_pool, rep_copier).unwrap();
+        let rep_key = PrefixKey {
+            digest: [0x33; 16],
+            consumed_tokens: 4 * PT,
+        };
+        let rec = rep_store
+            .core
+            .allocate(rep_key, None, [0u8; 16], 4, true, true)
+            .unwrap()
+            .unwrap();
+        // Fill identical halves across all 4 pages so `pack_shares` collapses 4 -> 2 physical slots.
+        for slot in &rec.pages {
+            let dst = rep_store.core.pool.page_mut(*slot);
+            dst.fill(0xAB);
+        }
+        rep_store.core.pack_shares(&rep_key);
+        let packed_node = rep_store.core.index.node(&rep_key).unwrap();
+        assert!(packed_node.location.replication.pages);
+        assert_eq!(packed_node.location.pages.len(), 4);
+        assert_eq!(packed_node.location.page_slots, 2);
+        assert_eq!(
+            packed_node.location.slots(),
+            2 + packed_node.location.row.as_ref().map_or(0, Vec::len)
+        );
+        rep_store.core.update_clean_slots(&rep_key, |core| {
+            core.index.set_ready(&rep_key, true).unwrap();
+        });
+        rep_store.unpin_record(&rep_key).unwrap();
+        let before_drop = rep_store.core.reclaimable_clean_slots();
+        let row_slot_len = rep_store
+            .core
+            .index
+            .node(&rep_key)
+            .unwrap()
+            .location
+            .row
+            .as_ref()
+            .map_or(0, Vec::len);
+        assert!(rep_store.core.drop_row(&rep_key));
+        assert_eq!(
+            rep_store.core.reclaimable_clean_slots(),
+            before_drop - row_slot_len
+        );
+        assert_eq!(rep_store.core.index.node(&rep_key).unwrap().location.slots(), 2);
+
+        store.close().unwrap();
+        rep_store.close().unwrap();
+    }
+
+    #[test]
+    fn remove_copies_advances_record_epoch_only_when_nodes_removed() {
+        let geom = [geometry(PT, &[("kv", PAGE)], ROW)];
+        let layout = Layout::new(&geom).unwrap();
+        let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+        let intake = crate::offload::intake_slots(&layout, 1);
+        let pool = SlabPool::new(layout.page_record_bytes, 16 + intake, intake).unwrap();
+        let mut store = MemoryStore::new(IDENTITY, pool, copier).unwrap();
+
+        let key = PrefixKey {
+            digest: [0x91; 16],
+            consumed_tokens: PT,
+        };
+        store
+            .core
+            .allocate(key, None, [0u8; 16], 1, false, false)
+            .unwrap()
+            .unwrap();
+        store.core.update_clean_slots(&key, |core| {
+            core.index.set_ready(&key, true).unwrap();
+        });
+        // While still pinned, remove_copies defers the key and leaves record_epoch unchanged.
+        let epoch_pinned = store.record_epoch();
+        let deferred = store.remove_copies(&[key]);
+        assert_eq!(deferred, vec![key]);
+        assert_eq!(store.record_epoch(), epoch_pinned);
+
+        // Once unpinned, remove_copies removes the node and bumps record_epoch so
+        // CompositeStore::cached_startable invalidates.
+        store.unpin_record(&key).unwrap();
+        let epoch_before_remove = store.record_epoch();
+        let deferred_after = store.remove_copies(&[key]);
+        assert!(deferred_after.is_empty());
+        assert_eq!(store.record_epoch(), epoch_before_remove.wrapping_add(1));
+
         store.close().unwrap();
     }
 }

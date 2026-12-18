@@ -93,3 +93,106 @@ def test_windows_keeps_low_addresses_available_for_driver_allocations(monkeypatc
     space = AddressSpace([])
     storage(space).seal_low_window()
     assert space.calls == 0
+
+
+@pytest.mark.parametrize("already_initialized,integrated,target_device,fail_reserve", [
+    (False, True, 1, False),
+    (True, True, 1, False),
+    (True, True, 1, True),
+    (False, False, 0, False),
+])
+def test_init_binds_device_context_across_low_window_and_mempool(
+    monkeypatch, already_initialized, integrated, target_device, fail_reserve
+):
+    import sys
+    import torch
+    from ignition.preparation import core_storage
+
+    events = []
+    state = {"initialized": already_initialized, "current": 0}
+
+    class FakeLibrary:
+        flare_core_error = SimpleNamespace(restype=None)
+        flare_core_snapshot = SimpleNamespace(restype=None)
+
+        def __init__(self, _path):
+            self.flare_core_initialize_window = lambda *args: 0
+
+    class FakeCuda:
+        def call(self, name, *args):
+            if name == "cuDeviceGetAttribute":
+                C.cast(args[0], C.POINTER(C.c_int))[0] = 0
+
+    class FakePluggableAllocator:
+        def __init__(self, *args):
+            self._alloc = object()
+
+        def allocator(self):
+            return self._alloc
+
+    class FakeMemPool:
+        def __init__(self, _allocator):
+            events.append(("mem_pool", state["current"]))
+            self.id = (0, len(events))
+
+    class StopAfterReserve(Exception):
+        pass
+
+    def fake_get_device_properties(device):
+        # Match PyTorch: get_device_properties triggers _lazy_init() before set_device.
+        state["initialized"] = True
+        return SimpleNamespace(is_integrated=integrated, major=12, minor=1, total_memory=128 << 30)
+
+    def fake_set_device(device):
+        state["initialized"] = True
+        state["current"] = device
+        events.append(("set_device", device))
+
+    def fake_reserve(self):
+        events.append(("reserve", state["current"]))
+        if fail_reserve:
+            raise StopAfterReserve
+
+    monkeypatch.setitem(
+        sys.modules,
+        "flare_heliopause",
+        SimpleNamespace(flare_heliopause=SimpleNamespace(__file__="fake.so")),
+    )
+    monkeypatch.setattr(core_storage.C, "CDLL", FakeLibrary)
+    monkeypatch.setattr(core_storage, "_Cuda", FakeCuda)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", fake_get_device_properties)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: state["initialized"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: state["current"])
+    monkeypatch.setattr(torch.cuda, "set_device", fake_set_device)
+    monkeypatch.setattr(torch.cuda.memory, "CUDAPluggableAllocator", FakePluggableAllocator)
+    monkeypatch.setattr(torch.cuda, "MemPool", FakeMemPool)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", lambda pool, device=None: (pool, device))
+    monkeypatch.setattr(
+        CoreStorage,
+        "_snapshot",
+        lambda self: dict(
+            granularity=GRANULE,
+            host_vmm=False,
+            host_reserved=False,
+            host_error=None,
+            host_base=CoreStorage.HOST_BASE,
+            host_extent=CoreStorage.HOST_RESERVATION_BYTES,
+        ),
+    )
+    monkeypatch.setattr(CoreStorage, "_reserve_low_window", fake_reserve)
+
+    owner = CoreStorage.__new__(CoreStorage)
+    if fail_reserve and integrated and os.name != "nt":
+        with pytest.raises(StopAfterReserve):
+            CoreStorage.__init__(owner, rank=0, world=1, device=target_device)
+        assert events == [("set_device", target_device), ("reserve", target_device), ("set_device", 0)]
+        return
+
+    CoreStorage.__init__(owner, rank=0, world=1, device=target_device)
+    expected = [("set_device", target_device)]
+    if integrated and os.name != "nt":
+        expected.append(("reserve", target_device))
+    expected.extend([("mem_pool", target_device), ("mem_pool", target_device)])
+    if already_initialized and target_device != 0:
+        expected.append(("set_device", 0))
+    assert events == expected

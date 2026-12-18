@@ -42,8 +42,6 @@ struct Counters {
     network_bytes: u64,
     network_total: Option<u64>,
     local_source_bytes: u64,
-    materialized_copy_bytes: u64,
-    materialized_fill_bytes: u64,
     verification_bytes: u64,
     /// Most recent transition into `AcquisitionPhase::Downloading` and the
     /// cumulative `network_bytes` recorded at that boundary.
@@ -60,14 +58,10 @@ pub struct AcquisitionSnapshot {
     pub network_bytes: u64,
     /// Declared cumulative value `network_bytes` should reach, when the acquired
     /// byte count is known. `None` means unknown; it never describes verification
-    /// or materialization work.
+    /// work.
     pub network_total: Option<u64>,
     /// Bytes successfully read from local source payloads.
     pub local_source_bytes: u64,
-    /// Bytes successfully written by derivation copy operations.
-    pub materialized_copy_bytes: u64,
-    /// Bytes successfully written by derivation fill operations.
-    pub materialized_fill_bytes: u64,
     /// Bytes successfully read for byte comparison or fed to the final target hash.
     pub verification_bytes: u64,
     pub elapsed: Duration,
@@ -99,9 +93,9 @@ impl AcquisitionPhase {
 }
 
 impl AcquisitionSnapshot {
+    /// Returns zero; retained for `flare-winui` bridge ABI compatibility.
     pub fn materialized_bytes(&self) -> u64 {
-        self.materialized_copy_bytes
-            .saturating_add(self.materialized_fill_bytes)
+        0
     }
 
     /// Read one counter selected by name.
@@ -109,7 +103,6 @@ impl AcquisitionSnapshot {
         match counter {
             Counter::Network => self.network_bytes,
             Counter::LocalSource => self.local_source_bytes,
-            Counter::Materialized => self.materialized_bytes(),
             Counter::Verification => self.verification_bytes,
         }
     }
@@ -120,7 +113,6 @@ impl AcquisitionSnapshot {
 pub enum Counter {
     Network,
     LocalSource,
-    Materialized,
     Verification,
 }
 
@@ -187,20 +179,6 @@ impl AcquisitionProgress {
         });
     }
 
-    pub fn record_materialized_copy_bytes(&self, bytes: u64) {
-        self.update(|counters| {
-            counters.materialized_copy_bytes =
-                counters.materialized_copy_bytes.saturating_add(bytes)
-        });
-    }
-
-    pub fn record_materialized_fill_bytes(&self, bytes: u64) {
-        self.update(|counters| {
-            counters.materialized_fill_bytes =
-                counters.materialized_fill_bytes.saturating_add(bytes)
-        });
-    }
-
     pub fn record_verification_bytes(&self, bytes: u64) {
         self.update(|counters| {
             counters.verification_bytes = counters.verification_bytes.saturating_add(bytes)
@@ -221,8 +199,6 @@ impl AcquisitionProgress {
             network_bytes: counters.network_bytes,
             network_total: counters.network_total,
             local_source_bytes: counters.local_source_bytes,
-            materialized_copy_bytes: counters.materialized_copy_bytes,
-            materialized_fill_bytes: counters.materialized_fill_bytes,
             verification_bytes: counters.verification_bytes,
             elapsed: self.start.elapsed(),
         }
@@ -637,7 +613,6 @@ impl Stage {
             && self.counter == Counter::Network
             && snapshot.network_bytes == self.baseline
             && snapshot.local_source_bytes == 0
-            && snapshot.materialized_bytes() == 0
             && snapshot.verification_bytes == 0
         {
             self.detail = "already up-to-date".to_owned();
@@ -732,16 +707,14 @@ mod tests {
         let progress = AcquisitionProgress::new();
         progress.record_network_bytes(3);
         progress.record_local_source_bytes(5);
-        progress.record_materialized_copy_bytes(7);
-        progress.record_materialized_fill_bytes(11);
         progress.record_verification_bytes(13);
         progress.record_network_total(Some(21));
         let snapshot = progress.snapshot();
         assert_eq!(snapshot.network_total, Some(21));
         assert_eq!(snapshot.counter(Counter::Network), 3);
         assert_eq!(snapshot.counter(Counter::LocalSource), 5);
-        assert_eq!(snapshot.counter(Counter::Materialized), 18);
         assert_eq!(snapshot.counter(Counter::Verification), 13);
+        assert_eq!(snapshot.materialized_bytes(), 0);
     }
 
     #[test]
@@ -833,8 +806,8 @@ mod tests {
                 stage.detail
             );
         }
-        display.stage("Prepare core", Counter::Materialized, None);
-        counters.record_materialized_fill_bytes(1 << 19);
+        display.stage("Verify core", Counter::Verification, None);
+        counters.record_verification_bytes(1 << 19);
         {
             let mut slot = display.stage.lock().unwrap();
             slot.as_mut().unwrap().refresh(&counters);

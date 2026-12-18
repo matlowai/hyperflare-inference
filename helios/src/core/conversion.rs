@@ -6,20 +6,22 @@
 
 //! Keyless conversion between the packed file and directory canonical forms.
 //!
-//! Conversion copies signed metadata, derivations, frontend assets and payload
-//! bytes exactly; only the unsigned `flare.locations` tensor is re-encoded. It
-//! checks body commitments, validates the descriptor closure and hashes every
-//! located payload against its signed identity. Signatures and compressed executables are
-//! preserved byte-for-byte but are not authenticated here: publisher trust
-//! belongs to `protection::verify`, which callers run before or after
-//! conversion.
+//! Conversion copies signed metadata, frontend assets, preserved legacy
+//! primary tensors, and payload bytes exactly; only the unsigned
+//! `flare.locations` tensor is re-encoded. It checks body commitments,
+//! validates the descriptor closure and hashes every located payload against
+//! its signed identity. Signatures and compressed executables are preserved
+//! byte-for-byte but are not authenticated here: publisher trust belongs to
+//! `protection::verify`, which callers run before or after conversion.
 
+#[cfg(any(unix, test))]
+use std::fs::File;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
-    io::Write as _,
+    fs::{self, OpenOptions},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use prost::Message;
@@ -32,12 +34,11 @@ pub use edit::{EditRequest, edit};
 use super::{
     PayloadId,
     container::{self, COMPANION_TENSOR, Reporting, Source, Writer},
-    derivation, invalid, protection,
+    invalid, protection,
     reader::{self, Metadata},
     schema::{self, Catalog, wire},
 };
 use crate::{Result, runtime_core::wire as runtime, startup::StartupProgress};
-use ring::digest::{Context as DigestContext, SHA256};
 
 /// Container form of a payload-format core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,7 +291,10 @@ fn verify_stored_data(payloads: &reader::PayloadFiles, progress: &StartupProgres
         .iter()
         .try_fold(0u64, |total, (_, slice)| add_bytes(total, slice.len()))?;
     let phase = progress.phase("Verify stored data", Some(total));
-    payloads.verify_with_progress(&|bytes| phase.advance_bytes(bytes))?;
+    payloads.verify_with_progress(&|bytes| {
+        phase.advance_bytes(bytes);
+        phase.check_cancelled()
+    })?;
     phase.finish(format!("{total} source bytes verified"));
     Ok(())
 }
@@ -456,68 +460,6 @@ pub fn unpack_with(
     result
 }
 
-/// Byte relation between a derived-size payload and canonical payloads.
-///
-/// This is the combiner primitive: `Identical` references an existing signed
-/// payload, `Corroborated` means a supplied candidate derivation reproduced the
-/// target bytes exactly, and `PerSize` means the bytes must be stored for that
-/// deployment. Replacing signed initializer or catalog bindings with shared
-/// slices changes signed bodies and requires the publisher to sign them again;
-/// this function never rewrites metadata.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sharing {
-    Identical(PayloadId),
-    Corroborated,
-    PerSize,
-}
-
-/// Compares a target payload with canonical payloads byte-for-byte.
-///
-/// When `candidate` is supplied it is checked with
-/// [`derivation::verify_output`], which is the only acceptance test that permits
-/// sharing a derived range. No digest list is trusted in place of the bytes.
-pub fn sharing(
-    target: &container::Slice,
-    canonical: &BTreeMap<PayloadId, container::Slice>,
-    candidate: Option<(
-        &derivation::Derivation,
-        &BTreeMap<PayloadId, container::Slice>,
-    )>,
-    limits: &derivation::Limits,
-) -> Result<Sharing> {
-    for (id, source) in canonical {
-        if source.len() == target.len() && same_bytes(source, target)? {
-            return Ok(Sharing::Identical(*id));
-        }
-    }
-    if let Some((candidate, sources)) = candidate {
-        derivation::verify_output(target, candidate, sources, limits)?;
-        return Ok(Sharing::Corroborated);
-    }
-    Ok(Sharing::PerSize)
-}
-
-fn same_bytes(first: &container::Slice, second: &container::Slice) -> Result<bool> {
-    if first.len() != second.len() {
-        return Ok(false);
-    }
-    let mut left = vec![0u8; container::IO_CHUNK];
-    let mut right = vec![0u8; container::IO_CHUNK];
-    let mut offset = 0;
-    while offset < first.len() {
-        let count = (first.len() - offset).min(left.len() as u64) as usize;
-        first.read_at(offset, &mut left[..count])?;
-        second.read_at(offset, &mut right[..count])?;
-        if left[..count] != right[..count] {
-            return Ok(false);
-        }
-        offset += count as u64;
-    }
-    Ok(true)
-}
-
-/// Payload tensors inside the primary keep their place; other packed tensors
-/// become directory companions. Frontend and metadata namespaces are reserved.
 fn primary_payload(tensor: &str) -> bool {
     tensor.starts_with("flare.") || tensor.starts_with("frontend.")
 }
@@ -563,7 +505,7 @@ impl Verified {
             if protection::sha256(&raw).as_slice() != commitment.body_digest {
                 return Err(invalid("deployment body differs from its commitment"));
             }
-            schema::validate_deployment(&body, &mut catalog)?;
+            schema::validate_deployment(&core, &body, &mut catalog)?;
             if wanted(signed.index as usize) {
                 scope.insert_all(&body.payloads)?;
             }
@@ -662,56 +604,16 @@ impl Verified {
             }
         }
 
-        let limits = derivation::Limits::default();
-        let mut recipes: BTreeMap<Vec<u8>, derivation::Derivation> = BTreeMap::new();
-        if let Some(set) = &metadata.derivations {
-            for recipe in derivation::from_wire(set, &catalog, &limits)? {
-                recipes.insert(recipe.target.as_bytes().to_vec(), recipe);
-            }
-        }
-        // Expand consumers through the derivation graph: a target's recipes make
-        // its sources required in turn, including multi-hop chains.
-        let mut needed = consumers.clone();
-        let mut pending: Vec<Vec<u8>> = consumers.iter().cloned().collect();
-        while let Some(id) = pending.pop() {
-            let Some(recipe) = recipes.get(&id) else {
-                continue;
-            };
-            for operation in &recipe.operations {
-                if let derivation::Operation::Copy(copy) = operation {
-                    let source = copy.source.as_bytes().to_vec();
-                    if needed.insert(source.clone()) {
-                        pending.push(source);
-                    }
-                }
-            }
-        }
-        for id in &needed {
-            if let Some(recipe) = recipes.get(id) {
-                scope.length(id)?;
-                derivation::validate_sources(std::slice::from_ref(recipe), &scope, &limits)?;
-            }
-        }
+        let needed = consumers;
         let located: BTreeSet<Vec<u8>> = metadata
             .locations
             .locations
             .iter()
             .map(|location| location.payload_id.clone())
             .collect();
-        let mut visiting = BTreeSet::new();
-        let mut available_ids = BTreeSet::new();
         for id in &needed {
-            if !available(
-                id,
-                &located,
-                &recipes_bytes(&recipes),
-                &mut visiting,
-                &mut available_ids,
-            ) {
-                return Err(invalid(format!(
-                    "signed payload {} has no location and no complete derivation",
-                    hex(id)
-                )));
+            if !located.contains(id) {
+                return Err(invalid("signed payload has no location"));
             }
         }
         let retained_locations: Vec<wire::PayloadLocation> = metadata
@@ -774,68 +676,12 @@ impl Verified {
     }
 }
 
-/// How `combine` checks a source deployment's payloads before planning.
-#[derive(Clone, Copy)]
-enum SourceVerification {
-    /// Hash every payload, reporting progress; planning reads these bytes.
-    Hash,
-    /// Open payloads without hashing; publication hashes every byte it installs.
-    Defer,
-}
-
 fn rank_consumers(body: &wire::RankBody, out: &mut BTreeSet<Vec<u8>>) {
     body.visit_payload_uses(|use_| {
         if let Some(slice) = use_.slice() {
             out.insert(slice.payload_id.clone());
         }
     });
-}
-
-fn recipes_bytes(
-    recipes: &BTreeMap<Vec<u8>, derivation::Derivation>,
-) -> BTreeMap<Vec<u8>, Vec<Vec<u8>>> {
-    recipes
-        .iter()
-        .map(|(target, recipe)| {
-            let sources = recipe
-                .operations
-                .iter()
-                .filter_map(|operation| match operation {
-                    derivation::Operation::Copy(copy) => Some(copy.source.as_bytes().to_vec()),
-                    derivation::Operation::Fill(_) => None,
-                })
-                .collect();
-            (target.clone(), sources)
-        })
-        .collect()
-}
-
-/// True when a payload is located, or is a derivation target whose copy sources
-/// are recursively available. Fills have no sources.
-fn available(
-    id: &[u8],
-    located: &BTreeSet<Vec<u8>>,
-    derivations: &BTreeMap<Vec<u8>, Vec<Vec<u8>>>,
-    visiting: &mut BTreeSet<Vec<u8>>,
-    memo: &mut BTreeSet<Vec<u8>>,
-) -> bool {
-    if located.contains(id) || memo.contains(id) {
-        return true;
-    }
-    let Some(sources) = derivations.get(id) else {
-        return false;
-    };
-    if !visiting.insert(id.to_vec()) {
-        return false;
-    }
-    let complete = sources
-        .iter()
-        .all(|source| available(source, located, derivations, visiting, memo));
-    visiting.remove(id);
-    if complete {
-        memo.insert(id.to_vec());
-    }
-    complete
 }
 
 /// One prepared owner's bytes, as a contiguous payload range.
@@ -885,71 +731,28 @@ pub struct PreparedRank {
     pub payloads: BTreeMap<PayloadId, container::Slice>,
 }
 
-/// Byte relation accepted for one owner of a derived rank.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OwnerShare {
-    /// Same payload bytes at the same offset.
-    Identical { payload: PayloadId, offset: u64 },
-    /// A contiguous copy from a canonical payload, verified byte-for-byte.
-    Copy {
-        source: PayloadId,
-        source_offset: u64,
-        contiguous: u64,
-    },
-    /// A rectangular 2- or 3-D copy, verified byte-for-byte. The recipe is
-    /// carried in [`RankPlan::recipes`] for initializer-level emission.
-    Rectangular { source: PayloadId },
-    /// Multiple bounded copies from canonical payloads.
-    Mapped,
-    /// Incompatible packing, sources, or bytes: store for this deployment.
-    Independent,
-}
-
-/// Mapped copy runs plus the target ranges that still need an exception payload.
-pub struct PlannedTarget {
-    pub operations: Vec<derivation::Operation>,
-    pub gaps: Vec<(u64, u64)>,
-    pub length: u64,
-}
-
-/// Per-rank owner relations produced by the combiner.
-pub struct RankPlan {
-    pub rank: u32,
-    pub owners: BTreeMap<String, OwnerShare>,
-    pub recipes: BTreeMap<String, derivation::Derivation>,
-    pub targets: BTreeMap<PayloadId, PlannedTarget>,
-}
-
-/// Reads the authenticated prepared weight owners of one deployment with their payload bytes.
+/// Reads and verifies one authenticated deployment's prepared weight owners and payload slices.
 pub fn prepared_ranks(
     source: &Path,
     authenticated: &protection::VerifiedCore,
 ) -> Result<Vec<PreparedRank>> {
-    combine_prepared_ranks(source, authenticated, SourceVerification::Hash)
-}
-
-/// Reads one combine source deployment, hashing its payloads only when planning
-/// will read their bytes.
-fn combine_prepared_ranks(
-    source: &Path,
-    authenticated: &protection::VerifiedCore,
-    verification: SourceVerification,
-) -> Result<Vec<PreparedRank>> {
-    let protection::Selection::Deployment { deployment, rank: None } = authenticated.selection() else {
-        return Err(invalid("prepared weight owners require an authenticated complete deployment"));
+    let protection::Selection::Deployment {
+        deployment,
+        rank: None,
+    } = authenticated.selection()
+    else {
+        return Err(invalid(
+            "prepared weight owners require an authenticated complete deployment",
+        ));
     };
     let verified = Verified::open(source, Some(&[deployment]))?;
     if !authenticated.matches_envelope(&verified.metadata.envelope) {
-        return Err(invalid("prepared weight source differs from its authenticated metadata"));
+        return Err(invalid(
+            "prepared weight source differs from its authenticated metadata",
+        ));
     }
     let files = verified.payload_files()?;
-    if let SourceVerification::Hash = verification {
-        let total: u64 = files.iter().map(|(_, slice)| slice.len()).sum();
-        let progress = crate::startup::StartupProgress::stderr_rows();
-        let phase = progress.phase("Verify source payloads", Some(total));
-        files.verify_with_progress(&|bytes| phase.advance_bytes(bytes))?;
-        phase.finish(format!("{total} source bytes verified"));
-    }
+    files.verify()?;
     prepared_rank_owners(authenticated.ranks(), files)
 }
 
@@ -1086,1581 +889,6 @@ fn mapped_owner_segments(
     segments
 }
 
-/// Plans one derived rank against its canonical rank.
-///
-/// Sharing requires identical payload bytes, or agreement on the declared
-/// packing and prepared sources followed by an exact candidate byte comparison.
-/// Anything else stays independent; no numerical transform is attempted.
-pub fn plan_rank(
-    canonical: &PreparedRank,
-    derived: &PreparedRank,
-    limits: &derivation::Limits,
-) -> Result<RankPlan> {
-    plan_rank_against(std::slice::from_ref(canonical), derived, limits)
-}
-
-const MAX_PIECE_AXES: usize = 6;
-
-fn piece_path_eligible(canonical: &PreparedOwner, derived: &PreparedOwner) -> bool {
-    if canonical.sources.is_empty() || derived.sources.is_empty() {
-        return false;
-    }
-    let mut matched = BTreeSet::new();
-    for target in &derived.sources {
-        if target.pieces.is_empty() || !matched.insert(target.tensor.as_str()) {
-            return false;
-        }
-        let Some(base) = canonical.sources.iter().find(|source| {
-            source.tensor == target.tensor
-                && source.piece_encoding == target.piece_encoding
-                && !source.pieces.is_empty()
-        }) else {
-            return false;
-        };
-        if base.concatenation_axis != target.concatenation_axis {
-            return false;
-        }
-    }
-    true
-}
-
-/// Packing identity needed to compare encoded piece coordinates.
-///
-/// `row_rotation` is destination geometry already expressed by each piece.
-/// Encoded pieces with the same deterministic encoding can therefore be
-/// compared across differing rotation even when the retained source layout
-/// differs; the candidate still has to match the target bytes exactly.
-fn piece_packing_compatible(
-    canonical: &Option<wire::PackingParameters>,
-    derived: &Option<wire::PackingParameters>,
-) -> bool {
-    match (canonical, derived) {
-        (None, None) => true,
-        (Some(a), Some(b)) => {
-            a.format == b.format
-                && a.block_size == b.block_size
-                && a.group_size == b.group_size
-                && a.scale_atom_rows == b.scale_atom_rows
-                && a.tile_order == b.tile_order
-                && a.locality_tile == b.locality_tile
-        }
-        _ => false,
-    }
-}
-
-fn piece_compatible(canonical: &PreparedOwner, derived: &PreparedOwner) -> bool {
-    if !piece_packing_compatible(&canonical.packing, &derived.packing)
-        || canonical.element_bytes != derived.element_bytes
-        || !piece_path_eligible(canonical, derived)
-    {
-        return false;
-    }
-    // An absent declared domain stays compatible; two different declared domains do not.
-    !(!canonical.statistics_domain.is_empty()
-        && !derived.statistics_domain.is_empty()
-        && canonical.statistics_domain != derived.statistics_domain)
-}
-
-#[derive(Clone, Copy)]
-struct PieceRun {
-    source: u64,
-    destination: u64,
-    nbytes: u64,
-}
-
-fn piece_runs(pieces: &[wire::WeightPiece], limits: &derivation::Limits) -> Option<Vec<PieceRun>> {
-    let mut runs = Vec::new();
-    for piece in pieces {
-        let axes = piece.extents.len();
-        if axes > MAX_PIECE_AXES
-            || piece.source_strides.len() != axes
-            || piece.destination_strides.len() != axes
-            || piece.contiguous_bytes == 0
-        {
-            return None;
-        }
-        let mut count = 1u64;
-        for extent in &piece.extents {
-            if *extent == 0 {
-                return None;
-            }
-            count = count.checked_mul(*extent)?;
-        }
-        if count > limits.max_runs as u64 {
-            return None;
-        }
-        for combination in 0..count {
-            let mut source = piece.source_offset;
-            let mut destination = piece.destination_offset;
-            let mut index = combination;
-            for axis in 0..axes {
-                let extent = piece.extents[axis];
-                let coordinate = index % extent;
-                index /= extent;
-                source = source.checked_add(
-                    coordinate.checked_mul(piece.source_strides[axis])?,
-                )?;
-                destination = destination.checked_add(
-                    coordinate.checked_mul(piece.destination_strides[axis])?,
-                )?;
-            }
-            let end = source.checked_add(piece.contiguous_bytes)?;
-            if destination.checked_add(piece.contiguous_bytes).is_none() {
-                return None;
-            }
-            let _ = end;
-            runs.push(PieceRun {
-                source,
-                destination,
-                nbytes: piece.contiguous_bytes,
-            });
-            if runs.len() > limits.max_runs {
-                return None;
-            }
-        }
-    }
-    runs.sort_by_key(|run| run.source);
-    for pair in runs.windows(2) {
-        if pair[0].source.checked_add(pair[0].nbytes)? > pair[1].source {
-            return None;
-        }
-    }
-    Some(runs)
-}
-
-fn piece_source_pair<'a>(
-    base_owner: &'a PreparedOwner,
-    target: &'a wire::WeightSource,
-) -> Option<&'a wire::WeightSource> {
-    let mut found = None;
-    for source in &base_owner.sources {
-        if source.tensor == target.tensor && source.piece_encoding == target.piece_encoding {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(source);
-        }
-    }
-    found.filter(|source| !source.pieces.is_empty())
-}
-
-fn verify_candidate_operations(
-    local: &BTreeMap<PayloadId, Vec<derivation::Operation>>,
-    base_rank: &PreparedRank,
-    derived: &PreparedRank,
-) -> Option<()> {
-    for (target, operations) in local {
-        let target_payload = derived.payloads.get(target)?;
-        for operation in operations {
-            let derivation::Operation::Copy(copy) = operation else {
-                return None;
-            };
-            let source_payload = base_rank.payloads.get(&copy.source)?;
-            let source_slice = container::Slice::new(
-                source_payload.file().clone(),
-                source_payload.offset().checked_add(copy.source_offset)?,
-                copy.contiguous,
-            )
-            .ok()?;
-            let target_slice = container::Slice::new(
-                target_payload.file().clone(),
-                target_payload.offset().checked_add(copy.destination_offset)?,
-                copy.contiguous,
-            )
-            .ok()?;
-            if !same_bytes(&source_slice, &target_slice).ok()? {
-                return None;
-            }
-        }
-    }
-    Some(())
-}
-
-fn piece_owner_relation(
-    base_rank: &PreparedRank,
-    base_owner: &PreparedOwner,
-    derived: &PreparedRank,
-    owner: &PreparedOwner,
-    target_segments: &[OwnerSegment],
-    limits: &derivation::Limits,
-) -> Option<BTreeMap<PayloadId, Vec<derivation::Operation>>> {
-    if !piece_compatible(base_owner, owner) {
-        return None;
-    }
-    let base_segments = owner_segments(base_owner);
-    if base_segments.is_empty() || target_segments.is_empty() {
-        return None;
-    }
-    let mut local: BTreeMap<PayloadId, Vec<derivation::Operation>> = BTreeMap::new();
-    let mut covered = vec![0u64; target_segments.len()];
-    let mut operation_count = 0usize;
-    for target_source in &owner.sources {
-        let base_source = piece_source_pair(base_owner, target_source)?;
-        let target_runs = piece_runs(&target_source.pieces, limits)?;
-        let base_runs = piece_runs(&base_source.pieces, limits)?;
-        let mut base_index = 0usize;
-        for target_run in target_runs {
-            let target_end = target_run.source.checked_add(target_run.nbytes)?;
-            while base_index < base_runs.len()
-                && base_runs[base_index]
-                    .source
-                    .checked_add(base_runs[base_index].nbytes)? <= target_run.source
-            {
-                base_index += 1;
-            }
-            let mut index = base_index;
-            let mut cursor = target_run.source;
-            while index < base_runs.len() && cursor < target_end {
-                let base_run = base_runs[index];
-                let base_end = base_run.source.checked_add(base_run.nbytes)?;
-                if base_end <= cursor {
-                    index += 1;
-                    continue;
-                }
-                let from = cursor.max(base_run.source);
-                let to = target_end.min(base_end);
-                if from >= to {
-                    index += 1;
-                    continue;
-                }
-                if from != cursor {
-                    return None;
-                }
-                let destination_from =
-                    target_run.destination.checked_add(from - target_run.source)?;
-                let destination_to = destination_from.checked_add(to - from)?;
-                let base_destination_from =
-                    base_run.destination.checked_add(from - base_run.source)?;
-                let mut target_start = target_segments.partition_point(|segment| {
-                    segment
-                        .owner_offset
-                        .checked_add(segment.nbytes)
-                        .is_none_or(|end| end <= destination_from)
-                });
-                while target_start < target_segments.len()
-                    && target_segments[target_start].owner_offset < destination_to
-                {
-                    let target_segment = &target_segments[target_start];
-                    let target_segment_end = target_segment
-                        .owner_offset
-                        .checked_add(target_segment.nbytes)?;
-                    let target_from = destination_from.max(target_segment.owner_offset);
-                    let target_to = destination_to.min(target_segment_end);
-                    if target_from < target_to {
-                        let source_from = base_destination_from
-                            .checked_add(target_from - destination_from)?;
-                        let source_to = source_from.checked_add(target_to - target_from)?;
-                        let source_start_index = base_segments.partition_point(|segment| {
-                            segment
-                                .owner_offset
-                                .checked_add(segment.nbytes)
-                                .is_none_or(|end| end <= source_from)
-                        });
-                        for source_segment in &base_segments[source_start_index..] {
-                            let source_segment_end = source_segment
-                                .owner_offset
-                                .checked_add(source_segment.nbytes)?;
-                            if source_segment.owner_offset >= source_to {
-                                break;
-                            }
-                            let intersection_from = source_from.max(source_segment.owner_offset);
-                            let intersection_to = source_to.min(source_segment_end);
-                            if intersection_from >= intersection_to {
-                                continue;
-                            }
-                            let destination_offset = target_segment
-                                .offset
-                                .checked_add(target_from - target_segment.owner_offset)?
-                                .checked_add(intersection_from - source_from)?;
-                            let source_offset = source_segment
-                                .offset
-                                .checked_add(intersection_from - source_segment.owner_offset)?;
-                            local
-                                .entry(target_segment.payload)
-                                .or_default()
-                                .push(derivation::Operation::Copy(derivation::Copy {
-                                    source: source_segment.payload,
-                                    source_offset,
-                                    destination_offset,
-                                    contiguous: intersection_to - intersection_from,
-                                    outer: Vec::new(),
-                                }));
-                            operation_count += 1;
-                            if operation_count > limits.max_operations {
-                                return None;
-                            }
-                            covered[target_start] = covered[target_start]
-                                .checked_add(intersection_to - intersection_from)?;
-                        }
-                    }
-                    target_start += 1;
-                }
-                cursor = to;
-                index += 1;
-            }
-            if cursor != target_end {
-                return None;
-            }
-        }
-    }
-    if covered.iter().all(|covered| *covered == 0) {
-        return None;
-    }
-    verify_candidate_operations(&local, base_rank, derived)?;
-    for operations in local.values_mut() {
-        *operations = coalesce_copies(std::mem::take(operations));
-    }
-    Some(local)
-}
-
-fn map_owner_relation(
-    base_rank: &PreparedRank,
-    base_owner: &PreparedOwner,
-    derived: &PreparedRank,
-    owner: &PreparedOwner,
-    target_segments: &[OwnerSegment],
-    limits: &derivation::Limits,
-) -> Option<BTreeMap<PayloadId, Vec<derivation::Operation>>> {
-    let base_has_pieces = base_owner
-        .sources
-        .iter()
-        .any(|source| !source.pieces.is_empty());
-    let target_has_pieces = owner
-        .sources
-        .iter()
-        .any(|source| !source.pieces.is_empty());
-    if base_has_pieces || target_has_pieces {
-        // Nonempty provenance means the stored owner bytes are not necessarily
-        // raw checkpoint bytes. Never use the legacy geometry relation for a
-        // transformed layout; absent encoding fails closed until approved.
-        if !piece_path_eligible(base_owner, owner) {
-            return None;
-        }
-        return piece_owner_relation(base_rank, base_owner, derived, owner, target_segments, limits);
-    }
-    let base_segments = owner_segments(base_owner);
-    if base_segments.is_empty() || target_segments.is_empty() {
-        return None;
-    }
-    let base_payload = base_owner
-        .source
-        .map(|source| source.payload)
-        .or_else(|| base_segments.first().map(|segment| segment.payload))?;
-    let operations = owner_operations(base_owner, owner, base_payload, 0, owner.nbytes)?;
-    let relation = derivation::Derivation {
-        target: target_segments[0].payload,
-        length: owner.nbytes,
-        operations,
-    };
-    let runs = derivation::destination_runs(&relation, limits).ok()?;
-    let mut local: BTreeMap<PayloadId, Vec<derivation::Operation>> = BTreeMap::new();
-    let mut covered = vec![0u64; target_segments.len()];
-    for run in runs {
-        let Some((_, source_start)) = run.source else {
-            return None;
-        };
-        let run_end = run.destination.checked_add(run.length)?;
-        let target_start = target_segments.partition_point(|segment| {
-            segment.owner_offset.checked_add(segment.nbytes).is_none_or(|end| end <= run.destination)
-        });
-        for (target_index, target_segment) in target_segments.iter().enumerate().skip(target_start) {
-            let Some(target_end) = target_segment.owner_offset.checked_add(target_segment.nbytes) else {
-                return None;
-            };
-            if target_segment.owner_offset >= run_end {
-                break;
-            }
-            let destination_from = run.destination.max(target_segment.owner_offset);
-            let destination_to = run_end.min(target_end);
-            if destination_from >= destination_to {
-                continue;
-            }
-            let source_from = source_start.checked_add(destination_from - run.destination)?;
-            let source_to = source_from.checked_add(destination_to - destination_from)?;
-            let source_start_index = base_segments.partition_point(|segment| {
-                segment.owner_offset.checked_add(segment.nbytes).is_none_or(|end| end <= source_from)
-            });
-            for source_segment in &base_segments[source_start_index..] {
-                let Some(source_segment_end) = source_segment.owner_offset.checked_add(source_segment.nbytes) else {
-                    return None;
-                };
-                if source_segment.owner_offset >= source_to {
-                    break;
-                }
-                let intersection_from = source_from.max(source_segment.owner_offset);
-                let intersection_to = source_to.min(source_segment_end);
-                if intersection_from >= intersection_to {
-                    continue;
-                }
-                let destination_offset = target_segment
-                    .offset
-                    .checked_add(destination_from - target_segment.owner_offset)?
-                    .checked_add(intersection_from - source_from)?;
-                let source_offset = source_segment
-                    .offset
-                    .checked_add(intersection_from - source_segment.owner_offset)?;
-                local
-                    .entry(target_segment.payload)
-                    .or_default()
-                    .push(derivation::Operation::Copy(derivation::Copy {
-                        source: source_segment.payload,
-                        source_offset,
-                        destination_offset,
-                        contiguous: intersection_to - intersection_from,
-                        outer: Vec::new(),
-                    }));
-                covered[target_index] = covered[target_index]
-                    .checked_add(intersection_to - intersection_from)?;
-            }
-        }
-    }
-    for (segment, covered) in target_segments.iter().zip(&covered) {
-        if *covered != segment.nbytes {
-            return None;
-        }
-    }
-    verify_candidate_operations(&local, base_rank, derived)?;
-    for operations in local.values_mut() {
-        *operations = coalesce_copies(std::mem::take(operations));
-    }
-    Some(local)
-}
-
-/// Plans one derived rank against every canonical rank.
-///
-/// TP1 has one rank holding all rows, while TP2 rank 1 holds the second half;
-/// matching is by logical prepared-source intervals, never by rank number.
-pub fn plan_rank_against(
-    canonical: &[PreparedRank],
-    derived: &PreparedRank,
-    limits: &derivation::Limits,
-) -> Result<RankPlan> {
-    let mut owners = BTreeMap::new();
-    let mut recipes = BTreeMap::new();
-    let mut target_plans: BTreeMap<PayloadId, PlannedTarget> = BTreeMap::new();
-    for owner in &derived.owners {
-        let Some(target) = owner.source else {
-            continue;
-        };
-        let target_len = derived.payloads.get(&target.payload).map(|slice| slice.len()).unwrap_or(0);
-        if target_len != owner.nbytes
-            || derived
-                .owners
-                .iter()
-                .filter(|other| other.name != owner.name)
-                .any(|other| other.segments.iter().any(|segment| segment.payload == target.payload))
-        {
-            owners.insert(owner.name.clone(), OwnerShare::Independent);
-            continue;
-        }
-        let mut accepted = None;
-        'candidate: for base_rank in canonical {
-            for base_owner in base_rank
-                .owners
-                .iter()
-                .filter(|candidate| candidate.name == owner.name)
-            {
-                let Some(base) = base_owner.source else {
-                    continue;
-                };
-                if base.payload == target.payload
-                    && base.offset == target.offset
-                    && base.nbytes == target.nbytes
-                {
-                    accepted = Some((base, None));
-                    break 'candidate;
-                }
-                let Some(recipe) = owner_recipe(base_owner, owner, base, target.nbytes) else {
-                    continue;
-                };
-                let Ok(target_slice) = slice_of(derived, target) else {
-                    continue;
-                };
-                let Ok(source_slice) = payload_slice(base_rank, base.payload) else {
-                    continue;
-                };
-                let sources = BTreeMap::from([(base.payload, source_slice)]);
-                if derivation::verify_output(&target_slice, &recipe, &sources, limits).is_ok() {
-                    accepted = Some((base, Some(recipe)));
-                    break 'candidate;
-                }
-            }
-        }
-        let Some((base, recipe)) = accepted else {
-            owners.insert(owner.name.clone(), OwnerShare::Independent);
-            continue;
-        };
-        let Some(recipe) = recipe else {
-            owners.insert(
-                owner.name.clone(),
-                OwnerShare::Identical {
-                    payload: base.payload,
-                    offset: base.offset,
-                },
-            );
-            continue;
-        };
-        if derivation_uses_target(&recipe) {
-            owners.insert(owner.name.clone(), OwnerShare::Independent);
-            continue;
-        }
-        let rectangular = matches!(
-            recipe.operations.first(),
-            Some(derivation::Operation::Copy(copy)) if !copy.outer.is_empty()
-        );
-        if rectangular {
-            owners.insert(
-                owner.name.clone(),
-                OwnerShare::Rectangular {
-                    source: base.payload,
-                },
-            );
-        } else {
-            owners.insert(
-                owner.name.clone(),
-                OwnerShare::Copy {
-                    source: base.payload,
-                    source_offset: candidate_source_offset(&recipe),
-                    contiguous: target.nbytes,
-                },
-            );
-        }
-        recipes.insert(owner.name.clone(), recipe);
-    }
-
-    // Build one owner-relative byte relation, then translate both source and
-    // destination coordinates through their initializer segment maps. This keeps
-    // TP shard geometry and allocation offsets out of compatibility decisions.
-    let claimed_targets: BTreeSet<PayloadId> = recipes.values().map(|recipe| recipe.target).collect();
-    let mut target_ops: BTreeMap<PayloadId, Vec<derivation::Operation>> = BTreeMap::new();
-    let mut mapped_owners: BTreeSet<String> = BTreeSet::new();
-    for owner in &derived.owners {
-        if owners
-            .get(&owner.name)
-            .is_some_and(|share| !matches!(share, OwnerShare::Independent))
-        {
-            continue;
-        }
-        let target_segments = owner_segments(owner);
-        if target_segments.is_empty() {
-            continue;
-        }
-        let targets: BTreeSet<PayloadId> =
-            target_segments.iter().map(|segment| segment.payload).collect();
-        if targets.iter().any(|target| claimed_targets.contains(target)) {
-            continue;
-        }
-        let Some(local_ops) = canonical.iter().find_map(|rank| {
-            rank.owners
-                .iter()
-                .filter(|candidate| candidate.name == owner.name)
-                .find_map(|candidate| {
-                    map_owner_relation(
-                        rank,
-                        candidate,
-                        derived,
-                        owner,
-                        &target_segments,
-                        limits,
-                    )
-                })
-        }) else {
-            continue;
-        };
-        for (target, operations) in local_ops {
-            target_ops.entry(target).or_default().extend(operations);
-        }
-        mapped_owners.insert(owner.name.clone());
-    }
-    for (target, operations) in target_ops {
-        let Some(target_slice) = derived.payloads.get(&target) else {
-            continue;
-        };
-        let recipe = derivation::Derivation {
-            target,
-            length: target_slice.len(),
-            operations,
-        };
-        if derivation_uses_target(&recipe) {
-            continue;
-        }
-        if recipe.operations.len() > limits.max_operations
-            || recipe.operations.iter().any(|operation| {
-                matches!(operation, derivation::Operation::Copy(copy) if !copy.outer.is_empty())
-            })
-        {
-            continue;
-        }
-        let mut source_map = BTreeMap::new();
-        let mut sources_ok = true;
-        for operation in &recipe.operations {
-            let derivation::Operation::Copy(copy) = operation else {
-                continue;
-            };
-            if !source_map.contains_key(&copy.source) {
-                let Some(slice) = canonical
-                    .iter()
-                    .find_map(|rank| rank.payloads.get(&copy.source).cloned())
-                else {
-                    sources_ok = false;
-                    break;
-                };
-                source_map.insert(copy.source, slice);
-            }
-        }
-        if !sources_ok {
-            continue;
-        }
-        let mut covered: Vec<(u64, u64)> = recipe
-            .operations
-            .iter()
-            .filter_map(|operation| match operation {
-                derivation::Operation::Copy(copy) => Some((
-                    copy.destination_offset,
-                    copy.destination_offset.saturating_add(copy.contiguous),
-                )),
-                derivation::Operation::Fill(fill) => Some((
-                    fill.destination_offset,
-                    fill.destination_offset.saturating_add(fill.length),
-                )),
-            })
-            .collect();
-        covered.sort_unstable();
-        if covered.iter().any(|(start, end)| start >= end || *end > target_slice.len()) {
-            continue;
-        }
-        if covered.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-            continue;
-        }
-        let mut gaps = Vec::new();
-        let mut cursor = 0u64;
-        for (start, end) in covered {
-            if start > cursor {
-                gaps.push((cursor, start - cursor));
-            }
-            cursor = end;
-        }
-        if cursor < target_slice.len() {
-            gaps.push((cursor, target_slice.len() - cursor));
-        }
-        if gaps.is_empty() {
-            if derivation::verify_output(target_slice, &recipe, &source_map, limits).is_ok() {
-                recipes.insert(format!("{target}"), recipe);
-            }
-        } else {
-            target_plans.insert(target, PlannedTarget {
-                operations: recipe.operations,
-                gaps,
-                length: target_slice.len(),
-            });
-        }
-    }
-    for owner in mapped_owners {
-        let all_targets = owner_targets(&derived.owners, &owner);
-        if !all_targets.is_empty()
-            && all_targets
-                .iter()
-                .all(|target| recipes.values().any(|recipe| recipe.target == *target))
-        {
-            owners.insert(owner, OwnerShare::Mapped);
-        }
-    }
-    Ok(RankPlan {
-        rank: derived.rank,
-        owners,
-        recipes,
-        targets: target_plans,
-    })
-}
-
-fn owner_segments(owner: &PreparedOwner) -> Vec<OwnerSegment> {
-    if !owner.segments.is_empty() {
-        return owner.segments.clone();
-    }
-    owner
-        .source
-        .map(|source| {
-            vec![OwnerSegment {
-                owner_offset: 0,
-                payload: source.payload,
-                offset: source.offset,
-                nbytes: source.nbytes,
-            }]
-        })
-        .unwrap_or_default()
-}
-
-fn coalesce_copies(operations: Vec<derivation::Operation>) -> Vec<derivation::Operation> {
-    let mut result: Vec<derivation::Operation> = Vec::new();
-    for operation in operations {
-        let derivation::Operation::Copy(copy) = operation else {
-            result.push(operation);
-            continue;
-        };
-        if let Some(derivation::Operation::Copy(previous)) = result.last_mut()
-            && previous.source == copy.source
-            && previous.source_offset.checked_add(previous.contiguous) == Some(copy.source_offset)
-            && previous.destination_offset.checked_add(previous.contiguous) == Some(copy.destination_offset)
-            && copy.outer.is_empty()
-            && previous.outer.is_empty()
-        {
-            previous.contiguous = previous.contiguous.saturating_add(copy.contiguous);
-            continue;
-        }
-        result.push(derivation::Operation::Copy(copy));
-    }
-    result
-}
-
-fn validate_planned_derivations(recipes: &[derivation::Derivation]) -> Result<()> {
-    derivation::order(recipes, &derivation::Limits::default())
-        .map(|_| ())
-        .map_err(|error| invalid(format!("planned derivation set: {error}; {}", planned_derivation_context(recipes))))
-}
-
-fn planned_derivation_context(recipes: &[derivation::Derivation]) -> String {
-    let mut edges = 0usize;
-    let mut self_edges = 0usize;
-    let mut sample = Vec::new();
-    for recipe in recipes {
-        for operation in &recipe.operations {
-            let derivation::Operation::Copy(copy) = operation else {
-                continue;
-            };
-            edges += 1;
-            if copy.source == recipe.target {
-                self_edges += 1;
-            }
-            if sample.len() < 8 {
-                sample.push(format!("{}->{}", recipe.target, copy.source));
-            }
-        }
-    }
-    format!(
-        "edges={edges}, self_edges={self_edges}, first={}",
-        sample.join(",")
-    )
-}
-
-fn derivation_uses_target(recipe: &derivation::Derivation) -> bool {
-    recipe.operations.iter().any(|operation| {
-        matches!(
-            operation,
-            derivation::Operation::Copy(copy) if copy.source == recipe.target
-        )
-    })
-}
-
-/// Whether adding `candidate` to `emitted` would introduce a dependency cycle (including a
-/// direct self-loop) among derivation targets and their copy sources.
-fn derivation_introduces_cycle(
-    emitted: &BTreeMap<PayloadId, derivation::Derivation>,
-    candidate: &derivation::Derivation,
-) -> bool {
-    let mut visited = BTreeSet::new();
-    let mut stack: Vec<PayloadId> = candidate
-        .operations
-        .iter()
-        .filter_map(|operation| match operation {
-            derivation::Operation::Copy(copy) => Some(copy.source),
-            derivation::Operation::Fill(_) => None,
-        })
-        .collect();
-    while let Some(id) = stack.pop() {
-        if id == candidate.target {
-            return true;
-        }
-        if !visited.insert(id) {
-            continue;
-        }
-        if let Some(existing) = emitted.get(&id) {
-            for operation in &existing.operations {
-                if let derivation::Operation::Copy(copy) = operation {
-                    stack.push(copy.source);
-                }
-            }
-        }
-    }
-    false
-}
-
-fn owner_targets(owners: &[PreparedOwner], name: &str) -> BTreeSet<PayloadId> {
-    owners
-        .iter()
-        .filter(|owner| owner.name == name)
-        .flat_map(|owner| owner_segments(owner).into_iter().map(|segment| segment.payload))
-        .collect()
-}
-
-fn payload_slice(rank: &PreparedRank, id: PayloadId) -> Result<container::Slice> {
-    rank.payloads
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| invalid("prepared owner names an absent payload"))
-}
-
-/// Plans every rank of a derived deployment against all canonical ranks.
-pub fn plan_deployment(
-    canonical: &[PreparedRank],
-    derived: &[PreparedRank],
-    limits: &derivation::Limits,
-) -> Result<Vec<RankPlan>> {
-    let mut plans = Vec::with_capacity(derived.len());
-    for rank in derived {
-        plans.push(plan_rank_against(canonical, rank, limits)?);
-    }
-    Ok(plans)
-}
-
-fn finish_plan_exceptions(
-    plan: &mut RankPlan,
-    derived: &PreparedRank,
-    canonical: &[PreparedRank],
-    source: &CombineSource,
-    deployment_id: &str,
-    used_paths: &mut BTreeSet<String>,
-    total_operations: &mut usize,
-    total_runs: &mut usize,
-) -> Result<Vec<(PayloadId, crate::core::export::PublishPayload)>> {
-    use crate::core::export::{PublishPayload, pin_file};
-    let mut artifacts = Vec::new();
-    let targets = std::mem::take(&mut plan.targets);
-    for (target, planned) in targets {
-        let Some(target_slice) = derived.payloads.get(&target) else {
-            continue;
-        };
-        if target_slice.len() != planned.length {
-            continue;
-        }
-        let limits = derivation::Limits::default();
-        let target_operations = planned.operations.len().saturating_add(planned.gaps.len());
-        if target_operations > limits.max_operations
-            || planned.gaps.len() > limits.max_runs
-            || total_operations.saturating_add(target_operations) > limits.max_operations
-            || total_runs.saturating_add(planned.gaps.len()) > limits.max_runs
-        {
-            continue;
-        }
-        *total_operations = total_operations.saturating_add(target_operations);
-        *total_runs = total_runs.saturating_add(planned.gaps.len());
-        let raw = unique_staging(&source.scratch.join(format!("exception-{}", plan.rank)), "payload")?;
-        let guard = TempFile::new(&raw);
-        let mut exception = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&raw)
-            .map_err(|e| invalid(format!("create exception payload: {e}")))?;
-        let mut hasher = DigestContext::new(&SHA256);
-        let mut buffer = vec![0u8; 1 << 20];
-        let mut exception_offset = 0u64;
-        let mut exception_ranges = Vec::new();
-        let mut operations = planned.operations;
-        for (destination, length) in &planned.gaps {
-            let mut read = 0u64;
-            while read < *length {
-                let count = (*length - read).min(buffer.len() as u64) as usize;
-                let offset = destination
-                    .checked_add(read)
-                    .ok_or_else(|| invalid("exception source offset overflow"))?;
-                target_slice.read_at(offset, &mut buffer[..count])?;
-                exception.write_all(&buffer[..count]).map_err(|e| invalid(format!("write exception payload: {e}")))?;
-                hasher.update(&buffer[..count]);
-                read += count as u64;
-            }
-            exception_ranges.push((exception_offset, *destination, *length));
-            exception_offset = exception_offset
-                .checked_add(*length)
-                .ok_or_else(|| invalid("exception payload length overflow"))?;
-        }
-        exception.sync_all().map_err(|e| invalid(format!("sync exception payload: {e}")))?;
-        drop(exception);
-        let exception_id = PayloadId::from_digest(hasher.finish());
-        if exception_id == target {
-            continue;
-        }
-        let exception_slice = container::Slice::new(
-            std::sync::Arc::new(File::open(&raw).map_err(|e| invalid(format!("open exception payload: {e}")))?),
-            0,
-            exception_offset,
-        )
-        .map_err(|e| invalid(e.to_string()))?;
-        for (source_offset, destination_offset, contiguous) in exception_ranges {
-            operations.push(derivation::Operation::Copy(derivation::Copy {
-                source: exception_id,
-                source_offset,
-                destination_offset,
-                contiguous,
-                outer: Vec::new(),
-            }));
-        }
-        let recipe = derivation::Derivation {
-            target,
-            length: planned.length,
-            operations,
-        };
-        let mut sources = BTreeMap::new();
-        for operation in &recipe.operations {
-            let derivation::Operation::Copy(copy) = operation else {
-                continue;
-            };
-            if copy.source == exception_id {
-                sources.insert(exception_id, exception_slice.clone());
-            } else if !sources.contains_key(&copy.source) {
-                let Some(slice) = canonical
-                    .iter()
-                    .find_map(|rank| rank.payloads.get(&copy.source).cloned())
-                else {
-                    sources.clear();
-                    break;
-                };
-                sources.insert(copy.source, slice);
-            }
-        }
-        if sources.is_empty()
-            || derivation::validate(&recipe, &limits).is_err()
-            || derivation::verify_output(target_slice, &recipe, &sources, &limits).is_err()
-        {
-            continue;
-        }
-        let hint = semantic_relative(source, target.as_bytes())
-            .and_then(|relative| {
-                relative
-                    .rsplit_once('/')
-                    .map(|(_, name)| name.to_owned())
-                    .or_else(|| Some(relative))
-            })
-            .unwrap_or_else(|| format!("exception-{}", artifacts.len()));
-        let stem = hint.strip_suffix(".safetensors").unwrap_or(&hint);
-        let relative = unique_relative(
-            used_paths,
-            format!("weights/exceptions/{deployment_id}/rank-{}/{stem}-exceptions.safetensors", plan.rank),
-            deployment_id,
-            plan.rank,
-        );
-        let artifact = PublishPayload {
-            role: wire::PayloadRole::Weights,
-            relative,
-            source: pin_file(&raw, exception_offset)
-                .map_err(|e| invalid(e.to_string()))?
-                .into(),
-            id: exception_id,
-            tensor: None,
-        };
-        guard.keep();
-        plan.recipes.insert(format!("{target}"), recipe);
-        artifacts.push((target, artifact));
-    }
-    Ok(artifacts)
-}
-
-fn slice_of(rank: &PreparedRank, source: OwnerSource) -> Result<container::Slice> {
-    let payload = payload_slice(rank, source.payload)?;
-    container::Slice::new(
-        payload.file().clone(),
-        payload
-            .offset()
-            .checked_add(source.offset)
-            .ok_or_else(|| invalid("prepared owner offset overflow"))?,
-        source.nbytes,
-    )
-}
-
-fn candidate_source_offset(candidate: &derivation::Derivation) -> u64 {
-    match candidate.operations.first() {
-        Some(derivation::Operation::Copy(copy)) => copy.source_offset,
-        _ => 0,
-    }
-}
-
-/// Builds a 1-3D copy candidate from declared logical ranges and layout geometry.
-///
-/// Only an exact rectangular subrange of one source tensor is proposed, with the
-/// same packing, shape pieces, strides and no destination padding. The caller
-/// still proves the candidate against real bytes before sharing.
-fn owner_recipe(
-    canonical: &PreparedOwner,
-    derived: &PreparedOwner,
-    base: OwnerSource,
-    target_nbytes: u64,
-) -> Option<derivation::Derivation> {
-    let target = derived.source?;
-    let operations = owner_operations(canonical, derived, base.payload, base.offset, target_nbytes)?;
-    Some(derivation::Derivation {
-        target: target.payload,
-        length: target_nbytes,
-        operations,
-    })
-}
-
-fn owner_operations(
-    canonical: &PreparedOwner,
-    derived: &PreparedOwner,
-    source_payload: PayloadId,
-    source_base_offset: u64,
-    target_nbytes: u64,
-) -> Option<Vec<derivation::Operation>> {
-    if canonical.packing != derived.packing
-        // A declared domain difference (shard-local vs tensor) rules out an affine
-        // candidate at identical geometry. An absent domain stays compatible, so
-        // older catalogs remain derivable; byte identity is unaffected because the
-        // `Identical` payload share is decided before this check.
-        || (!canonical.statistics_domain.is_empty()
-            && !derived.statistics_domain.is_empty()
-            && canonical.statistics_domain != derived.statistics_domain)
-        || canonical.element_bytes != derived.element_bytes
-        || !derived.padding.is_empty()
-        || canonical.sources.len() != 1
-        || derived.sources.len() != 1
-    {
-        return None;
-    }
-    let source = &canonical.sources[0];
-    let target = &derived.sources[0];
-    if source.tensor != target.tensor
-        || source.concatenation_axis != target.concatenation_axis
-        || source.ranges.len() != target.ranges.len()
-        || source.ranges.is_empty()
-        || source.ranges.len() > 3
-    {
-        return None;
-    }
-    let axes = source.ranges.len();
-    if canonical.shape.len() != axes
-        || derived.shape.len() != axes
-        || canonical.stride.len() != axes
-    {
-        return None;
-    }
-    let element = u64::from(derived.element_bytes);
-    let mut delta = [0u64; 3];
-    for index in 0..axes {
-        let (base_begin, base_end) = (source.ranges[index].begin, source.ranges[index].end);
-        let (begin, end) = (target.ranges[index].begin, target.ranges[index].end);
-        if begin < base_begin || end > base_end || begin >= end {
-            return None;
-        }
-        if canonical.shape[index] != base_end - base_begin || derived.shape[index] != end - begin {
-            return None;
-        }
-        delta[index] = begin - base_begin;
-    }
-    let mut source_offset = source_base_offset;
-    for index in 0..axes {
-        source_offset = source_offset.checked_add(
-            delta[index]
-                .checked_mul(canonical.stride[index])?
-                .checked_mul(element)?,
-        )?;
-    }
-    let contiguous = derived.shape[axes - 1].checked_mul(element)?;
-    let mut destination_stride = contiguous;
-    let mut outer = Vec::new();
-    for index in (0..axes - 1).rev() {
-        outer.push(derivation::Axis {
-            count: derived.shape[index],
-            source_stride: canonical.stride[index].checked_mul(element)?,
-            destination_stride,
-        });
-        destination_stride = destination_stride.checked_mul(derived.shape[index])?;
-    }
-    if destination_stride != target_nbytes {
-        return None;
-    }
-    Some(vec![derivation::Operation::Copy(derivation::Copy {
-        source: source_payload,
-        source_offset,
-        destination_offset: 0,
-        contiguous,
-        outer,
-    })])
-}
-
-/// Adds deployment-scoped payload descriptors for Engram planes and every
-/// derivation-copy source reachable from the deployment payloads, then re-signs
-/// the affected envelope bodies.
-///
-/// `publish` installs deployment-scoped payloads once for the canonical
-/// deployment. Every other deployment references those payload identities and
-/// must authenticate the descriptors in its own signed body; a descriptor is
-/// therefore added to each deployment that consumes it, not inferred from the
-/// core-wide catalog or another deployment's signature.
-fn inject_dependency_descriptors(
-    staging: &Path,
-    key: &ring::signature::Ed25519KeyPair,
-    core_id: [u8; 32],
-    public_key: [u8; 32],
-    recipes: &[derivation::Derivation],
-) -> Result<()> {
-    inject_dependency_descriptors_with_limit(
-        staging,
-        key,
-        core_id,
-        public_key,
-        recipes,
-        schema::MAX_ENVELOPE,
-    )
-}
-
-fn inject_dependency_descriptors_with_limit(
-    staging: &Path,
-    key: &ring::signature::Ed25519KeyPair,
-    core_id: [u8; 32],
-    public_key: [u8; 32],
-    recipes: &[derivation::Derivation],
-    inline_limit: usize,
-) -> Result<()> {
-    let metadata = Metadata::open(staging)?;
-    let envelope = protection::envelope(&metadata.envelope)?;
-    let body_store = metadata.body_store();
-    let mut core = wire::CoreBody::decode(envelope.core_body.as_slice())
-        .map_err(|e| invalid(format!("invalid core body: {e}")))?;
-    let mut catalog = schema::validate_core(&core)?;
-    // Source descriptors may live in any deployment or rank body. Decode and
-    // index every body once (resolving externalized bodies via `body_store`) so
-    // dependency injection cannot depend on body ordering or inline storage.
-    let mut deployments: Vec<(u32, wire::DeploymentBody)> =
-        Vec::with_capacity(envelope.deployments.len());
-    for (position, signed) in envelope.deployments.iter().enumerate() {
-        let raw = protection::read_deployment_body(signed, Some(body_store.as_ref()))?;
-        let body = wire::DeploymentBody::decode(raw.as_ref())
-            .map_err(|e| invalid(format!("invalid deployment body: {e}")))?;
-        catalog.insert_all(&body.payloads)?;
-        deployments.push((position as u32, body));
-    }
-    let mut ranks_by_deployment: BTreeMap<u32, Vec<wire::RankBody>> = BTreeMap::new();
-    for rank in &envelope.ranks {
-        let raw = protection::read_rank_body(rank, Some(body_store.as_ref()))?;
-        let body = crate::core::schema::wire::RankBody::decode(raw.as_ref())
-            .map_err(|e| invalid(format!("invalid rank body: {e}")))?;
-        catalog.insert_all(&body.payloads)?;
-        ranks_by_deployment
-            .entry(rank.deployment)
-            .or_default()
-            .push(body);
-    }
-    let mut bodies: Vec<(u32, Vec<u8>)> = Vec::with_capacity(deployments.len());
-    for (position, mut body) in deployments {
-        if let Some(engram) = &body.engram {
-            for id in engram_payload_ids(engram) {
-                if body.payloads.iter().any(|descriptor| descriptor.id == id) {
-                    continue;
-                }
-                let nbytes = catalog.length(&id)?;
-                body.payloads.push(wire::PayloadDescriptor {
-                    id: id.clone(),
-                    nbytes,
-                });
-            }
-        }
-        if !recipes.is_empty() {
-            let mut by_target: BTreeMap<PayloadId, &derivation::Derivation> = BTreeMap::new();
-            for recipe in recipes {
-                by_target.insert(recipe.target, recipe);
-            }
-            let mut targets: BTreeSet<Vec<u8>> = body.payloads.iter().map(|d| d.id.clone()).collect();
-            if let Some(ranks) = ranks_by_deployment.get(&position) {
-                for rank_body in ranks {
-                    targets.extend(rank_body.payloads.iter().map(|d| d.id.clone()));
-                }
-            }
-            let mut pending: Vec<Vec<u8>> = targets.into_iter().collect();
-            let mut present: BTreeSet<Vec<u8>> = body.payloads.iter().map(|d| d.id.clone()).collect();
-            while let Some(id) = pending.pop() {
-                let target = PayloadId::from_bytes(id.as_slice().try_into().map_err(|_| invalid("payload id must be 32 bytes"))?);
-                let Some(recipe) = by_target.get(&target) else { continue };
-                for operation in &recipe.operations {
-                    let derivation::Operation::Copy(copy) = operation else { continue };
-                    let source = copy.source.as_bytes().to_vec();
-                    if present.insert(source.clone()) {
-                        body.payloads.push(wire::PayloadDescriptor { nbytes: catalog.length(&source)?, id: source.clone() });
-                        pending.push(source);
-                    }
-                }
-            }
-        }
-        schema::validate_deployment(&body, &mut catalog)?;
-        let encoded = wire::DeploymentBody::encode_to_vec(&body);
-        bodies.push((position, encoded));
-    }
-    let signed = protection::sign_rewritten_envelope_with_limit(
-        &mut core,
-        bodies,
-        &envelope,
-        Some(body_store.as_ref()),
-        public_key,
-        core_id,
-        key,
-        inline_limit,
-    )?;
-    let primary = staging.join("model.safetensors");
-    let temporary = unique_staging(&primary, "manifest")?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|e| invalid(format!("create rewritten manifest: {e}")))?;
-    let guard = TempFile::new(&temporary);
-    let mut writer = Writer::new(file, metadata.primary().format())?;
-    for name in metadata.primary().tensor_names() {
-        if name.starts_with(container::ALIGNMENT_PREFIX)
-            || name.starts_with(reader::EXTERNAL_BODY_PREFIX)
-            || name == reader::MANIFEST
-        {
-            continue;
-        }
-        let slice = metadata.primary().tensor(name)?;
-        writer.add(name, slice.len(), Source::Slice(slice))?;
-    }
-    writer.add(
-        reader::MANIFEST,
-        signed.manifest.len() as u64,
-        Source::Bytes(signed.manifest),
-    )?;
-    for (sha256, bytes) in signed.external_bodies {
-        let name = reader::external_body_tensor(&sha256);
-        writer.add(&name, bytes.len() as u64, Source::Bytes(bytes))?;
-    }
-    writer.finish()?;
-    drop(metadata);
-    container::sync_file(&temporary)
-        .map_err(|e| invalid(format!("sync rewritten manifest: {e}")))?;
-    fs::rename(&temporary, &primary)
-        .map_err(|e| invalid(format!("publish rewritten manifest: {e}")))?;
-    guard.keep();
-    sync_parent(&primary)?;
-    Ok(())
-}
-
-fn engram_payload_ids(engram: &wire::Engram) -> Vec<Vec<u8>> {
-    let mut ids = Vec::new();
-    for table in &engram.tables {
-        for plane in [&table.weights, &table.scales] {
-            if let Some(use_) = plane
-                && let Some(slice) = &use_.slice
-            {
-                ids.push(slice.payload_id.clone());
-            }
-        }
-        for shard in &table.shards {
-            for plane in [&shard.weights, &shard.scales] {
-                if let Some(use_) = plane
-                    && let Some(slice) = &use_.slice
-                {
-                    ids.push(slice.payload_id.clone());
-                }
-            }
-        }
-    }
-    ids
-}
-
-/// Replaces installed target payloads with signed-target derivation recipes.
-///
-/// Every recipe is proven byte-for-byte against the installed target before its
-/// file and location are removed. The primary is rewritten in place so the
-/// downstream acquisition step can materialize the target from canonical
-/// payloads and verify it against the signed identity. Materialization yields
-/// raw payload bytes; the acquisition layer installs that output as the payload
-/// object (or companion payload tensor), not as a safetensors container.
-pub fn emit_derivations(
-    directory: &Path,
-    recipes: &[derivation::Derivation],
-    limits: &derivation::Limits,
-) -> Result<usize> {
-    if recipes.is_empty() {
-        return Ok(0);
-    }
-    let _lock = lock_core(directory)?;
-    let metadata = Metadata::open(directory)?;
-    let verified = Verified::open(directory, None)?;
-    // Emission may target payloads that no initializer consumes yet; inspect
-    // every installed location rather than only the current consumer closure.
-    let all_ids: Vec<&[u8]> = metadata
-        .locations
-        .locations
-        .iter()
-        .map(|location| location.payload_id.as_slice())
-        .collect();
-    let files = metadata.payloads(&verified.catalog, all_ids)?;
-    files.verify()?;
-    let mut merged: BTreeMap<[u8; 32], derivation::Derivation> = BTreeMap::new();
-    if let Some(set) = &metadata.derivations {
-        for recipe in derivation::from_wire(set, &verified.catalog, limits)? {
-            merged.insert(*recipe.target.as_bytes(), recipe);
-        }
-    }
-    let mut fresh: BTreeSet<[u8; 32]> = BTreeSet::new();
-    for recipe in recipes {
-        let key = *recipe.target.as_bytes();
-        match merged.get(&key) {
-            Some(previous) if previous != recipe => {
-                return Err(invalid("conflicting derivations for one target"));
-            }
-            Some(_) => continue,
-            None => {
-                if files.get(recipe.target.as_bytes()).is_err() {
-                    return Err(invalid("derivation target is not an installed payload"));
-                }
-                merged.insert(key, recipe.clone());
-                fresh.insert(key);
-            }
-        }
-    }
-    if fresh.is_empty() {
-        return Ok(0);
-    }
-    let merged_recipes: Vec<derivation::Derivation> = merged.values().cloned().collect();
-    derivation::validate_set(&merged_recipes, limits)?;
-    derivation::validate_against_catalog(&merged_recipes, &verified.catalog, limits)?;
-
-    let primary_path = directory.join("model.safetensors");
-    let scratch = unique_staging(&primary_path, "materialize")?;
-    fs::create_dir(&scratch).map_err(|e| invalid(format!("create derivation scratch: {e}")))?;
-    let _scratch_guard = TempDirectory(scratch.clone());
-    let mut cache: BTreeMap<[u8; 32], container::Slice> = BTreeMap::new();
-    let mut visiting: BTreeSet<[u8; 32]> = BTreeSet::new();
-    for recipe in merged.values() {
-        if !fresh.contains(recipe.target.as_bytes()) {
-            continue;
-        }
-        let target = files
-            .get(recipe.target.as_bytes())
-            .map_err(|_| invalid("derivation target is not an installed payload"))?;
-        if target.len() != recipe.length {
-            return Err(invalid("derivation target length differs from its payload"));
-        }
-        let sources = recipe_sources(
-            recipe,
-            &scratch,
-            &files,
-            &merged,
-            &verified.catalog,
-            &mut cache,
-            &mut visiting,
-            limits,
-        )?;
-        derivation::verify_output(target, recipe, &sources, limits)?;
-    }
-    drop(cache);
-    drop(_scratch_guard);
-
-    let set = wire::DerivationSet {
-        version: derivation::DERIVATION_VERSION,
-        derivations: merged.values().map(wire_derivation).collect(),
-    };
-    let removed: BTreeSet<Vec<u8>> = fresh.iter().map(|id| id.to_vec()).collect();
-    let remaining_locations: Vec<wire::PayloadLocation> = metadata
-        .locations
-        .locations
-        .iter()
-        .filter(|location| !removed.contains(&location.payload_id))
-        .cloned()
-        .collect();
-    let referenced_repos: BTreeSet<u32> = remaining_locations
-        .iter()
-        .filter_map(|location| {
-            (location.external_repository_id != 0).then_some(location.external_repository_id)
-        })
-        .collect();
-    let locations = wire::LocationSet {
-        version: schema::FORMAT_VERSION,
-        locations: remaining_locations,
-        available_deployments: metadata.locations.available_deployments.clone(),
-        external_repositories: metadata
-            .locations
-            .external_repositories
-            .iter()
-            .filter(|hint| referenced_repos.contains(&hint.id))
-            .cloned()
-            .collect(),
-    };
-    schema::validate_locations(&locations)?;
-    let encoded_locations = locations.encode_to_vec();
-
-    let primary = directory.join("model.safetensors");
-    let staging = unique_staging(&primary, "derivations")?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staging)
-        .map_err(|e| invalid(format!("create rewritten primary: {e}")))?;
-    let guard = TempFile::new(&staging);
-    let mut writer = Writer::new(file, metadata.primary().format())?;
-    for name in metadata.primary().tensor_names() {
-        if name == reader::LOCATIONS
-            || name == reader::DERIVATIONS
-            || name.starts_with(container::ALIGNMENT_PREFIX)
-        {
-            continue;
-        }
-        let slice = metadata.primary().tensor(name)?;
-        writer.add(name, slice.len(), Source::Slice(slice))?;
-    }
-    writer.add(
-        reader::LOCATIONS,
-        encoded_locations.len() as u64,
-        Source::Bytes(encoded_locations),
-    )?;
-    let encoded_derivations = set.encode_to_vec();
-    writer.add(
-        reader::DERIVATIONS,
-        encoded_derivations.len() as u64,
-        Source::Bytes(encoded_derivations),
-    )?;
-    writer.finish()?;
-    container::sync_file(&staging)
-        .map_err(|e| invalid(format!("sync rewritten primary: {e}")))?;
-    fs::rename(&staging, &primary)
-        .map_err(|e| invalid(format!("publish rewritten primary: {e}")))?;
-    guard.keep();
-    sync_parent(&primary)?;
-    // Only after the index no longer references them are the derived payload
-    // files removed; a leftover file is unreferenced, never a dangling location.
-    let still_referenced: BTreeSet<&String> = locations
-        .locations
-        .iter()
-        .map(|location| &location.file)
-        .filter(|file| !file.is_empty())
-        .collect();
-    let mut cleanup_error = None;
-    for location in &metadata.locations.locations {
-        if removed.contains(&location.payload_id)
-            && !location.file.is_empty()
-            && !still_referenced.contains(&location.file)
-        {
-            let path = directory.join(&location.file);
-            if path.exists()
-                && let Err(error) = fs::remove_file(&path)
-                && cleanup_error.is_none()
-            {
-                cleanup_error = Some(invalid(format!("remove derived payload: {error}")));
-            }
-        }
-    }
-    // The rewritten core must still present a complete selected closure; a
-    // leftover file is unreferenced and harmless, so validation runs either way.
-    Verified::open(directory, None)?;
-    if let Some(error) = cleanup_error {
-        return Err(error);
-    }
-    Ok(fresh.len())
-}
-
-fn recipe_sources(
-    recipe: &derivation::Derivation,
-    scratch: &Path,
-    files: &reader::PayloadFiles,
-    merged: &BTreeMap<[u8; 32], derivation::Derivation>,
-    catalog: &Catalog,
-    cache: &mut BTreeMap<[u8; 32], container::Slice>,
-    visiting: &mut BTreeSet<[u8; 32]>,
-    limits: &derivation::Limits,
-) -> Result<BTreeMap<PayloadId, container::Slice>> {
-    let mut sources = BTreeMap::new();
-    for operation in &recipe.operations {
-        if let derivation::Operation::Copy(copy) = operation {
-            let slice = resolve_source(
-                copy.source,
-                scratch,
-                files,
-                merged,
-                catalog,
-                cache,
-                visiting,
-                limits,
-            )?;
-            sources.insert(copy.source, slice);
-        }
-    }
-    Ok(sources)
-}
-
-fn resolve_source(
-    id: PayloadId,
-    scratch: &Path,
-    files: &reader::PayloadFiles,
-    merged: &BTreeMap<[u8; 32], derivation::Derivation>,
-    catalog: &Catalog,
-    cache: &mut BTreeMap<[u8; 32], container::Slice>,
-    visiting: &mut BTreeSet<[u8; 32]>,
-    limits: &derivation::Limits,
-) -> Result<container::Slice> {
-    if let Some(slice) = cache.get(id.as_bytes()) {
-        return Ok(slice.clone());
-    }
-    if let Ok(slice) = files.get(id.as_bytes()) {
-        cache.insert(*id.as_bytes(), slice.clone());
-        return Ok(slice.clone());
-    }
-    let recipe = merged
-        .get(id.as_bytes())
-        .ok_or_else(|| invalid("derivation source is neither located nor derivable"))?;
-    if !visiting.insert(*id.as_bytes()) {
-        return Err(invalid("derivation dependency cycle"));
-    }
-    if catalog.length(id.as_bytes())? != recipe.length {
-        return Err(invalid(
-            "derivation source length differs from its descriptor",
-        ));
-    }
-    let sources = recipe_sources(
-        recipe, scratch, files, merged, catalog, cache, visiting, limits,
-    )?;
-    let path = scratch.join(format!("{}.bin", hex(id.as_bytes())));
-    let _ = fs::remove_file(&path);
-    derivation::materialize(&path, recipe, &sources, limits)?;
-    let file = std::sync::Arc::new(
-        File::open(&path).map_err(|e| invalid(format!("open materialized payload: {e}")))?,
-    );
-    let slice = container::Slice::new(file, 0, recipe.length)?;
-    visiting.remove(id.as_bytes());
-    cache.insert(*id.as_bytes(), slice.clone());
-    Ok(slice)
-}
-
-fn wire_derivation(recipe: &derivation::Derivation) -> wire::Derivation {
-    wire::Derivation {
-        target_payload_id: recipe.target.as_bytes().to_vec(),
-        operations: recipe
-            .operations
-            .iter()
-            .map(|operation| {
-                let operation = match operation {
-                    derivation::Operation::Copy(copy) => {
-                        wire::derivation_operation::Operation::Copy(wire::DerivationCopy {
-                            source_payload_id: copy.source.as_bytes().to_vec(),
-                            source_offset: copy.source_offset,
-                            destination_offset: copy.destination_offset,
-                            contiguous_bytes: copy.contiguous,
-                            extents: copy.outer.iter().map(|axis| axis.count).collect(),
-                            source_strides: copy
-                                .outer
-                                .iter()
-                                .map(|axis| axis.source_stride)
-                                .collect(),
-                            destination_strides: copy
-                                .outer
-                                .iter()
-                                .map(|axis| axis.destination_stride)
-                                .collect(),
-                        })
-                    }
-                    derivation::Operation::Fill(fill) => {
-                        wire::derivation_operation::Operation::Fill(wire::DerivationFill {
-                            destination_offset: fill.destination_offset,
-                            byte_length: fill.length,
-                            pattern: fill.pattern.clone(),
-                        })
-                    }
-                };
-                wire::DerivationOperation {
-                    operation: Some(operation),
-                }
-            })
-            .collect(),
-    }
-}
-
 struct TempDirectory(PathBuf);
 
 impl Drop for TempDirectory {
@@ -2714,63 +942,6 @@ impl Drop for TempFile {
             let _ = fs::remove_file(&self.path);
         }
     }
-}
-
-struct CoreLock {
-    _file: File,
-}
-
-#[cfg(unix)]
-impl Drop for CoreLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-fn lock_core(directory: &Path) -> Result<CoreLock> {
-    // Cross-version conversion writers synchronize through this same lock path.
-    let path = directory.join(".flare-package.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .map_err(|e| invalid(format!("open core lock: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(invalid(format!(
-                "lock core: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
-        use windows_sys::Win32::System::IO::OVERLAPPED;
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        if unsafe {
-            LockFileEx(
-                file.as_raw_handle().cast(),
-                LOCKFILE_EXCLUSIVE_LOCK,
-                0,
-                u32::MAX,
-                u32::MAX,
-                &mut overlapped,
-            )
-        } == 0
-        {
-            return Err(invalid(format!(
-                "lock core: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-    }
-    Ok(CoreLock { _file: file })
 }
 
 #[cfg(unix)]
@@ -2830,9 +1001,10 @@ pub struct CombineRequest<'a> {
 
 /// Re-signs one payload core under a fresh core identity.
 ///
-/// Source publisher acceptance and target publisher identity are separate. Executables
-/// are authenticated, decoded, and recompressed; decoded bytes and execution semantics
-/// are preserved.
+/// Source publisher acceptance and target publisher identity are separate.
+/// Compressed executable companions are preserved verbatim without
+/// recompression while authenticating every `chunk_sha256` commitment and
+/// verifying single-frame zstd decodability and `decoded_nbytes`.
 pub fn promote(
     source: &Path,
     output: &Path,
@@ -2842,32 +1014,50 @@ pub fn promote(
     target_publisher: Option<&TargetPublisher>,
     key: &ring::signature::Ed25519KeyPair,
 ) -> Result<crate::core::export::Published> {
-    let sources = [source.to_path_buf()];
-    combine(&CombineRequest {
-        sources: &sources,
+    promote_with(
+        source,
         output,
         publishers,
         accepted,
         target_accepted,
         target_publisher,
         key,
-    })
+        &StartupProgress::silent(),
+    )
+}
+
+/// Re-signs a payload core under a fresh identity, reporting source
+/// verification, payload installation/verification, and publication phases to
+/// `progress`.
+#[allow(clippy::too_many_arguments)]
+pub fn promote_with(
+    source: &Path,
+    output: &Path,
+    publishers: &[crate::runtime_core::Publisher],
+    accepted: &str,
+    target_accepted: &str,
+    target_publisher: Option<&TargetPublisher>,
+    key: &ring::signature::Ed25519KeyPair,
+    progress: &StartupProgress,
+) -> Result<crate::core::export::Published> {
+    let sources = [source.to_path_buf()];
+    combine_with(
+        &CombineRequest {
+            sources: &sources,
+            output,
+            publishers,
+            accepted,
+            target_accepted,
+            target_publisher,
+            key,
+        },
+        progress,
+    )
 }
 
 struct CombineDeployment {
     body: wire::DeploymentBody,
     ranks: Vec<wire::RankBody>,
-}
-
-struct CombineSource {
-    metadata: Metadata,
-    core: wire::CoreBody,
-    deployments: Vec<CombineDeployment>,
-    catalog: Catalog,
-    authorized: Vec<protection::AuthorizedCore>,
-    scratch: PathBuf,
-    /// Payloads materialized from an input core's own derivations.
-    extra: BTreeMap<Vec<u8>, container::Slice>,
 }
 
 /// Compare the semantic identity of independently exported Engram catalogs.
@@ -2951,710 +1141,61 @@ fn rebuild_compatible(
     crate::runtime_core::compatible_for_combine(a.as_ref(), b.as_ref())
 }
 
-/// Combines independently prepared TP cores into one signed core.
-///
-/// Every deployment of every source is preserved. Sources must agree on model
-/// identity, hardware identity, frontend settings, sampling defaults, publisher
-/// identity, Engram semantics, and semantic rebuild inputs; each deployment
-/// retains its own deployment-scoped payloads, while tensor-parallel size and
-/// capacity choices may differ. Executables are authenticated, decoded, and
-/// recompressed; bodies are signed under a fresh core identity. Source
-/// acceptance must match the signed publisher namespace. Derived initializers keep their signed target
-/// ids and derivations are emitted where the planner proved canonical bytes.
+/// Combines independently prepared cores into one signed directory core by
+/// deduplicating shared companion payloads by `PayloadId` SHA-256 without
+/// synthesizing derivations.
 pub fn combine(request: &CombineRequest<'_>) -> Result<crate::core::export::Published> {
-    use crate::core::export::{
-        self, Destination, PublishDeployment, PublishPayload, PublishRequest,
-    };
-    use ring::signature::KeyPair;
+    assemble_deployments_with(request, &StartupProgress::silent())
+}
 
-    if request.sources.is_empty() {
-        return Err(invalid("combine requires at least one prepared core"));
-    }
-    // Keep every created source scratch owned by an RAII guard. The guards are
-    // declared before `sources` so Windows drops source slices before removing
-    // their files, including on an early error in a later source.
-    let mut source_scratch_guards = Vec::with_capacity(request.sources.len());
-    let mut sources = Vec::with_capacity(request.sources.len());
-    for (index, path) in request.sources.iter().enumerate() {
-        let metadata = Metadata::open(path)?;
-        let envelope = protection::envelope(&metadata.envelope)?;
-        if envelope.deployments.is_empty() {
-            return Err(invalid("source core has no prepared deployment"));
-        }
-        let mut deployments = Vec::with_capacity(envelope.deployments.len());
-        let mut authorized = Vec::with_capacity(envelope.deployments.len());
-        let mut core: Option<wire::CoreBody> = None;
-        let mut catalog = Catalog::new();
-        for deployment in 0..envelope.deployments.len() {
-            let verified = protection::verify_metadata(
-                &metadata,
-                request.publishers,
-                protection::Selection::Deployment {
-                    deployment,
-                    rank: None,
-                },
-            )?;
-            if core.is_none() {
-                core = Some(verified.core().clone());
-                catalog.insert_all(&verified.core().payloads)?;
-            }
-            let body = verified
-                .deployment()
-                .cloned()
-                .ok_or_else(|| invalid("source core has no prepared deployment"))?;
-            catalog.insert_all(&body.payloads)?;
-            let ranks = verified.ranks().to_vec();
-            for rank in &ranks {
-                catalog.insert_all(&rank.payloads)?;
-            }
-            authorized.push(verified.authorize(request.accepted)?);
-            deployments.push(CombineDeployment { body, ranks });
-        }
-        let scratch = unique_staging(request.output, &format!("source-{index}"))?;
-        fs::create_dir(&scratch).map_err(|e| invalid(format!("create combine staging: {e}")))?;
-        let source_scratch_guard = TempDirectory(scratch.clone());
-        let mut extra: BTreeMap<Vec<u8>, container::Slice> = BTreeMap::new();
-        if let Some(set) = &metadata.derivations {
-            let limits = derivation::Limits::default();
-            let recipes = derivation::from_wire(set, &catalog, &limits)?;
-            let order = derivation::order(&recipes, &limits)?;
-            let located: BTreeSet<Vec<u8>> = metadata
-                .locations
-                .locations
-                .iter()
-                .map(|location| location.payload_id.clone())
-                .collect();
-            for position in order {
-                let recipe = &recipes[position];
-                if located.contains(&recipe.target.as_bytes().to_vec()) {
-                    continue;
-                }
-                let mut sources = BTreeMap::new();
-                let mut missing = BTreeSet::new();
-                for operation in &recipe.operations {
-                    let derivation::Operation::Copy(copy) = operation else {
-                        continue;
-                    };
-                    if let Some(slice) = extra.get(&copy.source.as_bytes().to_vec()) {
-                        sources.insert(copy.source, slice.clone());
-                    } else {
-                        missing.insert(copy.source);
-                    }
-                }
-                if !missing.is_empty() {
-                    let files = metadata.payloads(
-                        &catalog,
-                        missing.iter().map(|id| id.as_bytes().as_slice()),
-                    )?;
-                    files.verify()?;
-                    for id in missing {
-                        sources.insert(id, files.get(id.as_bytes())?.clone());
-                    }
-                }
-                if catalog.length(recipe.target.as_bytes())? != recipe.length {
-                    return Err(invalid(
-                        "derivation target length differs from its descriptor",
-                    ));
-                }
-                let path = scratch.join(format!("derived-{}.bin", hex(recipe.target.as_bytes())));
-                derivation::materialize(&path, recipe, &sources, &limits)?;
-                let file = std::sync::Arc::new(
-                    File::open(&path)
-                        .map_err(|e| invalid(format!("open materialized payload: {e}")))?,
-                );
-                extra.insert(
-                    recipe.target.as_bytes().to_vec(),
-                    container::Slice::new(file, 0, recipe.length)?,
-                );
-            }
-        }
-        sources.push(CombineSource {
-            metadata,
-            core: core.ok_or_else(|| invalid("source core has no body"))?,
-            deployments,
-            catalog,
-            authorized,
-            scratch,
-            extra,
-        });
-        source_scratch_guards.push(source_scratch_guard);
-    }
-    let result = (|| {
-        let mut deployment_ids = BTreeSet::new();
-        let mut entries: Vec<(usize, usize, u32, bool, bool, bool)> = Vec::new();
-        for (source_index, source) in sources.iter().enumerate() {
-            for (deployment_index, deployment) in source.deployments.iter().enumerate() {
-                if !deployment_ids.insert(deployment.body.deployment_id.clone()) {
-                    return Err(invalid("source cores repeat one deployment id"));
-                }
-                let tp = if deployment.body.tensor_parallel == 0 {
-                    deployment.ranks.len() as u32
-                } else {
-                    deployment.body.tensor_parallel
-                };
-                let has_device_pool = deployment.ranks.iter().any(|r| {
-                    r.allocations.iter().any(|a| {
-                        a.sizing
-                            .as_ref()
-                            .is_some_and(|s| s.capacity == runtime::Capacity::DevicePool as i32)
-                    })
-                });
-                let has_async_transfers = deployment.ranks.iter().any(|r| {
-                    r.execution
-                        .as_ref()
-                        .is_some_and(|e| !e.async_transfers.is_empty())
-                });
-                let has_external_extents = deployment.ranks.iter().any(|r| {
-                    !r.external_extents.is_empty()
-                        || r.execution.as_ref().is_some_and(|e| {
-                            e.async_transfers.iter().any(|c| !c.extents.is_empty())
-                        })
-                });
-                entries.push((
-                    source_index,
-                    deployment_index,
-                    tp,
-                    has_external_extents,
-                    has_async_transfers,
-                    has_device_pool,
-                ));
-            }
-        }
-        entries.sort_by_key(
-            |(source, deployment, tp, has_extents, has_async, has_pool)| {
-                (*tp, *has_extents, *has_async, *has_pool, *source, *deployment)
-            },
-        );
-        let (canonical_source_index, canonical_deployment_index, canonical_tp, _, _, _) = entries[0];
-        if canonical_tp == 0 {
-            return Err(invalid("source deployment has no tensor-parallel size"));
-        }
-        let canonical_source = &sources[canonical_source_index];
-        let canonical_deployment = &canonical_source.deployments[canonical_deployment_index];
-        for (source_index, source) in sources.iter().enumerate() {
-            if source.core.model_identity != canonical_source.core.model_identity
-                || source.core.hardware_identity != canonical_source.core.hardware_identity
-                || source.core.frontend != canonical_source.core.frontend
-                || source.core.sampling_defaults != canonical_source.core.sampling_defaults
-                || source.core.publisher != canonical_source.core.publisher
-                || source.core.assets != canonical_source.core.assets
+/// Combines or promotes one or more payload cores under a fresh identity,
+/// reporting source verification, payload installation/verification, and
+/// publication phases to `progress` without synthesizing derivations.
+pub fn combine_with(
+    request: &CombineRequest<'_>,
+    progress: &StartupProgress,
+) -> Result<crate::core::export::Published> {
+    assemble_deployments_with(request, progress)
+}
+
+fn engram_payload_ids(engram: &wire::Engram) -> Vec<Vec<u8>> {
+    let mut ids = Vec::new();
+    for table in &engram.tables {
+        for plane in [&table.weights, &table.scales] {
+            if let Some(use_) = plane
+                && let Some(slice) = &use_.slice
             {
-                return Err(invalid(
-                    "source cores do not describe the same prepared model",
-                ));
+                ids.push(slice.payload_id.clone());
             }
-            for (deployment_index, deployment) in source.deployments.iter().enumerate() {
-                if !deployment_preparation_compatible(
-                    &deployment.body,
-                    &canonical_deployment.body,
-                )? {
-                    return Err(invalid(
-                        "source deployments disagree on checkpoint or preparation semantics",
-                    ));
-                }
-                engram_semantics_compatible(
-                    canonical_deployment.body.engram.as_ref(),
-                    deployment.body.engram.as_ref(),
-                )?;
-                let _ = deployment_index;
-            }
-            let _ = source_index;
         }
-        // Derivation planning reads canonical bytes only when another deployment
-        // is compared against them. A single deployment's payloads are hashed
-        // once, when publication installs them.
-        let canonical_prepared = combine_prepared_ranks(
-            &request.sources[canonical_source_index],
-            sources[canonical_source_index].authorized[canonical_deployment_index].verified(),
-            if entries.len() > 1 { SourceVerification::Hash } else { SourceVerification::Defer },
-        )?;
-        let canonical_entry = (canonical_source_index, canonical_deployment_index);
-        let mut deployments = Vec::with_capacity(entries.len());
-        let mut deployment_positions: BTreeMap<String, usize> = BTreeMap::new();
-        let mut used_paths = BTreeSet::new();
-        let mut emitted: BTreeMap<PayloadId, derivation::Derivation> = BTreeMap::new();
-        let mut conflicting: BTreeSet<PayloadId> = BTreeSet::new();
-        let mut imported_derivations: Vec<derivation::Derivation> = Vec::new();
-        let mut total_exception_operations = 0usize;
-        let mut total_exception_runs = 0usize;
-        let mut exception_targets: BTreeMap<PayloadId, PayloadId> = BTreeMap::new();
-        for source in &sources {
-            if let Some(set) = &source.metadata.derivations {
-                for recipe in
-                    derivation::from_wire(set, &source.catalog, &derivation::Limits::default())?
+        for shard in &table.shards {
+            for plane in [&shard.weights, &shard.scales] {
+                if let Some(use_) = plane
+                    && let Some(slice) = &use_.slice
                 {
-                    imported_derivations.push(recipe);
+                    ids.push(slice.payload_id.clone());
                 }
             }
         }
-        for (source_index, deployment_index, _, _, _, _) in entries {
-            let source = &sources[source_index];
-            let deployment = &source.deployments[deployment_index];
-            let canonical_ref = if (source_index, deployment_index) == canonical_entry {
-                None
-            } else {
-                Some(canonical_source)
-            };
-            let independent = if canonical_ref.is_none() {
-                None
-            } else {
-                Some(combine_prepared_ranks(
-                    &request.sources[source_index],
-                    source.authorized[deployment_index].verified(),
-                    SourceVerification::Hash,
-                )?)
-            };
-            let prepared = independent.as_ref().unwrap_or(&canonical_prepared);
-            let owner_names: BTreeMap<Vec<u8>, String> = prepared
-                .iter()
-                .flat_map(|rank| rank.owners.iter())
-                .filter_map(|owner| {
-                    owner
-                        .source
-                        .map(|source| (source.payload.as_bytes().to_vec(), owner.name.clone()))
-                })
-                .collect();
-            let mut plans = if canonical_ref.is_none() {
-                Vec::new()
-            } else {
-                plan_deployment(
-                    &canonical_prepared,
-                    &prepared,
-                    &derivation::Limits::default(),
-                )?
-            };
-            let mut exception_payloads: BTreeMap<u32, Vec<(PayloadId, crate::core::export::PublishPayload)>> = BTreeMap::new();
-            for plan in &mut plans {
-                let Some(derived_rank) = prepared.iter().find(|rank| rank.rank == plan.rank) else {
-                    continue;
-                };
-                let exceptions = finish_plan_exceptions(
-                    plan,
-                    derived_rank,
-                    &canonical_prepared,
-                    source,
-                    &deployment.body.deployment_id,
-                    &mut used_paths,
-                    &mut total_exception_operations,
-                    &mut total_exception_runs,
-                )?;
-                if !exceptions.is_empty() {
-                    for (target, payload) in &exceptions {
-                        exception_targets.insert(payload.id, *target);
-                    }
-                    exception_payloads.insert(plan.rank, exceptions);
-                }
-            }
-            for plan in &plans {
-                for recipe in plan.recipes.values() {
-                    let Some(length) = source.catalog.length(recipe.target.as_bytes()).ok() else {
-                        continue;
-                    };
-                    if length != recipe.length {
-                        continue;
-                    }
-                    if derivation_uses_target(recipe) {
-                        continue;
-                    }
-                    match emitted.get(&recipe.target) {
-                        Some(previous) if previous != recipe => {
-                            conflicting.insert(recipe.target);
-                        }
-                        Some(_) => {}
-                        None => {
-                            if derivation_introduces_cycle(&emitted, recipe) {
-                                conflicting.insert(recipe.target);
-                            } else {
-                                emitted.insert(recipe.target, recipe.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            let mut recipe_sources: BTreeSet<PayloadId> = BTreeSet::new();
-            for plan in &plans {
-                for recipe in plan.recipes.values() {
-                    for operation in &recipe.operations {
-                        if let derivation::Operation::Copy(copy) = operation {
-                            recipe_sources.insert(copy.source);
-                        }
-                    }
-                }
-            }
-            let mut publishes =
-                Vec::with_capacity(source.deployments[deployment_index].ranks.len());
-            for rank in &deployment.ranks {
-                let plan = plans.iter().find(|plan| plan.rank == rank.rank);
-                let plan_sources: BTreeSet<PayloadId> = plan
-                    .map(|plan| {
-                        plan.recipes
-                            .values()
-                            .flat_map(|recipe| &recipe.operations)
-                            .filter_map(|operation| match operation {
-                                derivation::Operation::Copy(copy) => Some(copy.source),
-                                derivation::Operation::Fill(_) => None,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_else(|| recipe_sources.clone());
-                let exceptions = exception_payloads
-                    .remove(&rank.rank)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(_, payload)| payload)
-                    .collect();
-                publishes.push(publish_rank(
-                    source,
-                    canonical_ref,
-                    &source.authorized[deployment_index],
-                    rank,
-                    &plan_sources,
-                    &owner_names,
-                    &mut used_paths,
-                    exceptions,
-                )?);
-            }
-            let mut deployment_payloads = Vec::new();
-            let mut rank_payloads: BTreeSet<Vec<u8>> = BTreeSet::new();
-            for rank in &deployment.ranks {
-                rank_payloads.extend(rank.payloads.iter().map(|descriptor| descriptor.id.clone()));
-            }
-            for descriptor in &deployment.body.payloads {
-                if rank_payloads.contains(&descriptor.id) {
-                    continue;
-                }
-                // Each deployment must contribute its own signed payload occurrence.
-                // The publisher deduplicates identical payload identities after verifying
-                // every occurrence's bytes.
-                let (payload_source, relative) = (
-                    combine_payload_slice(source, &descriptor.id)?,
-                    semantic_relative(source, &descriptor.id),
-                );
-                let relative = relative.unwrap_or_else(|| {
-                    format!(
-                        "weights/derived/{}/{:03}.safetensors",
-                        deployment.body.deployment_id,
-                        deployment_payloads.len()
-                    )
-                });
-                deployment_payloads.push(PublishPayload {
-                    role: wire::PayloadRole::Weights,
-                    relative: unique_relative(
-                        &mut used_paths,
-                        relative,
-                        &deployment.body.deployment_id,
-                        u32::MAX,
-                    ),
-                    source: payload_source.into(),
-                    id: PayloadId::from_bytes(
-                        descriptor
-                            .id
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| invalid("payload id must be 32 bytes"))?,
-                    ),
-                    tensor: None,
-                });
-            }
-            deployment_positions.insert(
-                deployment.body.deployment_id.clone(),
-                deployments.len(),
-            );
-            deployments.push(PublishDeployment {
-                body: deployment.body.clone(),
-                ranks: publishes,
-                payloads: deployment_payloads,
-            });
-        }
-        emitted.retain(|target, _| !conflicting.contains(target));
-        // Merge pre-existing derivations from input cores only when they do not conflict with
-        // freshly planned canonical derivations or introduce multi-step dependency cycles.
-        let mut imported_conflicts: BTreeSet<PayloadId> = BTreeSet::new();
-        for recipe in imported_derivations {
-            if conflicting.contains(&recipe.target) || derivation_uses_target(&recipe) {
-                continue;
-            }
-            match emitted.get(&recipe.target) {
-                Some(previous) if previous != &recipe => {
-                    // Freshly planned canonical derivations take precedence over stale imported
-                    // recipes; only conflicts between imported recipes themselves drop the target.
-                    if imported_conflicts.contains(&recipe.target) {
-                        continue;
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    if !derivation_introduces_cycle(&emitted, &recipe) {
-                        emitted.insert(recipe.target, recipe);
-                    } else {
-                        imported_conflicts.insert(recipe.target);
-                    }
-                }
-            }
-        }
-        let planned: Vec<derivation::Derivation> = emitted.values().cloned().collect();
-        validate_planned_derivations(&planned)?;
-        let accepted_sources: BTreeSet<PayloadId> = emitted
-            .values()
-            .flat_map(|recipe| &recipe.operations)
-            .filter_map(|operation| match operation {
-                derivation::Operation::Copy(copy) => Some(copy.source),
-                derivation::Operation::Fill(_) => None,
-            })
-            .collect();
-        for deployment in &mut deployments {
-            for rank in &mut deployment.ranks {
-                rank.payloads.retain(|payload| {
-                    exception_targets
-                        .get(&payload.id)
-                        .is_none_or(|target| {
-                            !conflicting.contains(target) || accepted_sources.contains(&payload.id)
-                        })
-                });
-            }
-        }
-        // Every reachable derivation target and copy source must be physically
-        // represented in the signed output before `emit_derivations` can prove its
-        // exact bytes. Resolve lengths and ownership from each source deployment's
-        // verified catalog, never from the unsigned recipe.
-        let mut authorized_lengths: BTreeMap<PayloadId, (usize, String, u64)> = BTreeMap::new();
-        for (source_index, source) in sources.iter().enumerate() {
-            for (deployment_index, deployment) in source.deployments.iter().enumerate() {
-                let catalog = source.authorized[deployment_index].verified().catalog();
-                for id in catalog.ids() {
-                    let id = PayloadId::from_bytes(
-                        id.try_into()
-                            .map_err(|_| invalid("payload id must be 32 bytes"))?,
-                    );
-                    let length = catalog.length(id.as_bytes())?;
-                    match authorized_lengths.entry(id) {
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            slot.insert((source_index, deployment.body.deployment_id.clone(), length));
-                        }
-                        std::collections::btree_map::Entry::Occupied(slot)
-                            if slot.get().2 != length =>
-                        {
-                            return Err(invalid(
-                                "selected deployments disagree about a payload length",
-                            ));
-                        }
-                        std::collections::btree_map::Entry::Occupied(_) => {}
-                    }
-                }
-            }
-        }
-        let mut needed: BTreeSet<PayloadId> = BTreeSet::new();
-        for (target, recipe) in &emitted {
-            needed.insert(*target);
-            for operation in &recipe.operations {
-                if let derivation::Operation::Copy(copy) = operation {
-                    needed.insert(copy.source);
-                }
-            }
-        }
-        let mut published: BTreeSet<PayloadId> = deployments
-            .iter()
-            .flat_map(|deployment| {
-                deployment
-                    .payloads
-                    .iter()
-                    .chain(deployment.ranks.iter().flat_map(|rank| &rank.payloads))
-                    .map(|payload| payload.id)
-            })
-            .collect();
-        let mut ordinal = 0usize;
-        for target in needed {
-            if published.contains(&target) {
-                continue;
-            }
-            let Some((source_index, deployment_id, length)) = authorized_lengths.get(&target) else {
-                return Err(invalid(
-                    "derivation dependency is not authorized by a selected deployment",
-                ));
-            };
-            if let Some(recipe) = emitted.get(&target)
-                && recipe.length != *length
-            {
-                return Err(invalid(
-                    "derivation target length differs from its authenticated descriptor",
-                ));
-            }
-            let source = &sources[*source_index];
-            let payload_source = combine_payload_slice(source, target.as_bytes())?;
-            if payload_source.len() != *length {
-                return Err(invalid(
-                    "derivation dependency length differs from its authenticated descriptor",
-                ));
-            }
-            let relative = semantic_relative(source, target.as_bytes()).unwrap_or_else(|| {
-                format!("weights/derived/{deployment_id}/{ordinal:03}.safetensors")
-            });
-            let relative = unique_relative(
-                &mut used_paths,
-                relative,
-                deployment_id,
-                u32::MAX,
-            );
-            let position = *deployment_positions
-                .get(deployment_id)
-                .ok_or_else(|| invalid("derivation owner deployment is absent"))?;
-            deployments[position].payloads.push(PublishPayload {
-                role: wire::PayloadRole::Weights,
-                relative,
-                source: payload_source.into(),
-                id: target,
-                tensor: None,
-            });
-            published.insert(target);
-            ordinal += 1;
-        }
-        let mut payloads = Vec::new();
-        for (index, descriptor) in canonical_source.core.payloads.iter().enumerate() {
-            let payload_source = combine_payload_slice(canonical_source, &descriptor.id)?;
-            let location = canonical_source
-                .metadata
-                .locations
-                .locations
-                .iter()
-                .find(|location| location.payload_id == descriptor.id)
-                .ok_or_else(|| invalid("core payload has no location"))?;
-            let tensor = canonical_source
-                .core
-                .assets
-                .iter()
-                .find(|asset| {
-                    asset
-                        .payload
-                        .as_ref()
-                        .and_then(|use_| use_.slice.as_ref())
-                        .is_some_and(|slice| slice.payload_id == descriptor.id)
-                })
-                .map(|asset| format!("frontend.{}", asset.name.replace('_', "-")))
-                .or_else(|| {
-                    location
-                        .tensor
-                        .starts_with("frontend.")
-                        .then(|| location.tensor.clone())
-                })
-                .unwrap_or_else(|| format!("frontend.payload-{index}"));
-            payloads.push(PublishPayload {
-                role: wire::PayloadRole::Frontend,
-                relative: String::new(),
-                source: payload_source.into(),
-                id: PayloadId::from_bytes(
-                    descriptor
-                        .id
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| invalid("payload id must be 32 bytes"))?,
-                ),
-                tensor: Some(tensor),
-            });
-        }
-        let mut core = canonical_source.core.clone();
-        core.payloads.clear();
-        core.deployments.clear();
-        if let Some(target) = request.target_publisher {
-            // The license belongs to the checkpoint, so the identity rewrite
-            // keeps the name and link the export recorded from the model card.
-            let recorded = canonical_source.core.publisher.as_ref();
-            core.publisher = Some(wire::PublisherMetadata {
-                namespace: target.namespace.clone(),
-                official_source: target.official_source.clone(),
-                development: target.development,
-                license_name: recorded.map_or_else(String::new, |p| p.license_name.clone()),
-                license_link: recorded.map_or_else(String::new, |p| p.license_link.clone()),
-                ranks: 0,
-            });
-        }
-        let mut core_id = [0u8; 32];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut core_id)
-            .map_err(|_| invalid("generate core identity"))?;
-        let public_key: [u8; 32] = request
-            .key
-            .public_key()
-            .as_ref()
-            .try_into()
-            .map_err(|_| invalid("invalid signing key"))?;
-        let publish_request = PublishRequest {
-            core,
-            payloads,
-            deployments,
-            core_id,
-            public_key,
-            accepted: request.target_accepted.to_owned(),
-            no_weights: false,
-        };
-        // Embedded core payloads have no companion path; they are unique by
-        // primary tensor name. Companions are unique by relative path.
-        let mut tensors = BTreeSet::new();
-        for payload in &publish_request.payloads {
-            let tensor = payload
-                .tensor
-                .clone()
-                .ok_or_else(|| invalid("core payload requires a primary tensor name"))?;
-            if !tensors.insert(tensor) {
-                return Err(invalid("duplicate core payload tensor name"));
-            }
-        }
-        let mut declared = BTreeSet::new();
-        let mut per_deployment: BTreeSet<String> = BTreeSet::new();
-        for deployment in &publish_request.deployments {
-            for payload in &deployment.payloads {
-                let key = format!("{}/{}", deployment.body.deployment_id, payload.relative);
-                if !per_deployment.insert(key) {
-                    return Err(invalid(format!(
-                        "duplicate relative path {:?}",
-                        payload.relative
-                    )));
-                }
-            }
-            for rank in &deployment.ranks {
-                for payload in &rank.payloads {
-                    if !declared.insert(payload.relative.clone()) {
-                        return Err(invalid(format!(
-                            "duplicate relative path {:?}",
-                            payload.relative
-                        )));
-                    }
-                }
-            }
-        }
-        if request.output.exists() {
-            return Err(invalid(format!(
-                "destination exists: {}",
-                request.output.display()
-            )));
-        }
-        let staging = unique_staging(request.output, "combined")?;
-        fs::create_dir(&staging).map_err(|e| invalid(format!("create combine output: {e}")))?;
-        let result = export::publish(
-            &publish_request,
-            request.key,
-            Destination::Directory(&staging),
-        )
-        .map_err(|error| invalid(error.to_string()))
-        .and_then(|mut published| {
-            let recipes: Vec<derivation::Derivation> = emitted
-                .into_values()
-                .filter(|recipe| !conflicting.contains(&recipe.target))
-                .collect();
-            inject_dependency_descriptors(&staging, request.key, core_id, public_key, &recipes)?;
-            emit_derivations(&staging, &recipes, &derivation::Limits::default())?;
-            fs::rename(&staging, request.output)
-                .map_err(|e| invalid(format!("publish combined core: {e}")))?;
-            sync_parent(request.output)?;
-            published.directory = request.output.to_path_buf();
-            Ok(published)
-        });
-        if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
-        }
-        result
-    })();
-    drop(sources);
-    drop(source_scratch_guards);
-    result
+    }
+    ids
+}
+
+fn normalized_relative(file: &str, tensor: &str, identity: PayloadId) -> Option<String> {
+    let valid = |relative: &str| {
+        schema::location_path(relative).is_ok()
+            && container::validate_relative_path(relative).is_ok()
+    };
+    let relative = container::normalized_payload_companion(file, tensor, identity);
+    if valid(&relative) {
+        return Some(relative);
+    }
+    let fallback = container::normalized_payload_companion(
+        "",
+        &format!("packed.{}", identity.to_hex()),
+        identity,
+    );
+    valid(&fallback).then_some(fallback)
 }
 
 struct AssembledSource {
@@ -3680,11 +1221,37 @@ struct CompanionCandidate {
     location: wire::PayloadLocation,
 }
 
+struct ExecutableCheck {
+    offset: u64,
+    stored_nbytes: u64,
+    decoded_nbytes: u64,
+    chunk_sha256: Vec<Vec<u8>>,
+}
+
 struct PlannedCompanion {
     id: PayloadId,
     nbytes: u64,
     target_relative: String,
     source: CompanionSource,
+    executables: Vec<ExecutableCheck>,
+}
+
+enum CompanionWork {
+    Install(PlannedCompanion),
+    VerifyOnly {
+        id: PayloadId,
+        nbytes: u64,
+        source: CompanionSource,
+    },
+}
+
+impl CompanionWork {
+    fn nbytes(&self) -> u64 {
+        match self {
+            Self::Install(item) => item.nbytes,
+            Self::VerifyOnly { nbytes, .. } => *nbytes,
+        }
+    }
 }
 
 fn payload_id_from_bytes(bytes: &[u8]) -> Result<PayloadId> {
@@ -3692,14 +1259,6 @@ fn payload_id_from_bytes(bytes: &[u8]) -> Result<PayloadId> {
         .try_into()
         .map_err(|_| invalid("payload id must be 32 bytes"))?;
     Ok(PayloadId::from_bytes(raw))
-}
-
-fn is_reserved_primary_tensor(name: &str) -> bool {
-    name == reader::MANIFEST
-        || name == reader::LOCATIONS
-        || name == reader::DERIVATIONS
-        || name.starts_with(reader::EXTERNAL_BODY_PREFIX)
-        || name.starts_with(container::ALIGNMENT_PREFIX)
 }
 
 fn companion_path_priority(relative: &str) -> u8 {
@@ -3759,7 +1318,9 @@ fn open_source_companion_or_slice(
     metadata: &Metadata,
     location: &wire::PayloadLocation,
     expected_nbytes: u64,
-) -> Result<CompanionSource> {
+    source_index: usize,
+    opened_companions: &mut BTreeMap<(usize, String), (PathBuf, Arc<container::Container>)>,
+) -> Result<(CompanionSource, Option<(u64, u64)>)> {
     if location.file.is_empty() {
         let slice = metadata.primary().tensor(&location.tensor)?;
         if slice.len() != expected_nbytes {
@@ -3767,27 +1328,38 @@ fn open_source_companion_or_slice(
                 "payload tensor length differs from its signed descriptor",
             ));
         }
-        return Ok(CompanionSource::Slice(slice));
+        return Ok((CompanionSource::Slice(slice), None));
     }
-    let root = metadata
-        .path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let (resolved, file) = container::open_relative(root, &location.file).map_err(|error| {
-        if location.external_repository_id != 0 {
-            invalid(format!(
-                "external payload companion {} (repository hint {}) is not materialized locally: {error}",
-                location.file, location.external_repository_id
-            ))
-        } else {
-            error
+    let key = (source_index, location.file.clone());
+    let (resolved, companion) = match opened_companions.entry(key) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            let (path, container) = entry.get();
+            (path.clone(), Arc::clone(container))
         }
-    })?;
-    let companion = container::Container::open_pinned(file)?;
-    if companion.format() != container::PAYLOAD_FORMAT {
-        return Err(invalid("invalid payload companion format"));
-    }
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            let root = metadata
+                .path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let (resolved, file) = container::open_relative(root, &location.file).map_err(|error| {
+                if location.external_repository_id != 0 {
+                    invalid(format!(
+                        "external payload companion {} (repository hint {}) is not materialized locally: {error}",
+                        location.file, location.external_repository_id
+                    ))
+                } else {
+                    error
+                }
+            })?;
+            let companion = Arc::new(container::Container::open_pinned(file)?);
+            if companion.format() != container::PAYLOAD_FORMAT {
+                return Err(invalid("invalid payload companion format"));
+            }
+            slot.insert((resolved.clone(), Arc::clone(&companion)));
+            (resolved, companion)
+        }
+    };
     let slice = companion.tensor(&location.tensor)?;
     if slice.len() != expected_nbytes {
         return Err(invalid(
@@ -3799,10 +1371,84 @@ fn open_source_companion_or_slice(
             name == COMPANION_TENSOR || name.starts_with(container::ALIGNMENT_PREFIX)
         });
     if standalone {
-        Ok(CompanionSource::DirectFile(resolved))
+        let identity = container::file_identity(companion.file());
+        Ok((CompanionSource::DirectFile(resolved), identity))
     } else {
-        Ok(CompanionSource::Slice(slice))
+        Ok((CompanionSource::Slice(slice), None))
     }
+}
+
+struct SliceReader<'a> {
+    slice: &'a container::Slice,
+    offset: u64,
+    remaining: u64,
+}
+
+impl std::io::Read for SliceReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || output.is_empty() {
+            return Ok(0);
+        }
+        let count = usize::try_from(self.remaining.min(output.len() as u64)).unwrap_or(output.len());
+        self.slice
+            .read_at(self.offset, &mut output[..count])
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        self.offset += count as u64;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+}
+
+fn verify_executable_slice(slice: &container::Slice, check: &ExecutableCheck) -> Result<()> {
+    let end = check
+        .offset
+        .checked_add(check.stored_nbytes)
+        .ok_or_else(|| invalid("executable slice overflow"))?;
+    if end > slice.len() {
+        return Err(invalid("executable slice exceeds its payload length"));
+    }
+    let source = SliceReader {
+        slice,
+        offset: check.offset,
+        remaining: check.stored_nbytes,
+    };
+    let mut reader = protection::open_compressed_reader(
+        source,
+        check.stored_nbytes,
+        check.decoded_nbytes,
+        &check.chunk_sha256,
+    )?;
+    let decoded = std::io::copy(&mut reader, &mut std::io::sink())
+        .map_err(|error| invalid(format!("verify executable resource: {error}")))?;
+    if decoded != check.decoded_nbytes {
+        return Err(invalid("executable decoded length is inconsistent"));
+    }
+    Ok(())
+}
+
+fn verify_executable_bytes(bytes: &[u8], check: &ExecutableCheck) -> Result<()> {
+    let start = usize::try_from(check.offset)
+        .map_err(|_| invalid("executable slice offset exceeds host address space"))?;
+    let len = usize::try_from(check.stored_nbytes)
+        .map_err(|_| invalid("executable slice length exceeds host address space"))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| invalid("executable slice overflow"))?;
+    let stored = bytes
+        .get(start..end)
+        .ok_or_else(|| invalid("executable slice exceeds its payload length"))?;
+    let mut reader = protection::open_compressed_reader(
+        std::io::Cursor::new(stored),
+        check.stored_nbytes,
+        check.decoded_nbytes,
+        &check.chunk_sha256,
+    )?;
+    let decoded = std::io::copy(&mut reader, &mut std::io::sink())
+        .map_err(|error| invalid(format!("verify executable resource: {error}")))?;
+    if decoded != check.decoded_nbytes {
+        return Err(invalid("executable decoded length is inconsistent"));
+    }
+    Ok(())
 }
 
 fn read_source_slice(
@@ -3849,47 +1495,119 @@ fn read_source_slice(
 
 fn install_one_companion(staging: &Path, item: &PlannedCompanion) -> Result<()> {
     let destination = staging.join(&item.target_relative);
-    match &item.source {
+    let (digest, verified_slice) = match &item.source {
         CompanionSource::DirectFile(source_path) => {
-            if fs::hard_link(source_path, &destination).is_err() {
-                crate::core::cache::copy_file(source_path, &destination)
-                    .map_err(|e| invalid(format!("copy payload companion: {e}")))?;
+            if fs::hard_link(source_path, &destination).is_ok() {
+                let container = container::Container::open(&destination)?;
+                if container.format() != container::PAYLOAD_FORMAT {
+                    return Err(invalid("invalid payload companion format"));
+                }
+                let staged_slice = container.tensor(COMPANION_TENSOR)?;
+                if staged_slice.len() != item.nbytes {
+                    return Err(invalid(
+                        "payload tensor length differs from its signed descriptor",
+                    ));
+                }
+                let digest = staged_slice.digest()?;
+                (digest, staged_slice)
+            } else {
+                // Cross-filesystem copy: stream-copy and SHA-256 hash in one pass
+                // without re-reading the destination after sync.
+                let container = container::Container::open(source_path)?;
+                if container.format() != container::PAYLOAD_FORMAT {
+                    return Err(invalid("invalid payload companion format"));
+                }
+                let source_slice = container.tensor(COMPANION_TENSOR)?;
+                if source_slice.len() != item.nbytes {
+                    return Err(invalid(
+                        "payload tensor length differs from its signed descriptor",
+                    ));
+                }
+                let digest = container::write_payload_companion_and_digest(
+                    staging,
+                    &item.target_relative,
+                    &source_slice,
+                )?;
+                (digest, source_slice)
             }
         }
         CompanionSource::Slice(slice) => {
-            container::write_payload_companion_with(
+            if slice.len() != item.nbytes {
+                return Err(invalid(
+                    "payload tensor length differs from its signed descriptor",
+                ));
+            }
+            let digest = container::write_payload_companion_and_digest(
                 staging,
                 &item.target_relative,
                 slice,
-                &mut |_| {},
             )?;
+            (digest, slice.clone())
         }
-    }
-    let container = container::Container::open(&destination)?;
-    if container.format() != container::PAYLOAD_FORMAT {
-        return Err(invalid("invalid payload companion format"));
-    }
-    let staged_slice = container.tensor(COMPANION_TENSOR)?;
-    if staged_slice.len() != item.nbytes {
-        return Err(invalid(
-            "payload tensor length differs from its signed descriptor",
-        ));
-    }
-    if staged_slice.digest()? != item.id {
+    };
+    if digest != item.id {
         return Err(invalid(format!(
             "payload {} content does not match its signed identity",
             item.id
         )));
     }
+    for check in &item.executables {
+        verify_executable_slice(&verified_slice, check)?;
+    }
     Ok(())
 }
 
-fn install_and_verify_companions(staging: &Path, items: &[PlannedCompanion]) -> Result<()> {
+fn verify_one_extra_occurrence(
+    id: PayloadId,
+    nbytes: u64,
+    source: &CompanionSource,
+) -> Result<()> {
+    let slice = match source {
+        CompanionSource::DirectFile(path) => {
+            let container = container::Container::open(path)?;
+            if container.format() != container::PAYLOAD_FORMAT {
+                return Err(invalid("invalid payload companion format"));
+            }
+            container.tensor(COMPANION_TENSOR)?
+        }
+        CompanionSource::Slice(slice) => slice.clone(),
+    };
+    if slice.len() != nbytes {
+        return Err(invalid(
+            "payload tensor length differs from its signed descriptor",
+        ));
+    }
+    if slice.digest()? != id {
+        return Err(invalid(format!(
+            "payload content does not match its signed identity ({id})"
+        )));
+    }
+    Ok(())
+}
+
+fn run_one_companion_work(staging: &Path, item: &CompanionWork) -> Result<()> {
+    match item {
+        CompanionWork::Install(planned) => install_one_companion(staging, planned),
+        CompanionWork::VerifyOnly { id, nbytes, source } => {
+            verify_one_extra_occurrence(*id, *nbytes, source)
+        }
+    }
+}
+
+fn install_and_verify_companions(
+    staging: &Path,
+    items: &[CompanionWork],
+    progress: &StartupProgress,
+) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
+    let total_bytes: u64 = items.iter().map(CompanionWork::nbytes).sum();
+    let phase = progress.phase("Install and verify payloads", Some(total_bytes));
     for item in items {
-        if let Some(parent) = staging.join(&item.target_relative).parent() {
+        if let CompanionWork::Install(planned) = item
+            && let Some(parent) = staging.join(&planned.target_relative).parent()
+        {
             fs::create_dir_all(parent)
                 .map_err(|e| invalid(format!("create payload directory: {e}")))?;
         }
@@ -3900,8 +1618,10 @@ fn install_and_verify_companions(staging: &Path, items: &[PlannedCompanion]) -> 
         .min(items.len());
     if workers <= 1 {
         for item in items {
-            install_one_companion(staging, item)?;
+            run_one_companion_work(staging, item)?;
+            phase.advance(item.nbytes());
         }
+        phase.finish(format!("{total_bytes} bytes verified"));
         return Ok(());
     }
     use std::sync::{
@@ -3924,8 +1644,10 @@ fn install_and_verify_companions(staging: &Path, items: &[PlannedCompanion]) -> 
                     let Some(item) = items.get(index) else {
                         break;
                     };
-                    let outcome = install_one_companion(staging, item);
-                    if outcome.is_err() {
+                    let outcome = run_one_companion_work(staging, item);
+                    if outcome.is_ok() {
+                        phase.advance(item.nbytes());
+                    } else {
                         failed.store(true, Ordering::Release);
                     }
                     results.lock().expect("companion install mutex")[index] = Some(outcome);
@@ -3942,40 +1664,42 @@ fn install_and_verify_companions(staging: &Path, items: &[PlannedCompanion]) -> 
         return Err(invalid(format!("spawn companion installer: {error}")));
     }
     let mut first_error = None;
-    let mut all_completed = true;
     for outcome in results.into_inner().expect("companion install mutex") {
-        match outcome {
-            Some(Ok(())) => {}
-            Some(Err(err)) => {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
-            }
-            None => all_completed = false,
+        if let Some(Err(err)) = outcome
+            && first_error.is_none()
+        {
+            first_error = Some(err);
         }
     }
     if let Some(err) = first_error {
         return Err(err);
     }
-    if !all_completed {
-        return Err(invalid(
-            "companion installation ended before completing all payloads",
-        ));
-    }
+    phase.finish(format!("{total_bytes} bytes verified"));
     Ok(())
 }
 
 /// Assembles independently prepared deployments into one signed directory core
 /// by deduplicating shared companion payloads directly by `PayloadId` SHA-256.
 ///
-/// Validates the same cross-deployment compatibility invariants as [`combine`]
-/// and re-signs `CoreBody`, `DeploymentBody`, and `RankBody` records under a
-/// fresh core identity without running derivation planning, weight inversion,
-/// local synthesis, executable recompression, or emitting `flare.derivations`.
-/// Each unique companion payload is linked or copied once and its SHA-256
-/// digest is verified once on publication.
+/// Validates cross-deployment compatibility invariants and re-signs
+/// `CoreBody`, `DeploymentBody`, and `RankBody` records under a fresh core
+/// identity without running derivation planning, weight inversion, local
+/// synthesis, executable recompression, or emitting `flare.derivations`. Each
+/// unique companion payload is linked or copied once, every distinct source
+/// occurrence's SHA-256 digest is verified in parallel, and every executable
+/// resource's `chunk_sha256` commitments and zstd frame decodability are
+/// authenticated before publication.
 pub fn assemble_deployments(
     request: &CombineRequest<'_>,
+) -> Result<crate::core::export::Published> {
+    assemble_deployments_with(request, &StartupProgress::silent())
+}
+
+/// Assembles or promotes one or more prepared cores into a single signed
+/// directory core without synthesizing derivations, reporting progress phases.
+pub fn assemble_deployments_with(
+    request: &CombineRequest<'_>,
+    progress: &StartupProgress,
 ) -> Result<crate::core::export::Published> {
     use crate::core::export::{Published, PublishedPayload};
     use ring::signature::KeyPair;
@@ -3991,6 +1715,13 @@ pub fn assemble_deployments(
             request.output.display()
         )));
     }
+
+    let verify_label = if request.sources.len() == 1 {
+        "Verify source core"
+    } else {
+        "Verify source cores"
+    };
+    let verify_phase = progress.phase(verify_label, None);
 
     let mut sources = Vec::with_capacity(request.sources.len());
     for path in request.sources {
@@ -4102,6 +1833,7 @@ pub fn assemble_deployments(
             )?;
         }
     }
+    verify_phase.finish(format!("{} deployments", entries.len()));
 
     // Index locations per source in O(metadata log metadata).
     let mut source_locations: Vec<BTreeMap<PayloadId, &wire::PayloadLocation>> =
@@ -4193,7 +1925,7 @@ pub fn assemble_deployments(
             }
             let preferred_tensor = if location.file.is_empty()
                 && !location.tensor.is_empty()
-                && !is_reserved_primary_tensor(&location.tensor)
+                && !reader::is_reserved_primary_tensor(&location.tensor)
                 && primary_payload(&location.tensor)
             {
                 location.tensor.clone()
@@ -4204,7 +1936,8 @@ pub fn assemble_deployments(
             };
             let mut tensor = preferred_tensor.clone();
             let mut suffix = 0u32;
-            while is_reserved_primary_tensor(&tensor) || !used_primary_tensors.insert(tensor.clone())
+            while reader::is_reserved_primary_tensor(&tensor)
+                || !used_primary_tensors.insert(tensor.clone())
             {
                 suffix += 1;
                 tensor = format!("{preferred_tensor}-{suffix}");
@@ -4252,6 +1985,8 @@ pub fn assemble_deployments(
         Vec::with_capacity(entries.len());
     let mut available_deployments: Vec<String> = Vec::with_capacity(entries.len());
 
+    let mut extra_occurrences: BTreeMap<(usize, PayloadId), wire::PayloadLocation> = BTreeMap::new();
+    let mut executables_by_payload: BTreeMap<PayloadId, Vec<ExecutableCheck>> = BTreeMap::new();
     let mut record_companion = |source_index: usize,
                                 id: PayloadId,
                                 role: Option<i32>,
@@ -4292,7 +2027,17 @@ pub fn assemble_deployments(
             std::collections::btree_map::Entry::Occupied(mut slot) => {
                 if (candidate.priority, candidate.order) < (slot.get().priority, slot.get().order)
                 {
-                    slot.insert(candidate);
+                    let prev = slot.insert(candidate);
+                    extra_occurrences.remove(&(slot.get().source_index, id));
+                    if prev.source_index != slot.get().source_index {
+                        extra_occurrences
+                            .entry((prev.source_index, id))
+                            .or_insert(prev.location);
+                    }
+                } else if candidate.source_index != slot.get().source_index {
+                    extra_occurrences
+                        .entry((candidate.source_index, id))
+                        .or_insert_with(|| candidate.location.clone());
                 }
             }
         }
@@ -4351,6 +2096,12 @@ pub fn assemble_deployments(
                             _ => return Err(invalid("executable resource has no kind")),
                         };
                         let id = payload_id_from_bytes(&slice.payload_id)?;
+                        executables_by_payload.entry(id).or_default().push(ExecutableCheck {
+                            offset: slice.offset,
+                            stored_nbytes: slice.nbytes,
+                            decoded_nbytes: resource.decoded_nbytes,
+                            chunk_sha256: resource.chunk_sha256.clone(),
+                        });
                         record_companion(
                             source_index,
                             id,
@@ -4428,7 +2179,7 @@ pub fn assemble_deployments(
             record_companion(source_index, id, None, &deployment_id, None, false)?;
         }
 
-        schema::validate_deployment(&dep_body, &mut dep_catalog)?;
+        schema::validate_deployment(&canonical_source.core, &dep_body, &mut dep_catalog)?;
         let encoded_dep = wire::DeploymentBody::encode_to_vec(&dep_body);
         core_deployment_commitments.push(wire::DeploymentCommitment {
             deployment_id: deployment_id.clone(),
@@ -4445,7 +2196,10 @@ pub fn assemble_deployments(
     });
 
     let mut used_paths = BTreeSet::from(["model.safetensors".to_owned()]);
-    let mut planned_companions = Vec::with_capacity(ordered_candidates.len());
+    let mut companion_work = Vec::with_capacity(ordered_candidates.len() + extra_occurrences.len());
+    let mut verified_direct_identities: BTreeSet<(PayloadId, (u64, u64))> = BTreeSet::new();
+    let mut opened_companions: BTreeMap<(usize, String), (PathBuf, Arc<container::Container>)> =
+        BTreeMap::new();
     let mut locations = primary_locations;
     for (id, candidate) in ordered_candidates {
         let nbytes = global_catalog.length(id.as_bytes())?;
@@ -4453,11 +2207,16 @@ pub fn assemble_deployments(
             .get(&id)
             .copied()
             .unwrap_or(wire::PayloadRole::Weights as i32);
-        let source = open_source_companion_or_slice(
+        let (source, identity) = open_source_companion_or_slice(
             &sources[candidate.source_index].metadata,
             &candidate.location,
             nbytes,
+            candidate.source_index,
+            &mut opened_companions,
         )?;
+        if let Some(identity) = identity {
+            verified_direct_identities.insert((id, identity));
+        }
         let target_relative = unique_companion_relative(
             &mut used_paths,
             candidate.preferred_relative,
@@ -4481,12 +2240,51 @@ pub fn assemble_deployments(
                 tensor: None,
             },
         );
-        planned_companions.push(PlannedCompanion {
+        let executables = executables_by_payload.remove(&id).unwrap_or_default();
+        companion_work.push(CompanionWork::Install(PlannedCompanion {
             id,
             nbytes,
             target_relative,
             source,
-        });
+            executables,
+        }));
+    }
+    for ((source_index, id), location) in extra_occurrences {
+        let nbytes = global_catalog.length(id.as_bytes())?;
+        let (source, identity) = open_source_companion_or_slice(
+            &sources[source_index].metadata,
+            &location,
+            nbytes,
+            source_index,
+            &mut opened_companions,
+        )?;
+        // Skip re-hashing an extra occurrence when it points at the exact same
+        // immutable standalone companion inode already queued for this payload id.
+        if let Some(identity) = identity
+            && !verified_direct_identities.insert((id, identity))
+        {
+            continue;
+        }
+        companion_work.push(CompanionWork::VerifyOnly { id, nbytes, source });
+    }
+    drop(opened_companions);
+    if !executables_by_payload.is_empty() {
+        let primary_by_tensor: BTreeMap<&str, &[u8]> = primary_tensors
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        for (id, checks) in executables_by_payload {
+            let loc = locations
+                .iter()
+                .find(|loc| loc.file.is_empty() && loc.payload_id == id.as_bytes())
+                .ok_or_else(|| invalid(format!("executable payload {id} has no primary location")))?;
+            let bytes = primary_by_tensor
+                .get(loc.tensor.as_str())
+                .ok_or_else(|| invalid(format!("executable payload {id} primary tensor missing")))?;
+            for check in &checks {
+                verify_executable_bytes(bytes, check)?;
+            }
+        }
     }
 
     let mut core = canonical_source.core.clone();
@@ -4573,7 +2371,8 @@ pub fn assemble_deployments(
     let staging = unique_staging(request.output, "assembled")?;
     fs::create_dir(&staging).map_err(|e| invalid(format!("create assemble staging: {e}")))?;
     let result = (|| {
-        install_and_verify_companions(&staging, &planned_companions)?;
+        install_and_verify_companions(&staging, &companion_work, progress)?;
+        let publish_phase = progress.phase("Publish core", None);
         let primary = staging.join("model.safetensors");
         let file = OpenOptions::new()
             .write(true)
@@ -4614,6 +2413,7 @@ pub fn assemble_deployments(
         sync_parent(request.output)?;
         let mut payloads: Vec<PublishedPayload> = published_map.into_values().collect();
         payloads.sort_by(|left, right| left.id.cmp(&right.id));
+        publish_phase.finish(format!("{} payloads", payloads.len()));
         Ok(Published {
             manifest: signed.manifest,
             payloads,
@@ -4852,239 +2652,10 @@ pub fn relocate_locations(request: &RelocateLocationsRequest<'_>) -> Result<()> 
     result
 }
 
-fn normalized_relative(file: &str, tensor: &str, identity: PayloadId) -> Option<String> {
-    let valid = |relative: &str| {
-        schema::location_path(relative).is_ok()
-            && container::validate_relative_path(relative).is_ok()
-    };
-    let relative = container::normalized_payload_companion(file, tensor, identity);
-    if valid(&relative) {
-        return Some(relative);
-    }
-    let fallback = container::normalized_payload_companion(
-        "",
-        &format!("packed.{}", identity.to_hex()),
-        identity,
-    );
-    valid(&fallback).then_some(fallback)
-}
-
-fn semantic_relative(source: &CombineSource, id: &[u8]) -> Option<String> {
-    let identity = PayloadId::from_bytes(id.try_into().ok()?);
-    let location = source
-        .metadata
-        .locations
-        .locations
-        .iter()
-        .find(|location| location.payload_id == id)?;
-    normalized_relative(&location.file, &location.tensor, identity)
-}
-
-fn combine_payload_slice(source: &CombineSource, id: &[u8]) -> Result<container::Slice> {
-    if let Some(slice) = source.extra.get(id) {
-        return Ok(slice.clone());
-    }
-    let location = source
-        .metadata
-        .locations
-        .locations
-        .iter()
-        .find(|location| location.payload_id == id)
-        .ok_or_else(|| invalid("payload has no location in its source core"))?;
-    let slice = if location.file.is_empty() {
-        source.metadata.primary().tensor(&location.tensor)?
-    } else {
-        let root = source.metadata.path.parent().unwrap_or(Path::new("."));
-        let (_, file) = container::open_relative(root, &location.file)?;
-        container::Container::open_pinned(file)?.tensor(&location.tensor)?
-    };
-    if slice.len() != source.catalog.length(id)? {
-        return Err(invalid(
-            "payload tensor length differs from its signed descriptor",
-        ));
-    }
-    Ok(slice)
-}
-
-fn unique_relative(
-    used: &mut BTreeSet<String>,
-    preferred: String,
-    deployment: &str,
-    rank: u32,
-) -> String {
-    if used.insert(preferred.clone()) {
-        return preferred;
-    }
-    let stem = preferred.trim_start_matches("weights/");
-    for index in 0.. {
-        let scoped = format!("weights/shared/{deployment}/rank-{rank}/{index}-{stem}");
-        if used.insert(scoped.clone()) {
-            return scoped;
-        }
-    }
-    unreachable!()
-}
-
-fn publish_rank(
-    source: &CombineSource,
-    canonical: Option<&CombineSource>,
-    authorized: &protection::AuthorizedCore,
-    rank: &wire::RankBody,
-    recipe_sources: &BTreeSet<PayloadId>,
-    owner_names: &BTreeMap<Vec<u8>, String>,
-    used_paths: &mut BTreeSet<String>,
-    exceptions: Vec<crate::core::export::PublishPayload>,
-) -> Result<crate::core::export::PublishRank> {
-    use crate::core::export::{PublishPayload, PublishRank, PublishResource};
-
-    let mut body = rank.clone();
-    body.resources.clear();
-    let mut roles: BTreeMap<Vec<u8>, i32> = BTreeMap::new();
-    body.visit_payload_uses(|use_| match use_ {
-        schema::RankPayloadUse::Initializer(_, Some(use_))
-        | schema::RankPayloadUse::StridedInitializer(_, Some(use_))
-        | schema::RankPayloadUse::ModuleGlobal(_, Some(use_))
-        | schema::RankPayloadUse::ExternalExtentDirectory(_, Some(use_))
-        | schema::RankPayloadUse::ExternalExtentSegment(_, use_) => {
-            if let Some(slice) = &use_.slice {
-                roles.entry(slice.payload_id.clone()).or_insert(use_.role);
-            }
-        }
-        schema::RankPayloadUse::Initializer(_, None)
-        | schema::RankPayloadUse::StridedInitializer(_, None)
-        | schema::RankPayloadUse::ModuleGlobal(_, None)
-        | schema::RankPayloadUse::ExternalExtentDirectory(_, None)
-        | schema::RankPayloadUse::ExecutableResource(..) => {}
-    });
-    let exception_ids: BTreeSet<PayloadId> = exceptions.iter().map(|payload| payload.id).collect();
-    for id in recipe_sources {
-        if exception_ids.contains(id) {
-            continue;
-        }
-        roles
-            .entry(id.as_bytes().to_vec())
-            .or_insert(wire::PayloadRole::Weights as i32);
-    }
-    let mut payloads = Vec::new();
-    for (id, role) in roles {
-        let payload_id = PayloadId::from_bytes(
-            id.as_slice()
-                .try_into()
-                .map_err(|_| invalid("payload id must be 32 bytes"))?,
-        );
-        let (payload_source, relative) = if let Some(canonical) = canonical {
-            if canonical.catalog.length(&id).is_ok() {
-                let relative =
-                    semantic_relative(canonical, &id).or_else(|| semantic_relative(source, &id));
-                (combine_payload_slice(canonical, &id)?, relative)
-            } else {
-                (
-                    combine_payload_slice(source, &id)?,
-                    semantic_relative(source, &id),
-                )
-            }
-        } else {
-            (
-                combine_payload_slice(source, &id)?,
-                semantic_relative(source, &id),
-            )
-        };
-        let relative = relative
-            .or_else(|| {
-                owner_names.get(&id).and_then(|name| {
-                    normalized_relative(
-                        "",
-                        &format!("weights.{name}"),
-                        payload_id,
-                    )
-                })
-            })
-            .unwrap_or_else(|| {
-                format!(
-                    "weights/{}/rank-{}/payload-{}.safetensors",
-                    body.deployment_id,
-                    rank.rank,
-                    payloads.len()
-                )
-            });
-        let relative = unique_relative(used_paths, relative, &body.deployment_id, rank.rank);
-        payloads.push(PublishPayload {
-            role: wire::PayloadRole::try_from(role).unwrap_or(wire::PayloadRole::Weights),
-            relative,
-            source: payload_source.into(),
-            id: payload_id,
-            tensor: None,
-        });
-    }
-    payloads.extend(exceptions);
-
-    let mut resources = Vec::with_capacity(rank.resources.len());
-    for resource in &rank.resources {
-        let stored = resource
-            .stored
-            .as_ref()
-            .ok_or_else(|| invalid("executable resource has no stored payload"))?;
-        let payload_source = combine_payload_slice(source, &stored.payload_id)?;
-        let mut reader = SliceReader {
-            slice: payload_source,
-            offset: stored.offset,
-            remaining: stored.nbytes,
-        };
-        let plaintext_path = source.scratch.join(format!(
-            "resource-{}-{}.bin",
-            rank.rank, resource.resource_id
-        ));
-        let mut output = File::create(&plaintext_path)
-            .map_err(|e| invalid(format!("create executable plaintext: {e}")))?;
-        authorized.write_plaintext(resource, &mut reader, &mut output)?;
-        output
-            .sync_all()
-            .map_err(|e| invalid(format!("sync executable plaintext: {e}")))?;
-        resources.push(PublishResource {
-            kind: wire::ExecutableKind::try_from(resource.kind)
-                .map_err(|_| invalid("unknown executable kind"))?,
-            path: plaintext_path,
-            nbytes: resource.decoded_nbytes,
-        });
-    }
-    Ok(PublishRank {
-        body,
-        payloads,
-        resources,
-    })
-}
-
-struct SliceReader {
-    slice: container::Slice,
-    offset: u64,
-    remaining: u64,
-}
-
-impl std::io::Read for SliceReader {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        if self.remaining == 0 {
-            return Ok(0);
-        }
-        let count = output.len().min(self.remaining as usize);
-        self.slice
-            .read_at(self.offset, &mut output[..count])
-            .map_err(std::io::Error::other)?;
-        self.offset += count as u64;
-        self.remaining -= count as u64;
-        Ok(count)
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        text.push_str(&format!("{byte:02x}"));
-    }
-    text
-}
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     #[cfg(feature = "frontend")]
     mod edit_tests;
     use super::super::PayloadId;
@@ -5124,7 +2695,6 @@ mod tests {
         publishers: Vec<Publisher>,
         payload: Vec<u8>,
         stored: Vec<u8>,
-        derived: Vec<u8>,
     }
 
     fn authenticated_prepared_ranks(
@@ -5374,25 +2944,6 @@ mod tests {
             available_deployments: vec!["sm120-tp1".into()],
             external_repositories: vec![],
         };
-        let derivations = wire::DerivationSet {
-            version: derivation::DERIVATION_VERSION,
-            derivations: vec![wire::Derivation {
-                target_payload_id: derived_id.as_bytes().to_vec(),
-                operations: vec![wire::DerivationOperation {
-                    operation: Some(wire::derivation_operation::Operation::Copy(
-                        wire::DerivationCopy {
-                            source_payload_id: weights.as_bytes().to_vec(),
-                            source_offset: 0,
-                            destination_offset: 0,
-                            contiguous_bytes: derived.len() as u64,
-                            extents: vec![],
-                            source_strides: vec![],
-                            destination_strides: vec![],
-                        },
-                    )),
-                }],
-            }],
-        };
 
         let directory = scratch.join("directory");
         fs::create_dir_all(&directory).unwrap();
@@ -5422,14 +2973,6 @@ mod tests {
                 Source::Bytes(locations),
             )
             .unwrap();
-        let derivations = derivations.encode_to_vec();
-        primary
-            .add(
-                reader::DERIVATIONS,
-                derivations.len() as u64,
-                Source::Bytes(derivations),
-            )
-            .unwrap();
         primary
             .add(
                 "frontend.tokenizer",
@@ -5438,49 +2981,14 @@ mod tests {
             )
             .unwrap();
         primary.finish().unwrap();
+        let _ = derived;
         Fixture {
             directory,
             envelope,
             publishers: vec![publisher],
             payload,
             stored,
-            derived,
         }
-    }
-
-    fn rewrite_derivations(directory: &Path, derivations: &wire::DerivationSet) {
-        let metadata = Metadata::open(directory).unwrap();
-        let manifest = metadata.primary().tensor(reader::MANIFEST).unwrap();
-        let locations = metadata.primary().tensor(reader::LOCATIONS).unwrap();
-        let path = directory.join("model.safetensors");
-        let temporary = directory.join("model.rebuilt");
-        let mut output = File::create(&temporary).unwrap();
-        let mut writer =
-            Writer::new(&mut output, container::PAYLOAD_FORMAT).unwrap();
-        writer
-            .add(reader::MANIFEST, manifest.len(), Source::Slice(manifest))
-            .unwrap();
-        writer
-            .add(reader::LOCATIONS, locations.len(), Source::Slice(locations))
-            .unwrap();
-        let encoded = derivations.encode_to_vec();
-        writer
-            .add(reader::DERIVATIONS, encoded.len() as u64, Source::Bytes(encoded))
-            .unwrap();
-        for name in metadata.primary().tensor_names() {
-            if name == reader::MANIFEST
-                || name == reader::LOCATIONS
-                || name == reader::DERIVATIONS
-                || name.starts_with(container::ALIGNMENT_PREFIX)
-            {
-                continue;
-            }
-            let tensor = metadata.primary().tensor(name).unwrap();
-            writer.add(name, tensor.len(), Source::Slice(tensor)).unwrap();
-        }
-        writer.finish().unwrap();
-        output.sync_all().unwrap();
-        fs::rename(temporary, path).unwrap();
     }
 
     fn tensor_bytes(container: &Container, name: &str) -> Vec<u8> {
@@ -6002,49 +3510,6 @@ mod tests {
     }
 
     #[test]
-    fn out_of_bounds_recipe_is_rejected_before_any_publication() {
-        let scratch = Scratch::new("recipe-bounds");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let directory = publish_chain_source(&scratch, &key, &publisher, true);
-        let weights = PayloadId::of(&(0..16u8).collect::<Vec<u8>>());
-        let middle = PayloadId::of(&(0..8u8).collect::<Vec<u8>>());
-        let before = Metadata::open(&directory).unwrap();
-
-        // The copy reaches past the signed source payload, so the recipe must be
-        // refused without rewriting the primary or removing any companion.
-        let bad = derivation::Derivation {
-            target: middle,
-            length: 8,
-            operations: vec![derivation::Operation::Copy(derivation::Copy {
-                source: weights,
-                source_offset: 12,
-                destination_offset: 0,
-                contiguous: 8,
-                outer: Vec::new(),
-            })],
-        };
-        let error =
-            emit_derivations(&directory, &[bad], &derivation::Limits::default()).unwrap_err();
-        assert!(!error.to_string().is_empty());
-        let after = Metadata::open(&directory).unwrap();
-        assert_eq!(after.envelope, before.envelope);
-        assert_eq!(after.locations.locations, before.locations.locations);
-        for location in &before.locations.locations {
-            assert!(directory.join(&location.file).exists(), "{}", location.file);
-        }
-        Verified::open(&directory, None).unwrap();
-    }
-
-    #[test]
     fn pack_then_unpack_preserves_signed_bytes_and_stored_executables() {
         let scratch = Scratch::new("roundtrip");
         let fixture = fixture(&scratch);
@@ -6063,18 +3528,12 @@ mod tests {
             tensor_bytes(&packed_container, "deployments.sm120-tp1.rank-0.graphs"),
             fixture.stored
         );
-        let derivations = tensor_bytes(&packed_container, reader::DERIVATIONS);
-        assert!(!derivations.is_empty());
 
         let out = scratch.join("unpacked");
         unpack(&packed, &out).unwrap();
         let metadata = Metadata::open(&out).unwrap();
         assert_eq!(metadata.envelope, fixture.envelope);
         verify(&metadata.envelope, &fixture);
-        assert_eq!(
-            tensor_bytes(metadata.primary(), reader::DERIVATIONS),
-            derivations
-        );
         assert_eq!(
             tensor_bytes(metadata.primary(), "frontend.tokenizer"),
             b"tokenizer-json".to_vec()
@@ -6084,7 +3543,7 @@ mod tests {
         let graphs =
             Container::open(&out.join("deployments/sm120-tp1/rank-0/graphs.safetensors")).unwrap();
         assert_eq!(tensor_bytes(&graphs, COMPANION_TENSOR), fixture.stored);
-        // Source-complete derivation: the target has no companion.
+        // Unlocated descriptors in the fixture have no companion files written.
         assert!(!out.join("weights/stable-weight.safetensors").exists());
         assert!(!out.join("weights").read_dir().unwrap().any(|entry| {
             entry
@@ -6131,96 +3590,6 @@ mod tests {
             )
             .unwrap();
         writer.finish().unwrap();
-    }
-
-    #[test]
-    fn combiner_sharing_requires_exact_bytes() {
-        let scratch = Scratch::new("sharing");
-        let source = fixture(&scratch);
-        let weights = Container::open(&source.directory.join("weights/layer-000.safetensors"))
-            .unwrap()
-            .tensor(COMPANION_TENSOR)
-            .unwrap();
-        let copy = entries(&source.directory, "weights/layer-000.safetensors");
-        let canonical = BTreeMap::from([(PayloadId::of(&source.payload), copy.clone())]);
-        let identical =
-            sharing(&weights, &canonical, None, &derivation::Limits::default()).unwrap();
-        assert_eq!(
-            identical,
-            Sharing::Identical(PayloadId::of(&source.payload))
-        );
-
-        let other = scratch.join("other.bin");
-        fs::write(&other, b"different-weight").unwrap();
-        let other = std::sync::Arc::new(File::open(&other).unwrap());
-        let other = Slice::new(other, 0, 16).unwrap();
-        assert_eq!(
-            sharing(&other, &canonical, None, &derivation::Limits::default()).unwrap(),
-            Sharing::PerSize
-        );
-
-        let candidate = wire::Derivation {
-            target_payload_id: PayloadId::of(&source.derived).as_bytes().to_vec(),
-            operations: vec![wire::DerivationOperation {
-                operation: Some(wire::derivation_operation::Operation::Copy(
-                    wire::DerivationCopy {
-                        source_payload_id: PayloadId::of(&source.payload).as_bytes().to_vec(),
-                        source_offset: 0,
-                        destination_offset: 0,
-                        contiguous_bytes: source.derived.len() as u64,
-                        extents: vec![],
-                        source_strides: vec![],
-                        destination_strides: vec![],
-                    },
-                )),
-            }],
-        };
-        let set = wire::DerivationSet {
-            version: derivation::DERIVATION_VERSION,
-            derivations: vec![candidate],
-        };
-        let candidate =
-            derivation::from_wire(&set, &catalog_with(&source), &derivation::Limits::default())
-                .unwrap()
-                .remove(0);
-        let target = scratch.join("derived.bin");
-        fs::write(&target, &source.derived).unwrap();
-        let target = std::sync::Arc::new(File::open(&target).unwrap());
-        let target = Slice::new(target, 0, source.derived.len() as u64).unwrap();
-        let sources = BTreeMap::from([(PayloadId::of(&source.payload), copy)]);
-        assert_eq!(
-            sharing(
-                &target,
-                &BTreeMap::new(),
-                Some((&candidate, &sources)),
-                &derivation::Limits::default()
-            )
-            .unwrap(),
-            Sharing::Corroborated
-        );
-    }
-
-    fn catalog_with(fixture: &Fixture) -> Catalog {
-        let mut catalog = Catalog::new();
-        for (bytes, id) in [
-            (fixture.payload.as_slice(), PayloadId::of(&fixture.payload)),
-            (fixture.derived.as_slice(), PayloadId::of(&fixture.derived)),
-        ] {
-            catalog
-                .insert(&wire::PayloadDescriptor {
-                    id: id.as_bytes().to_vec(),
-                    nbytes: bytes.len() as u64,
-                })
-                .unwrap();
-        }
-        catalog
-    }
-
-    fn entries(directory: &Path, relative: &str) -> Slice {
-        Container::open(&directory.join(relative))
-            .unwrap()
-            .tensor(COMPANION_TENSOR)
-            .unwrap()
     }
 
     fn publish_source(
@@ -7092,7 +4461,7 @@ mod tests {
             .read_at(0, &mut bytes)
             .unwrap();
         assert_eq!(bytes, full);
-        // Executables are re-compressed under the fresh identity and still decode.
+        // Executables are preserved verbatim, authenticated against chunk commitments, and still decode.
         let mut before_ids = Vec::new();
         {
             let before_verified = protect::verify(
@@ -7110,8 +4479,9 @@ mod tests {
         }
         let rank = &authorized.verified().ranks()[0];
         assert_eq!(rank.resources.len(), before_ids.len());
-        for (resource, _before_id) in rank.resources.iter().zip(before_ids) {
+        for (resource, before_id) in rank.resources.iter().zip(before_ids) {
             let slice = resource.stored.as_ref().unwrap();
+            assert_eq!(slice.payload_id, before_id);
             let payloads = after
                 .payloads(&catalog, [slice.payload_id.as_slice()])
                 .unwrap();
@@ -7123,665 +4493,9 @@ mod tests {
         }
     }
 
-    fn publish_split_owner_source(
-        scratch: &Scratch,
-        key: &signature::Ed25519KeyPair,
-        publisher: &Publisher,
-        target_b_pieces: bool,
-        alt_target: bool,
-        interior_gap: bool,
-        duplicate_target: bool,
-    ) -> (PathBuf, PayloadId, PayloadId, Vec<u8>) {
-        use crate::core::export::{
-            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
-            PublishResource,
-        };
-        let root = scratch.join("split-owner-source");
-        fs::create_dir_all(&root).unwrap();
-        let source = [vec![0xff], (0..16u8).collect::<Vec<_>>()].concat();
-        let mut target = vec![source[1], source[2], source[3], source[4], source[1], source[2], source[5], source[6]];
-        if interior_gap {
-            target[2] ^= 0x40;
-            target[3] ^= 0x40;
-        }
-        let target_alt = {
-            let mut bytes = target.clone();
-            if alt_target {
-                bytes[6] ^= 0x5a;
-            }
-            bytes
-        };
-        let source_id = PayloadId::of(&source);
-        let target_id = PayloadId::of(&target);
-        let target_alt_id = if duplicate_target {
-            target_id
-        } else {
-            PayloadId::of(&target_alt)
-        };
-        let source_path = root.join("source.bin");
-        let target_path = root.join("target.bin");
-        let target_alt_path = root.join("target-alt.bin");
-        fs::write(&source_path, &source).unwrap();
-        fs::write(&target_path, &target).unwrap();
-        fs::write(&target_alt_path, &target_alt).unwrap();
-        let graph = root.join("graph.bin");
-        fs::write(&graph, b"split-graph").unwrap();
-        let payload = |id: PayloadId, path: &Path, nbytes: u64, relative: &str| PublishPayload {
-            role: wire::PayloadRole::Weights,
-            relative: relative.into(),
-            source: crate::core::export::pin_file(path, nbytes).unwrap().into(),
-            id,
-            tensor: None,
-        };
-        let use_ = |id: PayloadId, offset: u64, nbytes: u64| {
-            Some(wire::PayloadUse {
-                slice: Some(wire::PayloadSlice {
-                    payload_id: id.as_bytes().to_vec(),
-                    offset,
-                    nbytes,
-                }),
-                role: wire::PayloadRole::Weights as i32,
-            })
-        };
-        let weight_source = |tensor: &str, pieces: Vec<wire::WeightPiece>| wire::WeightSource {
-            pieces,
-            piece_encoding: String::new(),
-            tensor: tensor.into(),
-            ranges: vec![],
-            concatenation_axis: 0,
-        };
-        let view = |name: &str, offset: u64, shape: Vec<u64>, stride: Vec<u64>, sources: Vec<wire::WeightSource>| wire::PreparedWeightView {
-            name: name.into(),
-            group: "layer".into(),
-            dtype: "uint8".into(),
-            element_bytes: 1,
-            nbytes: shape.iter().product(),
-            shape,
-            stride,
-            layout_type: "packed".into(),
-            allocation: 0,
-            offset,
-            packing: None,
-            sources,
-            statistics_domain: String::new(),
-            padding: vec![],
-        };
-        let rank = |deployment: &str, number: u32, payload_id: PayloadId, offsets: &[u64], source_offsets: &[u64], nbytes: &[u64], allocation_nbytes: u64, views: Vec<wire::PreparedWeightView>| {
-            let mut initializers = Vec::new();
-            for ((offset, source_offset), nbytes) in offsets.iter().zip(source_offsets).zip(nbytes) {
-                initializers.push(wire::Initializer {
-                    allocation: "weights".into(),
-                    destination_offset: *offset,
-                    source: use_(payload_id, *source_offset, *nbytes),
-                });
-            }
-            PublishRank {
-                body: wire::RankBody {
-                    rank: number,
-                    deployment_id: deployment.into(),
-                    context: Some(runtime::Context::default()),
-                    allocations: vec![wire::Allocation {
-                        name: "weights".into(),
-                        nbytes: allocation_nbytes,
-                        alignment: 4096,
-                        ..Default::default()
-                    }],
-                    initializers,
-                    graphs: vec![wire::Graph {
-                        name: "decode".into(),
-                        resource: 0,
-                        node_count: 1,
-                        ..Default::default()
-                    }],
-                    prepared_weights: Some(wire::PreparedWeightCatalog {
-                        version: 1,
-                        views,
-                        unavailable: vec![],
-                    }),
-                    ..Default::default()
-                },
-                payloads: {
-                    let relative = if payload_id == source_id {
-                        "weights/source.safetensors".to_owned()
-                    } else {
-                        format!("weights/{deployment}/target-{number}.safetensors")
-                    };
-                    let path = if payload_id == source_id {
-                        &source_path
-                    } else if payload_id == target_alt_id {
-                        &target_alt_path
-                    } else {
-                        &target_path
-                    };
-                    let nbytes = if payload_id == source_id {
-                        source.len() as u64
-                    } else if payload_id == target_alt_id {
-                        target_alt.len() as u64
-                    } else {
-                        target.len() as u64
-                    };
-                    vec![payload(payload_id, path, nbytes, &relative)]
-                },
-                resources: vec![PublishResource {
-                    kind: wire::ExecutableKind::Graph,
-                    path: graph.clone(),
-                    nbytes: 10,
-                }],
-            }
-        };
-        let contract = runtime::ServingContract {
-            model_id: "split-owner".into(),
-            identity: "split-owner".into(),
-            model_contract: Some(runtime::ModelContract::default()),
-            ..Default::default()
-        };
-        let request = PublishRequest {
-            core: wire::CoreBody {
-                model_identity: "split-owner".into(),
-                hardware_identity: "sm120".into(),
-                frontend: Some(Default::default()),
-                sampling_defaults: Some(Default::default()),
-                publisher: Some(wire::PublisherMetadata {
-                    namespace: publisher.namespace.clone(),
-                    official_source: "https://huggingface.co/example/split".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            payloads: vec![],
-            deployments: {
-                let mut deployments = vec![
-                    PublishDeployment {
-                    body: wire::DeploymentBody {
-                        deployment_id: "sm120-tp1".into(),
-                        architecture: vec![12, 0],
-                        tensor_parallel: 1,
-                        contract: Some(contract.clone()),
-                        ..Default::default()
-                    },
-                    payloads: vec![],
-                    ranks: vec![rank("sm120-tp1", 0, source_id, &[0, 8], &[1, 1], &[8, 8], 16, vec![
-                            view("a", 0, vec![2, 4], vec![4, 1], vec![
-                                weight_source("a0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 4, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                weight_source("a1", vec![wire::WeightPiece { source_offset: 5, destination_offset: 4, contiguous_bytes: 4, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                            ]),
-                            view("b", 8, vec![2, 4], vec![4, 1], vec![
-                                weight_source("b0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 4, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                weight_source("b1", vec![wire::WeightPiece { source_offset: 5, destination_offset: 4, contiguous_bytes: 4, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                            ]),
-                        ])],
-                },
-                PublishDeployment {
-                    body: wire::DeploymentBody {
-                        deployment_id: "sm120-tp2".into(),
-                        architecture: vec![12, 0],
-                        tensor_parallel: 2,
-                        contract: Some(contract.clone()),
-                        ..Default::default()
-                    },
-                    payloads: vec![],
-                    ranks: vec![
-                        rank("sm120-tp2", 0, target_id, &[32, 36], &[0, 4], &[4, 4], 48, vec![
-                            view("a", 32, vec![1, 4], vec![4, 1], if interior_gap {
-                                vec![weight_source("a0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }])]
-                            } else {
-                                vec![
-                                    weight_source("a0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 4, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                ]
-                            }),
-                            view("b", 36, vec![2, 2], vec![2, 1], if interior_gap {
-                                vec![weight_source("b0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }])]
-                            } else if target_b_pieces {
-                                vec![
-                                    weight_source("b0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                    weight_source("b1", vec![wire::WeightPiece { source_offset: 5, destination_offset: 2, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                ]
-                            } else {
-                                vec![]
-                            }),
-                        ]),
-                        rank("sm120-tp2", 1, target_id, &[64, 68], &[0, 4], &[4, 4], 80, vec![
-                            view("a", 64, vec![1, 4], vec![4, 1], if interior_gap {
-                                vec![weight_source("a0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }])]
-                            } else {
-                                vec![
-                                    weight_source("a0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 4, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                ]
-                            }),
-                            view("b", 68, vec![2, 2], vec![2, 1], if interior_gap {
-                                vec![weight_source("b0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }])]
-                            } else if target_b_pieces {
-                                vec![
-                                    weight_source("b0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                    weight_source("b1", vec![wire::WeightPiece { source_offset: 5, destination_offset: 2, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                ]
-                            } else {
-                                vec![]
-                            }),
-                        ]),
-                    ],
-                },
-                ];
-                if alt_target || duplicate_target {
-                    deployments.push(PublishDeployment {
-                        body: wire::DeploymentBody {
-                            deployment_id: "sm120-tp2-alt".into(),
-                            architecture: vec![12, 0],
-                            tensor_parallel: 2,
-                            contract: Some(contract),
-                            ..Default::default()
-                        },
-                        payloads: vec![],
-                        ranks: vec![
-                            rank("sm120-tp2-alt", 0, target_alt_id, &[96, 100], &[0, 4], &[4, 4], 112, vec![
-                                view("a", 96, vec![1, 4], vec![4, 1], vec![
-                                    weight_source("a0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 4, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                ]),
-                                view("b", 100, vec![2, 2], vec![2, 1], if duplicate_target {
-                                    vec![
-                                        weight_source("b0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                        weight_source("b1", vec![wire::WeightPiece { source_offset: 5, destination_offset: 2, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                    ]
-                                } else {
-                                    vec![]
-                                }),
-                            ]),
-                            rank("sm120-tp2-alt", 1, target_alt_id, &[128, 132], &[0, 4], &[4, 4], 144, vec![
-                                view("a", 128, vec![1, 4], vec![4, 1], vec![
-                                    weight_source("a0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 4, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                ]),
-                                view("b", 132, vec![2, 2], vec![2, 1], if duplicate_target {
-                                    vec![
-                                        weight_source("b0", vec![wire::WeightPiece { source_offset: 1, destination_offset: 0, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                        weight_source("b1", vec![wire::WeightPiece { source_offset: 5, destination_offset: 2, contiguous_bytes: 2, extents: vec![], source_strides: vec![], destination_strides: vec![] }]),
-                                    ]
-                                } else {
-                                    vec![]
-                                }),
-                            ]),
-                        ],
-                    });
-                }
-                deployments
-            },
-            core_id: [61u8; 32],
-            public_key: key.public_key().as_ref().try_into().unwrap(),
-            accepted: publisher.namespace.clone(),
-            no_weights: false,
-        };
-        crate::core::export::publish(&request, key, Destination::Directory(&root)).unwrap();
-        (root, source_id, target_id, target)
-    }
-
-    fn publish_chain_source(
-        scratch: &Scratch,
-        key: &signature::Ed25519KeyPair,
-        publisher: &Publisher,
-        weights_initializer: bool,
-    ) -> PathBuf {
-        use crate::core::export::{
-            Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
-            PublishResource,
-        };
-        let root = scratch.join("chain-source");
-        fs::create_dir_all(&root).unwrap();
-        let weights: Vec<u8> = (0..16).collect();
-        let middle = weights[0..8].to_vec();
-        let final_bytes = middle[0..4].to_vec();
-        let graph = root.join("graph.bin");
-        fs::write(&graph, b"graph-chain").unwrap();
-        let mut payloads = Vec::new();
-        for (index, (name, bytes, role)) in [
-            (
-                "weights/chain-w.safetensors",
-                &weights,
-                wire::PayloadRole::Weights,
-            ),
-            (
-                "weights/chain-b.safetensors",
-                &middle,
-                wire::PayloadRole::Weights,
-            ),
-            (
-                "weights/chain-c.safetensors",
-                &final_bytes,
-                wire::PayloadRole::Weights,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let path = root.join(format!("payload-{index}.bin"));
-            fs::write(&path, bytes).unwrap();
-            payloads.push(PublishPayload {
-                role,
-                relative: name.into(),
-                source: crate::core::export::pin_file(&path, bytes.len() as u64)
-                    .unwrap()
-                    .into(),
-                id: PayloadId::of(bytes),
-                tensor: None,
-            });
-        }
-        let rank = wire::RankBody {
-            rank: 0,
-            deployment_id: "sm120-tp1".into(),
-            context: Some(runtime::Context::default()),
-            allocations: vec![wire::Allocation {
-                name: "weights".into(),
-                nbytes: 16384,
-                alignment: 4096,
-                address: Some(0x1000_0000),
-                memory: runtime::Memory::Device as i32,
-                sizing: None,
-                relocations: vec![],
-            }],
-            initializers: {
-                let mut initializers = Vec::new();
-                if weights_initializer {
-                    initializers.push(wire::Initializer {
-                        allocation: "weights".into(),
-                        destination_offset: 0,
-                        source: Some(use_of(
-                            PayloadId::of(&weights),
-                            weights.len() as u64,
-                            wire::PayloadRole::Weights,
-                        )),
-                    });
-                }
-                initializers.push(wire::Initializer {
-                    allocation: "weights".into(),
-                    destination_offset: 12288,
-                    source: Some(use_of(
-                        PayloadId::of(&final_bytes),
-                        final_bytes.len() as u64,
-                        wire::PayloadRole::Weights,
-                    )),
-                });
-                initializers
-            },
-            graphs: vec![wire::Graph {
-                name: "decode".into(),
-                resource: 0,
-                node_count: 1,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let request = PublishRequest {
-            core: wire::CoreBody {
-                format_version: schema::FORMAT_VERSION,
-                core_id: vec![11; 32],
-                model_identity: "chain".into(),
-                hardware_identity: "sm120".into(),
-                publisher: Some(wire::PublisherMetadata {
-                    namespace: publisher.namespace.clone(),
-                    official_source: "https://huggingface.co/example/model".into(),
-                    license_name: "Example".into(),
-                    ..Default::default()
-                }),
-                frontend: Some(Default::default()),
-                sampling_defaults: Some(Default::default()),
-                payloads: vec![],
-                assets: vec![],
-                deployments: vec![],
-            },
-            payloads: vec![],
-            deployments: vec![PublishDeployment {
-                body: wire::DeploymentBody {
-                    deployment_id: "sm120-tp1".into(),
-                    architecture: vec![12, 0],
-                    tensor_parallel: 1,
-                    contract: Some(Default::default()),
-                    ..Default::default()
-                },
-                ranks: vec![PublishRank {
-                    body: rank,
-                    payloads,
-                    resources: vec![PublishResource {
-                        kind: wire::ExecutableKind::Graph,
-                        path: graph,
-                        nbytes: "graph-chain".len() as u64,
-                    }],
-                }],
-                payloads: vec![],
-            }],
-            core_id: [11; 32],
-            public_key: key.public_key().as_ref().try_into().unwrap(),
-            accepted: publisher.namespace.clone(),
-            no_weights: false,
-        };
-        crate::core::export::publish(&request, key, Destination::Directory(&root)).unwrap();
-        root
-    }
-
-    fn prepared_owner(statistics_domain: &str) -> PreparedOwner {
-        // Canonical owner: two rows from the checkpoint, sharing one payload.
-
-        let payload = PayloadId::of(b"owner bytes");
-        PreparedOwner {
-            name: "layer-000.q".into(),
-            group: "layer-000".into(),
-            allocation: "device-0".into(),
-            allocation_offset: 0,
-            nbytes: 16,
-            element_bytes: 2,
-            shape: vec![2, 4],
-            stride: vec![4, 1],
-            packing: Some(wire::PackingParameters {
-                format: "nvfp4".into(),
-                ..Default::default()
-            }),
-            statistics_domain: statistics_domain.into(),
-            padding: Vec::new(),
-            sources: vec![wire::WeightSource {
-                pieces: vec![],
-                piece_encoding: String::new(),
-                tensor: "checkpoint.q".into(),
-                ranges: vec![
-                    wire::TensorRange { begin: 0, end: 2 },
-                    wire::TensorRange { begin: 0, end: 4 },
-                ],
-                concatenation_axis: 0,
-            }],
-            source: Some(OwnerSource {
-                payload,
-                offset: 0,
-                nbytes: 16,
-            }),
-            segments: Vec::new(),
-        }
-    }
-
-    /// One row subset of `prepared_owner`, so the copy candidate path is used.
-    fn row_subset(statistics_domain: &str) -> PreparedOwner {
-        let mut owner = prepared_owner(statistics_domain);
-        owner.shape = vec![1, 4];
-        owner.nbytes = 8;
-        owner.sources[0].ranges = vec![
-            wire::TensorRange { begin: 1, end: 2 },
-            wire::TensorRange { begin: 0, end: 4 },
-        ];
-        owner.source = Some(OwnerSource {
-            payload: PayloadId::of(b"owner bytes"),
-            offset: 8,
-            nbytes: 8,
-        });
-        owner.segments = Vec::new();
-        owner
-    }
-
-    fn single_rank(rank: u32, owner: PreparedOwner, slice: container::Slice) -> PreparedRank {
-        let payload = owner.source.map(|source| source.payload).unwrap();
-        PreparedRank {
-            rank,
-            owners: vec![owner],
-            payloads: BTreeMap::from([(payload, slice)]),
-        }
-    }
-
     #[test]
-    fn owner_source_requires_one_exact_indexed_segment() {
-        let payload = PayloadId::of(b"owner-source");
-        let view = |offset, nbytes| wire::PreparedWeightView {
-            offset,
-            nbytes,
-            ..Default::default()
-        };
-        let source = |entries: &[(u64, u64)], offset, nbytes| {
-            let entries: Vec<_> = entries
-                .iter()
-                .map(|(begin, end)| (*begin, *end, payload, 100))
-                .collect();
-            let segments = mapped_owner_segments(&view(offset, nbytes), Some(&entries));
-            owner_source(&segments, nbytes)
-        };
-
-        assert_eq!(
-            source(&[(0, 16)], 0, 16),
-            Some(OwnerSource {
-                payload,
-                offset: 100,
-                nbytes: 16,
-            })
-        );
-        assert_eq!(
-            source(&[(0, 16)], 4, 8),
-            Some(OwnerSource {
-                payload,
-                offset: 104,
-                nbytes: 8,
-            })
-        );
-        assert_eq!(source(&[(0, 8), (8, 16)], 0, 16), None);
-        assert_eq!(source(&[(0, 4), (8, 16)], 0, 16), None);
-        assert_eq!(source(&[(0, 8)], 4, 12), None);
-        assert_eq!(source(&[], 0, 16), None);
-    }
-
-    #[test]
-    fn shared_payload_with_distinct_owner_offsets_is_not_a_self_derivation() {
-        let scratch = Scratch::new("shared-self-edge");
-        let bytes = [0u8, 1, 2, 3, 0, 1, 2, 3];
-        let raw = scratch.0.join("shared.bin");
-        fs::write(&raw, bytes).unwrap();
-        let payload = PayloadId::of(&bytes);
-        let owner = |offset| PreparedOwner {
-            name: "vision.shared".into(),
-            group: "vision".into(),
-            allocation: "device-0".into(),
-            allocation_offset: 0,
-            nbytes: 4,
-            element_bytes: 1,
-            shape: vec![4],
-            stride: vec![1],
-            packing: Some(wire::PackingParameters {
-                format: "uint8".into(),
-                ..Default::default()
-            }),
-            statistics_domain: "tensor".into(),
-            padding: Vec::new(),
-            sources: vec![wire::WeightSource {
-                pieces: Vec::new(),
-                piece_encoding: String::new(),
-                tensor: "vision".into(),
-                ranges: vec![wire::TensorRange { begin: 0, end: 4 }],
-                concatenation_axis: 0,
-            }],
-            source: Some(OwnerSource {
-                payload,
-                offset,
-                nbytes: 4,
-            }),
-            segments: Vec::new(),
-        };
-        let slice = || {
-            container::Slice::new(
-                std::sync::Arc::new(fs::File::open(&raw).unwrap()),
-                0,
-                bytes.len() as u64,
-            )
-            .unwrap()
-        };
-        let canonical = single_rank(0, owner(0), slice());
-        let derived = single_rank(1, owner(4), slice());
-        let plan = plan_rank_against(
-            std::slice::from_ref(&canonical),
-            &derived,
-            &derivation::Limits::default(),
-        )
-        .unwrap();
-        assert_eq!(plan.owners["vision.shared"], OwnerShare::Independent);
-        assert!(plan.recipes.is_empty());
-    }
-
-    #[test]
-    fn planned_derivations_reject_genuine_cycles() {
-        let a = PayloadId::of(b"cycle-a");
-        let b = PayloadId::of(b"cycle-b");
-        let recipe = |target, source| derivation::Derivation {
-            target,
-            length: 1,
-            operations: vec![derivation::Operation::Copy(derivation::Copy {
-                source,
-                source_offset: 0,
-                destination_offset: 0,
-                contiguous: 1,
-                outer: Vec::new(),
-            })],
-        };
-        let error = validate_planned_derivations(&[recipe(a, b), recipe(b, a)]).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("planned derivation set"), "{message}");
-        assert!(message.contains("edges=2"), "{message}");
-        assert!(message.contains(&a.to_string()), "{message}");
-        assert!(message.contains(&b.to_string()), "{message}");
-    }
-
-    #[test]
-    fn differing_statistic_domains_block_affine_candidates_only() {
-        let scratch = Scratch::new("statistic-domain");
-        let bytes = (0..16u8).collect::<Vec<u8>>();
-        let raw = scratch.0.join("owner.bin");
-        fs::write(&raw, &bytes).unwrap();
-        let slice = || {
-            container::Slice::new(
-                std::sync::Arc::new(fs::File::open(&raw).unwrap()),
-                0,
-                bytes.len() as u64,
-            )
-            .unwrap()
-        };
-        let canonical = single_rank(0, prepared_owner("tensor"), slice());
-        let derived = single_rank(1, row_subset("shard"), slice());
-        let plan = plan_rank(&canonical, &derived, &derivation::Limits::default()).unwrap();
-        assert_eq!(plan.owners["layer-000.q"], OwnerShare::Independent);
-
-        // The same relation with matching domains still plans a shared copy.
-        let canonical = single_rank(0, prepared_owner("tensor"), slice());
-        let derived = single_rank(1, row_subset("tensor"), slice());
-        let plan = plan_rank(&canonical, &derived, &derivation::Limits::default()).unwrap();
-        assert_eq!(plan.owners["layer-000.q"], OwnerShare::Independent);
-        assert!(
-            plan.recipes.is_empty(),
-            "a partial owner must not claim a larger target payload"
-        );
-
-        // A catalog exported before the field existed has an empty domain. The
-        // owner still occupies only part of the larger target payload, so it must
-        // remain independently stored rather than claim an incomplete target.
-        let canonical = single_rank(0, prepared_owner(""), slice());
-        let derived = single_rank(1, row_subset("tensor"), slice());
-        let plan = plan_rank(&canonical, &derived, &derivation::Limits::default()).unwrap();
-        assert_eq!(plan.owners["layer-000.q"], OwnerShare::Independent);
-        assert!(plan.recipes.is_empty());
-    }
-
-    fn combine_chain_case(
-        scratch: &Scratch,
-        second_operations: Vec<derivation::Operation>,
-    ) {
-        use crate::core::cache;
+    fn promote_with_reports_verification_install_and_publication_phases() {
+        let scratch = Scratch::new("promote-progress");
         let rng = SystemRandom::new();
         let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
@@ -7792,776 +4506,128 @@ mod tests {
             public_key,
             development: false,
         };
-        let directory = publish_chain_source(scratch, &key, &publisher, false);
-        let weights = PayloadId::of(&(0..16u8).collect::<Vec<u8>>());
-        let middle = PayloadId::of(&(0..8u8).collect::<Vec<u8>>());
-        let final_id = PayloadId::of(&(0..4u8).collect::<Vec<u8>>());
-        let first = derivation::Derivation {
-            target: middle,
-            length: 8,
-            operations: vec![derivation::Operation::Copy(derivation::Copy {
-                source: weights,
-                source_offset: 0,
-                destination_offset: 0,
-                contiguous: 8,
-                outer: Vec::new(),
-            })],
-        };
-        let second = derivation::Derivation {
-            target: final_id,
-            length: 4,
-            operations: second_operations,
-        };
-        emit_derivations(&directory, &[first], &derivation::Limits::default()).unwrap();
-        emit_derivations(&directory, &[second], &derivation::Limits::default()).unwrap();
-        let first_output = scratch.join("combine-chain-output");
-        combine(&CombineRequest {
-            sources: std::slice::from_ref(&directory),
-            output: &first_output,
-            publishers: std::slice::from_ref(&publisher),
-            accepted: "example",
-            target_accepted: "example",
-            target_publisher: None,
-            key: &key,
-        })
-        .unwrap();
-        let output = scratch.join("recombined-chain-output");
-        combine(&CombineRequest {
-            sources: std::slice::from_ref(&first_output),
-            output: &output,
-            publishers: std::slice::from_ref(&publisher),
-            accepted: "example",
-            target_accepted: "example",
-            target_publisher: None,
-            key: &key,
-        })
-        .unwrap();
-        let metadata = Metadata::open(&output).unwrap();
-        let set = wire::DerivationSet::decode(
-            tensor_bytes(metadata.primary(), reader::DERIVATIONS).as_slice(),
-        )
-        .unwrap();
-        assert_eq!(set.derivations.len(), 2);
-        assert!(
-            metadata
-                .locations
-                .locations
-                .iter()
-                .all(|location| location.payload_id != middle.as_bytes().to_vec()
-                    && location.payload_id != final_id.as_bytes().to_vec()),
-            "intermediate or final target remains physically installed"
+        let rank0_weights: Vec<u8> = (0..8).collect();
+        let rank1_weights: Vec<u8> = (8..16).collect();
+        let col0: Vec<u8> = (16..24).collect();
+        let col1: Vec<u8> = (24..32).collect();
+        let source = publish_source(
+            &scratch,
+            "promote-progress-source",
+            2,
+            &[rank0_weights.as_slice(), rank1_weights.as_slice()],
+            &[col0.as_slice(), col1.as_slice()],
+            &key,
+            &publisher,
+            "model",
+            false,
         );
 
-        let selection = protect::Selection::Deployment {
-            deployment: 0,
-            rank: None,
-        };
-        let verified = protect::verify(
-            &metadata.envelope,
-            std::slice::from_ref(&publisher),
-            selection,
-        )
-        .unwrap();
-        let initializer = verified
-            .ranks()
-            .first()
-            .and_then(|rank| {
-                rank.initializers.iter().find(|initializer| {
-                    initializer
-                        .source
-                        .as_ref()
-                        .and_then(|use_| use_.slice.as_ref())
-                        .is_some_and(|slice| slice.payload_id == final_id.as_bytes().to_vec())
-                })
-            })
-            .expect("combined deployment lacks the final initializer binding");
-        let initializer_slice = initializer
-            .source
-            .as_ref()
-            .and_then(|use_| use_.slice.as_ref())
-            .unwrap();
-        assert_eq!(initializer_slice.offset, 0);
-        assert_eq!(initializer_slice.nbytes, 4);
-
-        let store = cache::Root::open(scratch.join("chain-cache")).unwrap();
-        let source = cache::CoreSource::open(
+        let (progress, observation) = StartupProgress::observed();
+        let output = scratch.join("promoted");
+        let published = promote_with(
+            &source,
             &output,
             std::slice::from_ref(&publisher),
-            selection,
+            "example",
+            "example",
+            None,
+            &key,
+            &progress,
         )
         .unwrap();
-        let entry = store.install_core(source, "chain", "entry").unwrap();
-        let installed = Metadata::open(entry.directory()).unwrap();
-        let location = installed
-            .locations
-            .locations
-            .iter()
-            .find(|location| location.payload_id == final_id.as_bytes().to_vec())
-            .expect("installed entry lacks the final target location");
-        let slice = entry.payload(&location.file).unwrap();
-        let mut bytes = vec![0; slice.len() as usize];
-        slice.read_at(0, &mut bytes).unwrap();
-        assert_eq!(
-            bytes,
-            (0..4u8).collect::<Vec<_>>(),
-            "installed initializer bytes differ from the signed target"
-        );
-    }
 
-    #[test]
-    fn planner_aggregates_split_owner_segments_into_full_target_payloads() {
-        let scratch = Scratch::new("split-owners");
-        let source_bytes = (0..32u8).collect::<Vec<u8>>();
-        let target_bytes = source_bytes[..16].to_vec();
-        let source_path = scratch.0.join("source.bin");
-        let target_path = scratch.0.join("target.bin");
-        fs::write(&source_path, &source_bytes).unwrap();
-        fs::write(&target_path, &target_bytes).unwrap();
-        let source_id = PayloadId::of(&source_bytes);
-        let target_id = PayloadId::of(&target_bytes);
-        let slice = |path: &Path, nbytes: u64| {
-            container::Slice::new(
-                std::sync::Arc::new(fs::File::open(path).unwrap()),
-                0,
-                nbytes,
-            )
-            .unwrap()
-        };
-        let owner = |name: &str, offset: u64, nbytes: u64, segments: Vec<OwnerSegment>| PreparedOwner {
-            name: name.into(),
-            group: name.into(),
-            allocation: "device-0".into(),
-            allocation_offset: offset,
-            nbytes,
-            element_bytes: 1,
-            shape: vec![nbytes],
-            stride: vec![1],
-            packing: None,
-            statistics_domain: String::new(),
-            padding: vec![],
-            sources: vec![wire::WeightSource {
-                pieces: vec![],
-                piece_encoding: String::new(),
-                tensor: "weight".into(),
-                ranges: vec![wire::TensorRange { begin: 0, end: nbytes }],
-                concatenation_axis: 0,
-            }],
-            source: Some(OwnerSource {
-                payload: source_id,
-                offset,
-                nbytes,
-            }),
-            segments,
-        };
-        let canonical = PreparedRank {
-            rank: 0,
-            owners: vec![
-                owner(
-                    "a",
-                    0,
-                    8,
-                    vec![
-                        OwnerSegment { owner_offset: 0, payload: source_id, offset: 0, nbytes: 3 },
-                        OwnerSegment { owner_offset: 3, payload: source_id, offset: 3, nbytes: 5 },
-                    ],
-                ),
-                owner(
-                    "b",
-                    8,
-                    8,
-                    vec![OwnerSegment { owner_offset: 0, payload: source_id, offset: 8, nbytes: 8 }],
-                ),
-            ],
-            payloads: BTreeMap::from([(source_id, slice(&source_path, source_bytes.len() as u64))]),
-        };
-        let mut target_a = owner(
-            "a",
-            0,
-            8,
+        let phases = observation.completed_phases();
+        let labels: Vec<&str> = phases.iter().map(|phase| phase.label.as_str()).collect();
+        assert_eq!(
+            labels,
             vec![
-                OwnerSegment { owner_offset: 0, payload: target_id, offset: 0, nbytes: 5 },
-                OwnerSegment { owner_offset: 5, payload: target_id, offset: 5, nbytes: 3 },
-            ],
+                "Verify source core",
+                "Install and verify payloads",
+                "Publish core",
+            ]
         );
-        target_a.source = None;
-        let mut target_b = owner(
-            "b",
-            8,
-            8,
-            vec![OwnerSegment { owner_offset: 0, payload: target_id, offset: 8, nbytes: 8 }],
-        );
-        target_b.source = None;
-        let derived = PreparedRank {
-            rank: 0,
-            owners: vec![target_a, target_b],
-            payloads: BTreeMap::from([(target_id, slice(&target_path, target_bytes.len() as u64))]),
-        };
-        let mut wrong = canonical.clone();
-        wrong.owners[0].shape = vec![4];
-        wrong.owners[0].sources[0].ranges[0].end = 4;
-        let plan = plan_rank_against(
-            &[wrong, canonical.clone()],
-            &derived,
-            &derivation::Limits::default(),
-        )
-        .unwrap();
-        assert_eq!(plan.owners["a"], OwnerShare::Mapped);
-        assert_eq!(plan.owners["b"], OwnerShare::Mapped);
-        assert_eq!(plan.recipes.len(), 1);
-        let recipe = plan.recipes.values().next().unwrap();
-        assert_eq!(recipe.target, target_id);
-        assert_eq!(recipe.length, 16);
-        assert_eq!(recipe.operations.len(), 2);
-
-        let mut gap_a = owner(
-            "a",
-            0,
-            8,
-            vec![OwnerSegment { owner_offset: 0, payload: target_id, offset: 0, nbytes: 4 }],
-        );
-        gap_a.source = None;
-        let mut gap_b = owner(
-            "b",
-            8,
-            8,
-            vec![OwnerSegment { owner_offset: 0, payload: target_id, offset: 8, nbytes: 8 }],
-        );
-        gap_b.source = None;
-        let gap = PreparedRank {
-            rank: 0,
-            owners: vec![gap_a, gap_b],
-            payloads: BTreeMap::from([(target_id, slice(&target_path, target_bytes.len() as u64))]),
-        };
-        let gap_plan = plan_rank_against(
-            &[canonical.clone()],
-            &gap,
-            &derivation::Limits::default(),
-        )
-        .unwrap();
-        assert!(gap_plan.recipes.is_empty(), "uncovered target bytes must remain independent");
-
-        let mut overlap_a = owner(
-            "a",
-            0,
-            8,
-            vec![OwnerSegment { owner_offset: 0, payload: target_id, offset: 0, nbytes: 10 }],
-        );
-        overlap_a.source = None;
-        let mut overlap_b = owner(
-            "b",
-            8,
-            8,
-            vec![OwnerSegment { owner_offset: 0, payload: target_id, offset: 4, nbytes: 8 }],
-        );
-        overlap_b.source = None;
-        let overlap = PreparedRank {
-            rank: 0,
-            owners: vec![overlap_a, overlap_b],
-            payloads: BTreeMap::from([(target_id, slice(&target_path, target_bytes.len() as u64))]),
-        };
-        let overlap_plan = plan_rank_against(
-            &[canonical],
-            &overlap,
-            &derivation::Limits::default(),
-        )
-        .unwrap();
-        assert!(overlap_plan.recipes.is_empty(), "overlapping target bytes must remain independent");
-    }
-
-    #[test]
-    fn partial_owner_target_uses_interior_gaps_and_a_small_signed_exception_payload() {
-        use crate::core::cache;
-        let scratch = Scratch::new("exception-payload");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let (source, source_id, target_id, target) =
-            publish_split_owner_source(&scratch, &key, &publisher, false, false, true, false);
-        let output = scratch.join("exception-combined");
-        combine(&CombineRequest {
-            sources: std::slice::from_ref(&source),
-            output: &output,
-            publishers: std::slice::from_ref(&publisher),
-            accepted: "example",
-            target_accepted: "example",
-            target_publisher: None,
-            key: &key,
-        })
-        .unwrap();
-        let metadata = Metadata::open(&output).unwrap();
-        assert!(
-            metadata
-                .locations
-                .locations
-                .iter()
-                .all(|location| location.payload_id != target_id.as_bytes().to_vec()),
-            "target payload must be derived"
-        );
-        let set = metadata.derivations.as_ref().unwrap();
-        let recipe = set
-            .derivations
-            .iter()
-            .find(|recipe| recipe.target_payload_id == target_id.as_bytes())
-            .expect("target recipe missing");
-        assert!(recipe.operations.iter().any(|operation| {
-            let wire::derivation_operation::Operation::Copy(copy) = operation.operation.as_ref().unwrap()
-            else {
-                return false;
-            };
-            copy.source_payload_id == source_id.as_bytes()
-        }));
-        let exception_locations: Vec<_> = metadata
-            .locations
-            .locations
-            .iter()
-            .filter(|location| location.file.contains("exceptions"))
-            .collect();
-        assert_eq!(exception_locations.len(), 1);
-        let exception = &exception_locations[0];
-        assert_ne!(exception.payload_id, target_id.as_bytes().to_vec());
-        let exception_file = Container::open(&output.join(&exception.file)).unwrap();
-        let exception_slice = exception_file.tensor(COMPANION_TENSOR).unwrap();
-        assert!(exception_slice.len() < target.len() as u64);
-        let mut exception_bytes = vec![0; exception_slice.len() as usize];
-        exception_slice.read_at(0, &mut exception_bytes).unwrap();
-        let mut expected_exception = target[2..4].to_vec();
-        expected_exception.extend_from_slice(&target[6..8]);
-        assert_eq!(exception_bytes, expected_exception);
-
-        let selection = protect::Selection::Deployment { deployment: 1, rank: None };
-        let store = cache::Root::open(scratch.join("exception-cache")).unwrap();
-        let core = cache::CoreSource::open(&output, std::slice::from_ref(&publisher), selection).unwrap();
-        let entry = store.install_core(core, "exception", "entry").unwrap();
-        let installed = Metadata::open(entry.directory()).unwrap();
-        let location = installed
-            .locations
-            .locations
-            .iter()
-            .find(|location| location.payload_id == target_id.as_bytes().to_vec())
-            .expect("installed target missing");
-        let slice = entry.payload(&location.file).unwrap();
-        let mut bytes = vec![0; slice.len() as usize];
-        slice.read_at(0, &mut bytes).unwrap();
-        assert_eq!(bytes, target);
-    }
-
-    #[test]
-    fn multi_deployment_exceptions_at_one_rank_keep_distinct_files() {
-        let scratch = Scratch::new("exception-multi-deployment");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let (source, _, _, _) =
-            publish_split_owner_source(&scratch, &key, &publisher, false, true, false, false);
-        let output = scratch.join("exception-multi-combined");
-        combine(&CombineRequest {
-            sources: std::slice::from_ref(&source),
-            output: &output,
-            publishers: std::slice::from_ref(&publisher),
-            accepted: "example",
-            target_accepted: "example",
-            target_publisher: None,
-            key: &key,
-        })
-        .unwrap();
-        let metadata = Metadata::open(&output).unwrap();
-        let mut rank_zero: BTreeMap<String, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
-        for location in metadata
-            .locations
-            .locations
-            .iter()
-            .filter(|location| location.file.contains("/rank-0/") && location.file.contains("exceptions"))
-        {
-            let deployment = location
-                .file
-                .split('/')
-                .nth(2)
-                .expect("exception deployment path")
-                .to_owned();
-            let container = Container::open(&output.join(&location.file)).unwrap();
-            let slice = container.tensor(COMPANION_TENSOR).unwrap();
-            let mut bytes = vec![0; slice.len() as usize];
-            slice.read_at(0, &mut bytes).unwrap();
-            rank_zero.insert(deployment, (location.payload_id.clone(), bytes));
-        }
-        assert_eq!(rank_zero.len(), 2, "both deployments need an exception payload");
-        let tp2 = rank_zero.get("sm120-tp2").expect("tp2 exception missing");
-        let alt = rank_zero.get("sm120-tp2-alt").expect("alt exception missing");
-        assert_ne!(tp2.0, alt.0);
-        assert_ne!(tp2.1, alt.1);
-    }
-
-    #[test]
-    fn conflicting_target_keeps_independent_target_and_prunes_exception() {
-        let scratch = Scratch::new("exception-conflict");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let (source, _, target_id, _) =
-            publish_split_owner_source(&scratch, &key, &publisher, false, false, true, true);
-        let output = scratch.join("exception-conflict-combined");
-        combine(&CombineRequest {
-            sources: std::slice::from_ref(&source),
-            output: &output,
-            publishers: std::slice::from_ref(&publisher),
-            accepted: "example",
-            target_accepted: "example",
-            target_publisher: None,
-            key: &key,
-        })
-        .unwrap();
-        let metadata = Metadata::open(&output).unwrap();
-        assert!(
-            metadata
-                .locations
-                .locations
-                .iter()
-                .any(|location| location.payload_id == target_id.as_bytes().to_vec()),
-            "conflicting target must remain independently stored"
-        );
-        assert!(
-            metadata
-                .locations
-                .locations
-                .iter()
-                .all(|location| !location.file.contains("exceptions")),
-            "unused exception descriptor was published"
-        );
-        assert!(
-            metadata
-                .derivations
-                .as_ref()
-                .is_none_or(|set| set
-                    .derivations
-                    .iter()
-                    .all(|recipe| recipe.target_payload_id != target_id.as_bytes())),
-            "conflicting target recipe was published"
-        );
-    }
-
-    #[test]
-    fn weight_piece_maps_reject_mismatched_overlapping_and_incomplete_maps() {
-        let scratch = Scratch::new("piece-invalid");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let (source, _, _, _) = publish_split_owner_source(&scratch, &key, &publisher, true, false, false, false);
-        let base = authenticated_prepared_ranks(&source, 0, std::slice::from_ref(&publisher)).unwrap();
-        let target = authenticated_prepared_ranks(&source, 1, std::slice::from_ref(&publisher)).unwrap();
-        let reject = |target: PreparedRank| {
-            let plan = plan_rank(&base[0], &target, &derivation::Limits::default()).unwrap();
-            assert!(
-                plan.recipes.is_empty(),
-                "invalid piece mapping must not claim a target payload"
-            );
-            assert!(
-                !plan.owners.values().any(|share| matches!(share, OwnerShare::Mapped)),
-                "invalid piece mapping was marked shareable"
-            );
-            target
-        };
-
-        let mut mismatch = target[0].clone();
-        mismatch.owners[1].sources[0].pieces[0].source_offset = 2;
-        reject(mismatch);
-
-        let mut encoding = target[0].clone();
-        encoding.owners[1].sources[0].piece_encoding = "w4a16_mma_k16_n64_v1".into();
-        reject(encoding);
-
-        let mut overlapping = target[0].clone();
-        overlapping.owners[1].sources[0].pieces[0].source_strides = vec![1];
-        reject(overlapping);
-
-        let mut incomplete = target[0].clone();
-        let piece = &mut incomplete.owners[1].sources[0].pieces[0];
-        piece.contiguous_bytes = 1;
-        piece.extents.clear();
-        piece.source_strides.clear();
-        piece.destination_strides.clear();
-        reject(incomplete);
-    }
-
-    #[test]
-    fn signed_split_owner_core_combines_and_installs_exact_initializer_bytes() {
-        use crate::core::cache;
-        let scratch = Scratch::new("split-owner-combine");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let (source, _source_id, target_id, target) =
-            publish_split_owner_source(&scratch, &key, &publisher, true, false, false, false);
-        let canonical = authenticated_prepared_ranks(&source, 0, std::slice::from_ref(&publisher)).unwrap();
-        let target_rank = authenticated_prepared_ranks(&source, 1, std::slice::from_ref(&publisher)).unwrap();
-        let wrong_path = scratch.0.join("wrong-source.bin");
-        fs::write(&wrong_path, vec![0xaa; 17]).unwrap();
-        let wrong_slice = container::Slice::new(
-            std::sync::Arc::new(fs::File::open(&wrong_path).unwrap()),
-            0,
-            17,
-        )
-        .unwrap();
-        let wrong_id = PayloadId::of(&vec![0xaa; 17]);
-        let mut wrong = canonical[0].clone();
-        wrong.payloads.clear();
-        wrong.payloads.insert(wrong_id, wrong_slice);
-        for owner in &mut wrong.owners {
-            for segment in &mut owner.segments {
-                segment.payload = wrong_id;
-            }
-            if let Some(source) = &mut owner.source {
-                source.payload = wrong_id;
-            }
-        }
-        let plan = plan_rank_against(
-            &[wrong, canonical[0].clone()],
-            &target_rank[0],
-            &derivation::Limits::default(),
-        )
-        .unwrap();
-        assert_eq!(plan.owners["a"], OwnerShare::Mapped);
-        assert_eq!(plan.owners["b"], OwnerShare::Mapped);
-        let output = scratch.join("split-owner-combined");
-        combine(&CombineRequest {
-            sources: std::slice::from_ref(&source),
-            output: &output,
-            publishers: std::slice::from_ref(&publisher),
-            accepted: "example",
-            target_accepted: "example",
-            target_publisher: None,
-            key: &key,
-        })
-        .unwrap();
-        let metadata = Metadata::open(&output).unwrap();
-        assert!(
-            metadata
-                .locations
-                .locations
-                .iter()
-                .all(|location| location.payload_id != target_id.as_bytes().to_vec()),
-            "split target remained physically installed"
-        );
-        let selection = protect::Selection::Deployment { deployment: 1, rank: None };
-        let verified = protect::verify(
-            &metadata.envelope,
-            std::slice::from_ref(&publisher),
-            selection,
-        )
-        .unwrap();
-        let initializer = verified
-            .ranks()
-            .first()
-            .and_then(|rank| {
-                rank.initializers.iter().find(|initializer| {
-                    initializer
-                        .source
-                        .as_ref()
-                        .and_then(|use_| use_.slice.as_ref())
-                        .is_some_and(|slice| slice.payload_id == target_id.as_bytes().to_vec())
-                })
-            })
-            .expect("split target initializer missing");
+        assert_eq!(phases[0].detail, "1 deployments");
         assert_eq!(
-            initializer.source.as_ref().unwrap().slice.as_ref().unwrap().nbytes,
-            target.len() as u64
+            phases.last().unwrap().detail,
+            format!("{} payloads", published.payloads.len())
         );
-        let store = cache::Root::open(scratch.join("split-owner-cache")).unwrap();
-        let core = cache::CoreSource::open(&output, std::slice::from_ref(&publisher), selection).unwrap();
-        let entry = store.install_core(core, "split-owner", "entry").unwrap();
-        let installed = Metadata::open(entry.directory()).unwrap();
-        let location = installed
-            .locations
-            .locations
-            .iter()
-            .find(|location| location.payload_id == target_id.as_bytes().to_vec())
-            .expect("installed split target location missing");
-        let slice = entry.payload(&location.file).unwrap();
-        let mut bytes = vec![0; slice.len() as usize];
-        slice.read_at(0, &mut bytes).unwrap();
-        assert_eq!(bytes, target);
-        assert_eq!(bytes.len(), 8);
     }
 
     #[test]
-    fn combine_error_in_later_source_cleans_all_source_scratch_and_output() {
-        let scratch = Scratch::new("combine-cleanup");
-        let second_scratch = Scratch::new("combine-cleanup-second");
-        let first = fixture(&scratch);
-        let second = fixture(&second_scratch);
-        // Keep the source cores valid and signed, but make the second source's
-        // unsigned derivation set unparsable. Its scratch is created before this
-        // failure, so both source guards must clean it.
-        rewrite_derivations(
-            &second.directory,
-            &wire::DerivationSet {
-                version: derivation::DERIVATION_VERSION.wrapping_add(1),
-                derivations: Vec::new(),
+    fn combine_with_reports_verification_install_and_publication_phases() {
+        let scratch = Scratch::new("combine-progress");
+        let rng = SystemRandom::new();
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let full: Vec<u8> = (0..16).collect();
+        let half0: Vec<u8> = (0..8).collect();
+        let half1: Vec<u8> = (8..16).collect();
+        let col_full: Vec<u8> = (16..32).collect();
+        let col0: Vec<u8> = (16..24).collect();
+        let col1: Vec<u8> = (24..32).collect();
+        let tp1 = publish_source(
+            &scratch,
+            "combine-tp1",
+            1,
+            &[full.as_slice()],
+            &[col_full.as_slice()],
+            &key,
+            &publisher,
+            "model",
+            false,
+        );
+        let tp2 = publish_source(
+            &scratch,
+            "combine-tp2",
+            2,
+            &[half0.as_slice(), half1.as_slice()],
+            &[col0.as_slice(), col1.as_slice()],
+            &key,
+            &publisher,
+            "model",
+            false,
+        );
+
+        let (progress, observation) = StartupProgress::observed();
+        let output = scratch.join("combined");
+        let published = combine_with(
+            &CombineRequest {
+                sources: &[tp1, tp2],
+                output: &output,
+                publishers: std::slice::from_ref(&publisher),
+                accepted: "example",
+                target_accepted: "example",
+                target_publisher: None,
+                key: &key,
             },
-        );
-        let first_primary = fs::read(first.directory.join("model.safetensors")).unwrap();
-        let second_primary = fs::read(second.directory.join("model.safetensors")).unwrap();
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let output = scratch.join("cleanup-combined");
-        let mut publishers = first.publishers.clone();
-        publishers.extend(second.publishers.clone());
-        let error = combine(&CombineRequest {
-            sources: &[first.directory.clone(), second.directory.clone()],
-            output: &output,
-            publishers: &publishers,
-            accepted: "example",
-            target_accepted: "example",
-            target_publisher: None,
-            key: &key,
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("unsupported derivation set version"), "{error}");
-        assert!(!output.exists());
-        assert_eq!(
-            fs::read(first.directory.join("model.safetensors")).unwrap(),
-            first_primary,
-            "first source primary changed"
-        );
-        assert_eq!(
-            fs::read(second.directory.join("model.safetensors")).unwrap(),
-            second_primary,
-            "second source primary changed"
-        );
-        for root in [&scratch.0, &second_scratch.0] {
-            let leftovers: Vec<_> = fs::read_dir(root)
-                .unwrap()
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().to_string())
-                .filter(|name| name.contains("source-"))
-                .collect();
-            assert!(leftovers.is_empty(), "source scratch remains in {root:?}: {leftovers:?}");
-        }
-    }
-
-    #[test]
-    fn combine_preserves_a_multi_hop_source_chain() {
-        let copy = |source, source_offset, destination_offset, contiguous| {
-            derivation::Operation::Copy(derivation::Copy {
-                source,
-                source_offset,
-                destination_offset,
-                contiguous,
-                outer: Vec::new(),
-            })
-        };
-        let middle = PayloadId::of(&(0..8u8).collect::<Vec<u8>>());
-        let weights = PayloadId::of(&(0..16u8).collect::<Vec<u8>>());
-        for (name, operations) in [
-            (
-                "one-copy",
-                vec![copy(middle, 0, 0, 4)],
-            ),
-            (
-                "repeated-source",
-                vec![copy(middle, 0, 0, 2), copy(middle, 2, 2, 2)],
-            ),
-            (
-                "mixed-source",
-                vec![copy(middle, 0, 0, 2), copy(weights, 2, 2, 2)],
-            ),
-        ] {
-            let scratch = Scratch::new(name);
-            combine_chain_case(&scratch, operations);
-        }
-    }
-
-    #[test]
-    fn multi_hop_derivations_are_emitted_and_materialized() {
-        let scratch = Scratch::new("chain");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let directory = publish_chain_source(&scratch, &key, &publisher, true);
-        let weights = PayloadId::of(&(0..16u8).collect::<Vec<u8>>());
-        let middle = PayloadId::of(&(0..8u8).collect::<Vec<u8>>());
-        let final_id = PayloadId::of(&(0..4u8).collect::<Vec<u8>>());
-        let first = derivation::Derivation {
-            target: middle,
-            length: 8,
-            operations: vec![derivation::Operation::Copy(derivation::Copy {
-                source: weights,
-                source_offset: 0,
-                destination_offset: 0,
-                contiguous: 8,
-                outer: Vec::new(),
-            })],
-        };
-        assert_eq!(
-            emit_derivations(&directory, &[first.clone()], &derivation::Limits::default()).unwrap(),
-            1
-        );
-        let second = derivation::Derivation {
-            target: final_id,
-            length: 4,
-            operations: vec![derivation::Operation::Copy(derivation::Copy {
-                source: middle,
-                source_offset: 0,
-                destination_offset: 0,
-                contiguous: 4,
-                outer: Vec::new(),
-            })],
-        };
-        // The second hop resolves its source by materializing the first recipe.
-        emit_derivations(&directory, &[second], &derivation::Limits::default()).unwrap();
-        let metadata = Metadata::open(&directory).unwrap();
-        let set = wire::DerivationSet::decode(
-            tensor_bytes(metadata.primary(), reader::DERIVATIONS).as_slice(),
+            &progress,
         )
         .unwrap();
-        assert_eq!(set.derivations.len(), 2);
-        // Packing proves the selected closure still resolves through the recipe.
-        let packed = scratch.join("chain-packed.safetensors");
-        pack(&directory, &packed).unwrap();
-        let packed = Metadata::open(&packed).unwrap();
-        assert!(!tensor_bytes(packed.primary(), reader::DERIVATIONS).is_empty());
+
+        let phases = observation.completed_phases();
+        let labels: Vec<&str> = phases.iter().map(|phase| phase.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Verify source cores",
+                "Install and verify payloads",
+                "Publish core",
+            ]
+        );
+        assert_eq!(phases[0].detail, "2 deployments");
+        assert!(phases[1].total.unwrap_or(0) > 0);
+        assert_eq!(phases[1].completed, phases[1].total.unwrap());
+        assert_eq!(
+            phases.last().unwrap().detail,
+            format!("{} payloads", published.payloads.len())
+        );
     }
 
     fn move_core_payload_to_companion(directory: &Path, id: PayloadId) {
@@ -9069,112 +5135,6 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_packs_and_emissions_stay_consistent() {
-        let scratch = Scratch::new("concurrent-forms");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let full: Vec<u8> = (0..8).collect();
-        let matrix: Vec<u8> = (10..18).collect();
-        let half0 = &full[0..4];
-        let half1 = &full[4..8];
-        let col0 = [10u8, 12, 14, 16];
-        let col1 = [11u8, 13, 15, 17];
-        let tp1 = publish_source(
-            &scratch,
-            "concurrent-tp1",
-            1,
-            &[full.as_slice()],
-            &[matrix.as_slice()],
-            &key,
-            &publisher,
-            "model",
-            false,
-        );
-        let tp2 = publish_source(
-            &scratch,
-            "concurrent-tp2",
-            2,
-            &[half0, half1],
-            &[col0.as_slice(), col1.as_slice()],
-            &key,
-            &publisher,
-            "model",
-            false,
-        );
-        let combined = scratch.join("concurrent-combined");
-        combine(&CombineRequest {
-            sources: &[tp1, tp2],
-            output: &combined,
-            publishers: std::slice::from_ref(&publisher),
-            accepted: "example",
-            target_accepted: "example",
-            target_publisher: None,
-            key: &key,
-        })
-        .unwrap();
-
-        let mut packs = Vec::new();
-        for index in 0..2 {
-            let source = combined.clone();
-            let output = scratch.join(&format!("concurrent-{index}.safetensors"));
-            packs.push(std::thread::spawn(move || {
-                let result = pack(&source, &output);
-                (result, output)
-            }));
-        }
-        for pack in packs {
-            let (result, output) = pack.join().unwrap();
-            result.unwrap();
-            assert!(output.is_file());
-        }
-
-        let mut emissions = Vec::new();
-        for (_rank, state) in [(0u32, b"state-2-0".to_vec()), (1u32, b"state-2-1".to_vec())] {
-            let source = combined.clone();
-            let recipe = derivation::Derivation {
-                target: PayloadId::of(&state),
-                length: state.len() as u64,
-                operations: vec![derivation::Operation::Fill(derivation::Fill {
-                    destination_offset: 0,
-                    length: state.len() as u64,
-                    pattern: state,
-                })],
-            };
-            emissions.push(std::thread::spawn(move || {
-                emit_derivations(&source, &[recipe], &derivation::Limits::default())
-            }));
-        }
-        for emission in emissions {
-            emission.join().unwrap().unwrap();
-        }
-        let metadata = Metadata::open(&combined).unwrap();
-        let set = wire::DerivationSet::decode(
-            tensor_bytes(metadata.primary(), reader::DERIVATIONS).as_slice(),
-        )
-        .unwrap();
-        assert_eq!(set.derivations.len(), 6);
-        protect::verify(
-            &metadata.envelope,
-            std::slice::from_ref(&publisher),
-            Selection::Deployment {
-                deployment: 1,
-                rank: None,
-            },
-        )
-        .unwrap();
-        let packed = scratch.join("concurrent-final.safetensors");
-        pack(&combined, &packed).unwrap();
-    }
-
-    #[test]
     fn combine_refuses_existing_output_without_polluting_it() {
         let scratch = Scratch::new("combine-guard");
         let rng = SystemRandom::new();
@@ -9234,156 +5194,6 @@ mod tests {
             .filter(|name| name.contains(".guard-output."))
             .collect();
         assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
-    }
-
-    #[test]
-    fn combined_derivations_survive_keyless_container_forms() {
-        let scratch = Scratch::new("derivation-forms");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let full: Vec<u8> = (0..8).collect();
-        let matrix: Vec<u8> = (10..18).collect();
-        let half0 = &full[0..4];
-        let half1 = &full[4..8];
-        let col0 = [10u8, 12, 14, 16];
-        let col1 = [11u8, 13, 15, 17];
-        let tp1 = publish_source(
-            &scratch,
-            "forms-tp1",
-            1,
-            &[full.as_slice()],
-            &[matrix.as_slice()],
-            &key,
-            &publisher,
-            "model",
-            false,
-        );
-        let tp2 = publish_source(
-            &scratch,
-            "forms-tp2",
-            2,
-            &[half0, half1],
-            &[col0.as_slice(), col1.as_slice()],
-            &key,
-            &publisher,
-            "model",
-            false,
-        );
-        let combined = scratch.join("forms-combined");
-        combine(&CombineRequest {
-            sources: &[tp1, tp2],
-            output: &combined,
-            publishers: std::slice::from_ref(&publisher),
-            accepted: "example",
-            target_accepted: "example",
-            target_publisher: None,
-            key: &key,
-        })
-        .unwrap();
-        let packed = scratch.join("forms-packed.safetensors");
-        pack(&combined, &packed).unwrap();
-        let directory = scratch.join("forms-directory");
-        unpack(&packed, &directory).unwrap();
-
-        let original = Metadata::open(&combined).unwrap();
-        let converted = Metadata::open(&directory).unwrap();
-        let expected = tensor_bytes(original.primary(), reader::DERIVATIONS);
-        assert!(!expected.is_empty());
-        assert_eq!(
-            tensor_bytes(converted.primary(), reader::DERIVATIONS),
-            expected
-        );
-        for deployment in 0..2 {
-            protect::verify(
-                &converted.envelope,
-                std::slice::from_ref(&publisher),
-                Selection::Deployment {
-                    deployment,
-                    rank: None,
-                },
-            )
-            .unwrap();
-        }
-        // Merging a new recipe must retain every existing recipe.
-        {
-            let state = b"state-2-0".to_vec();
-            let recipe = derivation::Derivation {
-                target: PayloadId::of(&state),
-                length: state.len() as u64,
-                operations: vec![derivation::Operation::Fill(derivation::Fill {
-                    destination_offset: 0,
-                    length: state.len() as u64,
-                    pattern: state.clone(),
-                })],
-            };
-            let added =
-                emit_derivations(&directory, &[recipe], &derivation::Limits::default()).unwrap();
-            assert_eq!(added, 1);
-            let merged = Metadata::open(&directory).unwrap();
-            let set = wire::DerivationSet::decode(
-                tensor_bytes(merged.primary(), reader::DERIVATIONS).as_slice(),
-            )
-            .unwrap();
-            assert_eq!(set.derivations.len(), 5);
-            protect::verify(
-                &merged.envelope,
-                std::slice::from_ref(&publisher),
-                Selection::Deployment {
-                    deployment: 1,
-                    rank: None,
-                },
-            )
-            .unwrap();
-        }
-
-        // A selected subset ignores absent unselected payloads; the default
-        // conversion still requires the complete closure.
-        drop_location(&directory, "deployments/sm120-tp2/");
-        pack_selected(
-            &directory,
-            &scratch.join("forms-subset.safetensors"),
-            Some(&[0]),
-        )
-        .unwrap();
-        assert!(pack(&directory, &scratch.join("forms-complete.safetensors")).is_err());
-
-        // The converted artifact still declares, but does not ship, target payloads.
-        let verified = protect::verify(
-            &converted.envelope,
-            std::slice::from_ref(&publisher),
-            Selection::Deployment {
-                deployment: 1,
-                rank: None,
-            },
-        )
-        .unwrap();
-        let catalog = verified.catalog().clone();
-        for rank in verified.ranks() {
-            for initializer in &rank.initializers[1..] {
-                let slice = initializer.source.as_ref().unwrap().slice.as_ref().unwrap();
-                assert!(
-                    converted
-                        .locations
-                        .locations
-                        .iter()
-                        .all(|location| location.payload_id != slice.payload_id),
-                    "derived target must remain materialized on acquisition, not shipped"
-                );
-                let set = wire::DerivationSet::decode(expected.as_slice()).unwrap();
-                let recipes =
-                    derivation::from_wire(&set, &catalog, &derivation::Limits::default()).unwrap();
-                let id = PayloadId::from_bytes(slice.payload_id.as_slice().try_into().unwrap());
-                assert!(recipes.iter().any(|recipe| recipe.target == id));
-            }
-        }
     }
 
     #[test]
@@ -9460,19 +5270,6 @@ mod tests {
             )
             .unwrap();
         payloads.verify().unwrap();
-    }
-
-    #[test]
-    fn normalized_relative_falls_back_when_schema_rejects_container_paths() {
-        let identity = PayloadId::of(b"normalized-relative");
-        let long = "a".repeat(129);
-        let deep = std::iter::repeat_n("segment", 17).collect::<Vec<_>>().join(".");
-        for tensor in [format!("weights.{long}"), format!("weights.{deep}")] {
-            let relative = normalized_relative("", &tensor, identity).unwrap();
-            schema::location_path(&relative).unwrap();
-            container::validate_relative_path(&relative).unwrap();
-            assert!(relative.starts_with("packed/"));
-        }
     }
 
     #[test]
@@ -10303,14 +6100,14 @@ mod tests {
         .unwrap();
         assert_eq!(tp2_view.deployment().unwrap().deployment_id, "sm120-tp2");
         assert_eq!(tp2_view.ranks().len(), 2);
-        // Derived ranks keep their signed target payload ids; the combined
-        // core omits those payloads and carries derivation recipes instead.
+        // Non-canonical ranks keep their signed payload ids and direct companion locations
+        // without emitting a legacy `flare.derivations` tensor.
         let catalog = tp2_view.catalog().clone();
         assert!(
-            metadata
+            !metadata
                 .primary()
                 .tensor_names()
-                .any(|name| name == reader::DERIVATIONS)
+                .any(|name| name == reader::LEGACY_DERIVATIONS)
         );
         for rank in tp2_view.ranks() {
             let initializer = &rank.initializers[1];
@@ -10322,50 +6119,17 @@ mod tests {
                     .locations
                     .locations
                     .iter()
-                    .all(|location| location.payload_id != slice.payload_id),
-                "derived payload must not be installed"
+                    .any(|location| location.payload_id == slice.payload_id),
+                "TP2 payload must be installed directly without derivations"
             );
         }
-        let set = wire::DerivationSet::decode(
-            tensor_bytes(metadata.primary(), reader::DERIVATIONS).as_slice(),
-        )
-        .unwrap();
-        let recipes =
-            derivation::from_wire(&set, &catalog, &derivation::Limits::default()).unwrap();
-        assert_eq!(recipes.len(), 4);
-        assert!(recipes.iter().any(|recipe| matches!(
-            recipe.operations.first(),
-            Some(derivation::Operation::Copy(copy)) if !copy.outer.is_empty()
-        )));
-        let mut source_ids = BTreeSet::new();
-        for recipe in &recipes {
-            for operation in &recipe.operations {
-                if let derivation::Operation::Copy(copy) = operation {
-                    source_ids.insert(copy.source);
-                }
-            }
-        }
-        let sources = metadata
-            .payloads(
-                &catalog,
-                source_ids.iter().map(|id| id.as_bytes().as_slice()),
-            )
-            .unwrap();
-        let mut source_map = BTreeMap::new();
-        for id in source_ids {
-            source_map.insert(id, sources.get(id.as_bytes()).unwrap().clone());
-        }
+        assert!(
+            !metadata
+                .primary()
+                .tensor_names()
+                .any(|name| name == reader::LEGACY_DERIVATIONS)
+        );
         for rank in tp2_view.ranks() {
-            for source in source_map.keys() {
-                assert!(
-                    rank.payloads
-                        .iter()
-                        .any(|descriptor| descriptor.id == source.as_bytes().to_vec()),
-                    "rank {} must authenticate shared source {:?}",
-                    rank.rank,
-                    source
-                );
-            }
             for (index, expected) in [
                 (
                     1usize,
@@ -10397,14 +6161,12 @@ mod tests {
                         .try_into()
                         .unwrap(),
                 );
-                let recipe = recipes
-                    .iter()
-                    .find(|recipe| recipe.target == id)
-                    .expect("derived target has a recipe");
-                let path = scratch.join(&format!("materialized-{}-{index}.bin", rank.rank));
-                derivation::materialize(&path, recipe, &source_map, &derivation::Limits::default())
+                let payloads = metadata
+                    .payloads(&catalog, [id.as_bytes().as_slice()])
                     .unwrap();
-                assert_eq!(fs::read(&path).unwrap(), expected);
+                let mut actual = vec![0u8; expected.len()];
+                payloads.get(id.as_bytes()).unwrap().read_at(0, &mut actual).unwrap();
+                assert_eq!(actual, expected);
                 assert_eq!(PayloadId::of(&expected), id);
             }
         }
@@ -10471,73 +6233,6 @@ mod tests {
     }
 
     #[test]
-    fn encoded_piece_packing_allows_rotation_but_not_other_semantics() {
-        let mut base = prepared_owner("tensor");
-        base.packing.as_mut().unwrap().row_rotation = 256;
-        base.sources[0].piece_encoding = "w4a16_mma_k16_n64_v1".into();
-        base.sources[0].pieces = vec![wire::WeightPiece {
-            source_offset: 0,
-            destination_offset: 0,
-            contiguous_bytes: 16,
-            extents: vec![],
-            source_strides: vec![],
-            destination_strides: vec![],
-        }];
-        let mut derived = base.clone();
-        derived.packing.as_mut().unwrap().row_rotation = 128;
-        assert!(piece_compatible(&base, &derived));
-        derived.packing.as_mut().unwrap().group_size = 32;
-        assert!(!piece_compatible(&base, &derived));
-        derived.packing.as_mut().unwrap().group_size = 0;
-        derived.packing.as_mut().unwrap().format = "other".into();
-        assert!(!piece_compatible(&base, &derived));
-        derived.packing.as_mut().unwrap().format = "nvfp4".into();
-        derived.sources[0].piece_encoding = "other".into();
-        assert!(!piece_compatible(&base, &derived));
-    }
-
-    #[test]
-    fn combiner_plans_prepared_owners_across_deployments() {
-        let base_scratch = Scratch::new("plan-base");
-        let base = fixture(&base_scratch);
-        let canonical = authenticated_prepared_ranks(&base.directory, 0, &base.publishers).unwrap();
-        assert_eq!(canonical.len(), 1);
-        assert_eq!(canonical[0].owners.len(), 1);
-
-        let prefix_scratch = Scratch::new("plan-prefix");
-        let prefix = fixture_with(&prefix_scratch, b"stable-weight-bytes-tail", 19, 64);
-        let prefix = authenticated_prepared_ranks(&prefix.directory, 0, &prefix.publishers).unwrap();
-        let plan = plan_rank(&canonical[0], &prefix[0], &derivation::Limits::default()).unwrap();
-        assert_eq!(
-            plan.owners["layer-000"],
-            OwnerShare::Independent,
-            "a partial owner must not claim a larger target payload"
-        );
-        assert!(plan.recipes.is_empty());
-
-        let identical_scratch = Scratch::new("plan-identical");
-        let identical = fixture(&identical_scratch);
-        let identical = authenticated_prepared_ranks(&identical.directory, 0, &identical.publishers).unwrap();
-        let plan = plan_rank(&canonical[0], &identical[0], &derivation::Limits::default()).unwrap();
-        assert!(matches!(
-            plan.owners["layer-000"],
-            OwnerShare::Identical { offset: 0, .. }
-        ));
-
-        let other_scratch = Scratch::new("plan-other");
-        let other = fixture_with(&other_scratch, b"different-weight-xxx", 19, 64);
-        let other = authenticated_prepared_ranks(&other.directory, 0, &other.publishers).unwrap();
-        let plan = plan_rank(&canonical[0], &other[0], &derivation::Limits::default()).unwrap();
-        assert_eq!(plan.owners["layer-000"], OwnerShare::Independent);
-
-        let packing_scratch = Scratch::new("plan-packing");
-        let packing = fixture_with(&packing_scratch, b"stable-weight-bytes-tail", 19, 128);
-        let packing = authenticated_prepared_ranks(&packing.directory, 0, &packing.publishers).unwrap();
-        let plan = plan_rank(&canonical[0], &packing[0], &derivation::Limits::default()).unwrap();
-        assert_eq!(plan.owners["layer-000"], OwnerShare::Independent);
-    }
-
-    #[test]
     fn selected_closures_do_not_require_unselected_payloads() {
         let scratch = Scratch::new("selection");
         let fixture = fixture(&scratch);
@@ -10592,7 +6287,7 @@ mod tests {
         assert!(pack(&tampered.directory, &scratch.join("bad.safetensors")).is_err());
         assert!(!scratch.join("bad.safetensors").exists());
 
-        // Drop the weights location but keep the derivation source needing it.
+        // Drop the required weights location so the selected closure is incomplete.
         let closure_scratch = Scratch::new("closure");
         let clean = fixture(&closure_scratch);
         let primary_path = clean.directory.join("model.safetensors");
@@ -10640,45 +6335,6 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         assert!(pack(&clean.directory, &scratch.join("closure.safetensors")).is_err());
-    }
-
-    #[test]
-    fn derivation_cycle_detection_catches_multistep_cycles_and_allows_dags() {
-        let id = |byte: u8| PayloadId::from_bytes([byte; 32]);
-        let copy_recipe = |target: u8, sources: &[u8]| derivation::Derivation {
-            target: id(target),
-            length: 16,
-            operations: sources
-                .iter()
-                .map(|&source| {
-                    derivation::Operation::Copy(derivation::Copy {
-                        source: id(source),
-                        source_offset: 0,
-                        destination_offset: 0,
-                        contiguous: 16,
-                        outer: vec![],
-                    })
-                })
-                .collect(),
-        };
-        let mut emitted = BTreeMap::new();
-        let a_from_b = copy_recipe(1, &[2]);
-        assert!(!derivation_introduces_cycle(&emitted, &a_from_b));
-        emitted.insert(a_from_b.target, a_from_b);
-
-        // Two-step cycle: B -> A when A -> B already exists.
-        assert!(derivation_introduces_cycle(&emitted, &copy_recipe(2, &[1])));
-
-        // Acyclic chain: B -> C.
-        let b_from_c = copy_recipe(2, &[3]);
-        assert!(!derivation_introduces_cycle(&emitted, &b_from_c));
-        emitted.insert(b_from_c.target, b_from_c);
-
-        // Three-step cycle: C -> A when A -> B -> C exists.
-        assert!(derivation_introduces_cycle(&emitted, &copy_recipe(3, &[1])));
-
-        // Acyclic diamond: D -> B and D -> C.
-        assert!(!derivation_introduces_cycle(&emitted, &copy_recipe(4, &[2, 3])));
     }
 
     #[test]
@@ -10886,100 +6542,6 @@ mod tests {
             error.to_string(),
             "source deployments disagree on checkpoint or preparation semantics"
         );
-    }
-
-    #[test]
-    fn inject_dependency_descriptors_and_promote_handle_externalized_bodies() {
-        let scratch = Scratch::new("external-body-combine");
-        let rng = SystemRandom::new();
-        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Example".into(),
-            namespace: "example".into(),
-            public_key,
-            development: false,
-        };
-        let bytes = vec![0x42u8; 4096];
-        let source = publish_source_full(
-            &scratch,
-            "src-inline",
-            1,
-            &[bytes.as_slice()],
-            &[bytes.as_slice()],
-            &key,
-            &publisher,
-            "model",
-            EngramFixture::None,
-            None,
-            None,
-            false,
-        );
-        // First rewrite with a 1-byte inline limit to externalize both deployment
-        // and rank bodies into `flare.body.<sha256>` tensors, then run a second
-        // pass whose input envelope already has empty inline bodies.
-        let metadata = Metadata::open(&source).unwrap();
-        let envelope = protect::envelope(&metadata.envelope).unwrap();
-        let core_id: [u8; 32] = envelope.core_id.as_slice().try_into().unwrap();
-        drop(metadata);
-
-        inject_dependency_descriptors_with_limit(&source, &key, core_id, public_key, &[], 1)
-            .unwrap();
-        let spilled = Metadata::open(&source).unwrap();
-        let spilled_env = protect::envelope(&spilled.envelope).unwrap();
-        assert!(spilled_env.deployments[0].body.is_empty());
-        assert!(spilled_env.deployments[0].external_body.is_some());
-        assert!(spilled_env.ranks[0].body.is_empty());
-        assert!(spilled_env.ranks[0].external_body.is_some());
-        assert!(
-            spilled
-                .primary()
-                .tensor_names()
-                .any(|name| name.starts_with(reader::EXTERNAL_BODY_PREFIX))
-        );
-        drop(spilled);
-
-        // Re-running inject_dependency_descriptors on an already-externalized core
-        // must read bodies via `body_store` and emit valid external bodies.
-        inject_dependency_descriptors_with_limit(&source, &key, core_id, public_key, &[], 1)
-            .unwrap();
-        let re_spilled = Metadata::open(&source).unwrap();
-        let verified = protect::verify_metadata(
-            &re_spilled,
-            std::slice::from_ref(&publisher),
-            protect::Selection::Deployment {
-                deployment: 0,
-                rank: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(verified.ranks().len(), 1);
-        drop(re_spilled);
-
-        // Promoting an external-body core through `promote` -> `combine` succeeds.
-        let promoted = scratch.join("promoted");
-        promote(
-            &source,
-            &promoted,
-            std::slice::from_ref(&publisher),
-            "example",
-            "example",
-            None,
-            &key,
-        )
-        .unwrap();
-        let verified_promoted = Metadata::open(&promoted).unwrap();
-        let authorized = protect::verify_metadata(
-            &verified_promoted,
-            std::slice::from_ref(&publisher),
-            protect::Selection::Deployment {
-                deployment: 0,
-                rank: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(authorized.ranks().len(), 1);
     }
 
     #[test]
@@ -11792,12 +7354,11 @@ mod tests {
         assert_eq!(published.directory, output);
         let metadata = Metadata::open(&output).unwrap();
         assert_eq!(published.manifest, metadata.envelope);
-        assert!(metadata.derivations.is_none());
         assert!(
             !metadata
                 .primary()
                 .tensor_names()
-                .any(|name| name == reader::DERIVATIONS)
+                .any(|name| name == reader::LEGACY_DERIVATIONS)
         );
         assert!(metadata.locations.external_repositories.is_empty());
         assert_eq!(
@@ -12341,9 +7902,14 @@ mod tests {
         );
         assert!(!thinner_dir.join("weights/local-keep.safetensors").exists());
 
-        // Fixture containing `flare.derivations` preserves derivations byte-for-byte as well.
+        // Fixture actually carrying a `flare.derivations` tensor preserves it byte-for-byte.
         let base = fixture(&scratch);
+        let expected_derivations = attach_legacy_derivations(&base.directory, &base.payload);
         let base_meta = Metadata::open(&base.directory).unwrap();
+        assert_eq!(
+            tensor_bytes(base_meta.primary(), reader::LEGACY_DERIVATIONS),
+            expected_derivations
+        );
         let weight_id = PayloadId::of(&base.payload);
         let deriv_out = scratch.join("deriv-relocated");
         let hint = wire::ExternalRepositoryHint {
@@ -12363,8 +7929,8 @@ mod tests {
         let deriv_meta = Metadata::open(&deriv_out).unwrap();
         assert_eq!(deriv_meta.envelope, base_meta.envelope);
         assert_eq!(
-            tensor_bytes(deriv_meta.primary(), reader::DERIVATIONS),
-            tensor_bytes(base_meta.primary(), reader::DERIVATIONS)
+            tensor_bytes(deriv_meta.primary(), reader::LEGACY_DERIVATIONS),
+            expected_derivations
         );
         assert!(!deriv_out.join("weights/layer-000.safetensors").exists());
         assert!(
@@ -13008,8 +8574,14 @@ mod tests {
         );
         assert!(!bad_prep_out.exists());
 
-        // 5. Source core containing `flare.derivations` is assembled without emitting `flare.derivations`.
+        // 5. Source core actually carrying a `flare.derivations` tensor is assembled without emitting `flare.derivations`.
         let deriv_base = fixture(&scratch);
+        let deriv_bytes = attach_legacy_derivations(&deriv_base.directory, &deriv_base.payload);
+        let deriv_src_meta = Metadata::open(&deriv_base.directory).unwrap();
+        assert_eq!(
+            tensor_bytes(deriv_src_meta.primary(), reader::LEGACY_DERIVATIONS),
+            deriv_bytes
+        );
         let deriv_assembled = scratch.join("deriv-assembled");
         let deriv_pub = assemble_deployments(&CombineRequest {
             sources: &[deriv_base.directory.clone()],
@@ -13022,12 +8594,11 @@ mod tests {
         })
         .unwrap();
         let deriv_out_meta = Metadata::open(&deriv_pub.directory).unwrap();
-        assert!(deriv_out_meta.derivations.is_none());
         assert!(
             !deriv_out_meta
                 .primary()
                 .tensor_names()
-                .any(|name| name == reader::DERIVATIONS)
+                .any(|name| name == reader::LEGACY_DERIVATIONS)
         );
 
         // 6. Conflicting PayloadDescriptor.nbytes for the same PayloadId across sources is rejected.
@@ -13093,7 +8664,7 @@ mod tests {
                     }],
                     graphs: vec![wire::Graph {
                         name: "decode".into(),
-                        resource: 1,
+                        resource: 0,
                         node_count: 1,
                         ..Default::default()
                     }],
@@ -13143,7 +8714,7 @@ mod tests {
                     hardware_identity: "sm120".into(),
                     publisher: Some(wire::PublisherMetadata {
                         namespace: "example".into(),
-                        official_source: "https://example.invalid/conflict".into(),
+                        official_source: "https://huggingface.co/example/conflict".into(),
                         license_name: "Example".into(),
                         ..Default::default()
                     }),
@@ -13197,20 +8768,434 @@ mod tests {
             make_signed_with_extra_descriptor("conflict-a", "sm120-tp1-a", conflict_id, 128);
         let conflict_b =
             make_signed_with_extra_descriptor("conflict-b", "sm120-tp1-b", conflict_id, 256);
+        for single in [&conflict_a, &conflict_b] {
+            let meta = Metadata::open(single).unwrap();
+            protect::verify(
+                &meta.envelope,
+                std::slice::from_ref(&publisher),
+                Selection::Deployment {
+                    deployment: 0,
+                    rank: None,
+                },
+            )
+            .expect("each source core must verify independently before cross-source conflict check");
+        }
         let conflict_out = scratch.join("conflict-out");
+        let err = assemble_deployments(&CombineRequest {
+            sources: &[conflict_a, conflict_b],
+            output: &conflict_out,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err()
+        .to_string();
         assert!(
-            assemble_deployments(&CombineRequest {
-                sources: &[conflict_a, conflict_b],
-                output: &conflict_out,
-                publishers: std::slice::from_ref(&publisher),
-                accepted: "example",
-                target_accepted: "example",
-                target_publisher: None,
-                key: &key,
-            })
-            .is_err(),
-            "conflicting PayloadDescriptor.nbytes for one PayloadId must be rejected"
+            err.contains("conflicting payload lengths for one digest"),
+            "unexpected conflict error: {err}"
         );
         assert!(!conflict_out.exists());
+    }
+
+    #[allow(deprecated)]
+    fn attach_legacy_derivations(directory: &Path, source_payload: &[u8]) -> Vec<u8> {
+        let source_id = PayloadId::of(source_payload);
+        let target_id = PayloadId::of(b"legacy-derived-target-bytes");
+        let set = wire::DerivationSet {
+            version: schema::FORMAT_VERSION,
+            derivations: vec![wire::Derivation {
+                target_payload_id: target_id.as_bytes().to_vec(),
+                operations: vec![wire::DerivationOperation {
+                    operation: Some(wire::derivation_operation::Operation::Copy(
+                        wire::DerivationCopy {
+                            source_payload_id: source_id.as_bytes().to_vec(),
+                            source_offset: 0,
+                            destination_offset: 0,
+                            contiguous_bytes: source_payload.len().min(16) as u64,
+                            extents: vec![],
+                            source_strides: vec![],
+                            destination_strides: vec![],
+                        },
+                    )),
+                }],
+            }],
+        };
+        let encoded = set.encode_to_vec();
+        let primary_path = directory.join("model.safetensors");
+        let container = Container::open(&primary_path).unwrap();
+        let mut tensors: Vec<(String, Vec<u8>)> = Vec::new();
+        for name in container.tensor_names() {
+            if !name.starts_with(container::ALIGNMENT_PREFIX)
+                && name != reader::LEGACY_DERIVATIONS
+            {
+                tensors.push((name.to_owned(), tensor_bytes(&container, name)));
+            }
+        }
+        drop(container);
+        let temp = directory.join("model.with-derivations.tmp");
+        let mut writer = Writer::new(File::create(&temp).unwrap(), container::PAYLOAD_FORMAT)
+            .unwrap();
+        for (name, bytes) in tensors {
+            writer
+                .add(&name, bytes.len() as u64, Source::Bytes(bytes))
+                .unwrap();
+        }
+        writer
+            .add(
+                reader::LEGACY_DERIVATIONS,
+                encoded.len() as u64,
+                Source::Bytes(encoded.clone()),
+            )
+            .unwrap();
+        writer.finish().unwrap();
+        fs::rename(&temp, &primary_path).unwrap();
+        encoded
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn assemble_deployments_hashes_priority_promoted_winner_once_and_verifies_losing_source() {
+        let scratch = Scratch::new("assemble-priority-hash-once");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+        let shared_weights: Vec<u8> = (0..4096u32).map(|i| ((i * 19 + 3) & 0xff) as u8).collect();
+        let tokenizer = b"{\"version\":\"1.0\"}".to_vec();
+        // Put the lower-priority path (`weights/tp2/...`) first and the higher-priority path
+        // (`weights/shared/...`) second so `record_companion` promotes the second candidate.
+        let tp2 = publish_multirank_core_for_assemble(
+            &scratch,
+            "tp2-first",
+            "sm120-tp2",
+            "example/priority-model",
+            2,
+            &shared_weights,
+            "weights/tp2/layer-000.safetensors",
+            &tokenizer,
+            11,
+            &key,
+        );
+        let tp4 = publish_multirank_core_for_assemble(
+            &scratch,
+            "tp4-second",
+            "sm120-tp4",
+            "example/priority-model",
+            4,
+            &shared_weights,
+            "weights/shared/layer-000.safetensors",
+            &tokenizer,
+            22,
+            &key,
+        );
+        let winner_file = tp4.join("weights/shared/layer-000.safetensors");
+        let loser_file = tp2.join("weights/tp2/layer-000.safetensors");
+
+        let out = scratch.join("assembled");
+        let (res, winner_reads) =
+            container::count_payload_reads(std::slice::from_ref(&winner_file), || {
+                assemble_deployments(&CombineRequest {
+                    sources: &[tp2.clone(), tp4.clone()],
+                    output: &out,
+                    publishers: std::slice::from_ref(&publisher),
+                    accepted: "example",
+                    target_accepted: "example",
+                    target_publisher: None,
+                    key: &key,
+                })
+            });
+        res.unwrap();
+        assert_eq!(
+            winner_reads,
+            shared_weights.len() as u64,
+            "priority-promoted winning companion must be hashed once, not twice"
+        );
+
+        // When both sources hardlink the same companion inode, the shared file is hashed once total.
+        fs::remove_file(&loser_file).unwrap();
+        fs::hard_link(&winner_file, &loser_file).unwrap();
+        let out_linked = scratch.join("assembled-linked");
+        let (res_linked, linked_reads) =
+            container::count_payload_reads(std::slice::from_ref(&winner_file), || {
+                assemble_deployments(&CombineRequest {
+                    sources: &[tp2.clone(), tp4.clone()],
+                    output: &out_linked,
+                    publishers: std::slice::from_ref(&publisher),
+                    accepted: "example",
+                    target_accepted: "example",
+                    target_publisher: None,
+                    key: &key,
+                })
+            });
+        res_linked.unwrap();
+        assert_eq!(
+            linked_reads,
+            shared_weights.len() as u64,
+            "hardlinked duplicate companion inode should be hashed once"
+        );
+
+        // Replace losing companion with a corrupted copy; assembly must reject it.
+        fs::remove_file(&loser_file).unwrap();
+        let mut corrupt = shared_weights.clone();
+        corrupt[0] ^= 0xff;
+        write_companion_file(&tp2, "weights/tp2/layer-000.safetensors", &corrupt);
+        let out_bad = scratch.join("assembled-bad-loser");
+        let err = assemble_deployments(&CombineRequest {
+            sources: &[tp2, tp4],
+            output: &out_bad,
+            publishers: std::slice::from_ref(&publisher),
+            accepted: "example",
+            target_accepted: "example",
+            target_publisher: None,
+            key: &key,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("does not match its signed identity"),
+            "unexpected error for corrupted losing occurrence: {err}"
+        );
+        assert!(!out_bad.exists());
+    }
+
+    #[test]
+    fn promote_rejects_corrupted_executable_chunk_commitment_and_invalid_zstd() {
+        let scratch = Scratch::new("promote-bad-exec");
+        let pkcs8 = signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "example".into(),
+            namespace: "example".into(),
+            public_key,
+            development: false,
+        };
+
+        let build_bad_exec_core = |name: &str, bad_zstd: bool| -> PathBuf {
+            let dir = scratch.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let w = vec![0x55u8; 64];
+            let w_id = PayloadId::of(&w);
+            let (g_stored, g_chunk_sha256, decoded_nbytes) = if bad_zstd {
+                let raw = b"not-a-valid-zstd-frame-at-all".to_vec();
+                let chunk = protect::sha256(&raw).to_vec();
+                (raw, vec![chunk], 16u64)
+            } else {
+                let plain = b"valid-graph-plaintext".to_vec();
+                let (stored, mut meta) = protect::compress(&plain).unwrap();
+                meta.chunk_sha256[0][0] ^= 0xff;
+                (stored, meta.chunk_sha256, plain.len() as u64)
+            };
+            let g_id = PayloadId::of(&g_stored);
+            write_companion_file(&dir, "weights/w.safetensors", &w);
+            write_companion_file(
+                &dir,
+                "deployments/sm120-tp1/rank-0/graphs.safetensors",
+                &g_stored,
+            );
+            let rank = wire::RankBody {
+                rank: 0,
+                deployment_id: "sm120-tp1".into(),
+                context: Some(runtime::Context::default()),
+                allocations: vec![wire::Allocation {
+                    name: "w".into(),
+                    nbytes: 64,
+                    alignment: 256,
+                    address: Some(0x1000),
+                    memory: runtime::Memory::Device as i32,
+                    sizing: None,
+                    relocations: vec![],
+                }],
+                initializers: vec![wire::Initializer {
+                    allocation: "w".into(),
+                    destination_offset: 0,
+                    source: Some(wire::PayloadUse {
+                        slice: Some(wire::PayloadSlice {
+                            payload_id: w_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 64,
+                        }),
+                        role: wire::PayloadRole::Weights as i32,
+                    }),
+                }],
+                resources: vec![wire::ExecutableResource {
+                    resource_id: 1,
+                    kind: wire::ExecutableKind::Graph as i32,
+                    stored: Some(wire::PayloadSlice {
+                        payload_id: g_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: g_stored.len() as u64,
+                    }),
+                    decoded_nbytes,
+                    chunk_nbytes: schema::MAX_CHUNK as u32,
+                    chunk_sha256: g_chunk_sha256,
+                }],
+                graphs: vec![wire::Graph {
+                    name: "decode".into(),
+                    resource: 0,
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                payloads: vec![
+                    wire::PayloadDescriptor {
+                        id: w_id.as_bytes().to_vec(),
+                        nbytes: 64,
+                    },
+                    wire::PayloadDescriptor {
+                        id: g_id.as_bytes().to_vec(),
+                        nbytes: g_stored.len() as u64,
+                    },
+                ],
+                ..Default::default()
+            };
+            let rank_bytes = rank.encode_to_vec();
+            let dep = wire::DeploymentBody {
+                deployment_id: "sm120-tp1".into(),
+                architecture: vec![12, 0],
+                tensor_parallel: 1,
+                contract: Some(runtime::ServingContract::default()),
+                ranks: vec![wire::RankCommitment {
+                    rank: 0,
+                    body_digest: protect::sha256(&rank_bytes).to_vec(),
+                }],
+                payloads: vec![
+                    wire::PayloadDescriptor {
+                        id: w_id.as_bytes().to_vec(),
+                        nbytes: 64,
+                    },
+                    wire::PayloadDescriptor {
+                        id: g_id.as_bytes().to_vec(),
+                        nbytes: g_stored.len() as u64,
+                    },
+                ],
+                ..Default::default()
+            };
+            let dep_bytes = dep.encode_to_vec();
+            let core = wire::CoreBody {
+                format_version: schema::FORMAT_VERSION,
+                core_id: vec![0x88; 32],
+                model_identity: "example/bad-exec".into(),
+                hardware_identity: "sm120".into(),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/bad-exec".into(),
+                    license_name: "Example".into(),
+                    ..Default::default()
+                }),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                deployments: vec![wire::DeploymentCommitment {
+                    deployment_id: "sm120-tp1".into(),
+                    body_digest: protect::sha256(&dep_bytes).to_vec(),
+                }],
+                ..Default::default()
+            };
+            let mut builder =
+                protect::EnvelopeBuilder::new(core.encode_to_vec(), public_key, [0x88; 32])
+                    .unwrap();
+            builder.deployment(0, dep_bytes).unwrap();
+            builder.rank(0, 0, rank_bytes).unwrap();
+            let envelope = builder.sign(&key).unwrap();
+            let locs = wire::LocationSet {
+                version: schema::FORMAT_VERSION,
+                locations: vec![
+                    wire::PayloadLocation {
+                        payload_id: w_id.as_bytes().to_vec(),
+                        file: "weights/w.safetensors".into(),
+                        tensor: COMPANION_TENSOR.into(),
+                        external_repository_id: 0,
+                    },
+                    wire::PayloadLocation {
+                        payload_id: g_id.as_bytes().to_vec(),
+                        file: "deployments/sm120-tp1/rank-0/graphs.safetensors".into(),
+                        tensor: COMPANION_TENSOR.into(),
+                        external_repository_id: 0,
+                    },
+                ],
+                available_deployments: vec!["sm120-tp1".into()],
+                external_repositories: vec![],
+            }
+            .encode_to_vec();
+            let mut out = File::create(dir.join("model.safetensors")).unwrap();
+            let mut writer = Writer::new(&mut out, container::PAYLOAD_FORMAT).unwrap();
+            writer
+                .add(reader::MANIFEST, envelope.len() as u64, Source::Bytes(envelope))
+                .unwrap();
+            writer
+                .add(reader::LOCATIONS, locs.len() as u64, Source::Bytes(locs))
+                .unwrap();
+            writer.finish().unwrap();
+            dir
+        };
+
+        let bad_chunk_dir = build_bad_exec_core("bad-chunk", false);
+        let bad_chunk_out = scratch.join("bad-chunk-out");
+        let err = promote(
+            &bad_chunk_dir,
+            &bad_chunk_out,
+            std::slice::from_ref(&publisher),
+            "example",
+            "example",
+            None,
+            &key,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("chunk content verification failed"),
+            "unexpected error for corrupted chunk_sha256: {err}"
+        );
+        assert!(!bad_chunk_out.exists());
+
+        let bad_zstd_dir = build_bad_exec_core("bad-zstd", true);
+        let bad_zstd_out = scratch.join("bad-zstd-out");
+        let err = promote(
+            &bad_zstd_dir,
+            &bad_zstd_out,
+            std::slice::from_ref(&publisher),
+            "example",
+            "example",
+            None,
+            &key,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("verify executable resource"),
+            "unexpected error for undecodable zstd frame: {err}"
+        );
+        assert!(!bad_zstd_out.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_payload_companion_and_digest_streams_slice_in_one_pass() {
+        let scratch = Scratch::new("companion-digest-one-pass");
+        let base = fixture(&scratch);
+        let packed = scratch.join("packed.safetensors");
+        pack(&base.directory, &packed).unwrap();
+        let container = Container::open(&packed).unwrap();
+        let weight_slice = container.tensor("weights.layer-000").unwrap();
+        let expected_id = PayloadId::of(&base.payload);
+        let out_dir = scratch.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let (digest, reads) = container::count_payload_reads(std::slice::from_ref(&packed), || {
+            container::write_payload_companion_and_digest(
+                &out_dir,
+                "weights/layer-000.safetensors",
+                &weight_slice,
+            )
+        });
+        assert_eq!(digest.unwrap(), expected_id);
+        assert_eq!(reads, base.payload.len() as u64);
+        let written = Container::open(&out_dir.join("weights/layer-000.safetensors")).unwrap();
+        assert_eq!(written.tensor(COMPANION_TENSOR).unwrap().digest().unwrap(), expected_id);
     }
 }

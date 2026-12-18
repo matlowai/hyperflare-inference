@@ -146,6 +146,9 @@ pub(in crate::server) async fn generate(
     Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
+    if let Err(error) = state.text_runtime() {
+        return failure(error);
+    }
     let decisions = request.uri().path() == "/v1/decisions";
     if decisions
         && request
@@ -270,7 +273,7 @@ pub(in crate::server) async fn generate(
                 json!({"input_tokens":usage[0],"output_tokens":usage[2]})
             };
             Json(
-                json!({"model":state.model.config().model_id,"answers":answers,
+                json!({"model":state.runtime.config().model_id,"answers":answers,
                 "usage":usage}),
             )
             .into_response()
@@ -715,7 +718,8 @@ fn prepare_questions(
     questions: &[Question],
     assets: &Map<String, Value>,
 ) -> Result<Vec<Prompt>> {
-    let config = state.model.config();
+    let (model, grammar) = state.text_runtime()?;
+    let config = model.config();
     if config.logprob_token_id_capacity == 0 {
         return Err("logprob_token_ids are not available in this model core; re-export to enable decision scoring".into());
     }
@@ -801,12 +805,12 @@ fn prepare_questions(
             let prepared = request::prepare_inference_cached(
                 &state.frontend,
                 state.images.as_deref(),
-                &state.grammar,
+                grammar,
                 config,
                 &decoded.request,
                 0,
                 false,
-                state.model.input_store(),
+                model.input_store(),
             )?;
             if prepared.rendered_prompt != rendered.text
                 || prepared.output.as_ref().is_none_or(|output| {
@@ -831,12 +835,12 @@ async fn score(
     state: &HttpState,
     prompts: Vec<Prompt>,
 ) -> Result<(Vec<(Vec<f64>, f64)>, [u64; 3])> {
+    let (model, _) = state.text_runtime()?;
     let mut answers = Vec::new();
     let mut usage = [0; 3];
     for prompt in prompts {
         let ids = prompt.logprob_token_ids.clone();
-        let mut generation = state
-            .model
+        let mut generation = model
             .generate_for_output(vec![prompt], None)?
             .remove(0);
         let mut scores = None;

@@ -100,6 +100,8 @@ def test_prefix_and_preprocessing_reuse_across_host_tiers(tmp_path, tier):
         flags += ["--prefix-cache-memory", "2G"]
     if tier in ("disk", "combined"):
         flags += ["--prefix-cache-disk", str(directory), "--prefix-cache-disk-limit", "16G"]
+    if tier == "combined":
+        flags += ["--prefix-cache-drain-on-shutdown"]
     if tier == "disabled":
         flags += ["--prefix-cache-memory", "0",
                   "--prefix-cache-disk", str(directory), "--prefix-cache-disk-limit", "0"]

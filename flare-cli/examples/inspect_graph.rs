@@ -138,7 +138,7 @@ fn run(args: Args) -> Result<()> {
         return Err("select exactly one deployment with --deployment".into());
     }
     let (deployment_index, deployment) = selected[0];
-    let ranks = schema::validate_deployment(deployment, &mut catalog)?;
+    let ranks = schema::validate_deployment(&core, deployment, &mut catalog)?;
     let selected = envelope
         .ranks
         .iter()

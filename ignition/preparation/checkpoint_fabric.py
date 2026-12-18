@@ -19,6 +19,7 @@ class FabricTransport:
     """One native relay per rank; stdin lifetime bounds every listener and worker."""
 
     def __init__(self, rank, world, *, ring, streams, chain=False, source_port=0):
+        from ignition.cli import environment
         from ignition.cli.runtime import binary
 
         if not 1 <= streams <= 64:
@@ -32,8 +33,10 @@ class FabricTransport:
             self.process = subprocess.Popen([str(binary()), "checkpoint-transport", "--socket", self.path],
                                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=self.log, text=True)
+            # Rank zero supplies the ring, chain and stream settings; the devices are this host's
+            # `[roce] devices`, the devices that carry its RDMA rails.
             self.endpoint = self._exchange(dict(rank=rank, world=world, ring=ring, chain=chain, streams=streams,
-                                               source_port=source_port))
+                                               source_port=source_port, devices=list(environment.roce_devices())))
         except BaseException:
             self.close(check=False)
             raise

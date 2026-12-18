@@ -13,6 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use helios_core::runtime_core::{
+    CU_STREAM_MEM_OP_BARRIER, CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES,
+    CU_STREAM_MEM_OP_WAIT_VALUE_32, CU_STREAM_MEM_OP_WAIT_VALUE_64,
+    CU_STREAM_MEM_OP_WRITE_VALUE_32, CU_STREAM_MEM_OP_WRITE_VALUE_64, ValidatedBatchMemOp,
+    driver::{BatchMemOpNodeParams, BatchMemOpParam},
+    validate_batch_mem_op_alignment, validate_batch_mem_op_entry, validate_batch_mem_op_header,
+};
 use libloading::Library;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -501,6 +508,8 @@ struct RecordedKernel {
     attribute_11: bool,
 }
 
+type RecordedBatchMemOp = ValidatedBatchMemOp<u64>;
+
 #[derive(Debug)]
 enum RecordedNode {
     Kernel(RecordedKernel),
@@ -519,6 +528,144 @@ enum RecordedNode {
     },
     Empty,
     EventWait(usize),
+    BatchMemOp {
+        ops: Vec<RecordedBatchMemOp>,
+        flags: u32,
+    },
+}
+
+fn aligned_reference(
+    allocations: &[Allocation],
+    address: u64,
+    width: u64,
+) -> ExportResult<wire::Reference> {
+    let target = reference(allocations, address, width)?;
+    let allocation = allocations
+        .iter()
+        .find(|a| a.name == target.allocation)
+        .unwrap();
+    validate_batch_mem_op_alignment(
+        &target.allocation,
+        allocation.alignment,
+        Some(allocation.address),
+        target.offset,
+        width,
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    Ok(target)
+}
+
+fn decode_recorded_batch_mem_ops(
+    params: &[BatchMemOpParam],
+    node_flags: u32,
+) -> ExportResult<(Vec<RecordedBatchMemOp>, u32)> {
+    validate_batch_mem_op_header(params.len(), node_flags)
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut ops = Vec::with_capacity(params.len());
+    for param in params {
+        let operation = u32::try_from(unsafe { param.barrier.operation })
+            .map_err(|_| invalid("unsupported negative batch mem op operation"))?;
+        let (address, value, flags) = match operation {
+            CU_STREAM_MEM_OP_WAIT_VALUE_32 | CU_STREAM_MEM_OP_WRITE_VALUE_32 => {
+                let op = unsafe { param.value_op };
+                (Some(op.address), u64::from(op.value as u32), op.flags)
+            }
+            CU_STREAM_MEM_OP_WAIT_VALUE_64 | CU_STREAM_MEM_OP_WRITE_VALUE_64 => {
+                let op = unsafe { param.value_op };
+                (Some(op.address), op.value, op.flags)
+            }
+            CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES | CU_STREAM_MEM_OP_BARRIER => {
+                let op = unsafe { param.barrier };
+                (None, 0, op.flags)
+            }
+            _ => (None, 0, 0),
+        };
+        let decoded = validate_batch_mem_op_entry(operation, address, value, flags)
+            .map_err(|error| invalid(error.to_string()))?;
+        if let (Some(&addr), Some(width)) = (decoded.address(), decoded.access_width())
+            && (addr == 0 || addr % (width as u64) != 0)
+        {
+            return Err(invalid(format!(
+                "batch mem op target {addr:#x} is not {width}-byte aligned"
+            )));
+        }
+        ops.push(decoded);
+    }
+    Ok((ops, node_flags))
+}
+
+fn encode_batch_mem_op(
+    ops: &[RecordedBatchMemOp],
+    flags: u32,
+    allocations: &[Allocation],
+) -> ExportResult<wire::BatchMemOp> {
+    validate_batch_mem_op_header(ops.len(), flags)
+        .map_err(|error| invalid(error.to_string()))?;
+    let encoded = ops
+        .iter()
+        .map(|op| {
+            op.validate_flags()
+                .map_err(|error| invalid(error.to_string()))?;
+            Ok(match *op {
+                ValidatedBatchMemOp::Wait32 {
+                    address,
+                    value,
+                    flags,
+                } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_WAIT_VALUE_32,
+                    address: Some(aligned_reference(allocations, address, 4)?),
+                    value: u64::from(value),
+                    flags,
+                },
+                ValidatedBatchMemOp::Write32 {
+                    address,
+                    value,
+                    flags,
+                } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_WRITE_VALUE_32,
+                    address: Some(aligned_reference(allocations, address, 4)?),
+                    value: u64::from(value),
+                    flags,
+                },
+                ValidatedBatchMemOp::FlushRemoteWrites { flags } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES,
+                    address: None,
+                    value: 0,
+                    flags,
+                },
+                ValidatedBatchMemOp::Wait64 {
+                    address,
+                    value,
+                    flags,
+                } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_WAIT_VALUE_64,
+                    address: Some(aligned_reference(allocations, address, 8)?),
+                    value,
+                    flags,
+                },
+                ValidatedBatchMemOp::Write64 {
+                    address,
+                    value,
+                    flags,
+                } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_WRITE_VALUE_64,
+                    address: Some(aligned_reference(allocations, address, 8)?),
+                    value,
+                    flags,
+                },
+                ValidatedBatchMemOp::Barrier { flags } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_BARRIER,
+                    address: None,
+                    value: 0,
+                    flags,
+                },
+            })
+        })
+        .collect::<ExportResult<Vec<_>>>()?;
+    Ok(wire::BatchMemOp {
+        ops: encoded,
+        flags,
+    })
 }
 
 #[derive(Debug)]
@@ -704,6 +851,29 @@ fn record_graph(
                     &mut event
                 )?;
                 RecordedNode::EventWait(event as usize)
+            }
+            12 => {
+                let mut params = BatchMemOpNodeParams {
+                    ctx: std::ptr::null_mut(),
+                    count: 0,
+                    param_array: std::ptr::null_mut(),
+                    flags: 0,
+                };
+                cu!(
+                    cuda,
+                    "cuGraphBatchMemOpNodeGetParams",
+                    (Handle, *mut BatchMemOpNodeParams),
+                    node,
+                    &mut params
+                )?;
+                if params.count == 0 || params.param_array.is_null() {
+                    return Err(invalid("batch mem op node has no operations"));
+                }
+                let slice = unsafe {
+                    std::slice::from_raw_parts(params.param_array, params.count as usize)
+                };
+                let (ops, flags) = decode_recorded_batch_mem_ops(slice, params.flags)?;
+                RecordedNode::BatchMemOp { ops, flags }
             }
             kind => return Err(invalid(format!("unsupported CUDA graph node type {kind}"))),
         };
@@ -1056,6 +1226,9 @@ fn capture_graph(
                             invalid(format!("graph {name}: undeclared external readiness event"))
                         })?;
                     Operation::EventWait(wire::EventWait { event: name })
+                }
+                RecordedNode::BatchMemOp { ops, flags } => {
+                    Operation::BatchMemOp(encode_batch_mem_op(ops, *flags, allocations)?)
                 }
             };
             Ok(wire::Node {
@@ -1422,12 +1595,20 @@ fn without_zero_ranges(allocation: &mut Allocation, zero: &[(u64, u64)]) {
     }
 }
 
-fn external_allocations(mut spans: Vec<(u64, u64)>, granule: u64) -> ExportResult<Vec<Allocation>> {
+/// Groups recorded external allocations into granule-aligned export allocations. A span lying wholly inside one of
+/// `isolated` (sorted, merged ranges: the request's inactive ranges, e.g. cuBLAS's own pool)
+/// never joins a neighbour that is merely adjacent at a granule boundary, and no neighbour joins its group: otherwise a
+/// reached neighbour retains the whole group, scratch included. Spans sharing a granule still merge (one mapping per granule).
+fn external_allocations_isolating(
+    mut spans: Vec<(u64, u64)>,
+    granule: u64,
+    isolated: &[(u64, u64)],
+) -> ExportResult<Vec<Allocation>> {
     if !granule.is_power_of_two() {
         return Err(invalid("allocation granularity must be a power of two"));
     }
     spans.sort_unstable();
-    let mut groups: Vec<(u64, u64, Vec<(u64, u64)>)> = Vec::new();
+    let mut groups: Vec<(u64, u64, Vec<(u64, u64)>, bool)> = Vec::new();
     for (address, nbytes) in spans {
         if address == 0 || nbytes == 0 {
             return Err(invalid(
@@ -1435,22 +1616,32 @@ fn external_allocations(mut spans: Vec<(u64, u64)>, granule: u64) -> ExportResul
             ));
         }
         let start = address & !(granule - 1);
-        let end = address
+        let span_end = address
             .checked_add(nbytes)
-            .and_then(|n| n.checked_add(granule - 1))
+            .ok_or_else(|| invalid("external allocation address overflow"))?;
+        let end = span_end
+            .checked_add(granule - 1)
             .map(|n| n & !(granule - 1))
             .ok_or_else(|| invalid("external allocation address overflow"))?;
-        if let Some(group) = groups.last_mut().filter(|group| start <= group.1) {
+        let alone = {
+            let index = isolated.partition_point(|&(begin, _)| begin <= address);
+            index > 0 && span_end <= isolated[index - 1].1
+        };
+        if let Some(group) = groups
+            .last_mut()
+            .filter(|group| start < group.1 || start == group.1 && !alone && !group.3)
+        {
             group.1 = group.1.max(end);
             group.2.push((address, nbytes));
+            group.3 |= alone;
         } else {
-            groups.push((start, end, vec![(address, nbytes)]));
+            groups.push((start, end, vec![(address, nbytes)], alone));
         }
     }
     groups
         .into_iter()
         .enumerate()
-        .map(|(index, (start, end, spans))| {
+        .map(|(index, (start, end, spans, _))| {
             Ok(Allocation {
                 name: format!("external-{index}"),
                 address: start,
@@ -1489,6 +1680,79 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
         })
         .collect::<ExportResult<_>>()?;
     Ok(merge_ranges(intervals))
+}
+
+fn allocation_boundaries(
+    declared: &[Allocation],
+    prepared: &[Allocation],
+    external: &[(u64, u64)],
+) -> Vec<u64> {
+    let mut boundaries: Vec<u64> = declared
+        .iter()
+        .chain(prepared.iter())
+        .flat_map(|a| [a.address, a.address.saturating_add(a.nbytes)])
+        .chain(
+            external
+                .iter()
+                .flat_map(|&(address, nbytes)| [address, address.saturating_add(nbytes)]),
+        )
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+}
+
+/// Split merged `[start, end)` ranges at explicit allocation boundaries so a single
+/// `cuMemsetD8_v2` never spans two adjacent CUDA allocations (for example, consecutive
+/// `cuMemHostRegister_v2` mapped-host regions or adjacent external device allocations,
+/// where CUDA rejects cross-allocation memsets with `CUDA_ERROR_INVALID_VALUE`).
+fn split_ranges_at_boundaries(ranges: &[(u64, u64)], boundaries: &[u64]) -> Vec<(u64, u64)> {
+    if boundaries.is_empty() {
+        return ranges.to_vec();
+    }
+    let mut split = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        let mut cursor = start;
+        let idx = boundaries.partition_point(|&b| b <= cursor);
+        for &boundary in &boundaries[idx..] {
+            if boundary >= end {
+                break;
+            }
+            split.push((cursor, boundary));
+            cursor = boundary;
+        }
+        if cursor < end {
+            split.push((cursor, end));
+        }
+    }
+    split
+}
+
+/// Clear disposable `clear_ranges` via `cuMemsetD8_v2` after merging contiguous spans and
+/// splitting them at every allocation boundary so no single memset crosses adjacent CUDA
+/// allocations. Returns the total cleared byte count.
+fn clear_disposable_ranges(
+    cuda: &Cuda,
+    declared: &[Allocation],
+    prepared: &[Allocation],
+    external: &[(u64, u64)],
+    clear_ranges: &[(u64, u64)],
+) -> ExportResult<u64> {
+    let zero = storage_ranges(clear_ranges)?;
+    let boundaries = allocation_boundaries(declared, prepared, external);
+    let memset_ranges = split_ranges_at_boundaries(&zero, &boundaries);
+    for &(start, end) in &memset_ranges {
+        cu!(
+            cuda,
+            "cuMemsetD8_v2",
+            (u64, u8, usize),
+            start,
+            0,
+            (end - start) as usize
+        )?;
+    }
+    cuda.synchronize()?;
+    Ok(zero.iter().map(|&(start, end)| end - start).sum())
 }
 
 fn strided_initializer_destination_ranges(
@@ -1591,8 +1855,12 @@ fn prepare_allocations(
             external.push((recorded.address, recorded.nbytes));
         }
     }
-    allocations.extend(external_allocations(external.clone(), request.granularity)?);
     let inactive = merge_ranges(request.inactive.clone());
+    allocations.extend(external_allocations_isolating(
+        external.clone(),
+        request.granularity,
+        &inactive,
+    )?);
     let peer: HashSet<_> = request.peer_addresses.iter().copied().collect();
     allocations = allocations
         .into_iter()
@@ -3298,6 +3566,8 @@ fn validate_external_extents(
     Ok(())
 }
 
+type FunctionSignature = (Vec<u64>, Vec<(i32, i32)>);
+
 fn next_unique_module_name(
     modules: &BTreeMap<String, Arc<[u8]>>,
     next_module_index: &mut usize,
@@ -3347,41 +3617,51 @@ fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i3
     sticky
 }
 
-/// Deduplicate auto-discovered cubin modules that declare no `.nv.global*` or
-/// `.nv.constant*` symbols (`cubin::global_symbols`) when their ELF bytes match and
-/// every shared symbol agrees on sticky load-time `CUfunction` attributes (`id != 8`,
-/// i.e. `[9, 14, 15]`). Modules declaring `.nv.global*` or `.nv.constant*` symbols keep
-/// distinct entries to preserve per-instance addresses and initializers; modules whose
-/// shared symbols diverge on sticky attributes stay separate so sequential
-/// `cuFuncSetAttribute` calls at load time cannot overwrite each other.
+/// Deduplicate auto-discovered cubin modules that declare no module-level state
+/// (`cubin::inspect_module_state` reports empty `global_symbols` and no state sections such as
+/// `.nv.global*`, `.nv.texref*`, `.nv.surfref*`, `.nv.samplerref*`, non-parameter
+/// `.nv.constant*`, `.bss*`, `.data*`, or their Mercury counterparts) when their ELF bytes
+/// match and every shared symbol agrees on `(parameter_sizes, sticky_function_attributes)`
+/// (`id != 8`, i.e. `[9, 14, 15]`).
+///
+/// Called both on raw discovered modules (avoiding redundant `strip_and_prune` work) and
+/// again after `strip_and_prune` (collapsing modules that differed only in stripped debug
+/// metadata or pruned unreachable functions). Only `discovered` module names are eligible, so
+/// explicit `request.modules` entries are always preserved under their declared names. Both
+/// `kernels` and `functions` are remapped identically to preserve
+/// `kernels[i].module == functions[i].module`.
 fn deduplicate_discovered_modules(
     discovered: &[String],
     modules: &mut BTreeMap<String, Arc<[u8]>>,
     kernels: &mut [Kernel],
     functions: &mut [wire::Function],
-) -> ExportResult<()> {
+) -> ExportResult<(usize, u64)> {
     struct CanonicalModule {
         name: String,
         image: Arc<[u8]>,
-        symbol_attrs: HashMap<String, Vec<(i32, i32)>>,
+        symbol_sigs: HashMap<String, FunctionSignature>,
     }
 
-    let mut module_symbols: HashMap<&str, HashMap<String, Vec<(i32, i32)>>> = HashMap::new();
+    let mut module_symbols: HashMap<&str, HashMap<String, FunctionSignature>> = HashMap::new();
     let mut self_conflicting: HashSet<&str> = HashSet::new();
     for function in functions.iter() {
-        let attrs = sticky_function_attributes(&function.attributes);
+        let sig = (
+            function.parameter_sizes.clone(),
+            sticky_function_attributes(&function.attributes),
+        );
         let entry = module_symbols.entry(function.module.as_str()).or_default();
         if let Some(existing) = entry.get(&function.symbol) {
-            if existing != &attrs {
+            if existing != &sig {
                 self_conflicting.insert(function.module.as_str());
             }
         } else {
-            entry.insert(function.symbol.clone(), attrs);
+            entry.insert(function.symbol.clone(), sig);
         }
     }
 
     let mut by_digest: HashMap<[u8; 32], Vec<CanonicalModule>> = HashMap::new();
     let mut remap: HashMap<String, String> = HashMap::new();
+    let mut deduped_bytes = 0u64;
 
     for name in discovered {
         if self_conflicting.contains(name.as_str()) {
@@ -3390,12 +3670,13 @@ fn deduplicate_discovered_modules(
         let Some(image) = modules.get(name) else {
             continue;
         };
-        let has_globals = if image.starts_with(b"\x7fELF") {
-            !cubin::global_symbols(image)?.is_empty()
+        let is_stateful = if image.starts_with(b"\x7fELF") {
+            let (globals, has_state_sections) = cubin::inspect_module_state(image)?;
+            !globals.is_empty() || has_state_sections
         } else {
             true
         };
-        if has_globals {
+        if is_stateful {
             continue;
         }
         let symbols = module_symbols.get(name.as_str());
@@ -3404,32 +3685,34 @@ fn deduplicate_discovered_modules(
         if let Some(target) = buckets.iter_mut().find(|candidate| {
             candidate.image.as_ref() == image.as_ref()
                 && symbols.is_none_or(|syms| {
-                    syms.iter().all(|(symbol, attrs)| {
+                    syms.iter().all(|(symbol, sig)| {
                         candidate
-                            .symbol_attrs
+                            .symbol_sigs
                             .get(symbol)
-                            .is_none_or(|existing| existing == attrs)
+                            .is_none_or(|existing| existing == sig)
                     })
                 })
         }) {
             if let Some(syms) = symbols {
-                for (symbol, attrs) in syms {
+                for (symbol, sig) in syms {
                     target
-                        .symbol_attrs
+                        .symbol_sigs
                         .entry(symbol.clone())
-                        .or_insert_with(|| attrs.clone());
+                        .or_insert_with(|| sig.clone());
                 }
             }
+            deduped_bytes += image.len() as u64;
             remap.insert(name.clone(), target.name.clone());
         } else {
             buckets.push(CanonicalModule {
                 name: name.clone(),
                 image: Arc::clone(image),
-                symbol_attrs: symbols.cloned().unwrap_or_default(),
+                symbol_sigs: symbols.cloned().unwrap_or_default(),
             });
         }
     }
 
+    let deduped_modules = remap.len();
     if !remap.is_empty() {
         for old in remap.keys() {
             modules.remove(old);
@@ -3445,7 +3728,7 @@ fn deduplicate_discovered_modules(
             }
         }
     }
-    Ok(())
+    Ok((deduped_modules, deduped_bytes))
 }
 
 pub(crate) fn capture_rank(
@@ -3543,22 +3826,14 @@ pub(crate) fn capture_rank(
                 .any(|&(start, end)| start <= address && address < end)
         })
         .collect();
-    let zero = storage_ranges(&clear_ranges)?;
-    for &(start, end) in &zero {
-        cu!(
-            &cuda,
-            "cuMemsetD8_v2",
-            (u64, u8, usize),
-            start,
-            0,
-            (end - start) as usize
-        )?;
-    }
-    cuda.synchronize()?;
-    clear_phase.finish(format!(
-        "{} bytes",
-        zero.iter().map(|&(start, end)| end - start).sum::<u64>()
-    ));
+    let cleared_bytes = clear_disposable_ranges(
+        &cuda,
+        &request.allocations,
+        &allocations,
+        &external,
+        &clear_ranges,
+    )?;
+    clear_phase.finish(format!("{cleared_bytes} bytes"));
 
     let inspect_phase = progress.phase(
         "Inspect CUDA graph functions",
@@ -3736,7 +4011,7 @@ pub(crate) fn capture_rank(
         });
         layouts.push(layout);
     }
-    deduplicate_discovered_modules(
+    let (raw_deduped_modules, raw_deduped_bytes) = deduplicate_discovered_modules(
         &discovered_modules,
         &mut modules,
         &mut kernels,
@@ -3862,6 +4137,9 @@ pub(crate) fn capture_rank(
             &cooperative_policies,
         )?;
         reach.graph(&graph.name, &nodes, &kernels)?;
+        if let Some(execution) = output.index.ranks[0].execution.as_ref() {
+            validate_graph_grammar_event_wait(&graph.name, &nodes, execution)?;
+        }
         let file = format!("graph-{index}.bin");
         let path = stage.path.join(&file);
         let mut writer = BufWriter::new(File::create(&path)?);
@@ -3906,25 +4184,43 @@ pub(crate) fn capture_rank(
     let module_phase = progress.phase("Capture compiled modules and globals", None);
     let mut module_bytes = 0u64;
     let mut downloader = Downloader::new(&cuda)?;
-    for (index, (name, image)) in modules.into_iter().enumerate() {
-        let file = format!("module-{index}.cubin");
-        let keep_functions: BTreeSet<&str> = output.index.ranks[0]
-            .functions
-            .iter()
-            .filter(|f| f.module == name)
-            .map(|f| f.symbol.as_str())
+    let mut keep_by_module: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for function in &output.index.ranks[0].functions {
+        keep_by_module
+            .entry(function.module.clone())
+            .or_default()
+            .insert(function.symbol.clone());
+    }
+    let mut stripped_modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+    for (name, image) in modules {
+        let keep_functions: BTreeSet<&str> = keep_by_module
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
             .collect();
         let exported = cubin::strip_and_prune(&image, &keep_functions)?;
-        module_bytes += exported.len() as u64;
-        module_phase.advance_bytes(exported.len() as u64);
-        fs::write(stage.path.join(&file), &exported)?;
+        stripped_modules.insert(name, Arc::from(exported));
+    }
+    let (post_prune_deduped_modules, post_prune_deduped_bytes) = deduplicate_discovered_modules(
+        &discovered_modules,
+        &mut stripped_modules,
+        &mut kernels,
+        &mut output.index.ranks[0].functions,
+    )?;
+    for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
+        let file = format!("module-{index}.cubin");
+        let global_symbols = cubin::global_symbols(&exported)?;
         let mut globals = Vec::new();
         let Some(kernel) = kernels.iter().find(|k| k.module == name) else {
-            if !cubin::global_symbols(&exported)?.is_empty() {
+            if !global_symbols.is_empty() {
                 return Err(invalid(format!(
                     "standalone module {name} declares globals without a captured kernel"
                 )));
             }
+            module_bytes += exported.len() as u64;
+            module_phase.advance_bytes(exported.len() as u64);
+            fs::write(stage.path.join(&file), exported.as_ref())?;
             output.index.ranks[0].modules.push(wire::Module {
                 name,
                 file: file.clone(),
@@ -3933,6 +4229,9 @@ pub(crate) fn capture_rank(
             other_resources.push((file.clone(), file_source(stage.path.join(file))?));
             continue;
         };
+        module_bytes += exported.len() as u64;
+        module_phase.advance_bytes(exported.len() as u64);
+        fs::write(stage.path.join(&file), exported.as_ref())?;
         let mut module = std::ptr::null_mut();
         cu!(
             &cuda,
@@ -3941,7 +4240,7 @@ pub(crate) fn capture_rank(
             &mut module,
             kernel.function as Handle
         )?;
-        for symbol in cubin::global_symbols(&exported)? {
+        for symbol in global_symbols {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
             cu!(
@@ -4010,8 +4309,17 @@ pub(crate) fn capture_rank(
         });
         other_resources.push((file.clone(), file_source(stage.path.join(file))?));
     }
+    let total_deduped_modules = raw_deduped_modules + post_prune_deduped_modules;
+    let total_deduped_bytes = raw_deduped_bytes + post_prune_deduped_bytes;
+    let dedup_note = if total_deduped_modules > 0 {
+        format!(
+            ", {total_deduped_modules} duplicate stateless modules collapsed ({total_deduped_bytes} bytes saved; {post_prune_deduped_modules} post-prune)"
+        )
+    } else {
+        String::new()
+    };
     module_phase.finish(format!(
-        "{module_bytes} bytes, {} global bytes downloaded",
+        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}",
         downloader.downloaded
     ));
     let storage_phase = progress.phase(
@@ -4241,6 +4549,34 @@ pub(crate) fn drain_context(context: usize) -> ExportResult<()> {
     let cuda = Cuda::new()?;
     let _context = ContextGuard::enter(&cuda, context)?;
     cuda.synchronize()
+}
+
+fn validate_graph_grammar_event_wait(
+    graph_name: &str,
+    nodes: &[wire::Node],
+    execution: &wire::Execution,
+) -> ExportResult<()> {
+    let Some(gd) = execution.grammar_delivery.as_ref() else {
+        return Ok(());
+    };
+    let has_grammar_wait = nodes.iter().any(|n| {
+        matches!(
+            &n.operation,
+            Some(wire::node::Operation::EventWait(ew)) if ew.event == gd.ready_event
+        )
+    });
+    let expected = execution
+        .graphs
+        .iter()
+        .find(|g| g.name == graph_name)
+        .is_some_and(|g| g.grammar_delivery);
+    if has_grammar_wait != expected {
+        return Err(invalid(format!(
+            "graph {graph_name:?} declares grammar_delivery={expected}, but captured EventWait({:?}) is {has_grammar_wait}",
+            gd.ready_event
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4685,8 +5021,11 @@ mod tests {
             cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), pair[0], 0x37, size)?;
             cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), pair[1], 0xa5, size)?;
             cuda.synchronize()?;
-            let allocations = external_allocations(
-                vec![(pair[0], size as u64), (pair[1], size as u64)], size as u64)?;
+            let allocations = external_allocations_isolating(
+                vec![(pair[0], size as u64), (pair[1], size as u64)],
+                size as u64,
+                &[],
+            )?;
             assert_eq!(allocations.len(), 1);
             let allocation = &allocations[0];
             let mut actual = vec![0; 2 * size];
@@ -4776,8 +5115,8 @@ mod tests {
                 eprintln!("weight materialization: bytes={size}, cached={}, copies={}, elapsed={:?}",
                     pass == 1, downloader.copies - copies, started.elapsed());
                 assert_eq!(serde_json::to_value(actual)?, serde_json::to_value(&expected)?);
-                assert_eq!(downloader.downloaded - downloaded, 2 * (size - (hole.1 - hole.0)) as u64);
-                assert!(downloader.copies - copies <= 2 * (size.div_ceil(Downloader::CHUNK) + 4) as u64);
+                assert_eq!(downloader.downloaded - downloaded, (size - (hole.1 - hole.0)) as u64);
+                assert!(downloader.copies - copies <= (size.div_ceil(Downloader::CHUNK) + 4) as u64);
             }
             let mut host = allocation("host", bytes.as_ptr() as u64, size as u64);
             host.memory = "mapped_host".into();
@@ -4986,8 +5325,8 @@ mod tests {
             assert_eq!(serde_json::to_value(&actual)?, serde_json::to_value(&expected)?);
             assert!(actual.initial_state.spans.iter().all(|span| span.allocation != "zero-scratch"));
             assert_eq!(actual.initial_state.nbytes, 64);
-            // Only the snapshot allocation (64B weight + 64B state, scanned + inserted) is read.
-            assert_eq!(downloader.downloaded - downloaded_before, 2 * snapshot_size as u64);
+            // Only the snapshot allocation (64B weight + 64B state) is read once.
+            assert_eq!(downloader.downloaded - downloaded_before, snapshot_size as u64);
             assert!(downloader.copies > copies_before);
             Ok(())
         })();
@@ -5796,7 +6135,7 @@ mod tests {
     }
     #[test]
     fn external_pages_preserve_only_live_byte_spans() {
-        let spans = external_allocations(
+        let spans = external_allocations_isolating(
             vec![
                 (0x1500, 0x100),
                 (0x1a00, 0x200),
@@ -5804,6 +6143,7 @@ mod tests {
                 (0x5100, 0x80),
             ],
             0x1000,
+            &[],
         )
         .unwrap();
         assert_eq!(spans.len(), 2);
@@ -6294,7 +6634,7 @@ mod tests {
             let off_sym = shstrtab.len() as u32;
             shstrtab.extend_from_slice(b".symtab\0");
             let off_glob = shstrtab.len() as u32;
-            shstrtab.extend_from_slice(symbol_section.unwrap_or(b".nv.global"));
+            shstrtab.extend_from_slice(symbol_section.unwrap_or(b".text.kern"));
             shstrtab.push(0);
 
             let mut strtab = vec![0u8];
@@ -6621,5 +6961,1054 @@ mod tests {
             Some(vec![(0, 0x40), (0x1E0, 0x300 - 0x1E0)])
         );
         Ok(())
+    }
+
+    const RANK0_GRANULE: u64 = 2 << 20;
+    const RANK0_SCRATCH: (u64, u64) = (0x7941_2c00_0000, 64 << 20);
+    fn rank0_external_spans() -> Vec<(u64, u64)> {
+        vec![
+            (0x7941_2a80_0000, 2 << 20),
+            (0x7941_2ac0_0000, 5 << 19),
+            (0x7941_2b00_0000, 5 << 19),
+            (0x7941_2b40_0000, 9 << 19),
+            (0x7941_2bc0_0000, 5 << 19),
+            RANK0_SCRATCH,
+        ]
+    }
+    fn scratch_group(allocations: &[Allocation]) -> &Allocation {
+        allocations
+            .iter()
+            .find(|a| a.address <= RANK0_SCRATCH.0 && RANK0_SCRATCH.0 < a.address + a.nbytes)
+            .unwrap()
+    }
+
+    #[test]
+    fn library_scratch_never_merges_into_an_adjacent_neighbour() {
+        let merged =
+            external_allocations_isolating(rank0_external_spans(), RANK0_GRANULE, &[]).unwrap();
+        let group = scratch_group(&merged);
+        assert_eq!(
+            (group.address, group.nbytes),
+            (0x7941_2bc0_0000, (4 << 20) + (64 << 20))
+        );
+        let inactive = merge_ranges(vec![(RANK0_SCRATCH.0, RANK0_SCRATCH.0 + RANK0_SCRATCH.1)]);
+        let isolated =
+            external_allocations_isolating(rank0_external_spans(), RANK0_GRANULE, &inactive)
+                .unwrap();
+        assert_eq!(isolated.len(), merged.len() + 1);
+        let group = scratch_group(&isolated);
+        assert_eq!((group.address, group.nbytes), RANK0_SCRATCH);
+        assert_eq!(group.snapshot_spans, Some(vec![(0, RANK0_SCRATCH.1)]));
+        let neighbour = isolated
+            .iter()
+            .find(|a| a.address == 0x7941_2bc0_0000)
+            .unwrap();
+        assert_eq!(neighbour.nbytes, 4 << 20);
+        assert_eq!(neighbour.snapshot_spans, Some(vec![(0, 5 << 19)]));
+    }
+
+    #[test]
+    fn external_allocations_isolating_covers_both_edges_and_intra_granule_taint() {
+        let g = 0x1000u64;
+
+        // 1. Isolated span BEFORE an adjacent normal span (!group.3 branch).
+        let isolated_first = external_allocations_isolating(
+            vec![(0x1000, 0x1000), (0x2000, 0x1000)],
+            g,
+            &[(0x1000, 0x2000)],
+        )
+        .unwrap();
+        assert_eq!(isolated_first.len(), 2);
+        assert_eq!((isolated_first[0].address, isolated_first[0].nbytes), (0x1000, 0x1000));
+        assert_eq!((isolated_first[1].address, isolated_first[1].nbytes), (0x2000, 0x1000));
+
+        // 2. Intra-granule normal + isolated spans MUST merge (start < group.1) AND taint the
+        // group (group.3 |= alone) so a subsequent granule-adjacent normal span stays separate.
+        let tainted = external_allocations_isolating(
+            vec![(0x1000, 0x800), (0x1800, 0x800), (0x2000, 0x1000)],
+            g,
+            &[(0x1800, 0x2000)],
+        )
+        .unwrap();
+        assert_eq!(tainted.len(), 2);
+        assert_eq!((tainted[0].address, tainted[0].nbytes), (0x1000, 0x1000));
+        assert_eq!(
+            tainted[0].snapshot_spans,
+            Some(vec![(0x0, 0x800), (0x800, 0x800)])
+        );
+        assert_eq!((tainted[1].address, tainted[1].nbytes), (0x2000, 0x1000));
+
+        // 3. Adjacent isolated spans stay separate from each other.
+        let two_isolated = external_allocations_isolating(
+            vec![(0x1000, 0x1000), (0x2000, 0x1000)],
+            g,
+            &[(0x1000, 0x3000)],
+        )
+        .unwrap();
+        assert_eq!(two_isolated.len(), 2);
+
+        // 4. Partially-inactive span (not wholly inside inactive) is NOT isolated and still
+        // merges with an adjacent normal span.
+        let partial = external_allocations_isolating(
+            vec![(0x1000, 0x1000), (0x2000, 0x1000)],
+            g,
+            &[(0x1000, 0x1800)],
+        )
+        .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!((partial[0].address, partial[0].nbytes), (0x1000, 0x2000));
+    }
+
+    #[test]
+    fn reached_neighbour_no_longer_retains_library_scratch() -> ExportResult<()> {
+        let inactive = merge_ranges(vec![(RANK0_SCRATCH.0, RANK0_SCRATCH.0 + RANK0_SCRATCH.1)]);
+        for (isolate, retained) in [(false, true), (true, false)] {
+            let allocations = external_allocations_isolating(
+                rank0_external_spans(),
+                RANK0_GRANULE,
+                if isolate { &inactive } else { &[] },
+            )?;
+            let scratch = scratch_group(&allocations).name.clone();
+            let mut reach = Reachability::new(&allocations, &[], &inactive, &[])?;
+            reach.pointer(RANK0_SCRATCH.0 + 0x40)?;
+            assert!(!reach.reached.contains(&scratch));
+            reach.pointer(0x7941_2bc0_0010)?;
+            assert_eq!(reach.reached.contains(&scratch), retained);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicate_discovered_modules_guards_state_sections_and_collapses_post_strip_duplicates()
+    -> ExportResult<()> {
+        fn build_elf(extra: Option<(&[u8], &[u8])>, debug_payload: &[u8]) -> Arc<[u8]> {
+            let mut shstr = vec![0u8];
+            let mut add_sh = |name: &[u8]| -> u32 {
+                let off = shstr.len() as u32;
+                shstr.extend_from_slice(name);
+                shstr.push(0);
+                off
+            };
+            let strtab = b"\0kern\0".to_vec();
+            let mut symtab = vec![0u8; 48];
+            symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
+            symtab[28] = 0x12; // STB_GLOBAL | STT_FUNC
+            symtab[30..32].copy_from_slice(&4u16.to_le_bytes());
+            symtab[40..48].copy_from_slice(&16u64.to_le_bytes());
+
+            let off_shstr = add_sh(b".shstrtab");
+            let off_str = add_sh(b".strtab");
+            let off_sym = add_sh(b".symtab");
+            let off_text = add_sh(b".text.kern");
+            let off_debug = add_sh(b".debug_info");
+            let off_extra = extra.map(|(name, _)| add_sh(name));
+
+            let mut img = vec![0u8; 64];
+            img[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            let mut put_sec = |data: &[u8]| -> usize {
+                let off = img.len();
+                img.extend_from_slice(data);
+                off
+            };
+            let shstr_off = put_sec(&shstr);
+            let str_off = put_sec(&strtab);
+            let sym_off = put_sec(&symtab);
+            let text_off = put_sec(&[0x42u8; 16]);
+            let debug_off = put_sec(debug_payload);
+            let extra_off = extra.map(|(_, data)| put_sec(data));
+
+            let shoff = img.len();
+            let mut push_shdr = |name: u32, kind: u32, flags: u64, off: usize, size: usize, link: u32, stride: u64| {
+                let mut sh = [0u8; 64];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&kind.to_le_bytes());
+                sh[8..16].copy_from_slice(&flags.to_le_bytes());
+                sh[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+                sh[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[56..64].copy_from_slice(&stride.to_le_bytes());
+                img.extend_from_slice(&sh);
+            };
+            push_shdr(0, 0, 0, 0, 0, 0, 0);
+            push_shdr(off_shstr, 3, 0, shstr_off, shstr.len(), 0, 0);
+            push_shdr(off_str, 3, 0, str_off, strtab.len(), 0, 0);
+            push_shdr(off_sym, 2, 0, sym_off, symtab.len(), 2, 24);
+            push_shdr(off_text, 1, 0x6, text_off, 16, 0, 0);
+            push_shdr(off_debug, 1, 0, debug_off, debug_payload.len(), 0, 0);
+            let mut shnum = 6u16;
+            if let (Some(name_off), Some((_, data)), Some(data_off)) = (off_extra, extra, extra_off) {
+                push_shdr(name_off, 1, 0x3, data_off, data.len(), 0, 0);
+                shnum += 1;
+            }
+            img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&shnum.to_le_bytes());
+            img[62..64].copy_from_slice(&1u16.to_le_bytes());
+            Arc::from(img)
+        }
+
+        // Two stateless modules whose raw bytes differ ONLY in .debug_info (must NOT collapse
+        // before strip_and_prune, MUST collapse after strip_and_prune).
+        let debug_a = build_elf(None, b"/tmp/build_a/kern.py\0");
+        let debug_b = build_elf(None, b"/tmp/build_b/kern.py\0");
+        // Stateful modules with NO .symtab global symbols (only unnamed state sections) must
+        // NEVER collapse even when their raw bytes are identical.
+        let texref = build_elf(Some((b".nv.texref", b"texstate")), b"/tmp/tex/kern.py\0");
+        let merc_glob = build_elf(Some((b".nv.merc.nv.global", b"mercstat")), b"/tmp/m/k.py\0");
+        let const3 = build_elf(Some((b".nv.constant3", b"constval")), b"/tmp/c/k.py\0");
+
+        let mut modules = BTreeMap::new();
+        let mut discovered = Vec::new();
+        let mut kernels = Vec::new();
+        let mut functions = Vec::new();
+        let mut add = |name: &str, image: &Arc<[u8]>, is_discovered: bool, dyn_smem: i32| {
+            modules.insert(name.to_owned(), Arc::clone(image));
+            if is_discovered {
+                discovered.push(name.to_owned());
+            }
+            kernels.push(Kernel {
+                function: kernels.len() + 1,
+                module: name.to_owned(),
+                arguments: vec![],
+            });
+            functions.push(wire::Function {
+                module: name.to_owned(),
+                symbol: "kern".into(),
+                parameter_sizes: vec![8, 4],
+                attributes: vec![
+                    wire::FunctionAttribute { id: 8, value: dyn_smem },
+                    wire::FunctionAttribute { id: 9, value: 50 },
+                ],
+            });
+        };
+
+        // Explicit request module with identical code + captured kernel must never be dropped.
+        add("explicit_mod", &debug_a, false, 49_152);
+        add("module-0", &debug_a, true, 49_152);
+        add("module-1", &debug_b, true, 98_304); // differs in attr 8 (non-sticky) + debug path
+        add("module-2", &texref, true, 0);
+        add("module-3", &texref, true, 0);
+        add("module-4", &merc_glob, true, 0);
+        add("module-5", &merc_glob, true, 0);
+        add("module-6", &const3, true, 0);
+        add("module-7", &const3, true, 0);
+
+        // Pass 1 (raw): debug_a != debug_b, and all unnamed-state pairs are rejected.
+        let (raw_count, _) =
+            deduplicate_discovered_modules(&discovered, &mut modules, &mut kernels, &mut functions)?;
+        assert_eq!(raw_count, 0);
+        assert_eq!(modules.len(), 9);
+
+        // Strip and run Pass 2 (post-strip): module-1 collapses into module-0 despite differing
+        // attr 8, while explicit_mod and all unnamed-state modules stay distinct.
+        let keep = BTreeSet::from(["kern"]);
+        let mut stripped: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        for (name, img) in modules {
+            stripped.insert(name, Arc::from(cubin::strip_and_prune(&img, &keep)?));
+        }
+        let (post_count, post_bytes) = deduplicate_discovered_modules(
+            &discovered,
+            &mut stripped,
+            &mut kernels,
+            &mut functions,
+        )?;
+        assert_eq!(post_count, 1);
+        assert!(post_bytes > 0);
+        assert!(stripped.contains_key("explicit_mod"));
+        assert!(stripped.contains_key("module-0"));
+        assert!(!stripped.contains_key("module-1"));
+        assert_eq!(kernels[0].module, "explicit_mod");
+        assert_eq!(kernels[1].module, "module-0");
+        assert_eq!(kernels[2].module, "module-0");
+        for i in 3..9 {
+            assert_eq!(kernels[i].module, format!("module-{}", i - 1));
+        }
+        for (kernel, function) in kernels.iter().zip(&functions) {
+            assert_eq!(kernel.module, function.module);
+            assert!(stripped.contains_key(&kernel.module));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_mem_op_capture_decodes_and_encodes_all_opcodes() {
+        use helios_core::runtime_core::driver::{
+            StreamMemOpBarrierParams, StreamMemOpValueParams,
+        };
+
+        let make_value = |operation: c_int, address: u64, value: u64, flags: u32| BatchMemOpParam {
+            value_op: StreamMemOpValueParams {
+                operation,
+                _pad0: 0,
+                address,
+                value,
+                flags,
+                _pad1: 0,
+                alias: 0,
+            },
+        };
+        let make_barrier = |operation: c_int, flags: u32| BatchMemOpParam {
+            barrier: StreamMemOpBarrierParams { operation, flags },
+        };
+
+        // Upper 32 bits in 32-bit value ops are ignored when decoding from driver ABI.
+        let raw_params = vec![
+            make_value(1, 0x1004, 0xDEAD_0000_0000_002Au64, 1 | (1 << 30)),
+            make_value(2, 0x1008, 0xBEEF_0000_CAFE_BABEu64, 1),
+            make_barrier(3, 0),
+            make_value(4, 0x1010, 0x0123_4567_89AB_CDEFu64, 0),
+            make_value(5, 0x1018, 0xFEDC_BA98_7654_3210u64, 0),
+            make_barrier(6, 1),
+        ];
+        let (ops, node_flags) = decode_recorded_batch_mem_ops(&raw_params, 0).unwrap();
+        assert_eq!(node_flags, 0);
+        assert_eq!(
+            ops,
+            vec![
+                RecordedBatchMemOp::Wait32 {
+                    address: 0x1004,
+                    value: 0x2A,
+                    flags: 1 | (1 << 30),
+                },
+                RecordedBatchMemOp::Write32 {
+                    address: 0x1008,
+                    value: 0xCAFE_BABE,
+                    flags: 1,
+                },
+                RecordedBatchMemOp::FlushRemoteWrites { flags: 0 },
+                RecordedBatchMemOp::Wait64 {
+                    address: 0x1010,
+                    value: 0x0123_4567_89AB_CDEF,
+                    flags: 0,
+                },
+                RecordedBatchMemOp::Write64 {
+                    address: 0x1018,
+                    value: 0xFEDC_BA98_7654_3210,
+                    flags: 0,
+                },
+                RecordedBatchMemOp::Barrier { flags: 1 },
+            ]
+        );
+
+        let allocations = vec![allocation("flags", 0x1000, 0x100)];
+        let graph = RecordedGraph {
+            context: 0x10,
+            flags: 0,
+            layouts: BTreeMap::new(),
+            nodes: vec![RecordedNode::BatchMemOp {
+                ops,
+                flags: node_flags,
+            }],
+            edges: vec![],
+        };
+        let (nodes, edges, flags) = capture_graph(
+            &metadata_cuda(),
+            "sync",
+            &graph,
+            &allocations,
+            &[],
+            &[],
+            &HashMap::new(),
+            &BTreeMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(edges.is_empty());
+        assert_eq!(flags, 0);
+        let Some(wire::node::Operation::BatchMemOp(batch)) = &nodes[0].operation else {
+            panic!("expected BatchMemOp wire node");
+        };
+        assert_eq!(batch.flags, 0);
+        assert_eq!(batch.ops.len(), 6);
+        assert_eq!(batch.ops[0].operation, 1);
+        assert_eq!(batch.ops[0].value, 0x2A);
+        assert_eq!(batch.ops[0].address.as_ref().unwrap().offset, 4);
+        assert_eq!(batch.ops[1].operation, 2);
+        assert_eq!(batch.ops[1].value, 0xCAFE_BABE);
+        assert_eq!(batch.ops[1].address.as_ref().unwrap().offset, 8);
+        assert_eq!(batch.ops[2].operation, 3);
+        assert!(batch.ops[2].address.is_none());
+        assert_eq!(batch.ops[3].operation, 4);
+        assert_eq!(batch.ops[3].value, 0x0123_4567_89AB_CDEF);
+        assert_eq!(batch.ops[3].address.as_ref().unwrap().offset, 16);
+        assert_eq!(batch.ops[4].operation, 5);
+        assert_eq!(batch.ops[4].value, 0xFEDC_BA98_7654_3210);
+        assert_eq!(batch.ops[4].address.as_ref().unwrap().offset, 24);
+        assert_eq!(batch.ops[5].operation, 6);
+        assert!(batch.ops[5].address.is_none());
+        assert_eq!(batch.ops[5].flags, 1);
+
+        // Rejection cases for decoding: empty, nonzero node flags, negative/unknown opcodes,
+        // null/unaligned addresses across all 4 value opcodes, and bad flags across all 6 opcodes.
+        assert!(decode_recorded_batch_mem_ops(&[], 0).is_err());
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(6, 0)], 1).is_err());
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(-1, 0)], 0).is_err());
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(8, 0)], 0).is_err());
+        for (op, bad_addr, bad_flags) in [
+            (1, 0x1002, 4),
+            (2, 0x1002, 2),
+            (4, 0x1004, 4),
+            (5, 0x1004, 2),
+        ] {
+            assert!(decode_recorded_batch_mem_ops(&[make_value(op, 0, 1, 0)], 0).is_err());
+            assert!(decode_recorded_batch_mem_ops(&[make_value(op, bad_addr, 1, 0)], 0).is_err());
+            assert!(decode_recorded_batch_mem_ops(&[make_value(op, 0x1008, 1, bad_flags)], 0).is_err());
+        }
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(3, 1)], 0).is_err());
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(6, 2)], 0).is_err());
+
+        // Rejection and boundary cases for encode_batch_mem_op and aligned_reference.
+        assert!(encode_batch_mem_op(&[], 0, &allocations).is_err());
+        assert!(encode_batch_mem_op(&[RecordedBatchMemOp::Barrier { flags: 0 }], 1, &allocations).is_err());
+        assert!(encode_batch_mem_op(&[RecordedBatchMemOp::Barrier { flags: 2 }], 0, &allocations).is_err());
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Write32 {
+                    address: 0x2000,
+                    value: 1,
+                    flags: 0,
+                }],
+                0,
+                &allocations,
+            )
+            .is_err()
+        );
+        // Under-aligned allocation (alignment = 4) accepts 32-bit ops but rejects 64-bit ops;
+        // alignment = 8 accepts 64-bit ops; misaligned base address or offset is rejected.
+        let mut alloc4 = allocation("align4", 0x1000, 0x100);
+        alloc4.alignment = 4;
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Wait32 {
+                    address: 0x1004,
+                    value: 1,
+                    flags: 3,
+                }],
+                0,
+                &[alloc4.clone()],
+            )
+            .is_ok()
+        );
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Wait64 {
+                    address: 0x1008,
+                    value: 1,
+                    flags: 0,
+                }],
+                0,
+                &[alloc4],
+            )
+            .is_err()
+        );
+        let mut alloc8 = allocation("align8", 0x1000, 0x100);
+        alloc8.alignment = 8;
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Write64 {
+                    address: 0x1008,
+                    value: 1,
+                    flags: 1,
+                }],
+                0,
+                &[alloc8.clone()],
+            )
+            .is_ok()
+        );
+        // Misaligned offset within an 8-byte-aligned allocation is rejected.
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Wait64 {
+                    address: 0x1004,
+                    value: 1,
+                    flags: 0,
+                }],
+                0,
+                &[alloc8],
+            )
+            .is_err()
+        );
+        let mut alloc_bad_base = allocation("badbase", 0x1004, 0x100);
+        alloc_bad_base.alignment = 8;
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Wait64 {
+                    address: 0x1004,
+                    value: 1,
+                    flags: 0,
+                }],
+                0,
+                &[alloc_bad_base],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA GPU supporting stream memory operations"]
+    fn batch_mem_op_gpu_capture_round_trip() -> ExportResult<()> {
+        use helios_core::runtime_core::driver::{
+            StreamMemOpBarrierParams, StreamMemOpValueParams,
+        };
+
+        struct GpuCleanup<'a> {
+            cuda: &'a Cuda,
+            ctx: Handle,
+            buf: u64,
+            graph: Handle,
+        }
+        impl Drop for GpuCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = (|| -> ExportResult<()> {
+                    if !self.graph.is_null() {
+                        let _ = status!(self.cuda, "cuGraphDestroy", (Handle), self.graph);
+                    }
+                    if self.buf != 0 {
+                        let _ = status!(self.cuda, "cuMemFree_v2", (u64), self.buf);
+                    }
+                    if !self.ctx.is_null() {
+                        let _ = status!(self.cuda, "cuCtxDestroy_v2", (Handle), self.ctx);
+                    }
+                    Ok(())
+                })();
+            }
+        }
+
+        let cuda = Cuda::new()?;
+        cu!(&cuda, "cuInit", (c_uint), 0)?;
+        let mut dev: c_int = 0;
+        cu!(&cuda, "cuDeviceGet", (*mut c_int, c_int), &mut dev, 0)?;
+        let mut guard = GpuCleanup {
+            cuda: &cuda,
+            ctx: std::ptr::null_mut(),
+            buf: 0,
+            graph: std::ptr::null_mut(),
+        };
+        cu!(
+            &cuda,
+            "cuCtxCreate_v2",
+            (*mut Handle, c_uint, c_int),
+            &mut guard.ctx,
+            0,
+            dev
+        )?;
+        cu!(&cuda, "cuMemAlloc_v2", (*mut u64, usize), &mut guard.buf, 64)?;
+        cu!(&cuda, "cuGraphCreate", (*mut Handle, c_uint), &mut guard.graph, 0)?;
+
+        let mut can_flush: c_int = 0;
+        let _ = status!(
+            &cuda,
+            "cuDeviceGetAttribute",
+            (*mut c_int, c_int, c_int),
+            &mut can_flush,
+            98, // CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES
+            dev
+        );
+
+        let make_barrier = |operation: c_int, flags: u32| {
+            let mut param = BatchMemOpParam { pad: [0; 6] };
+            param.barrier = StreamMemOpBarrierParams { operation, flags };
+            param
+        };
+        let mut ops = vec![
+            BatchMemOpParam {
+                value_op: StreamMemOpValueParams {
+                    operation: 2,
+                    _pad0: 0,
+                    address: guard.buf,
+                    value: 0xCAFE_BABEu64,
+                    flags: 0,
+                    _pad1: 0,
+                    alias: 0,
+                },
+            },
+            make_barrier(6, 0),
+            make_barrier(6, 1),
+            BatchMemOpParam {
+                value_op: StreamMemOpValueParams {
+                    operation: 1,
+                    _pad0: 0,
+                    address: guard.buf,
+                    value: 0xCAFE_BABEu64,
+                    flags: 1,
+                    _pad1: 0,
+                    alias: 0,
+                },
+            },
+            BatchMemOpParam {
+                value_op: StreamMemOpValueParams {
+                    operation: 5,
+                    _pad0: 0,
+                    address: guard.buf + 8,
+                    value: 0x0123_4567_89AB_CDEFu64,
+                    flags: 0,
+                    _pad1: 0,
+                    alias: 0,
+                },
+            },
+            BatchMemOpParam {
+                value_op: StreamMemOpValueParams {
+                    operation: 4,
+                    _pad0: 0,
+                    address: guard.buf + 8,
+                    value: 0x0123_4567_89AB_CDEFu64,
+                    flags: 1,
+                    _pad1: 0,
+                    alias: 0,
+                },
+            },
+        ];
+        if can_flush != 0 {
+            ops.push(make_barrier(3, 0));
+        }
+
+        let params = BatchMemOpNodeParams {
+            ctx: guard.ctx,
+            count: ops.len() as c_uint,
+            param_array: ops.as_mut_ptr(),
+            flags: 0,
+        };
+        let mut node: Handle = std::ptr::null_mut();
+        cu!(
+            &cuda,
+            "cuGraphAddBatchMemOpNode",
+            (*mut Handle, Handle, *const Handle, usize, *const BatchMemOpNodeParams),
+            &mut node,
+            guard.graph,
+            std::ptr::null(),
+            0,
+            &params
+        )?;
+
+        // Exercise the live unsafe cuGraphBatchMemOpNodeGetParams path inside record_graph.
+        let recorded = record_graph(&cuda, guard.graph as usize, 0, |h| Ok(h as u64))?;
+        let allocations = vec![allocation("gpu_flags", guard.buf, 64)];
+        let (nodes, edges, flags) = capture_graph(
+            &cuda,
+            "gpu_sync",
+            &recorded,
+            &allocations,
+            &[],
+            &[],
+            &HashMap::new(),
+            &BTreeMap::new(),
+            &HashMap::new(),
+        )?;
+        assert!(edges.is_empty());
+        assert_eq!(flags, 0);
+        assert_eq!(nodes.len(), 1);
+        let Some(wire::node::Operation::BatchMemOp(batch)) = &nodes[0].operation else {
+            panic!("expected captured BatchMemOp wire node");
+        };
+        assert_eq!(batch.flags, 0);
+        let expected_len = if can_flush != 0 { 7 } else { 6 };
+        assert_eq!(batch.ops.len(), expected_len);
+        assert_eq!(batch.ops[0].operation, 2);
+        assert_eq!(batch.ops[0].address.as_ref().unwrap().allocation, "gpu_flags");
+        assert_eq!(batch.ops[0].address.as_ref().unwrap().offset, 0);
+        assert_eq!(batch.ops[0].value, 0xCAFE_BABE);
+        assert_eq!(batch.ops[0].flags, 0);
+        assert_eq!(batch.ops[1].operation, 6);
+        assert!(batch.ops[1].address.is_none());
+        assert_eq!(batch.ops[1].flags, 0);
+        assert_eq!(batch.ops[2].operation, 6);
+        assert!(batch.ops[2].address.is_none());
+        assert_eq!(batch.ops[2].flags, 1);
+        assert_eq!(batch.ops[3].operation, 1);
+        assert_eq!(batch.ops[3].value, 0xCAFE_BABE);
+        assert_eq!(batch.ops[3].flags, 1);
+        assert_eq!(batch.ops[4].operation, 5);
+        assert_eq!(batch.ops[4].address.as_ref().unwrap().offset, 8);
+        assert_eq!(batch.ops[4].value, 0x0123_4567_89AB_CDEF);
+        assert_eq!(batch.ops[4].flags, 0);
+        assert_eq!(batch.ops[5].operation, 4);
+        assert_eq!(batch.ops[5].address.as_ref().unwrap().offset, 8);
+        assert_eq!(batch.ops[5].value, 0x0123_4567_89AB_CDEF);
+        assert_eq!(batch.ops[5].flags, 1);
+        if can_flush != 0 {
+            assert_eq!(batch.ops[6].operation, 3);
+            assert!(batch.ops[6].address.is_none());
+            assert_eq!(batch.ops[6].flags, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_graph_grammar_event_wait_enforces_exact_parity() {
+        let mut execution = wire::Execution::default();
+        execution.grammar_delivery = Some(wire::GrammarDelivery {
+            mailbox_buffer: "grammar_proposal_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 16,
+            mask_words: 8,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        });
+        execution.graphs.push(wire::ExecutionGraph {
+            name: "speculative1x8".into(),
+            grammar_delivery: true,
+            ..Default::default()
+        });
+        execution.graphs.push(wire::ExecutionGraph {
+            name: "mixed1x1p64".into(),
+            grammar_delivery: false,
+            ..Default::default()
+        });
+        let wait_nodes = vec![wire::Node {
+            operation: Some(wire::node::Operation::EventWait(wire::EventWait {
+                event: "grammar_ready".into(),
+            })),
+        }];
+        let other_wait = vec![wire::Node {
+            operation: Some(wire::node::Operation::EventWait(wire::EventWait {
+                event: "vision_ready".into(),
+            })),
+        }];
+
+        assert!(validate_graph_grammar_event_wait("speculative1x8", &wait_nodes, &execution).is_ok());
+        assert!(validate_graph_grammar_event_wait("mixed1x1p64", &other_wait, &execution).is_ok());
+        assert!(validate_graph_grammar_event_wait("speculative1x8", &other_wait, &execution).is_err());
+        assert!(validate_graph_grammar_event_wait("mixed1x1p64", &wait_nodes, &execution).is_err());
+        assert!(validate_graph_grammar_event_wait("init4", &wait_nodes, &execution).is_err());
+    }
+
+    #[test]
+    fn split_ranges_at_boundaries_separates_adjacent_allocations() {
+        let merged = storage_ranges(&[
+            (0x5000_0000_0000, 0x1000),
+            (0x5000_0000_1000, 0x2000),
+            (0x5000_0000_4000, 0x1000),
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+        let boundaries = vec![
+            0x5000_0000_0000,
+            0x5000_0000_1000,
+            0x5000_0000_3000,
+            0x5000_0000_4000,
+            0x5000_0000_5000,
+        ];
+        let split = split_ranges_at_boundaries(&merged, &boundaries);
+        assert_eq!(
+            split,
+            vec![
+                (0x5000_0000_0000, 0x5000_0000_1000),
+                (0x5000_0000_1000, 0x5000_0000_3000),
+                (0x5000_0000_4000, 0x5000_0000_5000),
+            ]
+        );
+    }
+
+    #[test]
+    fn allocation_boundaries_includes_external_allocations_inside_merged_granule() {
+        // Two adjacent external CUDA allocations grouped into a single granule-sized Allocation
+        // must still contribute their individual [address, address + nbytes) boundaries so a
+        // merged disposable zero range never spans across the external boundary.
+        let allocations = vec![Allocation {
+            name: "external-0".into(),
+            address: 0x6000_0000_0000,
+            nbytes: 0x0020_0000,
+            alignment: 0x0020_0000,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        }];
+        let external = vec![
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ];
+        let boundaries = allocation_boundaries(&[], &allocations, &external);
+        assert_eq!(
+            boundaries,
+            vec![0x6000_0000_0000, 0x6000_0008_0000, 0x6000_0020_0000]
+        );
+        let merged = storage_ranges(&[
+            (0x6000_0000_0000, 0x0008_0000),
+            (0x6000_0008_0000, 0x0018_0000),
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![(0x6000_0000_0000, 0x6000_0020_0000)]);
+        assert_eq!(
+            split_ranges_at_boundaries(&merged, &boundaries),
+            vec![
+                (0x6000_0000_0000, 0x6000_0008_0000),
+                (0x6000_0008_0000, 0x6000_0020_0000),
+            ]
+        );
+    }
+
+    #[test]
+    fn allocation_boundaries_preserves_trimmed_and_dropped_declared_allocations() {
+        // prepare_allocations() passes device allocations through live_pieces(&a, &inactive),
+        // which can trim adjacent inactive tails/heads (dropping the original boundary between two
+        // neighboring CUDA allocations) and omit inactive regions from `prepared`. Including
+        // request.allocations in allocation_boundaries() preserves the separating boundary so
+        // cuMemsetD8_v2 never spans across adjacent CUDA allocations.
+        let declared = vec![
+            Allocation {
+                name: "device-0".into(),
+                address: 0x7000_0000_0000,
+                nbytes: 0x0040_0000,
+                alignment: 0x0020_0000,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+            Allocation {
+                name: "device-1".into(),
+                address: 0x7000_0040_0000,
+                nbytes: 0x0040_0000,
+                alignment: 0x0020_0000,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "device".into(),
+                snapshot_spans: None,
+                sizing: None,
+            },
+        ];
+        // Inactive tail of device-0 meets inactive head of device-1 at 0x7000_0040_0000.
+        let inactive = vec![(0x7000_0020_0000, 0x7000_0060_0000)];
+        let prepared: Vec<Allocation> = declared
+            .iter()
+            .flat_map(|a| live_pieces(a, &inactive))
+            .collect();
+        // Prepared allocations only retain the live prefix of device-0 and live suffix of device-1,
+        // so the separating boundary 0x7000_0040_0000 is absent from `prepared` alone.
+        let prepared_only = allocation_boundaries(&[], &prepared, &[]);
+        assert!(!prepared_only.contains(&0x7000_0040_0000));
+
+        let merged = storage_ranges(&[
+            (0x7000_0020_0000, 0x0020_0000),
+            (0x7000_0040_0000, 0x0020_0000),
+        ])
+        .unwrap();
+        assert_eq!(merged, vec![(0x7000_0020_0000, 0x7000_0060_0000)]);
+
+        let boundaries = allocation_boundaries(&declared, &prepared, &[]);
+        assert!(boundaries.contains(&0x7000_0040_0000));
+        assert_eq!(
+            split_ranges_at_boundaries(&merged, &boundaries),
+            vec![
+                (0x7000_0020_0000, 0x7000_0040_0000),
+                (0x7000_0040_0000, 0x7000_0060_0000),
+            ]
+        );
+
+        // Even when both adjacent allocations are completely absent from `prepared`, declared
+        // boundaries still split a merged full-span zero range at 0x7000_0040_0000.
+        let full_merged = storage_ranges(&[
+            (0x7000_0000_0000, 0x0040_0000),
+            (0x7000_0040_0000, 0x0040_0000),
+        ])
+        .unwrap();
+        let declared_only = allocation_boundaries(&declared, &[], &[]);
+        assert_eq!(
+            split_ranges_at_boundaries(&full_merged, &declared_only),
+            vec![
+                (0x7000_0000_0000, 0x7000_0040_0000),
+                (0x7000_0040_0000, 0x7000_0080_0000),
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly assigned CUDA device"]
+    fn disposable_memset_clears_adjacent_cuda_allocations_without_crossing_boundaries()
+    -> ExportResult<()> {
+        let cuda = Cuda::new()?;
+        cu!(&cuda, "cuInit", (u32), 0)?;
+        let previous = cuda.current()?;
+        let mut context = std::ptr::null_mut();
+        cu!(
+            &cuda,
+            "cuCtxCreate_v2",
+            (*mut Handle, u32, c_int),
+            &mut context,
+            0,
+            0
+        )?;
+        let dev_size = 2 << 20;
+        let mut dev_addresses = Vec::new();
+        let page = 4096usize;
+        let host_layout = std::alloc::Layout::from_size_align(2 * page, page)
+            .map_err(|e| invalid(format!("host layout failed: {e}")))?;
+        let host_ptr = unsafe { std::alloc::alloc(host_layout) };
+        let mut host_registered = [false; 2];
+
+        let result = (|| -> ExportResult<()> {
+            if host_ptr.is_null() {
+                return Err(invalid("failed to allocate page-aligned host buffer"));
+            }
+
+            // 1. Adjacent `cuMemAlloc_v2` allocations: verify clearing through
+            //    `clear_disposable_ranges` succeeds both when only `declared` carries the
+            //    separating boundary (trimmed/dropped prepared allocations) and when `external`
+            //    carries it inside a single merged granule allocation.
+            for _ in 0..32 {
+                let mut address = 0u64;
+                cu!(&cuda, "cuMemAlloc_v2", (*mut u64, usize), &mut address, dev_size)?;
+                dev_addresses.push(address);
+            }
+            dev_addresses.sort_unstable();
+            let pair = dev_addresses
+                .windows(2)
+                .find(|pair| pair[0] + dev_size as u64 == pair[1])
+                .ok_or_else(|| {
+                    invalid("CUDA allocator did not provide adjacent device allocations")
+                })?;
+            let (addr0, addr1) = (pair[0], pair[1]);
+            let clear = [(addr0, dev_size as u64), (addr1, dev_size as u64)];
+            assert_eq!(
+                storage_ranges(&clear)?,
+                vec![(addr0, addr1 + dev_size as u64)]
+            );
+
+            // (a) Declared-only boundaries (simulating inactive tails trimmed from `prepared`).
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr0, 0x37, dev_size)?;
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr1, 0xa5, dev_size)?;
+            cuda.synchronize()?;
+            let declared = vec![
+                allocation("device-0", addr0, dev_size as u64),
+                allocation("device-1", addr1, dev_size as u64),
+            ];
+            let cleared = clear_disposable_ranges(&cuda, &declared, &[], &[], &clear)?;
+            assert_eq!(cleared, (2 * dev_size) as u64);
+            let mut verify = vec![0xffu8; dev_size];
+            for addr in [addr0, addr1] {
+                verify.fill(0xff);
+                cu!(
+                    &cuda,
+                    "cuMemcpyDtoH_v2",
+                    (*mut u8, u64, usize),
+                    verify.as_mut_ptr(),
+                    addr,
+                    dev_size
+                )?;
+                assert!(
+                    verify.iter().all(|&b| b == 0),
+                    "adjacent device allocation {addr:#x} was not fully cleared"
+                );
+            }
+
+            // (b) Merged external granule: `prepared` holds one merged granule allocation while
+            //     `external` preserves the individual separating boundary.
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr0, 0x5a, dev_size)?;
+            cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), addr1, 0x9c, dev_size)?;
+            cuda.synchronize()?;
+            let prepared = external_allocations_isolating(clear.to_vec(), dev_size as u64, &[])?;
+            assert_eq!(prepared.len(), 1);
+            let cleared = clear_disposable_ranges(&cuda, &[], &prepared, &clear, &clear)?;
+            assert_eq!(cleared, (2 * dev_size) as u64);
+            for addr in [addr0, addr1] {
+                verify.fill(0xff);
+                cu!(
+                    &cuda,
+                    "cuMemcpyDtoH_v2",
+                    (*mut u8, u64, usize),
+                    verify.as_mut_ptr(),
+                    addr,
+                    dev_size
+                )?;
+                assert!(
+                    verify.iter().all(|&b| b == 0),
+                    "merged external allocation {addr:#x} was not fully cleared"
+                );
+            }
+
+            // 2. Consecutive `cuMemHostRegister_v2` mapped-host allocations: two distinct
+            //    registrations on adjacent pages produce VA-adjacent device pointers under UVA
+            //    where an unsplit `cuMemsetD8_v2` rejects with `CUDA_ERROR_INVALID_VALUE`.
+            unsafe {
+                std::ptr::write_bytes(host_ptr, 0x37, page);
+                std::ptr::write_bytes(host_ptr.add(page), 0xa5, page);
+            }
+            const CU_MEMHOSTREGISTER_PORTABLE: u32 = 0x1;
+            const CU_MEMHOSTREGISTER_DEVICEMAP: u32 = 0x2;
+            let flags = CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP;
+            let mut host_dev = [0u64; 2];
+            for (index, slot) in host_dev.iter_mut().enumerate() {
+                let ptr = unsafe { host_ptr.add(index * page) } as Handle;
+                cu!(
+                    &cuda,
+                    "cuMemHostRegister_v2",
+                    (Handle, usize, u32),
+                    ptr,
+                    page,
+                    flags
+                )?;
+                host_registered[index] = true;
+                cu!(
+                    &cuda,
+                    "cuMemHostGetDevicePointer_v2",
+                    (*mut u64, Handle, u32),
+                    slot,
+                    ptr,
+                    0
+                )?;
+            }
+            let host_alloc = |name: &str, address: u64| Allocation {
+                name: name.into(),
+                address,
+                nbytes: page as u64,
+                alignment: page as u64,
+                initialize: "snapshot".into(),
+                relocations: vec![],
+                preserve_address: true,
+                memory: "mapped_host".into(),
+                snapshot_spans: None,
+                sizing: None,
+            };
+            let host_declared = vec![
+                host_alloc("host-0", host_dev[0]),
+                host_alloc("host-1", host_dev[1]),
+            ];
+            let host_clear = [(host_dev[0], page as u64), (host_dev[1], page as u64)];
+            let cleared = clear_disposable_ranges(
+                &cuda,
+                &host_declared,
+                &host_declared,
+                &[],
+                &host_clear,
+            )?;
+            assert_eq!(cleared, (2 * page) as u64);
+            let host_bytes = unsafe { std::slice::from_raw_parts(host_ptr, 2 * page) };
+            assert!(
+                host_bytes.iter().all(|&b| b == 0),
+                "adjacent mapped-host allocations were not fully cleared"
+            );
+            Ok(())
+        })();
+
+        let _ = cuda.synchronize();
+        for (index, registered) in host_registered.into_iter().enumerate() {
+            if registered {
+                let ptr = unsafe { host_ptr.add(index * page) } as Handle;
+                let _ = cu!(&cuda, "cuMemHostUnregister", (Handle), ptr);
+            }
+        }
+        if !host_ptr.is_null() {
+            unsafe { std::alloc::dealloc(host_ptr, host_layout) };
+        }
+        for address in dev_addresses {
+            let _ = cu!(&cuda, "cuMemFree_v2", (u64), address);
+        }
+        cu!(&cuda, "cuCtxDestroy_v2", (Handle), context)?;
+        cu!(&cuda, "cuCtxSetCurrent", (Handle), previous as Handle)?;
+        result
     }
 }

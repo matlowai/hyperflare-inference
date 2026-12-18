@@ -4,13 +4,60 @@
 
 """Prepared-model ownership through core export and diagnostic execution."""
 
+from collections.abc import Mapping
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import get_ident
 from types import MappingProxyType
 
 import torch
 
 from .execution import PreparedExecution
+
+
+def _materialize_server_assets(assets: Mapping, directory: Path) -> dict:
+    """Resolve frontend asset paths and stage inline text assets for Bootstrap::load.
+
+    Helios's native bootstrap reads each verified frontend asset from an absolute file path and
+    checks its declared SHA-256. Recipes that emit inline UTF-8 assets (such as
+    ``annotated_template_asset``) work during core export via ``write_asset`` but must be written
+    to temporary files for ``PreparedModel.start_server``. Declared ``sha256`` values are
+    preserved verbatim so native verification still rejects missing or mismatched digests.
+    """
+    resolved = {}
+    for index, (name, descriptor) in enumerate(assets.items()):
+        if not isinstance(descriptor, Mapping):
+            resolved[name] = descriptor
+            continue
+        has_path = "path" in descriptor and descriptor["path"] is not None
+        has_text = "text" in descriptor and descriptor["text"] is not None
+        if has_path and has_text:
+            raise ValueError(f"runtime asset {name!r} requires exactly one of 'path' or 'text'")
+        if has_text:
+            text = descriptor["text"]
+            if not isinstance(text, str):
+                raise ValueError(f"runtime asset {name!r} text must be a string")
+            if "offset" in descriptor or "nbytes" in descriptor:
+                raise ValueError(f"inline runtime asset {name!r} cannot declare offset or nbytes")
+            safe_name = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in str(name))
+            target = (directory / f"{index}-{safe_name}.asset").resolve()
+            target.write_bytes(text.encode("utf-8"))
+            entry = {key: value for key, value in descriptor.items() if key != "text"}
+            entry["path"] = str(target)
+            resolved[name] = entry
+        elif has_path and isinstance(descriptor["path"], (str, Path)):
+            entry = dict(descriptor)
+            raw_path = descriptor["path"]
+            if isinstance(raw_path, str) and not raw_path:
+                entry["path"] = raw_path
+            else:
+                path = Path(raw_path)
+                entry["path"] = str(path if path.is_absolute() else path.absolute())
+            resolved[name] = entry
+        else:
+            resolved[name] = dict(descriptor)
+    return resolved
 
 
 class PreparedModel(PreparedExecution):
@@ -59,6 +106,11 @@ class PreparedModel(PreparedExecution):
 
         storage = active_core_storage()
         self._close_resources = tuple(close_resources)
+        if (
+            self._grammar_delivery_state is not None
+            and all(resource is not self._grammar_delivery_state for resource in self._close_resources)
+        ):
+            self._close_resources = (*self._close_resources, self._grammar_delivery_state)
         self._graph_resources = tuple(graph_resources)
         if storage is not None:
             if all(resource is not storage for resource in self._close_resources):
@@ -122,21 +174,37 @@ class PreparedModel(PreparedExecution):
             config = {**self.server_config, **(options or {}), "bind": bind,
                       "template_defaults": {} if template_defaults is None else template_defaults}
             manifest = self.manifest()
-            torch.cuda.synchronize(self.device)
-            try:
-                arguments = {} if peers is None else {"peer_fds": [peer.fileno() for peer in peers]}
-                server = flare_heliopause.Server(self, manifest, json.dumps(config), **arguments)
-            except BaseException as error:
-                if getattr(error, "resources_retained", False):
-                    self._startup_undrained = True
-                    self._consumed = True
-                raise
-            self.runtime = server
-            self._consumed = True
+            with TemporaryDirectory(prefix="flare-debug-assets-") as asset_dir:
+                if isinstance(config.get("assets"), Mapping):
+                    config["assets"] = _materialize_server_assets(config["assets"], Path(asset_dir))
+                torch.cuda.synchronize(self.device)
+                try:
+                    arguments = {} if peers is None else {"peer_fds": [peer.fileno() for peer in peers]}
+                    server = flare_heliopause.Server(self, manifest, json.dumps(config), **arguments)
+                except BaseException as error:
+                    if getattr(error, "resources_retained", False):
+                        self._startup_undrained = True
+                        self._consumed = True
+                    raise
+                # Record live native ownership before leaving the TemporaryDirectory context so
+                # a cleanup OSError or KeyboardInterrupt still drains the server in close().
+                self.runtime = server
+                self._consumed = True
             return server
 
-    def serve_rank(self, socket, *, rank, world):
-        super().serve_rank(socket, rank=rank, world=world)
+    def _contract_json(self) -> str | None:
+        contract = self.server_config.get("model_contract")
+        return None if contract is None else json.dumps(contract)
+
+    def start_executor(self, *, peers=None, contract_json=None):
+        if contract_json is None:
+            contract_json = self._contract_json()
+        return super().start_executor(peers=peers, contract_json=contract_json)
+
+    def serve_rank(self, socket, *, rank, world, contract_json=None):
+        if contract_json is None:
+            contract_json = self._contract_json()
+        super().serve_rank(socket, rank=rank, world=world, contract_json=contract_json)
         self._rank_drained = True
 
     def close(self):
@@ -162,9 +230,9 @@ class PreparedModel(PreparedExecution):
                 raise RuntimeError("native streams did not drain; prepared resources remain retained")
         elif self._consumed and not self._rank_drained:
             raise RuntimeError("externally started executor must retain this model until its own shutdown")
-        torch.cuda.synchronize(self.device)
-        for graph in self.graphs.values():
-            graph.reset()
+        from .capture import reset_captured_graphs
+
+        reset_captured_graphs(self.graphs, drain_device=self.device)
         for resource in self._graph_resources:
             resource.close()
         self.session.close()

@@ -171,20 +171,122 @@ pub(crate) fn execution(
             buffer.insert("reference".into(),serde_json::json!({"allocation":allocation.name,"offset":address-allocation.address}));
         }
     }
+    const RESERVED_OUTPUT_BUFFERS: [&str; 8] = [
+        "frame_index",
+        "submission_sequence",
+        "completion_records",
+        "completion_logprobs",
+        "prompt_logprobs",
+        "proposal_confidence",
+        "completion_speculative_survival",
+        "readiness_timestamps",
+    ];
+    let buffers_snapshot = object
+        .get("buffers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
     let graphs = object
         .get_mut("graphs")
         .and_then(|v| v.as_array_mut())
         .ok_or_else(|| super::invalid("execution graphs must be an array"))?;
+    let mut all_output_buffers = std::collections::BTreeSet::new();
+    let mut all_input_buffers = std::collections::BTreeSet::new();
     for graph in graphs {
         let graph = graph
             .as_object_mut()
             .ok_or_else(|| super::invalid("invalid execution graph"))?;
         graph.remove("handle");
+        if graph
+            .get("output_bindings")
+            .is_some_and(serde_json::Value::is_null)
+        {
+            graph.remove("output_bindings");
+        }
         let kind = graph
             .get("kind")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_owned();
+        if let Some(inputs) = graph.get("input_bindings").and_then(|v| v.as_array()) {
+            for binding in inputs {
+                if let Some(name) = binding.get("buffer_name").and_then(|v| v.as_str()) {
+                    all_input_buffers.insert(name.to_owned());
+                }
+            }
+        }
+        let mut graph_outputs = std::collections::BTreeSet::new();
+        if let Some(outputs) = graph.get("output_bindings") {
+            let outputs = outputs
+                .as_array()
+                .ok_or_else(|| super::invalid("output_bindings must be an array"))?;
+            let batch_capacity = graph
+                .get("batch_capacity")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            for binding in outputs {
+                let binding = binding
+                    .as_object()
+                    .ok_or_else(|| super::invalid("output_binding must be an object"))?;
+                let buffer_name = binding
+                    .get("buffer_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        super::invalid("output_binding requires a nonempty buffer_name")
+                    })?;
+                if let Some(flag) = binding.get("rank_zero_only")
+                    && !flag.is_boolean()
+                {
+                    return Err(super::invalid(
+                        "output_binding rank_zero_only must be a boolean",
+                    ));
+                }
+                if !graph_outputs.insert(buffer_name.to_owned()) {
+                    return Err(super::invalid(format!(
+                        "duplicate output_binding {buffer_name:?}"
+                    )));
+                }
+                if RESERVED_OUTPUT_BUFFERS.contains(&buffer_name) {
+                    return Err(super::invalid(format!(
+                        "output_binding cannot alias reserved buffer {buffer_name:?}"
+                    )));
+                }
+                if batch_capacity == 0 {
+                    return Err(super::invalid(
+                        "output_binding requires positive graph batch_capacity",
+                    ));
+                }
+                let out_buf = buffers_snapshot
+                    .iter()
+                    .find(|b| b.get("name").and_then(|v| v.as_str()) == Some(buffer_name))
+                    .ok_or_else(|| {
+                        super::invalid(format!(
+                            "output_binding {buffer_name:?} is not a registered buffer"
+                        ))
+                    })?;
+                let leading = out_buf
+                    .get("shape")
+                    .and_then(|v| v.as_array())
+                    .and_then(|shape| shape.first())
+                    .and_then(|v| v.as_u64());
+                let nbytes = out_buf.get("nbytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                if leading != Some(batch_capacity)
+                    || nbytes == 0
+                    || nbytes % batch_capacity != 0
+                {
+                    return Err(super::invalid(format!(
+                        "output_binding {buffer_name:?} must have shape[0] == {batch_capacity} and positive nbytes divisible by {batch_capacity}"
+                    )));
+                }
+                all_output_buffers.insert(buffer_name.to_owned());
+            }
+        }
+        if kind == "diffusion_decode" && graph_outputs.is_empty() {
+            return Err(super::invalid(
+                "diffusion_decode graph requires at least one output_binding",
+            ));
+        }
         let width = graph
             .get("token_capacity")
             .and_then(|v| v.as_u64())
@@ -200,7 +302,14 @@ pub(crate) fn execution(
             graph.insert("verify_tokens".into(), width.into());
             graph.insert("draft_source".into(), "MTP".into());
         }
-
+    }
+    if all_output_buffers
+        .iter()
+        .any(|name| all_input_buffers.contains(name))
+    {
+        return Err(super::invalid(
+            "output_bindings cannot overlap graph input_bindings",
+        ));
     }
     if let Some(tuners) = object.get_mut("tuning_graphs") {
         for tuner in tuners.as_array_mut()
@@ -676,6 +785,143 @@ pub(crate) fn execution(
                 serde_json::Value::Array(resolved),
             );
         }
+    }
+    if object
+        .get("grammar_delivery")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        object.remove("grammar_delivery");
+    }
+    if let Some(gd_val) = object.get("grammar_delivery").cloned() {
+        let gd = gd_val
+            .as_object()
+            .ok_or_else(|| super::invalid("grammar_delivery must be an object"))?;
+        let buffers = object
+            .get("buffers")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| super::invalid("execution buffers must be an array"))?;
+        let req_cap = object
+            .get("max_active")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_next_power_of_two())
+            .ok_or_else(|| super::invalid("invalid max_active for grammar_delivery"))?;
+        let completion_cap = helios_core::execution::resolve_completion_token_capacity(
+            object
+                .get("completion_token_capacity")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as u32,
+        );
+        let get_str = |key: &str| -> super::Result<&str> {
+            gd.get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| super::invalid(format!("grammar_delivery.{key} must be nonempty")))
+        };
+        let mailbox_name = get_str("mailbox_buffer")?;
+        let rmi_name = get_str("row_mask_index_buffer")?;
+        let masks_name = get_str("masks_buffer")?;
+        let ready_event = get_str("ready_event")?;
+        let max_packed_rows = gd
+            .get("max_packed_rows")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| super::invalid("grammar_delivery.max_packed_rows is required"))?
+            as usize;
+        let mask_words = gd
+            .get("mask_words")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| super::invalid("grammar_delivery.mask_words is required"))?
+            as usize;
+        let commit_cap = gd
+            .get("commit_token_capacity")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                super::invalid("grammar_delivery.commit_token_capacity is required")
+            })? as usize;
+        let readiness_interval = gd
+            .get("readiness_interval")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let desc = helios_core::grammar_delivery::Descriptor {
+            mailbox_buffer: mailbox_name.into(),
+            row_mask_index_buffer: rmi_name.into(),
+            masks_buffer: masks_name.into(),
+            ready_event: ready_event.into(),
+            max_packed_rows,
+            mask_words,
+            commit_token_capacity: commit_cap,
+            readiness_interval,
+        };
+        desc.validate(req_cap, completion_cap)
+            .map_err(|e| super::invalid(e.to_string()))?;
+        let mailbox_buf = buffers
+            .iter()
+            .find(|b| b.get("name").and_then(|n| n.as_str()) == Some(mailbox_name))
+            .ok_or_else(|| super::invalid("grammar_delivery.mailbox_buffer is not registered"))?;
+        let mb_alloc_name = mailbox_buf
+            .get("reference")
+            .and_then(|r| r.get("allocation"))
+            .and_then(|a| a.as_str())
+            .ok_or_else(|| {
+                super::invalid("grammar_delivery.mailbox_buffer lacks allocation reference")
+            })?;
+        let mb_alloc = allocations
+            .iter()
+            .find(|a| a.name == mb_alloc_name)
+            .ok_or_else(|| {
+                super::invalid("grammar_delivery.mailbox_buffer references unknown allocation")
+            })?;
+        if mb_alloc.memory != "mapped_host" {
+            return Err(super::invalid(
+                "grammar_delivery.mailbox_buffer must reside in mapped_host memory",
+            ));
+        }
+        let mb_required =
+            helios_core::grammar_delivery::mailbox_bytes(req_cap, commit_cap).unwrap() as u64;
+        let mb_nbytes = mailbox_buf.get("nbytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        if mailbox_buf.get("dtype").and_then(|v| v.as_str()) != Some("int64")
+            || mb_nbytes < mb_required
+        {
+            return Err(super::invalid(
+                "grammar_delivery.mailbox_buffer must be int64 covering request capacity",
+            ));
+        }
+        for (name, expected_shape) in [
+            (rmi_name, vec![max_packed_rows as u64]),
+            (masks_name, vec![max_packed_rows as u64, mask_words as u64]),
+        ] {
+            let buf = buffers
+                .iter()
+                .find(|b| b.get("name").and_then(|n| n.as_str()) == Some(name))
+                .ok_or_else(|| {
+                    super::invalid(format!("grammar_delivery buffer {name:?} is not registered"))
+                })?;
+            let shape: Vec<u64> = buf
+                .get("shape")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_u64()).collect())
+                .unwrap_or_default();
+            if buf.get("dtype").and_then(|v| v.as_str()) != Some("int32") || shape != expected_shape
+            {
+                return Err(super::invalid(format!(
+                    "grammar_delivery buffer {name:?} must be int32{expected_shape:?}"
+                )));
+            }
+        }
+    } else if object
+        .get("graphs")
+        .and_then(|v| v.as_array())
+        .is_some_and(|graphs| {
+            graphs.iter().any(|g| {
+                g.get("grammar_delivery")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+        })
+    {
+        return Err(super::invalid(
+            "graph declares grammar_delivery without Execution.grammar_delivery",
+        ));
     }
     message("Execution", &value)
 }
@@ -1268,7 +1514,7 @@ pub(crate) fn serving_metadata(
         .ok_or_else(|| super::invalid("serving assets are required"))?;
     let sampling = server
         .remove("sampling_defaults")
-        .ok_or_else(|| super::invalid("sampling defaults are required"))?;
+        .filter(|value| !value.is_null());
     let frontend = server
         .remove("frontend")
         .ok_or_else(|| super::invalid("frontend metadata is required"))?;
@@ -1277,28 +1523,152 @@ pub(crate) fn serving_metadata(
             "sampling and token defaults require typed core fields",
         ));
     }
-    validate_sampling(&sampling)?;
-    let sampling: wire::DefaultSamplingParameters =
-        message("DefaultSamplingParameters", &sampling)?;
-    helios_core::runtime_core::validate_sampling_defaults(&sampling)?;
-    if sampling.seed.is_none()
-        || sampling.temperature.is_none()
-        || sampling.top_k.is_none()
-        || sampling.top_p.is_none()
-        || sampling.min_p.is_none()
-        || sampling.repetition_penalty.is_none()
-        || sampling.presence_penalty.is_none()
-        || sampling.frequency_penalty.is_none()
-    {
+    let preparation = server.remove("preparation_manifest");
+    let rebuild = server.remove("rebuild_manifest");
+    if preparation.is_some() && rebuild.is_some() {
         return Err(super::invalid(
-            "sampling defaults must explicitly declare every parameter",
+            "cannot specify both preparation_manifest and deprecated rebuild_manifest",
         ));
     }
-    index.sampling_defaults = Some(sampling);
+    let speculative_proposal_source = server
+        .remove("speculative_proposal_source")
+        .filter(|value| !value.is_null());
+    let mut contract: super::wire::ServingContract = message("ServingContract", &server.into())?;
+    let mode = contract
+        .model_contract
+        .as_ref()
+        .map_or(
+            helios_core::core::schema::ContractMode::Text,
+            helios_core::core::schema::contract_mode,
+        );
+    let has_diffusion = matches!(
+        mode,
+        helios_core::core::schema::ContractMode::DiffusionOnly
+            | helios_core::core::schema::ContractMode::Omni
+    );
+    let diffusion_only = mode == helios_core::core::schema::ContractMode::DiffusionOnly;
+    if let Some(model_contract) = contract.model_contract.as_ref() {
+        helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
+        if let Some(bounds) = model_contract.iteration_bounds.as_ref() {
+            if !has_diffusion {
+                return Err(super::invalid(
+                    "iteration_bounds requires at least one diffusion graph",
+                ));
+            }
+            let parsed = helios_core::model::contract::IterationBounds {
+                default_steps: bounds.default_steps,
+                min_steps: bounds.min_steps,
+                max_steps: bounds.max_steps,
+            };
+            parsed
+                .validate()
+                .map_err(|error| super::invalid(error.to_string()))?;
+        } else if has_diffusion {
+            return Err(super::invalid(
+                "diffusion model contract requires iteration_bounds",
+            ));
+        }
+        let mut default_variant_kinds = std::collections::BTreeSet::new();
+        for graph in &model_contract.graphs {
+            let mut seen_outputs = std::collections::BTreeSet::new();
+            for output in &graph.outputs {
+                if output.buffer.is_empty() || !seen_outputs.insert(output.buffer.as_str()) {
+                    return Err(super::invalid(
+                        "graph outputs must have unique nonempty buffer names",
+                    ));
+                }
+                let kind = helios_core::model::contract::OutputKind::try_from(output.kind)
+                    .map_err(|error| super::invalid(error.to_string()))?;
+                if kind.uses_frame_telemetry() {
+                    if output.rate_hz != 0 || output.default_variant {
+                        return Err(super::invalid(
+                            "frame-telemetry outputs must have rate_hz == 0 and default_variant == false",
+                        ));
+                    }
+                    let expected_buffer = match kind {
+                        helios_core::model::contract::OutputKind::TextTokens => "completion_records",
+                        helios_core::model::contract::OutputKind::Logprobs => "completion_logprobs",
+                        helios_core::model::contract::OutputKind::PromptLogprobs => {
+                            "prompt_logprobs"
+                        }
+                        _ => unreachable!(),
+                    };
+                    if output.buffer != expected_buffer {
+                        return Err(super::invalid(format!(
+                            "frame-telemetry output {kind:?} requires buffer {expected_buffer:?}"
+                        )));
+                    }
+                } else {
+                    let rated = matches!(
+                        kind,
+                        helios_core::model::contract::OutputKind::VideoRgbU8
+                            | helios_core::model::contract::OutputKind::VideoNv12U8
+                            | helios_core::model::contract::OutputKind::AudioPcmF32
+                    );
+                    if rated != (output.rate_hz > 0) {
+                        return Err(super::invalid(
+                            "rate_hz must be positive for video/audio outputs and zero otherwise",
+                        ));
+                    }
+                    if output.default_variant && !default_variant_kinds.insert(kind as i32) {
+                        return Err(super::invalid(
+                            "at most one default_variant output is allowed per OutputKind",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if diffusion_only {
+        if let Some(source) = speculative_proposal_source
+            && source.as_str() != Some("")
+        {
+            return Err(super::invalid(
+                "diffusion cores cannot declare speculative_proposal_source",
+            ));
+        }
+        contract.speculative_proposal_source.clear();
+    } else {
+        if let Some(source) = speculative_proposal_source
+            && source.as_str() != Some("mtp")
+        {
+            return Err(super::invalid("speculative_proposal_source must be mtp"));
+        }
+        contract.speculative_proposal_source = "mtp".into();
+    }
+    if let Some(sampling) = sampling {
+        validate_sampling(&sampling)?;
+        let sampling: wire::DefaultSamplingParameters =
+            message("DefaultSamplingParameters", &sampling)?;
+        helios_core::runtime_core::validate_sampling_defaults(&sampling)?;
+        if sampling.seed.is_none()
+            || sampling.temperature.is_none()
+            || sampling.top_k.is_none()
+            || sampling.top_p.is_none()
+            || sampling.min_p.is_none()
+            || sampling.repetition_penalty.is_none()
+            || sampling.presence_penalty.is_none()
+            || sampling.frequency_penalty.is_none()
+        {
+            return Err(super::invalid(
+                "sampling defaults must explicitly declare every parameter",
+            ));
+        }
+        index.sampling_defaults = Some(sampling);
+    } else if !diffusion_only {
+        return Err(super::invalid("sampling defaults are required"));
+    } else {
+        index.sampling_defaults = None;
+    }
     let frontend: wire::FrontendSettings = message("FrontendSettings", &frontend)?;
-    super::wire::PromptEncoder::try_from(frontend.prompt_encoder)
+    let prompt_encoder = super::wire::PromptEncoder::try_from(frontend.prompt_encoder)
         .map_err(|_| super::invalid("unsupported prompt encoder"))?;
-    let expected = if frontend.prompt_encoder == 0 {
+    if !diffusion_only && prompt_encoder == super::wire::PromptEncoder::PromptRawText {
+        return Err(super::invalid(
+            "raw text prompt encoding is only supported for diffusion models",
+        ));
+    }
+    let expected = if prompt_encoder == super::wire::PromptEncoder::PromptJinja {
         vec!["chat_template", "tokenizer"]
     } else {
         vec!["tokenizer"]
@@ -1314,13 +1684,6 @@ pub(crate) fn serving_metadata(
         ));
     }
     index.frontend = Some(frontend);
-    let preparation = server.remove("preparation_manifest");
-    let rebuild = server.remove("rebuild_manifest");
-    if preparation.is_some() && rebuild.is_some() {
-        return Err(super::invalid(
-            "cannot specify both preparation_manifest and deprecated rebuild_manifest",
-        ));
-    }
     if let Some(preparation) = preparation {
         let manifest: super::wire::PreparationManifest =
             message("PreparationManifest", &preparation)?;
@@ -1354,18 +1717,6 @@ pub(crate) fn serving_metadata(
             }
             index.rebuild = Some(manifest);
         }
-    }
-    if let Some(source) = server.get("speculative_proposal_source")
-        && source.as_str() != Some("mtp")
-    {
-        return Err(super::invalid("speculative_proposal_source must be mtp"));
-    }
-    server
-        .entry("speculative_proposal_source")
-        .or_insert("mtp".into());
-    let contract: super::wire::ServingContract = message("ServingContract", &server.into())?;
-    if let Some(model_contract) = contract.model_contract.as_ref() {
-        helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
     }
     index.contract = Some(contract);
     Ok(assets.clone())
@@ -1623,6 +1974,43 @@ mod tests {
         let mut bad_comp_align = valid.clone();
         bad_comp_align["async_transfers"][0]["device_completions"]["offset"] = serde_json::json!(4);
         assert!(execution(&bad_comp_align, &allocs).is_err());
+    }
+
+    #[test]
+    fn grammar_delivery_null_rejects_graph_declaring_grammar_delivery() {
+        let with_null = serde_json::json!({
+            "abi_version": 6,
+            "max_active": 1,
+            "input_frame_bytes": 16,
+            "buffers": [],
+            "graphs": [{
+                "name": "decode",
+                "kind": "decode",
+                "batch_capacity": 1,
+                "token_capacity": 1,
+                "grammar_delivery": true,
+                "input_bindings": []
+            }],
+            "grammar_delivery": null
+        });
+        let err = execution(&with_null, &[]).unwrap_err().to_string();
+        assert!(err.contains("grammar_delivery"), "{err}");
+
+        let without_field = serde_json::json!({
+            "abi_version": 6,
+            "max_active": 1,
+            "input_frame_bytes": 16,
+            "buffers": [],
+            "graphs": [{
+                "name": "decode",
+                "kind": "decode",
+                "batch_capacity": 1,
+                "token_capacity": 1,
+                "grammar_delivery": true,
+                "input_bindings": []
+            }]
+        });
+        assert!(execution(&without_field, &[]).is_err());
     }
 
     fn rebuild_catalog() -> (super::super::wire::RebuildWeights, Vec<super::super::wire::Allocation>) {
@@ -2162,6 +2550,577 @@ mod asset_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn diffusion_serving_metadata_and_execution_round_trip_without_sampling_defaults() {
+        let base_diffusion_server = || {
+            serde_json::json!({
+                "model_id": "test/diffusion-model",
+                "identity": "0000000000000000000000000000000000000000000000000000000000000000",
+                "max_sequence_tokens": 512,
+                "prefill_chunk_size": 0,
+                "pages": 0,
+                "state_rows": 2,
+                "snapshots": 0,
+                "page_tokens": 0,
+                "assets": {"tokenizer": {"text": "{}"}},
+                "frontend": {
+                    "tokenizer": {"eos_token": "</s>"},
+                    "prompt_encoder": "PROMPT_RAW_TEXT",
+                    "eos_token_ids": []
+                },
+                "model_contract": {
+                    "version": 3,
+                    "vocabulary": 0,
+                    "input_vocabulary": 32000,
+                    "vision": {
+                        "feature_slots": 0,
+                        "features_per_request": 0,
+                        "max_images": 0,
+                        "patches_per_feature": 0,
+                        "patch_capacities": []
+                    },
+                    "cache": {"page_tokens": 0, "regions": [], "page_tables": []},
+                    "frontend": {
+                        "position_dimensions": 0,
+                        "rejected_tokens": [],
+                        "assistant_marker": "",
+                        "message_end_markers": []
+                    },
+                    "core_parameters": [
+                        {"name": "guidance_scale", "default_value": 4.0, "range": {"min": 1.0, "max": 20.0}}
+                    ],
+                    "iteration_bounds": {
+                        "default_steps": 28,
+                        "min_steps": 4,
+                        "max_steps": 50
+                    },
+                    "graphs": [
+                        {
+                            "graph": "encode_b1",
+                            "kind": "DIFFUSION_ENCODE",
+                            "inputs": [
+                                {"buffer": "token_ids", "source": "PROMPT_TOKEN", "indexing": "PACKED_TOKEN", "value_offset": 0, "padding": 0, "tensor": ""},
+                                {"buffer": "query_lengths", "source": "QUERY_LENGTH", "indexing": "SUBMISSION_ROW", "value_offset": 0, "padding": 0, "tensor": ""},
+                                {"buffer": "prefill_positions", "source": "PROMPT_POSITION", "indexing": "PACKED_TOKEN", "value_offset": 0, "padding": 0, "tensor": ""},
+                                {"buffer": "vision_token_indices", "source": "IMAGE_FEATURE_INDEX", "indexing": "PACKED_TOKEN", "value_offset": 0, "padding": -1, "tensor": ""},
+                                {"buffer": "vision_feature_slot", "source": "IMAGE_FEATURE_SLOT", "indexing": "SCALAR", "value_offset": 0, "padding": -1, "tensor": ""}
+                            ],
+                            "outputs": [],
+                            "state_rows_per_request": 1
+                        },
+                        {
+                            "graph": "denoise_b1",
+                            "kind": "DIFFUSION_DENOISE",
+                            "inputs": [
+                                {"buffer": "step_idx", "source": "DIFFUSION_STEP_INDEX", "indexing": "SUBMISSION_ROW", "value_offset": 0, "padding": 0, "tensor": ""},
+                                {"buffer": "step_cnt", "source": "DIFFUSION_STEP_COUNT", "indexing": "SUBMISSION_ROW", "value_offset": 0, "padding": 0, "tensor": ""},
+                                {"buffer": "img_w", "source": "IMAGE_WIDTH", "indexing": "SUBMISSION_ROW", "value_offset": 0, "padding": 0, "tensor": ""},
+                                {"buffer": "img_h", "source": "IMAGE_HEIGHT", "indexing": "SUBMISSION_ROW", "value_offset": 0, "padding": 0, "tensor": ""},
+                                {"buffer": "cfg_scale", "source": "CORE_PARAMETER", "indexing": "SUBMISSION_ROW", "value_offset": 0, "padding": 0, "tensor": "", "parameter": "guidance_scale"}
+                            ],
+                            "outputs": [],
+                            "state_rows_per_request": 1
+                        },
+                        {
+                            "graph": "decode_b1_1024x512",
+                            "kind": "DIFFUSION_DECODE",
+                            "inputs": [],
+                            "outputs": [
+                                {"buffer": "rgb_landscape", "kind": "IMAGE_RGB_U8", "rate_hz": 0, "default_variant": true}
+                            ],
+                            "state_rows_per_request": 1
+                        }
+                    ]
+                }
+            })
+        };
+
+        let mut index = super::super::wire::ModelIndex::default();
+        let assets = super::serving_metadata(&mut index, &base_diffusion_server()).unwrap();
+        assert_eq!(assets.len(), 1);
+        assert!(assets.contains_key("tokenizer"));
+        assert!(index.sampling_defaults.is_none());
+        let frontend = index.frontend.as_ref().unwrap();
+        assert_eq!(
+            frontend.prompt_encoder,
+            super::super::wire::PromptEncoder::PromptRawText as i32
+        );
+        assert!(frontend.eos_token_ids.is_empty());
+        let contract = index.contract.as_ref().unwrap();
+        assert!(contract.speculative_proposal_source.is_empty());
+        let model = contract.model_contract.as_ref().unwrap();
+        let bounds = model.iteration_bounds.as_ref().unwrap();
+        assert_eq!((bounds.default_steps, bounds.min_steps, bounds.max_steps), (28, 4, 50));
+        assert_eq!(model.graphs[0].kind, super::super::wire::GraphOperation::DiffusionEncode as i32);
+        assert_eq!(model.graphs[1].kind, super::super::wire::GraphOperation::DiffusionDenoise as i32);
+        assert_eq!(model.graphs[2].kind, super::super::wire::GraphOperation::DiffusionDecode as i32);
+        assert_eq!(model.graphs[2].outputs.len(), 1);
+        assert_eq!(model.graphs[2].outputs[0].buffer, "rgb_landscape");
+        assert_eq!(model.graphs[2].outputs[0].kind, super::super::wire::OutputKind::ImageRgbU8 as i32);
+        assert!(model.graphs[2].outputs[0].default_variant);
+        assert_eq!(model.graphs[0].inputs[0].source, super::super::wire::ValueSource::PromptToken as i32);
+        assert_eq!(model.graphs[0].inputs[1].source, super::super::wire::ValueSource::QueryLength as i32);
+        assert_eq!(model.graphs[0].inputs[2].source, super::super::wire::ValueSource::PromptPosition as i32);
+        assert_eq!(model.graphs[0].inputs[3].source, super::super::wire::ValueSource::ImageFeatureIndex as i32);
+        assert_eq!(model.graphs[0].inputs[4].source, super::super::wire::ValueSource::ImageFeatureSlot as i32);
+        assert_eq!(model.graphs[1].inputs[0].source, super::super::wire::ValueSource::DiffusionStepIndex as i32);
+        assert_eq!(model.graphs[1].inputs[1].source, super::super::wire::ValueSource::DiffusionStepCount as i32);
+        assert_eq!(model.graphs[1].inputs[2].source, super::super::wire::ValueSource::ImageWidth as i32);
+        assert_eq!(model.graphs[1].inputs[3].source, super::super::wire::ValueSource::ImageHeight as i32);
+        assert_eq!(model.graphs[1].inputs[4].source, super::super::wire::ValueSource::CoreParameter as i32);
+
+        // PROMPT_JINJA still requires both chat_template and tokenizer on diffusion cores.
+        let mut jinja = base_diffusion_server();
+        jinja["frontend"]["prompt_encoder"] = serde_json::json!("PROMPT_JINJA");
+        assert!(super::serving_metadata(&mut Default::default(), &jinja).is_err());
+        jinja["assets"]["chat_template"] = serde_json::json!({"text": "{{ prompt }}"});
+        super::serving_metadata(&mut Default::default(), &jinja).unwrap();
+
+        // Reject chat_template asset with PROMPT_RAW_TEXT.
+        let mut raw_extra_asset = base_diffusion_server();
+        raw_extra_asset["assets"]["chat_template"] = serde_json::json!({"text": "{{ prompt }}"});
+        assert!(super::serving_metadata(&mut Default::default(), &raw_extra_asset).is_err());
+
+        // Reject speculative_proposal_source on diffusion cores.
+        let mut with_spec = base_diffusion_server();
+        with_spec["speculative_proposal_source"] = serde_json::json!("mtp");
+        assert!(super::serving_metadata(&mut Default::default(), &with_spec).is_err());
+
+        // Reject invalid sampling_defaults when present on diffusion cores.
+        let mut bad_sampling = base_diffusion_server();
+        bad_sampling["sampling_defaults"] = serde_json::json!({"temperature": -1.0});
+        assert!(super::serving_metadata(&mut Default::default(), &bad_sampling).is_err());
+
+        // Reject invalid or missing iteration_bounds on diffusion cores.
+        let mut bad_bounds = base_diffusion_server();
+        bad_bounds["model_contract"]["iteration_bounds"]["default_steps"] = serde_json::json!(99);
+        assert!(super::serving_metadata(&mut Default::default(), &bad_bounds).is_err());
+
+        let mut missing_bounds = base_diffusion_server();
+        missing_bounds["model_contract"]
+            .as_object_mut()
+            .unwrap()
+            .remove("iteration_bounds");
+        assert!(super::serving_metadata(&mut Default::default(), &missing_bounds).is_err());
+
+        // Reject invalid OutputBinding declarations (rate_hz on image, default_variant on frame telemetry, wrong telemetry buffer).
+        let mut bad_rate = base_diffusion_server();
+        bad_rate["model_contract"]["graphs"][2]["outputs"][0]["rate_hz"] = serde_json::json!(24);
+        assert!(super::serving_metadata(&mut Default::default(), &bad_rate).is_err());
+
+        let mut bad_telemetry_default = base_diffusion_server();
+        bad_telemetry_default["model_contract"]["graphs"][2]["outputs"] = serde_json::json!([
+            {"buffer": "completion_records", "kind": "TEXT_TOKENS", "rate_hz": 0, "default_variant": true}
+        ]);
+        assert!(super::serving_metadata(&mut Default::default(), &bad_telemetry_default).is_err());
+
+        let mut bad_telemetry_buf = base_diffusion_server();
+        bad_telemetry_buf["model_contract"]["graphs"][2]["outputs"] = serde_json::json!([
+            {"buffer": "wrong_name", "kind": "LOGPROBS", "rate_hz": 0, "default_variant": false}
+        ]);
+        assert!(super::serving_metadata(&mut Default::default(), &bad_telemetry_buf).is_err());
+
+        // Text-generation cores accept TEXT_TOKENS / LOGPROBS / PROMPT_LOGPROBS, require sampling_defaults, and reject PROMPT_RAW_TEXT.
+        let mut text_core = serde_json::json!({
+            "model_id": "test/text-model",
+            "identity": "0000000000000000000000000000000000000000000000000000000000000000",
+            "max_sequence_tokens": 512,
+            "prefill_chunk_size": 64,
+            "pages": 8,
+            "state_rows": 2,
+            "snapshots": 0,
+            "page_tokens": 64,
+            "assets": {"tokenizer": {"text": "{}"}},
+            "frontend": {"prompt_encoder": "DEEPSEEK_V4", "eos_token_ids": [2]},
+            "model_contract": {
+                "version": 3,
+                "vocabulary": 32000,
+                "input_vocabulary": 32000,
+                "cache": {"page_tokens": 64, "regions": [], "page_tables": []},
+                "frontend": {"assistant_marker": "<assistant>"},
+                "graphs": [
+                    {
+                        "graph": "scored_prefill",
+                        "kind": "SCORED_PREFILL",
+                        "outputs": [
+                            {"buffer": "completion_records", "kind": "TEXT_TOKENS"},
+                            {"buffer": "completion_logprobs", "kind": "LOGPROBS"},
+                            {"buffer": "prompt_logprobs", "kind": "PROMPT_LOGPROBS"}
+                        ],
+                        "state_rows_per_request": 1
+                    }
+                ]
+            }
+        });
+        let err = super::serving_metadata(&mut Default::default(), &text_core)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sampling defaults are required"), "{err}");
+
+        text_core["sampling_defaults"] = serde_json::json!({
+            "seed": 0, "temperature": 1.0, "top_k": -1, "top_p": 1.0,
+            "min_p": 0.0, "repetition_penalty": 1.0, "presence_penalty": 0.0,
+            "frequency_penalty": 0.0
+        });
+        let mut text_index = super::super::wire::ModelIndex::default();
+        super::serving_metadata(&mut text_index, &text_core).unwrap();
+        let text_outputs = &text_index
+            .contract
+            .unwrap()
+            .model_contract
+            .unwrap()
+            .graphs[0]
+            .outputs;
+        assert_eq!(text_outputs.len(), 3);
+        assert_eq!(text_outputs[0].kind, super::super::wire::OutputKind::TextTokens as i32);
+        assert_eq!(text_outputs[1].kind, super::super::wire::OutputKind::Logprobs as i32);
+        assert_eq!(text_outputs[2].kind, super::super::wire::OutputKind::PromptLogprobs as i32);
+
+        let mut text_raw = text_core;
+        text_raw["frontend"]["prompt_encoder"] = serde_json::json!("PROMPT_RAW_TEXT");
+        let err = super::serving_metadata(&mut Default::default(), &text_raw)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("raw text prompt encoding"), "{err}");
+
+        // Execution serialization preserves generic output_bindings across diffusion_decode and non-diffusion graphs.
+        let rgb_bytes = 1024u64 * 512 * 3;
+        let audio_bytes = 2u64 * 1024 * 4;
+        let alloc = super::super::Allocation {
+            name: "device-0".into(),
+            address: 0x10_0000,
+            nbytes: rgb_bytes + audio_bytes + 4096,
+            alignment: 256,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: true,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let exec_json = serde_json::json!({
+            "abi_version": 6,
+            "max_active": 1,
+            "input_frame_bytes": 64,
+            "buffers": [
+                {
+                    "name": "rgb_landscape",
+                    "address": 0x10_0000u64,
+                    "nbytes": rgb_bytes,
+                    "dtype": "uint8",
+                    "shape": [1, 512, 1024, 3],
+                    "strides": [rgb_bytes, 1024 * 3, 3, 1]
+                },
+                {
+                    "name": "audio_pcm",
+                    "address": 0x10_0000u64 + rgb_bytes,
+                    "nbytes": audio_bytes,
+                    "dtype": "float32",
+                    "shape": [1, 2, 1024],
+                    "strides": [2048, 1024, 1]
+                }
+            ],
+            "graphs": [
+                {
+                    "name": "decode_audio",
+                    "kind": "decode",
+                    "handle": 1,
+                    "batch_capacity": 1,
+                    "token_capacity": 1,
+                    "output_bindings": [
+                        {"buffer_name": "audio_pcm", "rank_zero_only": true}
+                    ]
+                },
+                {
+                    "name": "decode_b1_1024x512",
+                    "kind": "diffusion_decode",
+                    "handle": 2,
+                    "batch_capacity": 1,
+                    "token_capacity": 2048,
+                    "output_bindings": [
+                        {"buffer_name": "rgb_landscape", "rank_zero_only": true}
+                    ]
+                }
+            ]
+        });
+        let exec = super::execution(&exec_json, &[alloc.clone()]).unwrap();
+        assert_eq!(exec.graphs[0].output_bindings.len(), 1);
+        assert_eq!(exec.graphs[0].output_bindings[0].buffer_name, "audio_pcm");
+        assert!(exec.graphs[0].output_bindings[0].rank_zero_only);
+        assert_eq!(exec.graphs[1].output_bindings.len(), 1);
+        assert_eq!(exec.graphs[1].output_bindings[0].buffer_name, "rgb_landscape");
+        assert!(exec.graphs[1].output_bindings[0].rank_zero_only);
+
+        // Reject missing output_bindings on diffusion_decode, duplicate/reserved outputs, batch mismatch, and input collision.
+        let mut bad_decode = exec_json.clone();
+        bad_decode["graphs"][1]["output_bindings"] = serde_json::json!([]);
+        assert!(super::execution(&bad_decode, &[alloc.clone()]).is_err());
+
+        let mut dup_output = exec_json.clone();
+        dup_output["graphs"][1]["output_bindings"] = serde_json::json!([
+            {"buffer_name": "rgb_landscape", "rank_zero_only": true},
+            {"buffer_name": "rgb_landscape", "rank_zero_only": false}
+        ]);
+        assert!(super::execution(&dup_output, &[alloc.clone()]).is_err());
+
+        let mut reserved_output = exec_json.clone();
+        reserved_output["graphs"][0]["output_bindings"] = serde_json::json!([
+            {"buffer_name": "completion_records", "rank_zero_only": true}
+        ]);
+        assert!(super::execution(&reserved_output, &[alloc.clone()]).is_err());
+
+        let mut wrong_batch = exec_json.clone();
+        wrong_batch["graphs"][1]["batch_capacity"] = serde_json::json!(2);
+        assert!(super::execution(&wrong_batch, &[alloc.clone()]).is_err());
+
+        let mut input_collision = exec_json.clone();
+        input_collision["graphs"][0]["input_bindings"] = serde_json::json!([
+            {"buffer_name": "rgb_landscape", "host_offset": 0, "nbytes": rgb_bytes}
+        ]);
+        assert!(super::execution(&input_collision, &[alloc]).is_err());
+    }
+
+    #[test]
+    fn publish_payload_round_trips_diffusion_core_without_sampling_defaults() {
+        use prost::Message;
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let tok_path = root.path().join("tokenizer.json");
+        std::fs::write(&tok_path, b"{}").unwrap();
+        let weight = vec![0xABu8; 256];
+        let weight_path = stage.join("storage-0.bin");
+        std::fs::write(&weight_path, &weight).unwrap();
+        let cubin = vec![0xCDu8; 64];
+        let cubin_path = stage.join("cubin.bin");
+        std::fs::write(&cubin_path, &cubin).unwrap();
+        let graph = vec![0xEFu8; 32];
+        let graph_path = stage.join("graph.bin");
+        std::fs::write(&graph_path, &graph).unwrap();
+
+        let mut index = super::super::wire::ModelIndex {
+            version: 5,
+            ranks: vec![super::super::wire::BundleIndex {
+                architecture: vec![12, 0],
+                allocations: vec![super::super::wire::Allocation {
+                    name: "device-0".into(),
+                    nbytes: weight.len() as u64,
+                    alignment: 256,
+                    data_spans: vec![super::super::wire::Span {
+                        offset: 0,
+                        nbytes: weight.len() as u64,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                modules: vec![super::super::wire::Module {
+                    name: "m0".into(),
+                    file: "m0.cubin".into(),
+                    globals: vec![],
+                }],
+                graphs: vec![super::super::wire::GraphIndex {
+                    name: "decode_b1_64x64".into(),
+                    resource: "decode_b1_64x64.graph".into(),
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                execution: Some(super::super::wire::Execution {
+                    abi_version: 6,
+                    max_active: 1,
+                    input_frame_bytes: 64,
+                    graphs: vec![super::super::wire::ExecutionGraph {
+                        name: "decode_b1_64x64".into(),
+                        kind: "diffusion_decode".into(),
+                        batch_capacity: 1,
+                        token_capacity: 16,
+                        output_bindings: vec![super::super::wire::OutputReadback {
+                            buffer_name: "rgb_output".into(),
+                            rank_zero_only: true,
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                context: Some(super::super::wire::Context::default()),
+                resources: [
+                    (
+                        "m0.cubin".into(),
+                        super::super::wire::Span {
+                            offset: weight.len() as u64,
+                            nbytes: cubin.len() as u64,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "decode_b1_64x64.graph".into(),
+                        super::super::wire::Span {
+                            offset: (weight.len() + cubin.len()) as u64,
+                            nbytes: graph.len() as u64,
+                            ..Default::default()
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let server = serde_json::json!({
+            "model_id": "test/diffusion-payload",
+            "identity": "0000000000000000000000000000000000000000000000000000000000000000",
+            "max_sequence_tokens": 128,
+            "prefill_chunk_size": 0,
+            "pages": 0,
+            "state_rows": 2,
+            "snapshots": 0,
+            "page_tokens": 0,
+            "assets": {"tokenizer": {"path": tok_path}},
+            "frontend": {
+                "tokenizer": {},
+                "prompt_encoder": "PROMPT_RAW_TEXT",
+                "eos_token_ids": []
+            },
+            "model_contract": {
+                "version": 3,
+                "vocabulary": 0,
+                "input_vocabulary": 1000,
+                "cache": {"page_tokens": 0, "regions": [], "page_tables": []},
+                "frontend": {"assistant_marker": ""},
+                "iteration_bounds": {
+                    "default_steps": 8,
+                    "min_steps": 1,
+                    "max_steps": 16
+                },
+                "graphs": [{
+                    "graph": "decode_b1_64x64",
+                    "kind": "DIFFUSION_DECODE",
+                    "outputs": [{
+                        "buffer": "rgb_output",
+                        "kind": "IMAGE_RGB_U8",
+                        "rate_hz": 0,
+                        "default_variant": true
+                    }],
+                    "state_rows_per_request": 1
+                }]
+            }
+        });
+        let assets = super::serving_metadata(&mut index, &server).unwrap();
+        let (tok_staged, tok_len, tok_sha) =
+            super::write_asset(&stage, "tokenizer", &assets["tokenizer"], 1).unwrap();
+        let tok_offset = 4096u64;
+        index.assets.push(super::super::wire::Asset {
+            name: "tokenizer".into(),
+            sha256: tok_sha,
+            payload: Some(super::super::wire::Span {
+                offset: tok_offset,
+                nbytes: tok_len,
+                ..Default::default()
+            }),
+        });
+        let rank = super::super::RankOutput {
+            index,
+            payload: vec![
+                super::super::FilePart {
+                    offset: 0,
+                    source: super::super::FileSource {
+                        path: weight_path,
+                        offset: 0,
+                        nbytes: weight.len() as u64,
+                    },
+                },
+                super::super::FilePart {
+                    offset: weight.len() as u64,
+                    source: super::super::FileSource {
+                        path: cubin_path,
+                        offset: 0,
+                        nbytes: cubin.len() as u64,
+                    },
+                },
+                super::super::FilePart {
+                    offset: (weight.len() + cubin.len()) as u64,
+                    source: super::super::FileSource {
+                        path: graph_path,
+                        offset: 0,
+                        nbytes: graph.len() as u64,
+                    },
+                },
+                super::super::FilePart {
+                    offset: tok_offset,
+                    source: super::super::FileSource {
+                        path: tok_staged,
+                        offset: 0,
+                        nbytes: tok_len,
+                    },
+                },
+            ],
+            staging: Some(stage),
+            allocations: vec![],
+            module_globals: vec![],
+            external: vec![],
+            weight_payload: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
+            hardware: None,
+            payload_leases: Default::default(),
+        };
+        let publisher = super::super::protection::Publisher::from_seed(
+            &[7u8; 32],
+            "local-development".into(),
+            "local-development".into(),
+            true,
+            None,
+        )
+        .unwrap();
+        let destination = root.path().join("out-core");
+        super::super::core::publish_payload(
+            &destination,
+            &[rank],
+            vec![],
+            None,
+            &publisher,
+            None,
+            false,
+            "directory",
+        )
+        .unwrap();
+        let metadata = helios_core::core::reader::Metadata::open(&destination).unwrap();
+        let envelope = helios_core::core::protection::envelope(&metadata.envelope).unwrap();
+        let core_body =
+            helios_core::core::schema::wire::CoreBody::decode(envelope.core_body.as_slice())
+                .unwrap();
+        assert!(core_body.sampling_defaults.is_none());
+        assert_eq!(core_body.assets.len(), 1);
+        assert_eq!(core_body.assets[0].name, "tokenizer");
+        assert_eq!(
+            core_body.frontend.as_ref().unwrap().prompt_encoder,
+            super::super::wire::PromptEncoder::PromptRawText as i32
+        );
+        let dep_body = helios_core::core::schema::wire::DeploymentBody::decode(
+            envelope.deployments[0].body.as_slice(),
+        )
+        .unwrap();
+        let serving = dep_body.contract.as_ref().unwrap();
+        assert!(serving.speculative_proposal_source.is_empty());
+        let model = serving.model_contract.as_ref().unwrap();
+        let bounds = model.iteration_bounds.as_ref().unwrap();
+        assert_eq!((bounds.default_steps, bounds.min_steps, bounds.max_steps), (8, 1, 16));
+        assert_eq!(model.graphs[0].outputs[0].buffer, "rgb_output");
+        assert_eq!(
+            model.graphs[0].outputs[0].kind,
+            super::super::wire::OutputKind::ImageRgbU8 as i32
+        );
+        let rank_body = helios_core::core::schema::wire::RankBody::decode(
+            envelope.ranks[0].body.as_slice(),
+        )
+        .unwrap();
+        let decode_graph = &rank_body.execution.as_ref().unwrap().graphs[0];
+        assert_eq!(decode_graph.output_bindings.len(), 1);
+        assert_eq!(decode_graph.output_bindings[0].buffer_name, "rgb_output");
+        assert!(decode_graph.output_bindings[0].rank_zero_only);
     }
 }
 

@@ -110,6 +110,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http",
@@ -127,8 +128,10 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_path_to_error",
+ "sha1",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -396,19 +399,6 @@ dependencies = [
 
 [[package]]
 name = "console"
-version = "0.15.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "054ccb5b10f9f2cbf51eb355ca1d05c2d279ce1804688d0db74b4733a5aeafd8"
-dependencies = [
- "encode_unicode",
- "libc",
- "once_cell",
- "unicode-width 0.2.0",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "console"
 version = "0.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e96a4956774c13c126a8b5af4daa79384f4d826534c95a02d76afb39e2ab64e3"
@@ -597,7 +587,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 [[package]]
 name = "deepseek-recipe"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=70be62f30c64400229fcdb233a7f19a03a5e8ed6#70be62f30c64400229fcdb233a7f19a03a5e8ed6"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -619,7 +609,7 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-core"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=70be62f30c64400229fcdb233a7f19a03a5e8ed6#70be62f30c64400229fcdb233a7f19a03a5e8ed6"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553"
 dependencies = [
  "deepseek-recipe-macros",
  "serde",
@@ -629,7 +619,7 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-encoding"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=70be62f30c64400229fcdb233a7f19a03a5e8ed6#70be62f30c64400229fcdb233a7f19a03a5e8ed6"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553"
 dependencies = [
  "aho-corasick",
  "deepseek-recipe-core",
@@ -643,7 +633,7 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-macros"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=70be62f30c64400229fcdb233a7f19a03a5e8ed6#70be62f30c64400229fcdb233a7f19a03a5e8ed6"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -813,9 +803,6 @@ name = "esaxx-rs"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
-dependencies = [
- "cc",
-]
 
 [[package]]
 name = "fancy-regex"
@@ -872,7 +859,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "flare-helios",
- "hf-hub 0.5.0",
+ "hf-hub",
  "http",
  "http-body-util",
  "httpdate",
@@ -894,9 +881,9 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tower-service",
- "ureq 3.4.2",
+ "ureq",
  "url",
- "webpki-roots 1.0.9",
+ "webpki-roots",
  "windows-sys 0.61.2",
 ]
 
@@ -917,7 +904,6 @@ dependencies = [
  "base64 0.22.1",
  "blake2",
  "brotli",
- "cc",
  "crossterm",
  "deepseek-recipe",
  "deepseek-recipe-core",
@@ -944,6 +930,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "tinymp4",
  "tokenizers",
  "tokio",
  "turbojpeg",
@@ -1114,6 +1101,7 @@ checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
  "futures-macro",
+ "futures-sink",
  "futures-task",
  "pin-project-lite",
  "slab",
@@ -1235,39 +1223,20 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hf-hub"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "629d8f3bbeda9d148036d6b0de0a3ab947abd08ce90626327fc3547a49d59d97"
-dependencies = [
- "dirs",
- "http",
- "indicatif 0.17.11",
- "libc",
- "log",
- "rand",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "ureq 2.12.1",
- "windows-sys 0.60.2",
-]
-
-[[package]]
-name = "hf-hub"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aef3982638978efa195ff11b305f51f1f22f4f0a6cabee7af79b383ebee6a213"
 dependencies = [
  "dirs",
  "http",
- "indicatif 0.18.6",
+ "indicatif",
  "libc",
  "log",
  "rand",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "ureq 3.4.2",
+ "ureq",
  "windows-sys 0.61.2",
 ]
 
@@ -1524,24 +1493,11 @@ dependencies = [
 
 [[package]]
 name = "indicatif"
-version = "0.17.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "183b3088984b400f4cfac3620d5e076c84da5364016b4f49473de574b2586235"
-dependencies = [
- "console 0.15.11",
- "number_prefix",
- "portable-atomic",
- "unicode-width 0.2.0",
- "web-time",
-]
-
-[[package]]
-name = "indicatif"
 version = "0.18.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9433806cd6b4ec1aba79c021c7e4c58fb4c3b9977c085062e611ac929998fb0c"
 dependencies = [
- "console 0.16.6",
+ "console",
  "portable-atomic",
  "unicode-width 0.2.0",
  "unit-prefix",
@@ -2036,12 +1992,6 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
 ]
-
-[[package]]
-name = "number_prefix"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
 name = "once_cell"
@@ -2673,6 +2623,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3004,6 +2965,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinymp4"
+version = "0.1.0"
+source = "git+https://github.com/lukealonso/tinymp4?rev=a77ab295924aefb59361648ec69a16fc243d2941#a77ab295924aefb59361648ec69a16fc243d2941"
+dependencies = [
+ "libloading",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tinystr"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3026,8 +2996,6 @@ dependencies = [
  "derive_builder",
  "esaxx-rs",
  "getrandom 0.3.4",
- "hf-hub 0.4.3",
- "indicatif 0.18.6",
  "itertools 0.14.0",
  "log",
  "macro_rules_attribute",
@@ -3093,6 +3061,18 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "tokio-tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f72a05e828585856dacd553fba484c242c46e391fb0e58917c942ee9202915c"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
 ]
 
 [[package]]
@@ -3299,6 +3279,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "tungstenite"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c01152af293afb9c7c2a57e4b559c5620b421f6d133261c60dd2d0cdb38e6b8"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand",
+ "sha1",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "turbojpeg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3409,25 +3405,6 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "ureq"
-version = "2.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
-dependencies = [
- "base64 0.22.1",
- "flate2",
- "log",
- "once_cell",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "socks",
- "url",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "ureq"
 version = "3.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a7ac20be9b7726e0bbdbf974c059676d9acb1cd414961f570a4e8231cacd7fc"
@@ -3444,7 +3421,7 @@ dependencies = [
  "socks",
  "ureq-proto",
  "utf8-zero",
- "webpki-roots 1.0.9",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3593,15 +3570,6 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.9",
 ]
 
 [[package]]

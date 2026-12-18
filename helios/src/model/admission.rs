@@ -86,9 +86,6 @@ pub enum AdmissionGrammar {
     /// Device grammar masking is disabled (`GrammarEnabled = 0`, all-ones mask).
     #[default]
     Disabled,
-    /// Device grammar masking is enabled (`GrammarEnabled = 1`) with an all-ones mask
-    /// so non-speculative requests can toggle masks in place without `Restore`.
-    UnmaskedEnabled,
     /// Device grammar masking is enabled (`GrammarEnabled = 1`) with an explicit mask.
     Masked(Vec<i32>),
 }
@@ -101,14 +98,14 @@ impl AdmissionGrammar {
     pub fn mask(&self) -> Option<&[i32]> {
         match self {
             Self::Masked(mask) => Some(mask.as_slice()),
-            Self::Disabled | Self::UnmaskedEnabled => None,
+            Self::Disabled => None,
         }
     }
 
     pub fn mask_mut(&mut self) -> Option<&mut Vec<i32>> {
         match self {
             Self::Masked(mask) => Some(mask),
-            Self::Disabled | Self::UnmaskedEnabled => None,
+            Self::Disabled => None,
         }
     }
 }
@@ -188,32 +185,37 @@ impl Admission {
         ignore_eos: bool,
         grammar_constrained: bool,
     ) -> Result<Self> {
-        Self::from_continuation(
+        Self::from_continuation_with_mask(
             config,
             handle,
             prompt,
             prompt.tokens.len(),
             ignore_eos,
             grammar_constrained,
-            grammar_constrained,
+            None,
         )
     }
 
     #[cfg(feature = "server")]
     #[allow(clippy::too_many_arguments)]
-    pub fn from_continuation(
+    pub(crate) fn from_continuation_with_mask(
         config: &ModelConfig,
         handle: RequestHandle,
         prompt: &crate::server::Prompt,
         initial_prompt_tokens: usize,
         ignore_eos: bool,
         grammar_mask_active: bool,
-        grammar_enabled: bool,
+        mask_override: Option<Vec<i32>>,
     ) -> Result<Self> {
-        let grammar = match prompt.grammar.as_ref() {
-            Some(grammar) if grammar_mask_active => AdmissionGrammar::Masked(grammar.mask().to_vec()),
-            Some(_) if grammar_enabled => AdmissionGrammar::UnmaskedEnabled,
-            _ => AdmissionGrammar::Disabled,
+        let grammar = if let Some(mask) = mask_override {
+            AdmissionGrammar::Masked(mask)
+        } else {
+            match prompt.grammar.as_ref() {
+                Some(grammar) if grammar_mask_active => {
+                    AdmissionGrammar::Masked(grammar.mask().to_vec())
+                }
+                _ => AdmissionGrammar::Disabled,
+            }
         };
         let admission = Self {
             handle,
@@ -237,6 +239,9 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
     config
         .contract
         .validate_core_parameters(&prompt.core_parameters)?;
+    if prompt.grammar.is_some() && prompt.tml_guard.is_some() {
+        return Err("request grammar cannot be combined with TMLv0 frame guarding".into());
+    }
     if !prompt.logprob_token_ids.is_empty() {
         if config.logprob_token_id_capacity == 0 {
             return Err("logprob_token_ids are not available in this model core; re-export to enable them".into());

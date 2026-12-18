@@ -1553,3 +1553,58 @@ fn host_memory_bytes_reports_positive_bounded_snapshot() {
     assert!(total > 0);
     assert!(available <= total);
 }
+
+#[test]
+fn device_margin_bytes_follow_compression_mode_and_owner_count() {
+    let layout = Layout::new(&[crate::testing::geometry(64, &[("kv", 4096)], 4096)]).unwrap();
+    let warm_memory: u64 = 64 << 20;
+    let mapped_page_tables = warm_memory.div_ceil(512);
+    let cases = [
+        (KvCompression::Off, 6u64 << 20, 12u64 << 20),
+        (KvCompression::Cpu, 6u64 << 20, 12u64 << 20),
+        (KvCompression::Gpu, 16u64 << 20, 32u64 << 20),
+    ];
+
+    for (compression, single_owner_margin, two_owner_margin) in cases {
+        let pool_only = PrefixCacheOffload {
+            compression,
+            pool: Some(pool("host:7000")),
+            ..Default::default()
+        };
+        assert_eq!(
+            pool_only
+                .headroom_with_inputs(1, &layout, inputs(1), None)
+                .unwrap(),
+            (single_owner_margin, 0),
+            "pool-only margin mismatch for {compression:?}"
+        );
+
+        let local_only = PrefixCacheOffload {
+            compression,
+            memory_bytes: Some(warm_memory),
+            ..Default::default()
+        };
+        assert_eq!(
+            local_only
+                .headroom_with_inputs(1, &layout, inputs(1), None)
+                .unwrap(),
+            (mapped_page_tables + single_owner_margin, warm_memory),
+            "local-only margin mismatch for {compression:?}"
+        );
+
+        let local_and_pool = PrefixCacheOffload {
+            pool: Some(pool("host:7000")),
+            ..local_only.clone()
+        };
+        assert_eq!(
+            local_and_pool
+                .headroom_with_inputs(1, &layout, inputs(1), None)
+                .unwrap(),
+            (mapped_page_tables + two_owner_margin, warm_memory),
+            "local+pool margin mismatch for {compression:?}"
+        );
+    }
+
+    assert_eq!(STORE_DEVICE_MARGIN_BYTES, 6 << 20);
+    assert_eq!(GPU_CODEC_STORE_DEVICE_MARGIN_BYTES, 16 << 20);
+}

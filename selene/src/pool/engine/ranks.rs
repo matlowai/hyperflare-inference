@@ -50,6 +50,12 @@ pub(crate) enum RankEvent {
     Detached,
     /// The link failed: nothing more will come from this rank, drained or not.
     Lost { rank: usize, reason: String },
+    /// A peer answered a packed-metadata inspection query.
+    PackedReply {
+        rank: usize,
+        query: u64,
+        result: std::result::Result<Vec<(bool, Option<wire::PackedOffer>)>, String>,
+    },
 }
 
 /// A peer rank's part of a claim.
@@ -178,6 +184,9 @@ pub(crate) struct Ranks {
     next_xfer: u64,
     /// Open transfers: owner and rank.
     xfers: HashMap<u64, (XferOwner, usize)>,
+    next_query: u64,
+    /// In-flight packed inspection queries: query id -> owner.
+    queries: HashMap<u64, XferOwner>,
 }
 
 impl Ranks {
@@ -262,6 +271,8 @@ impl Ranks {
             peers,
             next_xfer: 0,
             xfers: HashMap::new(),
+            next_query: 0,
+            queries: HashMap::new(),
         })
     }
 
@@ -295,6 +306,39 @@ impl Ranks {
             State::Attached { mode, .. } => Some(mode),
             _ => None,
         }
+    }
+
+    /// Query every peer rank (`1..world`) for its packed-record offers covering `records`.
+    pub(crate) fn send_packed_query(
+        &mut self,
+        owner: XferOwner,
+        records: Vec<wire::Record>,
+    ) -> std::result::Result<u64, String> {
+        for rank in 1..self.world() {
+            if !matches!(self.peers[rank - 1].state, State::Attached { .. }) {
+                return Err(format!("rank {rank} is not attached"));
+            }
+        }
+        self.next_query += 1;
+        let query = self.next_query;
+        for rank in 1..self.world() {
+            if !self.peers[rank - 1].end.send_rank(Msg::PackedQuery {
+                query,
+                records: records.clone(),
+            }) {
+                return Err(format!("rank {rank}'s link is down"));
+            }
+        }
+        self.queries.insert(query, owner);
+        Ok(query)
+    }
+
+    pub(crate) fn query_owner(&self, query: u64) -> Option<XferOwner> {
+        self.queries.get(&query).copied()
+    }
+
+    pub(crate) fn finish_query(&mut self, query: u64) {
+        self.queries.remove(&query);
     }
 
     /// Start a transfer on `rank`: the next id, bound to the agent's current attachment.
@@ -498,6 +542,19 @@ impl Ranks {
                     result: if ok { Ok(()) } else { Err(error) },
                     quarantined,
                     excluded_wait,
+                });
+            }
+            Msg::PackedReply {
+                query,
+                ok,
+                error,
+                entries,
+            } => {
+                let result = if ok { Ok(entries) } else { Err(error) };
+                events.push(RankEvent::PackedReply {
+                    rank,
+                    query,
+                    result,
                 });
             }
             _ => self.lose(

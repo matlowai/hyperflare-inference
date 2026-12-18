@@ -5,9 +5,10 @@
 
 Uses FLARE_OFFLOAD_TEST_CORE, all assigned CUDA_VISIBLE_DEVICES (matching the
 core deployment's tensor-parallel size), the built release flare binary, and
-optional FLARE_TEST_PUBLISHER_KEYS / FLARE_TEST_TRUST_STORE. The core must hold
-at least four concurrent requests, including MTP3 graphs, with context headroom
-for concurrent decode growth.
+optional FLARE_TEST_MEMORY_LIMIT / FLARE_TEST_PUBLISHER_KEYS /
+FLARE_TEST_TRUST_STORE. The core must hold at least four concurrent requests
+with adaptive speculative verification graphs and context headroom for
+concurrent decode growth.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,7 @@ import os
 import subprocess
 import time
 from typing import NamedTuple
+import urllib.error
 import urllib.request
 
 import pytest
@@ -560,6 +562,76 @@ class _DecodeReclaimTracker:
         )
 
 
+def _chat_completion_body(
+    model,
+    messages,
+    *,
+    maximum,
+    resident_prompts,
+    ignore_eos,
+    include_reasoning_effort,
+):
+    body = {
+        "model": model,
+        "messages": messages,
+        "temperature": 1,
+        "seed": 1234,
+        "max_tokens": maximum,
+        "enable_thinking": False,
+    }
+    if include_reasoning_effort:
+        body["chat_template_kwargs"] = {"reasoning_effort": "low"}
+    if resident_prompts:
+        # Exercise adaptive widths with deterministic token selection during long prefill and restore.
+        body["top_k"] = 1
+    if ignore_eos:
+        body["ignore_eos"] = True
+    return body
+
+
+def _post_chat_completion(
+    url,
+    model,
+    messages,
+    *,
+    maximum,
+    resident_prompts,
+    ignore_eos,
+    thinking_state,
+):
+    """Send a chat completion, dropping reasoning_effort once if the template rejects the pair."""
+    timeout = max(300, maximum // 8)
+    for attempt in range(2):
+        body = _chat_completion_body(
+            model,
+            messages,
+            maximum=maximum,
+            resident_prompts=resident_prompts,
+            ignore_eos=ignore_eos,
+            include_reasoning_effort=thinking_state["include_reasoning_effort"],
+        )
+        request = urllib.request.Request(
+            url + "/v1/chat/completions",
+            json.dumps(body).encode(),
+            {"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            if (
+                attempt == 0
+                and exc.code == 400
+                and thinking_state["include_reasoning_effort"]
+            ):
+                detail = exc.read().decode("utf-8", errors="replace")
+                if "Conflicting thinking settings" in detail:
+                    thinking_state["include_reasoning_effort"] = False
+                    continue
+                raise RuntimeError(f"HTTP 400 from {url}/v1/chat/completions: {detail}") from exc
+            raise
+
+
 @_gpu_only
 @pytest.mark.parametrize("resident_prompts", [False, True], ids=["reservations", "resident-prompts"])
 def test_concurrent_requests_reclaim_checkpoint_backing(tmp_path, resident_prompts):
@@ -568,29 +640,26 @@ def test_concurrent_requests_reclaim_checkpoint_backing(tmp_path, resident_promp
     concurrency = min(8, max_active)
     assert concurrency >= 4
     flags = ("--max-concurrency", str(concurrency), "--mtp-adaptive-verification")
-    with server(tmp_path, "shared-cache", drafts=3, flags=flags) as service:
+    with server(tmp_path, "shared-cache", drafts=None, flags=flags) as service:
         model = json.loads(service.get("/v1/models"))["data"][0]["id"]
         startup = service.metrics()
         page_tokens = int(startup["flare_kv_page_tokens"])
         total_kv_pages = int(startup["flare_free_kv_pages"])
         capacity = total_kv_pages * page_tokens
+        thinking_state = {"include_reasoning_effort": True}
 
         def ask(tag, copies=1, maximum=1024, ignore_eos=False):
             text = f"Reference {tag}. " + "The sum of seventeen and twenty-five is forty-two. " * copies
             messages = [{"role": "user", "content": text + "What is 17 + 25? Reply with only the number."}]
-            body = {"model": model, "messages": messages, "temperature": 1,
-                    "seed": 1234, "max_tokens": maximum, "enable_thinking": False,
-                    "chat_template_kwargs": {"reasoning_effort": "low"}}
-            if resident_prompts:
-                # Exercise adaptive widths with deterministic token selection during long prefill and restore.
-                body["top_k"] = 1
-            if ignore_eos:
-                body["ignore_eos"] = True
-            request = urllib.request.Request(service.url + "/v1/chat/completions",
-                json.dumps(body).encode(), {"Content-Type": "application/json"})
-            timeout = max(300, maximum // 8)
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                result = json.load(response)
+            result = _post_chat_completion(
+                service.url,
+                model,
+                messages,
+                maximum=maximum,
+                resident_prompts=resident_prompts,
+                ignore_eos=ignore_eos,
+                thinking_state=thinking_state,
+            )
             if ignore_eos:
                 assert result["choices"][0]["finish_reason"] == "length", result
                 assert result["usage"]["completion_tokens"] == maximum, result
@@ -1762,3 +1831,139 @@ def test_core_limits_reads_v1_proto_forwards_tp_and_surfaces_errors(monkeypatch)
     with pytest.raises(RuntimeError, match="unsupported payload core.*flare binary missing") as exc_info:
         _core_limits("corrupt.safetensors", 1)
     assert isinstance(exc_info.value.__cause__, ValueError)
+
+
+def test_server_drafts_none_and_memory_limit_env(tmp_path, monkeypatch):
+    """Verify server() omits --mtp-draft-tokens when drafts=None and forwards FLARE_TEST_MEMORY_LIMIT."""
+    launched = []
+
+    class FakeProcess:
+        def __init__(self, args, **_kwargs):
+            launched.append(list(args))
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def send_signal(self, _sig):
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            del timeout
+            self.returncode = 0
+            return 0
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("FLARE_OFFLOAD_TEST_CORE", "/fake/model.safetensors")
+    monkeypatch.setenv("FLARE_TEST_MEMORY_LIMIT", "36G")
+    monkeypatch.delenv("FLARE_TEST_PUBLISHER_KEYS", raising=False)
+    monkeypatch.delenv("FLARE_TEST_TRUST_STORE", raising=False)
+    monkeypatch.setattr("tests.server.test_prefix_cache_offload.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("tests.server.test_prefix_cache_offload.Service.get", lambda self, path: "ok")
+
+    with server(tmp_path, "default-drafts", drafts=None, flags=("--max-concurrency", "8")):
+        pass
+    assert "--mtp-draft-tokens" not in launched[-1]
+    assert launched[-1][-2:] == ["--memory-limit", "36G"]
+
+    monkeypatch.delenv("FLARE_TEST_MEMORY_LIMIT", raising=False)
+    with server(tmp_path, "explicit-drafts", drafts=5, flags=("--max-concurrency", "4")):
+        pass
+    idx = launched[-1].index("--mtp-draft-tokens")
+    assert launched[-1][idx + 1] == "5"
+    assert "--memory-limit" not in launched[-1]
+
+
+def test_post_chat_completion_thinking_fallback(monkeypatch):
+    """Verify conflicting thinking settings trigger one retry without chat_template_kwargs."""
+    import io
+
+    sent_bodies = []
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(self._payload).encode()
+
+    def fake_urlopen(request, timeout=None):
+        del timeout
+        body = json.loads(request.data.decode())
+        sent_bodies.append(body)
+        if "chat_template_kwargs" in body:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(
+                    b'{"error":{"message":"Conflicting thinking settings: '
+                    b'enable_thinking=false with reasoning_effort=low."}}'
+                ),
+            )
+        return FakeResponse({"choices": [{"message": {"content": "42"}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr("tests.server.test_cache_memory.urllib.request.urlopen", fake_urlopen)
+    state = {"include_reasoning_effort": True}
+    result = _post_chat_completion(
+        "http://127.0.0.1:8000",
+        "qwen4",
+        [{"role": "user", "content": "hi"}],
+        maximum=64,
+        resident_prompts=False,
+        ignore_eos=False,
+        thinking_state=state,
+    )
+    assert result["choices"][0]["message"]["content"] == "42"
+    assert state["include_reasoning_effort"] is False
+    assert len(sent_bodies) == 2
+    assert sent_bodies[0]["chat_template_kwargs"] == {"reasoning_effort": "low"}
+    assert "chat_template_kwargs" not in sent_bodies[1]
+    assert sent_bodies[1]["enable_thinking"] is False
+
+    # Subsequent calls reuse the settled state without triggering another 400.
+    _post_chat_completion(
+        "http://127.0.0.1:8000",
+        "qwen4",
+        [{"role": "user", "content": "hi again"}],
+        maximum=64,
+        resident_prompts=True,
+        ignore_eos=True,
+        thinking_state=state,
+    )
+    assert len(sent_bodies) == 3
+    assert "chat_template_kwargs" not in sent_bodies[2]
+    assert sent_bodies[2]["top_k"] == 1
+    assert sent_bodies[2]["ignore_eos"] is True
+
+    # Unrelated HTTP 400 errors surface immediately instead of retrying.
+    def unrelated_400(request, timeout=None):
+        del timeout
+        raise urllib.error.HTTPError(
+            request.full_url,
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"error":{"message":"invalid parameter value"}}'),
+        )
+
+    monkeypatch.setattr("tests.server.test_cache_memory.urllib.request.urlopen", unrelated_400)
+    with pytest.raises(RuntimeError, match="invalid parameter value") as exc_info:
+        _post_chat_completion(
+            "http://127.0.0.1:8000",
+            "qwen4",
+            [{"role": "user", "content": "bad"}],
+            maximum=64,
+            resident_prompts=False,
+            ignore_eos=False,
+            thinking_state={"include_reasoning_effort": True},
+        )
+    assert isinstance(exc_info.value.__cause__, urllib.error.HTTPError)
+

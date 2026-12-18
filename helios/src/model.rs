@@ -7,6 +7,7 @@
 //! Shared execution of prepared storage and graph-input contracts.
 
 pub mod admission;
+pub mod capabilities;
 pub mod catalog;
 pub mod contract;
 pub(crate) mod inputs;
@@ -22,6 +23,10 @@ use crate::{
     scheduler::{SchedulerCapabilities, SchedulerLimits},
 };
 pub use admission::{Admission, AdmissionGrammar};
+pub use capabilities::{
+    AudioOutputSpec, AudioOutputVariant, CoreCapabilities, ImageOutputVariant, Modality,
+    SpeechCapabilities, VideoOutputVariant,
+};
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
@@ -50,6 +55,9 @@ pub struct VisionCapabilities {
     pub max_images: usize,
     pub patches_per_feature: usize,
     pub patch_capacities: Vec<usize>,
+    /// Float32 elements per vision patch; zero inherits the layout's legacy width.
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub patch_features: usize,
 }
 
 impl VisionCapabilities {
@@ -60,11 +68,32 @@ impl VisionCapabilities {
             max_images: 0,
             patches_per_feature: 0,
             patch_capacities: Vec::new(),
+            patch_features: 0,
         }
     }
 
     pub fn enabled(&self) -> bool {
         self.max_images > 0
+    }
+
+    /// Per-patch float width for `ImageLayoutKind::Bracketed`; `0` inherits the legacy
+    /// temporal-merge width (`3 * 2 * 14² = 1176`).
+    pub fn bracketed_patch_features(&self) -> usize {
+        if self.patch_features != 0 {
+            self.patch_features
+        } else {
+            1176
+        }
+    }
+
+    /// Per-patch float width for `ImageLayoutKind::RowBroken`; `0` inherits the default
+    /// single-frame patch width (`3 * 14² = 588`).
+    pub fn row_broken_patch_features(&self) -> usize {
+        if self.patch_features != 0 {
+            self.patch_features
+        } else {
+            3 * 14 * 14
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -74,6 +103,7 @@ impl VisionCapabilities {
         if self.feature_slots == 0
             || self.feature_slots > crate::execution::REQUEST_LANES
             || self.patches_per_feature == 0
+            || !self.patch_features.is_multiple_of(3)
             || self.max_images == 0
             || self.features_per_request == 0
             || self.patch_capacities.is_empty()
@@ -111,6 +141,10 @@ pub struct ModelConfig {
     /// Bytes of weights one decode step reads for one request, as the core declares; zero
     /// when it declares none.
     pub decode_weight_bytes: u64,
+    /// Device-VRAM page count when online KV cache extends into host-backed CUDA VMM
+    /// (`0..device_pages` in device memory, `device_pages..limits.pages` in host RAM).
+    /// `None` means all pages reside in device memory.
+    pub device_pages: Option<u32>,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -260,6 +294,10 @@ impl SamplingParameters {
 impl ModelConfig {
     pub fn fit_context(&mut self) {
         let capabilities = scheduler_capabilities(self);
+        if capabilities.page_tokens == 0 {
+            self.limits.max_sequence_tokens = self.prepared_sequence_tokens;
+            return;
+        }
         let draft_pages = if self.has_learned_drafts() {
             capabilities.draft_pages_per_request
         } else {
@@ -277,11 +315,21 @@ impl ModelConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedAudioInput {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub planar: Vec<f32>,
+    pub samples_per_channel: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PromptData {
     pub positions: Vec<[i64; 3]>,
     pub vision_token_indices: Vec<i32>,
     pub spans: Vec<std::ops::Range<usize>>,
+    pub language_index: Option<i32>,
+    pub audio_reference: Option<PreparedAudioInput>,
 }
 
 impl PromptData {
@@ -323,6 +371,7 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
             .max()
             .unwrap_or(0),
         completion_inputs: vec![],
+        async_grammar_graphs: vec![],
         speculative_allocations: vec![],
         state_rows_per_request: Some(
             config
@@ -350,13 +399,23 @@ pub fn scheduler_capabilities_with_manifest(
         let semantics = config.contract.graph(&graph.name)?;
         let inputs: Vec<_> = semantics.inputs.iter().filter(|binding|
             matches!(binding.source, ValueSource::PendingToken | ValueSource::PromptAndPendingToken)
-                || matches!(graph.kind, GraphKind::Prefill | GraphKind::Decode | GraphKind::Speculative | GraphKind::Mixed)
+                || matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Decode | GraphKind::Speculative | GraphKind::Mixed)
                     && matches!(binding.source, ValueSource::ConsumedTokens | ValueSource::SnapshotConsumedTokens))
             .map(|binding| binding.buffer.clone()).collect();
         if !inputs.is_empty() {
             capabilities.completion_inputs.push(((graph.kind, graph.batch_capacity,
                 graph.draft_tokens, graph.token_capacity, graph.packed_token_capacity,
                 graph.prefill_capacity), inputs));
+        }
+        if graph.grammar_delivery {
+            capabilities.async_grammar_graphs.push((
+                graph.kind,
+                graph.batch_capacity,
+                graph.draft_tokens,
+                graph.token_capacity,
+                graph.packed_token_capacity,
+                graph.prefill_capacity,
+            ));
         }
         if graph.kind == GraphKind::Speculative {
             let allocation = if semantics.inputs.iter().any(|binding|
@@ -442,7 +501,8 @@ pub fn validate_continuation_prompt_data(
         || data.spans.iter().any(|s| {
             s.start >= s.end
                 || s.end > initial_prompt_tokens
-                || s.len() > config.limits.prefill_chunk_size
+                || (config.limits.prefill_chunk_size > 0
+                    && s.len() > config.limits.prefill_chunk_size)
         })
         || tokens[initial_prompt_tokens..]
             .iter()
@@ -471,23 +531,57 @@ pub fn validate_continuation_prompt_data(
                 s.len() > span.max_tokens
                     || tokens[s.start] != span.start_token
                     || tokens[s.end - 1] != span.end_token
-            }) || tokens[..initial_prompt_tokens]
-                .iter()
-                .enumerate()
-                .any(|(position, token)| {
-                    let scoped = *token == layout.feature_token
-                        || *token == span.start_token
-                        || *token == span.end_token
-                        || span.interior_tokens.contains(token);
-                    scoped
-                        && !span.unscoped_tokens.contains(token)
-                        && !data.spans.iter().any(|s| s.contains(&position))
-                })
-            {
+            }) {
                 return Err("image token spans do not match their declared boundaries".into());
+            }
+            let mut span_cursor = 0usize;
+            for (position, token) in tokens[..initial_prompt_tokens].iter().enumerate() {
+                let scoped = *token == layout.feature_token
+                    || *token == span.start_token
+                    || *token == span.end_token
+                    || span.interior_tokens.contains(token);
+                if !scoped || span.unscoped_tokens.contains(token) {
+                    continue;
+                }
+                while span_cursor < data.spans.len() && data.spans[span_cursor].end <= position {
+                    span_cursor += 1;
+                }
+                if !data
+                    .spans
+                    .get(span_cursor)
+                    .is_some_and(|s| s.contains(&position))
+                {
+                    return Err("image token spans do not match their declared boundaries".into());
+                }
             }
         } else if !data.spans.is_empty() {
             return Err("image layout does not declare atomic spans".into());
+        }
+    }
+    if let Some(audio) = &data.audio_reference {
+        let cap = &config.contract.audio_input;
+        if !cap.enabled()
+            || audio.sample_rate != cap.sample_rate
+            || audio.channels != cap.channels
+            || audio.samples_per_channel == 0
+            || audio.samples_per_channel > cap.max_samples
+            || usize::from(audio.channels)
+                .checked_mul(audio.samples_per_channel)
+                .is_none_or(|expected| expected != audio.planar.len())
+        {
+            return Err("prompt reference audio violates prepared audio_input geometry".into());
+        }
+    }
+    if let Some(language_index) = data.language_index {
+        let valid = language_index >= 0
+            && config
+                .contract
+                .frontend
+                .speech
+                .as_ref()
+                .is_some_and(|s| (language_index as usize) < s.languages.len());
+        if !valid {
+            return Err("prompt language_index violates prepared speech contract".into());
         }
     }
     Ok(())

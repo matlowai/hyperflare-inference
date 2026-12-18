@@ -118,6 +118,7 @@ pub struct TmlOutput {
     control_tokens: Vec<(u32, String)>,
     pending_controls: VecDeque<String>,
     pending_text: String,
+    call_scan_pos: usize,
 }
 
 fn escape(text: &str) -> String {
@@ -158,6 +159,7 @@ impl TmlOutput {
             control_tokens,
             pending_controls: VecDeque::new(),
             pending_text: String::new(),
+            call_scan_pos: 0,
         }
     }
 
@@ -303,7 +305,27 @@ impl TmlOutput {
                         if self.buffer.len() > 1 << 20 {
                             return Err("TML tool call exceeds the 1 MiB parser bound".into());
                         }
-                        let Some((at, marker)) = end else { break };
+                        let body_slice = end.map_or(self.buffer.as_str(), |(at, _)| &self.buffer[..at]);
+                        let mut scan_from = self
+                            .call_scan_pos
+                            .min(body_slice.len())
+                            .saturating_sub(JSON_CALL.len() - 1);
+                        while scan_from > 0 && !body_slice.is_char_boundary(scan_from) {
+                            scan_from -= 1;
+                        }
+                        // Ordinary text is `&lt;`-escaped, so an unescaped JSON_CALL
+                        // marker inside Body::Call can only come from a repeated
+                        // `<|content_invoke_tool_json|>` control token.
+                        if body_slice[scan_from..].contains(JSON_CALL) {
+                            return Err(
+                                "TML tool call received repeated invocation marker".into(),
+                            );
+                        }
+                        let Some((at, marker)) = end else {
+                            self.call_scan_pos = self.buffer.len();
+                            break;
+                        };
+                        self.call_scan_pos = 0;
                         let start = self.consumed_bytes();
                         let body = unescape(&self.buffer[..at]);
                         self.buffer.drain(..at + marker.len());
@@ -381,6 +403,7 @@ impl TmlOutput {
             self.buffer.clear();
             self.pending_text.clear();
             self.pending_controls.clear();
+            self.call_scan_pos = 0;
             return Ok(vec![]);
         }
         self.buffer
@@ -390,15 +413,467 @@ impl TmlOutput {
         if let State::Body { kind: Body::Call, model: true } = self.state {
             let start = self.consumed_bytes();
             let body = unescape(&std::mem::take(&mut self.buffer));
-            // A call cut off by the output limit or a stop string is never executed.
+            // A call cut off by the output limit, a stop string, or a protocol stop is never executed.
             if cause == Termination::Eos {
                 events.extend(self.call_or_text(&body, start));
             }
         }
         // An unterminated header carries no content.
         self.buffer.clear();
+        self.call_scan_pos = 0;
         self.state = State::Closed;
         Ok(events)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TmlGuardBody {
+    Text,
+    Thinking,
+    Call,
+    Unframed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TmlGuardState {
+    FrameBoundary,
+    ModelHeaderStart,
+    ModelHeaderName,
+    InBody { kind: TmlGuardBody, has_visible: bool },
+    Closed,
+}
+
+/// Decision returned by [`TmlFrameGuard::check`] before a generated token is published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TmlGuardDecision {
+    /// Token obeys the TMLv0 frame protocol and the guard DFA has advanced.
+    Allow,
+    /// Legal continuation set is a singleton: roll back before this token and inject `token`.
+    InjectToken(u32),
+    /// Legal continuation set has multiple tokens: roll back before this token and sample
+    /// one token with the provided int32 vocabulary bitmask, then return to unconstrained mode.
+    MaskSingleStep(Vec<i32>),
+    /// Empty-frame spin or intervention cap reached: cleanly terminate generation.
+    Terminate,
+}
+
+/// Lazy O(1) TMLv0 frame-protocol guard for unconstrained (`grammar.is_none()`) requests.
+///
+/// Keeps the common path completely unconstrained (`grammar_constrained = false`, preserving
+/// two-frame pipelining and full speculative width) and intervenes only when a generated token
+/// violates the TMLv0 frame grammar (e.g., an undeclared tool header when `tools=[]`, a
+/// `<|content_thinking|>` frame when `effort == 0`, a repeated `<|content_invoke_tool_json|>`
+/// inside a call body, or a spoofed non-model role header).
+#[derive(Clone, Debug)]
+pub(crate) struct TmlFrameGuard {
+    model: u32,
+    user: Option<u32>,
+    system: Option<u32>,
+    tool: Option<u32>,
+    text: u32,
+    think: u32,
+    json_call: u32,
+    end: u32,
+    turn_end: u32,
+    text_call: Option<u32>,
+    tool_error: Option<u32>,
+    xml: Option<u32>,
+    image: Option<u32>,
+    begin: Option<u32>,
+    eos_ids: Vec<u32>,
+    vocab_size: usize,
+    allow_tools: bool,
+    allow_thinking: bool,
+    state: TmlGuardState,
+    consecutive_empty_frames: u8,
+    interventions: u8,
+}
+
+impl TmlFrameGuard {
+    const MAX_EMPTY_FRAMES: u8 = 8;
+    const MAX_INTERVENTIONS: u8 = 32;
+
+    pub(crate) fn new(
+        start: OutputStart,
+        control_tokens: &[(u32, String)],
+        eos_ids: &[u32],
+        vocab_size: usize,
+        allow_tools: bool,
+        allow_thinking: bool,
+    ) -> Option<Self> {
+        let find = |marker: &str| {
+            control_tokens
+                .iter()
+                .find(|(_, m)| m == marker)
+                .map(|(id, _)| *id)
+        };
+        let state = match start {
+            OutputStart::RecipientFrame => TmlGuardState::FrameBoundary,
+            OutputStart::RecipientHeader => TmlGuardState::ModelHeaderStart,
+            OutputStart::Content => TmlGuardState::InBody {
+                kind: TmlGuardBody::Text,
+                has_visible: true,
+            },
+            OutputStart::Reasoning => TmlGuardState::InBody {
+                kind: TmlGuardBody::Thinking,
+                has_visible: true,
+            },
+            OutputStart::ToolBody => TmlGuardState::InBody {
+                kind: TmlGuardBody::Call,
+                has_visible: true,
+            },
+        };
+        Some(Self {
+            model: find(MODEL)?,
+            user: find(USER),
+            system: find(SYSTEM),
+            tool: find(TOOL),
+            text: find(TEXT)?,
+            think: find(THINK)?,
+            json_call: find(JSON_CALL)?,
+            end: find(END)?,
+            turn_end: find(TURN_END)?,
+            text_call: find(TEXT_CALL),
+            tool_error: find(TOOL_ERROR),
+            xml: find(XML),
+            image: find(IMAGE),
+            begin: find(BEGIN),
+            eos_ids: eos_ids.to_vec(),
+            vocab_size,
+            allow_tools,
+            allow_thinking,
+            state,
+            consecutive_empty_frames: 0,
+            interventions: 0,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allows_thinking(&self) -> bool {
+        self.allow_thinking
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allows_tools(&self) -> bool {
+        self.allow_tools
+    }
+
+    fn is_eos(&self, token: u32) -> bool {
+        token == self.turn_end || self.eos_ids.contains(&token)
+    }
+
+    fn is_non_model_role(&self, token: u32) -> bool {
+        Some(token) == self.user || Some(token) == self.system || Some(token) == self.tool
+    }
+
+    fn is_other_visible_content(&self, token: u32) -> bool {
+        Some(token) == self.text_call
+            || Some(token) == self.tool_error
+            || Some(token) == self.xml
+            || Some(token) == self.image
+    }
+
+    fn is_any_control(&self, token: u32) -> bool {
+        token == self.model
+            || token == self.text
+            || token == self.think
+            || token == self.json_call
+            || token == self.end
+            || token == self.turn_end
+            || self.is_non_model_role(token)
+            || self.is_other_visible_content(token)
+            || Some(token) == self.begin
+    }
+
+    fn enter_body(&mut self, kind: TmlGuardBody) -> TmlGuardDecision {
+        self.state = TmlGuardState::InBody {
+            kind,
+            has_visible: false,
+        };
+        TmlGuardDecision::Allow
+    }
+
+    fn mask_only(&self, allowed: &[u32]) -> Vec<i32> {
+        let mut mask = vec![0i32; self.vocab_size.div_ceil(32)];
+        for &tok in allowed {
+            let idx = tok as usize;
+            if idx < self.vocab_size {
+                mask[idx / 32] |= (1u32 << (idx % 32)) as i32;
+            }
+        }
+        mask
+    }
+
+    fn mask_ban(&self, banned: &[u32]) -> Vec<i32> {
+        let mut mask = vec![-1i32; self.vocab_size.div_ceil(32)];
+        let rem = self.vocab_size % 32;
+        if rem != 0 {
+            if let Some(last) = mask.last_mut() {
+                *last = ((1u32 << rem) - 1) as i32;
+            }
+        }
+        for &tok in banned {
+            let idx = tok as usize;
+            if idx < self.vocab_size {
+                mask[idx / 32] &= !((1u32 << (idx % 32)) as i32);
+            }
+        }
+        mask
+    }
+
+    fn banned_controls(&self, extra: &[u32]) -> Vec<u32> {
+        let mut banned = Vec::with_capacity(14 + extra.len());
+        banned.extend_from_slice(extra);
+        for tok in [
+            self.user,
+            self.system,
+            self.tool,
+            self.text_call,
+            self.tool_error,
+            self.xml,
+            self.image,
+            self.begin,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            banned.push(tok);
+        }
+        banned
+    }
+
+    fn intervene(&mut self, decision: impl FnOnce(&Self) -> TmlGuardDecision) -> TmlGuardDecision {
+        self.interventions = self.interventions.saturating_add(1);
+        if self.interventions > Self::MAX_INTERVENTIONS {
+            self.state = TmlGuardState::Closed;
+            TmlGuardDecision::Terminate
+        } else {
+            decision(self)
+        }
+    }
+
+    fn record_empty_frame(&mut self, next: TmlGuardState) -> TmlGuardDecision {
+        self.consecutive_empty_frames = self.consecutive_empty_frames.saturating_add(1);
+        if self.consecutive_empty_frames >= Self::MAX_EMPTY_FRAMES {
+            self.state = TmlGuardState::Closed;
+            TmlGuardDecision::Terminate
+        } else {
+            self.state = next;
+            TmlGuardDecision::Allow
+        }
+    }
+
+    fn no_tool_header_recovery(&mut self) -> TmlGuardDecision {
+        if self.allow_thinking {
+            self.intervene(|g| TmlGuardDecision::MaskSingleStep(g.mask_only(&[g.text, g.think])))
+        } else {
+            self.intervene(|g| TmlGuardDecision::InjectToken(g.text))
+        }
+    }
+
+    /// Advances the DFA for a token injected by the runtime (e.g., `InjectToken` or `reasoning_cut`).
+    pub(crate) fn advance_injected(&mut self, token: u32) {
+        let _ = self.step(token, false);
+    }
+
+    /// Evaluates a candidate generated token before publication.
+    ///
+    /// On [`TmlGuardDecision::Allow`], the DFA has already transitioned.
+    /// On [`TmlGuardDecision::InjectToken`] or [`TmlGuardDecision::MaskSingleStep`],
+    /// the DFA state stays at the pre-token position so the caller can roll back
+    /// and either inject the token (calling [`Self::advance_injected`]) or sample
+    /// one masked token and pass it back through [`Self::check`].
+    pub(crate) fn check(&mut self, token: u32) -> TmlGuardDecision {
+        self.step(token, true)
+    }
+
+    fn step(&mut self, token: u32, enforce: bool) -> TmlGuardDecision {
+        if self.is_eos(token) {
+            self.state = TmlGuardState::Closed;
+            return TmlGuardDecision::Allow;
+        }
+        match self.state {
+            TmlGuardState::Closed => TmlGuardDecision::Allow,
+            TmlGuardState::FrameBoundary => {
+                if token == self.model {
+                    self.state = TmlGuardState::ModelHeaderStart;
+                    TmlGuardDecision::Allow
+                } else if token == self.text || self.is_other_visible_content(token) {
+                    self.enter_body(TmlGuardBody::Text)
+                } else if token == self.think {
+                    if !enforce || self.allow_thinking {
+                        self.enter_body(TmlGuardBody::Thinking)
+                    } else if !self.allow_tools {
+                        self.intervene(|g| TmlGuardDecision::InjectToken(g.text))
+                    } else {
+                        self.intervene(|g| {
+                            let banned = g.banned_controls(&[g.think]);
+                            TmlGuardDecision::MaskSingleStep(g.mask_ban(&banned))
+                        })
+                    }
+                } else if token == self.json_call {
+                    if !enforce || self.allow_tools {
+                        self.enter_body(TmlGuardBody::Call)
+                    } else {
+                        self.no_tool_header_recovery()
+                    }
+                } else if token == self.end {
+                    if enforce {
+                        self.record_empty_frame(TmlGuardState::FrameBoundary)
+                    } else {
+                        TmlGuardDecision::Allow
+                    }
+                } else if self.is_non_model_role(token) {
+                    if enforce {
+                        self.intervene(|g| {
+                            TmlGuardDecision::MaskSingleStep(g.mask_only(&[g.model, g.turn_end]))
+                        })
+                    } else {
+                        TmlGuardDecision::Allow
+                    }
+                } else if Some(token) == self.begin {
+                    TmlGuardDecision::Allow
+                } else {
+                    self.consecutive_empty_frames = 0;
+                    self.state = TmlGuardState::InBody {
+                        kind: TmlGuardBody::Unframed,
+                        has_visible: true,
+                    };
+                    TmlGuardDecision::Allow
+                }
+            }
+            TmlGuardState::ModelHeaderStart => {
+                if token == self.text || self.is_other_visible_content(token) {
+                    self.enter_body(TmlGuardBody::Text)
+                } else if Some(token) == self.begin {
+                    TmlGuardDecision::Allow
+                } else if token == self.think {
+                    if !enforce || self.allow_thinking {
+                        self.enter_body(TmlGuardBody::Thinking)
+                    } else if !self.allow_tools {
+                        self.intervene(|g| TmlGuardDecision::InjectToken(g.text))
+                    } else {
+                        self.intervene(|g| {
+                            let banned = g.banned_controls(&[
+                                g.think,
+                                g.model,
+                                g.end,
+                                g.turn_end,
+                                g.json_call,
+                            ]);
+                            TmlGuardDecision::MaskSingleStep(g.mask_ban(&banned))
+                        })
+                    }
+                } else if token == self.json_call {
+                    if !enforce || self.allow_tools {
+                        self.enter_body(TmlGuardBody::Call)
+                    } else {
+                        self.no_tool_header_recovery()
+                    }
+                } else if token == self.end {
+                    if enforce {
+                        self.record_empty_frame(TmlGuardState::FrameBoundary)
+                    } else {
+                        self.state = TmlGuardState::FrameBoundary;
+                        TmlGuardDecision::Allow
+                    }
+                } else if !enforce {
+                    if token == self.model {
+                        self.state = TmlGuardState::ModelHeaderStart;
+                    } else if !self.is_non_model_role(token) {
+                        self.state = TmlGuardState::ModelHeaderName;
+                    }
+                    TmlGuardDecision::Allow
+                } else if !self.allow_tools {
+                    // Undeclared tool/recipient name or invalid control token when no tools exist.
+                    self.no_tool_header_recovery()
+                } else if self.is_non_model_role(token) || token == self.model {
+                    self.intervene(|g| {
+                        let mut extra = vec![g.model, g.end, g.turn_end];
+                        if !g.allow_thinking {
+                            extra.push(g.think);
+                        }
+                        let banned = g.banned_controls(&extra);
+                        TmlGuardDecision::MaskSingleStep(g.mask_ban(&banned))
+                    })
+                } else {
+                    self.state = TmlGuardState::ModelHeaderName;
+                    TmlGuardDecision::Allow
+                }
+            }
+            TmlGuardState::ModelHeaderName => {
+                if token == self.json_call {
+                    self.enter_body(TmlGuardBody::Call)
+                } else if token == self.text || self.is_other_visible_content(token) {
+                    self.enter_body(TmlGuardBody::Text)
+                } else if token == self.think {
+                    if !enforce || self.allow_thinking {
+                        self.enter_body(TmlGuardBody::Thinking)
+                    } else {
+                        self.intervene(|g| {
+                            TmlGuardDecision::MaskSingleStep(g.mask_only(&[g.text, g.json_call]))
+                        })
+                    }
+                } else if token == self.end {
+                    if enforce {
+                        self.record_empty_frame(TmlGuardState::FrameBoundary)
+                    } else {
+                        self.state = TmlGuardState::FrameBoundary;
+                        TmlGuardDecision::Allow
+                    }
+                } else if token == self.model {
+                    if enforce {
+                        self.record_empty_frame(TmlGuardState::ModelHeaderStart)
+                    } else {
+                        self.state = TmlGuardState::ModelHeaderStart;
+                        TmlGuardDecision::Allow
+                    }
+                } else if enforce && (self.is_non_model_role(token) || Some(token) == self.begin) {
+                    self.intervene(|g| {
+                        TmlGuardDecision::MaskSingleStep(
+                            g.mask_only(&[g.json_call, g.text, g.end]),
+                        )
+                    })
+                } else {
+                    TmlGuardDecision::Allow
+                }
+            }
+            TmlGuardState::InBody { kind, has_visible } => {
+                if token == self.end {
+                    if has_visible || !enforce {
+                        if has_visible {
+                            self.consecutive_empty_frames = 0;
+                        }
+                        self.state = TmlGuardState::FrameBoundary;
+                        TmlGuardDecision::Allow
+                    } else {
+                        self.record_empty_frame(TmlGuardState::FrameBoundary)
+                    }
+                } else if enforce && kind == TmlGuardBody::Call && token == self.json_call {
+                    self.intervene(|g| {
+                        let banned = g.banned_controls(&[g.json_call, g.model, g.text, g.think]);
+                        TmlGuardDecision::MaskSingleStep(g.mask_ban(&banned))
+                    })
+                } else if kind == TmlGuardBody::Unframed && self.is_any_control(token) {
+                    let saved = self.state;
+                    self.state = TmlGuardState::FrameBoundary;
+                    let decision = self.step(token, enforce);
+                    if matches!(
+                        decision,
+                        TmlGuardDecision::InjectToken(_) | TmlGuardDecision::MaskSingleStep(_)
+                    ) {
+                        self.state = saved;
+                    }
+                    decision
+                } else {
+                    self.state = TmlGuardState::InBody {
+                        kind,
+                        has_visible: true,
+                    };
+                    TmlGuardDecision::Allow
+                }
+            }
+        }
     }
 }
 
@@ -407,6 +882,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn test_controls() -> Vec<(u32, String)> {
+        CONTROL_MARKERS
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i as u32 + 1, (*s).to_owned()))
+            .collect()
+    }
+
+    fn ctrl_id(controls: &[(u32, String)], marker: &str) -> u32 {
+        controls.iter().find(|(_, m)| m == marker).unwrap().0
+    }
+
     fn parser(start: OutputStart) -> TmlOutput {
         TmlOutput::new(
             OutputConfig {
@@ -414,11 +901,7 @@ mod tests {
                 start,
                 tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
             },
-            CONTROL_MARKERS
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (i as u32 + 1, (*s).to_owned()))
-                .collect(),
+            test_controls(),
         )
     }
 
@@ -587,12 +1070,8 @@ mod tests {
 
     #[test]
     fn prompt_tail_selects_the_parser_start() {
-        let controls: Vec<_> = CONTROL_MARKERS
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i as u32 + 1, (*s).to_owned()))
-            .collect();
-        let id = |marker: &str| controls.iter().find(|(_, m)| m == marker).unwrap().0;
+        let controls = test_controls();
+        let id = |marker: &str| ctrl_id(&controls, marker);
         for (tail, start) in [
             (vec![id(TEXT), 100, id(END)], OutputStart::RecipientFrame),
             (vec![id(END), id(TURN_END)], OutputStart::RecipientFrame),
@@ -639,5 +1118,384 @@ mod tests {
             .1,
             duplicate
         );
+    }
+
+    #[test]
+    fn repeated_invocation_marker_in_call_body_fails_immediately() {
+        let mut p = parser(OutputStart::RecipientFrame);
+        feed(&mut p, MODEL, false).unwrap();
+        p.push(Input::Text("Bash")).unwrap();
+        feed(&mut p, JSON_CALL, false).unwrap();
+        let error = feed(&mut p, JSON_CALL, false)
+            .err()
+            .expect("second JSON_CALL control token inside Body::Call must fail immediately");
+        assert!(error.to_string().contains("repeated invocation marker"), "{error}");
+
+        // Coalesced JSON_CALL + END in a single Input::Text chunk must also fail immediately.
+        let mut coalesced = parser(OutputStart::RecipientFrame);
+        feed(&mut coalesced, MODEL, false).unwrap();
+        coalesced.push(Input::Text("Bash")).unwrap();
+        feed(&mut coalesced, JSON_CALL, false).unwrap();
+        let controls = test_controls();
+        coalesced.push(Input::Token(ctrl_id(&controls, JSON_CALL))).unwrap();
+        coalesced.push(Input::Token(ctrl_id(&controls, END))).unwrap();
+        let coalesced_err = coalesced
+            .push(Input::Text(&format!("prefix 世界 {JSON_CALL}{END}")))
+            .err()
+            .expect("coalesced repeated JSON_CALL + END in one chunk must fail");
+        assert!(
+            coalesced_err.to_string().contains("repeated invocation marker"),
+            "{coalesced_err}"
+        );
+
+        // Literal marker text inside a JSON string argument remains escaped and valid.
+        let mut ok = parser(OutputStart::RecipientFrame);
+        feed(&mut ok, MODEL, false).unwrap();
+        ok.push(Input::Text("lookup")).unwrap();
+        feed(&mut ok, JSON_CALL, false).unwrap();
+        ok.push(Input::Text("{\"name\":\"lookup\",\"args\":{\"raw\":\"世界 "))
+            .unwrap();
+        ok.push(Input::Text("<|content_invoke_tool_json|>\"}}"))
+            .unwrap();
+        let events = feed(&mut ok, END, false).unwrap();
+        assert!(matches!(events.first(), Some(Event::ToolBegin { name, .. }) if name == "lookup"));
+    }
+
+    fn mask_allows(mask: &[i32], token: u32) -> bool {
+        let idx = token as usize;
+        ((mask[idx / 32] as u32) >> (idx % 32)) & 1 == 1
+    }
+
+    #[test]
+    fn frame_guard_catches_bash_header_when_no_tools_and_injects_text() {
+        let controls = test_controls();
+        let id = |m| ctrl_id(&controls, m);
+        let vocab = 128;
+        let mut guard = TmlFrameGuard::new(
+            OutputStart::RecipientFrame,
+            &controls,
+            &[id(TURN_END)],
+            vocab,
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(guard.check(id(MODEL)), TmlGuardDecision::Allow);
+        // Attempted thinking on frame 1 when effort=0 -> exact singleton InjectToken(TEXT).
+        assert_eq!(guard.check(id(THINK)), TmlGuardDecision::InjectToken(id(TEXT)));
+        guard.advance_injected(id(TEXT));
+        // Normal text preface + END + MODEL.
+        assert_eq!(guard.check(50), TmlGuardDecision::Allow);
+        assert_eq!(guard.check(51), TmlGuardDecision::Allow);
+        assert_eq!(guard.check(id(END)), TmlGuardDecision::Allow);
+        assert_eq!(guard.check(id(MODEL)), TmlGuardDecision::Allow);
+        // Hallucinated 'Bash' token (id 99) -> caught immediately before JSON_CALL!
+        assert_eq!(guard.check(99), TmlGuardDecision::InjectToken(id(TEXT)));
+        guard.advance_injected(id(TEXT));
+        assert_eq!(guard.check(52), TmlGuardDecision::Allow);
+        assert_eq!(guard.check(id(END)), TmlGuardDecision::Allow);
+        assert_eq!(guard.check(id(TURN_END)), TmlGuardDecision::Allow);
+    }
+
+    #[test]
+    fn frame_guard_masks_text_or_think_when_no_tools_and_thinking_allowed() {
+        let controls = test_controls();
+        let id = |m| ctrl_id(&controls, m);
+        let mut guard = TmlFrameGuard::new(
+            OutputStart::RecipientFrame,
+            &controls,
+            &[id(TURN_END)],
+            100,
+            false,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(guard.check(id(MODEL)), TmlGuardDecision::Allow);
+        match guard.check(77) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert_eq!(mask.len(), 100usize.div_ceil(32));
+                assert!(mask_allows(&mask, id(TEXT)));
+                assert!(mask_allows(&mask, id(THINK)));
+                assert!(!mask_allows(&mask, 77));
+                assert!(!mask_allows(&mask, id(JSON_CALL)));
+            }
+            other => panic!("expected MaskSingleStep, got {other:?}"),
+        }
+        // Masked GPU step returns TEXT; DFA advances cleanly.
+        assert_eq!(guard.check(id(TEXT)), TmlGuardDecision::Allow);
+        assert_eq!(guard.check(60), TmlGuardDecision::Allow);
+    }
+
+    #[test]
+    fn frame_guard_bans_thinking_and_repeated_invoke_when_tools_allowed() {
+        let controls = test_controls();
+        let id = |m| ctrl_id(&controls, m);
+        let vocab = 100;
+        let mut guard = TmlFrameGuard::new(
+            OutputStart::RecipientFrame,
+            &controls,
+            &[id(TURN_END)],
+            vocab,
+            true,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(guard.check(id(MODEL)), TmlGuardDecision::Allow);
+        // THINK forbidden even with tools enabled; TEXT and ordinary tool-name tokens stay allowed.
+        match guard.check(id(THINK)) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, id(THINK)));
+                assert!(!mask_allows(&mask, id(JSON_CALL)));
+                assert!(mask_allows(&mask, id(TEXT)));
+                assert!(mask_allows(&mask, 77)); // tool name token
+                // Padding bits above vocab_size must be zero.
+                let pad_bits = (mask[3] as u32) >> (vocab % 32);
+                assert_eq!(pad_bits, 0);
+            }
+            other => panic!("expected MaskSingleStep, got {other:?}"),
+        }
+        // Tool name + JSON_CALL allowed.
+        assert_eq!(guard.check(77), TmlGuardDecision::Allow);
+        assert_eq!(guard.check(id(JSON_CALL)), TmlGuardDecision::Allow);
+        // Second JSON_CALL inside Body::Call is caught and banned while '{' (token 88) stays allowed.
+        match guard.check(id(JSON_CALL)) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(!mask_allows(&mask, id(JSON_CALL)));
+                assert!(mask_allows(&mask, 88));
+                assert!(mask_allows(&mask, id(END)));
+            }
+            other => panic!("expected MaskSingleStep, got {other:?}"),
+        }
+        assert_eq!(guard.check(88), TmlGuardDecision::Allow);
+        assert_eq!(guard.check(id(END)), TmlGuardDecision::Allow);
+    }
+
+    #[test]
+    fn frame_guard_caps_empty_frame_spin_and_blocks_role_spoofing() {
+        let controls = test_controls();
+        let id = |m| ctrl_id(&controls, m);
+        let mut guard = TmlFrameGuard::new(
+            OutputStart::RecipientFrame,
+            &controls,
+            &[id(TURN_END)],
+            100,
+            false,
+            false,
+        )
+        .unwrap();
+
+        match guard.check(id(USER)) {
+            TmlGuardDecision::MaskSingleStep(mask) => {
+                assert!(mask_allows(&mask, id(MODEL)));
+                assert!(mask_allows(&mask, id(TURN_END)));
+                assert!(!mask_allows(&mask, id(USER)));
+            }
+            other => panic!("expected MaskSingleStep for USER role spoof, got {other:?}"),
+        }
+
+        for i in 0..TmlFrameGuard::MAX_EMPTY_FRAMES {
+            assert_eq!(guard.check(id(MODEL)), TmlGuardDecision::Allow);
+            assert_eq!(guard.check(id(TEXT)), TmlGuardDecision::Allow);
+            let decision = guard.check(id(END));
+            if i + 1 < TmlFrameGuard::MAX_EMPTY_FRAMES {
+                assert_eq!(decision, TmlGuardDecision::Allow);
+            } else {
+                assert_eq!(decision, TmlGuardDecision::Terminate);
+            }
+        }
+        assert_eq!(guard.state, TmlGuardState::Closed);
+        assert_eq!(guard.check(id(USER)), TmlGuardDecision::Allow);
+    }
+
+    #[test]
+    fn frame_guard_matches_tml_output_for_all_states_and_control_markers() {
+        let controls = test_controls();
+        let id = |m| ctrl_id(&controls, m);
+
+        // Regression test: when allow_tools == false, ModelHeaderStart must still allow
+        // other visible content markers (XML/IMAGE/TEXT_CALL/TOOL_ERROR) and BEGIN no-op,
+        // matching TmlOutput::drain, while still catching undeclared tool names and JSON_CALL.
+        for allow_thinking in [false, true] {
+            for marker in [TEXT, TEXT_CALL, TOOL_ERROR, XML, IMAGE] {
+                let mut guard = TmlFrameGuard::new(
+                    OutputStart::RecipientHeader,
+                    &controls,
+                    &[id(TURN_END)],
+                    128,
+                    false,
+                    allow_thinking,
+                )
+                .unwrap();
+                assert_eq!(
+                    guard.check(id(marker)),
+                    TmlGuardDecision::Allow,
+                    "ModelHeaderStart must allow {marker} when allow_tools=false"
+                );
+                assert_eq!(
+                    guard.state,
+                    TmlGuardState::InBody { kind: TmlGuardBody::Text, has_visible: false }
+                );
+                // Verify TmlOutput accepts the same sequence as visible content.
+                assert_eq!(
+                    run(OutputStart::RecipientHeader, &[marker, "ok", END], Termination::Eos).1,
+                    "ok"
+                );
+            }
+
+            let mut begin_guard = TmlFrameGuard::new(
+                OutputStart::RecipientHeader,
+                &controls,
+                &[id(TURN_END)],
+                128,
+                false,
+                allow_thinking,
+            )
+            .unwrap();
+            assert_eq!(begin_guard.check(id(BEGIN)), TmlGuardDecision::Allow);
+            assert_eq!(begin_guard.state, TmlGuardState::ModelHeaderStart);
+            assert_eq!(
+                run(OutputStart::RecipientHeader, &[BEGIN, TEXT, "ok", END], Termination::Eos).1,
+                "ok"
+            );
+        }
+
+        // Cross-check every guard state x control marker: any marker allowed by TmlFrameGuard
+        // must also be accepted without error by TmlOutput from the matching parser state.
+        let states: &[(OutputStart, &[&str])] = &[
+            (OutputStart::RecipientFrame, &[]),
+            (OutputStart::RecipientHeader, &[]),
+            (OutputStart::RecipientHeader, &["lookup"]),
+            (OutputStart::Content, &[]),
+            (OutputStart::Reasoning, &[]),
+            (OutputStart::ToolBody, &[]),
+        ];
+        for &(start, prefix) in states {
+            for marker in CONTROL_MARKERS {
+                let mut guard = TmlFrameGuard::new(
+                    start,
+                    &controls,
+                    &[id(TURN_END)],
+                    128,
+                    true,
+                    true,
+                )
+                .unwrap();
+                let mut out = parser(start);
+                for piece in prefix {
+                    assert_eq!(guard.check(77), TmlGuardDecision::Allow);
+                    out.push(Input::Text(piece)).unwrap();
+                }
+                if guard.check(id(marker)) == TmlGuardDecision::Allow {
+                    feed(&mut out, marker, false).unwrap_or_else(|e| {
+                        panic!("TmlOutput rejected guard-allowed {marker} from {start:?}/{prefix:?}: {e}")
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_guard_edge_cases_continue_body_unframed_rollback_and_long_headers() {
+        let controls = test_controls();
+        let id = |m| ctrl_id(&controls, m);
+
+        // Continue-final-message starts with has_visible=true, so an immediate END is not empty.
+        for start in [OutputStart::Content, OutputStart::Reasoning, OutputStart::ToolBody] {
+            let mut guard =
+                TmlFrameGuard::new(start, &controls, &[id(TURN_END)], 128, false, false).unwrap();
+            assert_eq!(guard.check(id(END)), TmlGuardDecision::Allow);
+            assert_eq!(guard.consecutive_empty_frames, 0);
+        }
+
+        // Unframed body rollback must preserve InBody::Unframed when an intervening control fails.
+        let mut unframed = TmlFrameGuard::new(
+            OutputStart::RecipientFrame,
+            &controls,
+            &[id(TURN_END)],
+            128,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(unframed.check(50), TmlGuardDecision::Allow);
+        let saved = unframed.state;
+        assert_eq!(
+            saved,
+            TmlGuardState::InBody { kind: TmlGuardBody::Unframed, has_visible: true }
+        );
+        assert_eq!(
+            unframed.check(id(THINK)),
+            TmlGuardDecision::InjectToken(id(TEXT))
+        );
+        assert_eq!(unframed.state, saved);
+
+        // Long model header (> 64 tokens) remains legal when allow_tools == true.
+        let mut long_hdr = TmlFrameGuard::new(
+            OutputStart::RecipientHeader,
+            &controls,
+            &[id(TURN_END)],
+            128,
+            true,
+            true,
+        )
+        .unwrap();
+        for _ in 0..80 {
+            assert_eq!(long_hdr.check(77), TmlGuardDecision::Allow);
+        }
+        assert_eq!(long_hdr.check(id(JSON_CALL)), TmlGuardDecision::Allow);
+
+        // Exceeding MAX_INTERVENTIONS transitions directly to Closed.
+        let mut capped = TmlFrameGuard::new(
+            OutputStart::RecipientHeader,
+            &controls,
+            &[id(TURN_END)],
+            128,
+            false,
+            false,
+        )
+        .unwrap();
+        for _ in 0..TmlFrameGuard::MAX_INTERVENTIONS {
+            assert_eq!(capped.check(99), TmlGuardDecision::InjectToken(id(TEXT)));
+        }
+        assert_eq!(capped.check(99), TmlGuardDecision::Terminate);
+        assert_eq!(capped.state, TmlGuardState::Closed);
+    }
+
+    #[test]
+    fn tml_output_protocol_stop_drops_unclosed_call_without_executing_or_leaking() {
+        // First emit a completed tool call, then open a second call that never closes
+        // before a guard ProtocolStop arrives: only the prior closed call executes.
+        let (reasoning, content, calls) = run(
+            OutputStart::RecipientFrame,
+            &[
+                MODEL,
+                "lookup",
+                JSON_CALL,
+                r#"{"name":"lookup","args":{"q":"a"}}"#,
+                END,
+                MODEL,
+                "lookup",
+                JSON_CALL,
+                r#"{"name":"lookup","args":{"q":"b"}}"#,
+            ],
+            Termination::ProtocolStop,
+        );
+        assert!(reasoning.is_empty());
+        assert!(content.is_empty(), "unclosed call must not leak as content: {content:?}");
+        assert_eq!(calls.len(), 1, "only the prior closed call may execute: {calls:?}");
+        assert_eq!(calls[0].0, "lookup");
+
+        // Truncated JSON inside an unclosed call is also dropped rather than leaked.
+        let (reasoning2, content2, calls2) = run(
+            OutputStart::RecipientFrame,
+            &[MODEL, "lookup", JSON_CALL, r#"{"name":"lookup","args":{"q":"#],
+            Termination::ProtocolStop,
+        );
+        assert!(reasoning2.is_empty());
+        assert!(content2.is_empty(), "truncated unclosed call must not leak: {content2:?}");
+        assert!(calls2.is_empty(), "truncated unclosed call must not execute: {calls2:?}");
     }
 }

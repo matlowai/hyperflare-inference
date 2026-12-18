@@ -28,6 +28,9 @@ use prost::Message;
 #[path = "export_cache_tests.rs"]
 mod cache_tests;
 
+#[path = "export_metadata.rs"]
+mod metadata;
+
 fn io(context: &str, error: std::io::Error) -> crate::Error {
     format!("{context}: {error}").into()
 }
@@ -441,7 +444,22 @@ pub fn publish(
     key: &ring::signature::Ed25519KeyPair,
     destination: Destination<'_>,
 ) -> Result<Published, crate::Error> {
-    publish_inner(request, key, destination, None)
+    publish_with(
+        request,
+        key,
+        destination,
+        &crate::startup::StartupProgress::stderr_rows(),
+    )
+}
+
+/// Publish one prepared core in the directory canonical form, reporting phases to `progress`.
+pub fn publish_with(
+    request: &PublishRequest,
+    key: &ring::signature::Ed25519KeyPair,
+    destination: Destination<'_>,
+    progress: &crate::startup::StartupProgress,
+) -> Result<Published, crate::Error> {
+    publish_inner(request, key, destination, None, progress)
 }
 
 /// Publish using immutable cached weight objects selected from a previous core.
@@ -460,7 +478,8 @@ pub fn publish_reusing_cached_weights(
             "weight reuse requires publication into the core cache",
         ));
     }
-    publish_inner(request, key, destination, Some(weights))
+    let progress = crate::startup::StartupProgress::stderr_rows();
+    publish_inner(request, key, destination, Some(weights), &progress)
 }
 
 fn publish_inner(
@@ -468,23 +487,24 @@ fn publish_inner(
     key: &ring::signature::Ed25519KeyPair,
     mut destination: Destination<'_>,
     weights: Option<&[crate::core::cache::PayloadObject]>,
+    progress: &crate::startup::StartupProgress,
 ) -> Result<Published, crate::Error> {
     if request.deployments.is_empty() {
         return Err(invalid(
             "published cores require at least one deployment",
         ));
     }
-    let progress = crate::startup::StartupProgress::stderr_rows();
     let preflight_phase = progress.phase("Validate core publication", None);
     preflight(request, &destination)?;
-    preflight_phase.finish(format!("{} deployments", request.deployments.len()));
-    let frontend_bytes = request.payloads.iter().map(|payload| payload.nbytes()).sum();
-    let frontend_phase = progress.phase("Verify frontend payloads", Some(frontend_bytes));
     let mut core = request.core.clone();
     core.format_version = schema::FORMAT_VERSION;
     core.core_id = request.core_id.to_vec();
     core.payloads.clear();
     core.deployments.clear();
+    metadata::preflight(request, &core)?;
+    preflight_phase.finish(format!("{} deployments", request.deployments.len()));
+    let frontend_bytes = request.payloads.iter().map(|payload| payload.nbytes()).sum();
+    let frontend_phase = progress.phase("Verify frontend payloads", Some(frontend_bytes));
 
     let mut catalog = schema::Catalog::new();
     let mut published: BTreeMap<PayloadId, PublishedPayload> = BTreeMap::new();
@@ -547,16 +567,11 @@ fn publish_inner(
         let mut body = deployment.body.clone();
         body.ranks.clear();
         body.payloads.clear();
+        let mut metadata_budget = metadata::RankBudget::default();
         for rank in &deployment.ranks {
             let mut rank_body = rank.body.clone();
             rank_body.resources.clear();
             rank_body.payloads.clear();
-            if rank.resources.windows(2).any(|pair| {
-                pair[0].kind == wire::ExecutableKind::Graph
-                    && pair[1].kind == wire::ExecutableKind::Cubin
-            }) {
-                return Err(invalid("rank resources must list cubins before graphs"));
-            }
             let executable_bytes = rank.resources.iter().map(|resource| resource.nbytes).sum();
             let executable_phase = progress.phase(
                 &format!("Compress and publish rank {} executables", rank.body.rank),
@@ -724,14 +739,15 @@ fn publish_inner(
             let ranks_count =
                 u32::try_from(deployment.ranks.len()).map_err(|_| invalid("too many ranks"))?;
             schema::validate_rank(&rank_body, ranks_count, &mut catalog, &mut resource_ids)?;
+            coalesce_initializers(&mut rank_body.initializers)?;
             if rank_body.compressed_prepared_weights.is_some()
                 && let Some(weights) = super::prepared_weights::catalog(&rank_body)?
             {
                 schema::validate_rank_prepared_weights(&rank_body, &weights)?;
             }
-            coalesce_initializers(&mut rank_body.initializers)?;
             super::prepared_weights::compact(&mut rank_body)?;
             let encoded = wire::RankBody::encode_to_vec(&rank_body);
+            metadata_budget.include(&body.deployment_id, &rank_body, encoded.len(), false)?;
             body.ranks.push(wire::RankCommitment {
                 rank: rank_body.rank,
                 body_digest: crate::core::protection::sha256(&encoded).to_vec(),
@@ -767,7 +783,7 @@ fn publish_inner(
         }
         data_phase.finish(data_result(payload_bytes, reused_bytes));
         let encoded = wire::DeploymentBody::encode_to_vec(&body);
-        schema::validate_deployment(&body, &mut catalog)?;
+        schema::validate_deployment(&core, &body, &mut catalog)?;
         core.deployments.push(wire::DeploymentCommitment {
             deployment_id: body.deployment_id.clone(),
             body_digest: crate::core::protection::sha256(&encoded).to_vec(),
@@ -1894,6 +1910,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn metadata_preflight_rejects_before_opening_sources_or_staging() {
+        use wire::ExecutableKind::{Cubin, Graph};
+        let root = scratch("metadata-preflight");
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[3; 32]).unwrap();
+        let resource = |kind, nbytes| PublishResource {
+            kind, nbytes, path: root.join("absent-executable"),
+        };
+        let rank = |rank, decoded_nbytes| PublishRank {
+            body: wire::RankBody {
+                rank, deployment_id: "device".into(),
+                compressed_prepared_weights: Some(wire::CompressedPreparedWeightCatalog {
+                    decoded_nbytes, zstd: vec![1],
+                }),
+                ..Default::default()
+            },
+            payloads: vec![], resources: vec![resource(Cubin, 32)],
+        };
+        let mut request = PublishRequest {
+            core: Default::default(), core_id: [1; 32], public_key: [2; 32],
+            accepted: "example".into(), no_weights: false,
+            payloads: vec![PublishPayload::from_path(wire::PayloadRole::Weights, "",
+                root.join("absent-frontend"), 0, 1, PayloadId::of(b"x"), Some("frontend.tokenizer".into()))],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody { deployment_id: "device".into(), ..Default::default() },
+                payloads: vec![], ranks: (0..9).map(|i| rank(i, 120 << 20)).collect(),
+            }],
+        };
+        let reject = |request: &PublishRequest, expected: &str| {
+            let err = publish(request, &key, Destination::Directory(&root)).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        };
+        reject(&request, "deployment device reconstructed rank metadata through rank 8");
+        request.deployments[0].ranks = vec![rank(0, schema::MAX_BODY as u64)];
+        reject(&request, "reconstructed rank body exceeds its limit");
+        request.deployments[0].ranks[0].body.compressed_prepared_weights = None;
+        request.deployments[0].ranks[0].resources = vec![resource(Graph, 1), resource(Cubin, 1)];
+        reject(&request, "cubins before graphs");
+        for nbytes in [0, (4 << 40) + 1] {
+            request.deployments[0].ranks[0].resources = vec![resource(Cubin, nbytes)];
+            reject(&request, "invalid executable decoded length");
+        }
+        request.deployments[0].ranks[0].resources = vec![resource(Cubin, 4 << 40), resource(Graph, 1)];
+        metadata::preflight(&request, &request.core).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[cfg(unix)]

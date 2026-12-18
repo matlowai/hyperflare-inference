@@ -11,6 +11,7 @@ use crate::{
     server::{
         inference::{Tool, ToolChoice},
         output::{Accumulator, Block, Change, ResponseOutput, drops_unfinished_call},
+        runtime::RequestTimings,
     },
 };
 use serde_json::{Value, json};
@@ -119,6 +120,22 @@ pub(crate) struct PromptUsage {
     pub tokens: usize,
     pub image_tokens: usize,
 }
+
+pub(super) fn duration_ms(start: Option<u64>, end: Option<u64>) -> f64 {
+    match (start, end) {
+        (Some(start), Some(end)) if end >= start => (end - start) as f64 / 1_000_000.0,
+        _ => 0.0,
+    }
+}
+
+pub(super) fn finite_ratio(numerator: f64, denominator: f64) -> f64 {
+    if !numerator.is_finite() || !denominator.is_finite() || denominator <= 0.0 {
+        return 0.0;
+    }
+    let value = numerator / denominator;
+    if value.is_finite() { value } else { 0.0 }
+}
+
 pub(crate) struct Encoder {
     logprob_format: Option<(crate::server::inference::LogprobOptions, std::sync::Arc<crate::frontend::Frontend>)>,
     logprob_entries: Vec<Vec<crate::server::logprobs::Formatted>>,
@@ -142,20 +159,24 @@ pub(crate) struct Encoder {
     tools: Vec<Tool>,
     tool_choice: ToolChoice,
     parallel_tool_calls: bool,
-    pub tool_limit_reached: bool,
+    tool_limit_reached: Vec<bool>,
     tool_grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
     strict_validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
     pending_strict_calls: Vec<Option<(usize, String, Option<String>, String)>>,
     prompts: Vec<PromptUsage>,
     choices_per_prompt: usize,
     usage: Vec<Usage>,
+    timings: Vec<RequestTimings>,
+    suppress_timings: bool,
     reasons: Vec<Option<&'static str>>,
     stop: Option<String>,
     sequence: u64,
     metadata: Value,
     responses_tools: Value,
     text_format: Option<Value>,
+    completed_items: usize,
     incomplete_item: Option<usize>,
+    previous_response_id: Option<String>,
 }
 impl Encoder {
     pub fn new(
@@ -195,6 +216,8 @@ impl Encoder {
                 .collect(),
             outputs: (0..choices).map(|_| ResponseOutput::default()).collect(),
             usage: vec![Usage::default(); choices],
+            timings: vec![RequestTimings::default(); choices],
+            suppress_timings: false,
             reasons: vec![None; choices],
             id,
             model,
@@ -202,7 +225,7 @@ impl Encoder {
             tools,
             tool_choice,
             parallel_tool_calls,
-            tool_limit_reached: false,
+            tool_limit_reached: vec![false; choices],
             tool_grammars: Default::default(),
             strict_validators: Default::default(),
             pending_strict_calls: vec![None; choices],
@@ -215,8 +238,46 @@ impl Encoder {
             metadata,
             responses_tools,
             text_format: None,
+            completed_items: 0,
             incomplete_item: None,
+            previous_response_id: None,
         }
+    }
+    pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
+        self.previous_response_id = previous_response_id;
+    }
+    pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
+        use crate::server::inference::{Message, Part, Role};
+        let mut parts = Vec::new();
+        for block in &self.outputs[0].blocks {
+            match block {
+                Block::Text(text) => parts.push(Part::Text(text.clone())),
+                Block::Reasoning(text) => parts.push(Part::Reasoning(text.clone())),
+                Block::Tool {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    let parsed = serde_json::from_str::<Value>(arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
+                    let is_custom = self.tool(name).is_some_and(|t| t.custom);
+                    parts.push(Part::ToolCall {
+                        id: Some(id.clone()),
+                        name: name.clone(),
+                        arguments: parsed,
+                        arguments_source: (!is_custom).then(|| arguments.clone()),
+                    });
+                }
+            }
+        }
+        (!parts.is_empty()).then_some(Message {
+            role: Role::Assistant,
+            parts,
+            phase: None,
+        })
     }
     pub fn set_text_format(&mut self, format: Option<Value>) {
         self.text_format = format;
@@ -298,6 +359,14 @@ impl Encoder {
             prompt.tokens = tokens;
         }
     }
+
+    pub fn report_timings(&mut self, index: usize, timings: RequestTimings) {
+        self.timings[index] = timings;
+    }
+
+    pub fn finished_with_tool_calls(&self, index: usize) -> bool {
+        self.reasons[index] == Some("tool_calls")
+    }
     /// Record how many of a choice's generated tokens the output pipeline
     /// published as reasoning. The count is absolute, so streaming usage can
     /// refresh it with the decoder's running total on every chunk.
@@ -323,9 +392,19 @@ impl Encoder {
         }
         Frame::json(data)
     }
+    pub fn tool_limit_reached(&self, index: usize) -> bool {
+        self.tool_limit_reached[index]
+    }
+    #[cfg(test)]
+    pub(super) fn set_tool_limit_reached(&mut self, index: usize, reached: bool) {
+        self.tool_limit_reached[index] = reached;
+    }
+    pub fn start_choice(&self, index: usize) -> Frame {
+        self.chunk(index, json!({"role":"assistant","content":""}), Value::Null)
+    }
     pub fn start(&mut self) -> Vec<Frame> {
         match self.protocol {
-            Protocol::Chat => vec![self.chunk(0, json!({"role":"assistant","content":""}), Value::Null)],
+            Protocol::Chat => vec![self.start_choice(0)],
             Protocol::Completions => vec![],
             Protocol::Messages => {
                 let mut message = self.response();
@@ -350,6 +429,7 @@ impl Encoder {
         format!("item_{}_{index}", self.id)
     }
     fn item(&self, index: usize, complete: bool) -> Value {
+        let complete = complete || index < self.completed_items;
         let status = if self.incomplete_item == Some(index) {
             "incomplete"
         } else if complete {
@@ -534,6 +614,11 @@ impl Encoder {
                     "response.output_item.done",
                     json!({"output_index":i,"item":item}),
                 ));
+                // A later response.failed must retain completed items. Count them
+                // only after custom tool validation, not when the block closes.
+                if self.incomplete_item != Some(i) {
+                    self.completed_items = i + 1;
+                }
             }
             _ => {}
         }
@@ -543,7 +628,7 @@ impl Encoder {
         let mut frames = vec![];
         let mut content_logprobs = Vec::new();
         for event in events {
-            if self.tool_limit_reached {
+            if self.tool_limit_reached[index] {
                 break;
             }
             if matches!(self.tool_choice, ToolChoice::Named(_))
@@ -591,7 +676,7 @@ impl Encoder {
                     return Err("tool call began before the pending strict call ended".into());
                 }
                 if !self.parallel_tool_calls && self.outputs[index].has_tools() {
-                    self.tool_limit_reached = true;
+                    self.tool_limit_reached[index] = true;
                     break;
                 }
                 if let ToolChoice::Named(selected) = &self.tool_choice {
@@ -675,6 +760,12 @@ impl Encoder {
         }
         Ok(frames)
     }
+    pub fn finish_warmup(&mut self) -> Vec<Frame> {
+        self.reasons[0] = Some("stop");
+        self.usage[0] = Usage::default();
+        let response = self.response();
+        vec![self.named("response.completed", json!({"response": response}))]
+    }
     pub fn finish(
         &mut self,
         index: usize,
@@ -683,13 +774,18 @@ impl Encoder {
         cached: u64,
         stop: Option<String>,
     ) -> Result<Vec<Frame>> {
-        let cause = if self.tool_limit_reached { Termination::Cancelled } else { cause };
+        let execution_error = cause == Termination::ExecutionError;
+        let tool_limit = self.tool_limit_reached[index];
+        let cause = if tool_limit { Termination::Cancelled } else { cause };
+        if execution_error || (!tool_limit && cause == Termination::Cancelled) {
+            self.suppress_timings = true;
+        }
         if let Some((_, name, _, _)) = self.pending_strict_calls[index].take()
             && cause == Termination::Eos
         {
             return Err(format!("incomplete strict tool call {name:?} at end of generation").into());
         }
-        let stop = if self.tool_limit_reached { None } else { stop };
+        let stop = if tool_limit { None } else { stop };
         let mut frames = vec![];
         if self.protocol == Protocol::Chat {
             if drops_unfinished_call(cause) {
@@ -780,23 +876,70 @@ impl Encoder {
                     ));
                 }
             }
+            // The final payload precedes [DONE] or message_stop. Responses has no sentinel.
+            if let Some(timings) = self.timings_value()
+                && let Some(frame) = frames.iter_mut().rev().find(|frame| {
+                    !frame.done && frame.event.as_deref() != Some("message_stop")
+                })
+            {
+                frame.data["timings"] = timings;
+            }
         }
         Ok(frames)
     }
+
+    pub(crate) fn cached_tokens(&self) -> u64 {
+        // Prompt usage counts each input once even with n > 1. Use its first
+        // choice's admission lookup, independent of completion order or reuse
+        // by later siblings after that choice has published a checkpoint.
+        self.usage
+            .iter()
+            .step_by(self.choices_per_prompt)
+            .map(|u| u.cached)
+            .sum()
+    }
+
+    fn timings_value(&self) -> Option<Value> {
+        if self.suppress_timings || self.prompts.len() != 1 || self.usage.len() != 1 {
+            return None;
+        }
+        let timing = self.timings[0];
+        if timing.first_step_ns.is_none() || timing.first_token_ns.is_none() {
+            return None;
+        }
+        let prompt_tokens = self.prompts[0].tokens as u64;
+        let cache_n = self.usage[0].cached;
+        let prompt_n = prompt_tokens.saturating_sub(cache_n);
+        let predicted_n = u64::from(self.usage[0].generated);
+        let intervals = predicted_n.saturating_sub(1);
+        let prompt_ms = duration_ms(timing.first_step_ns, timing.first_token_ns);
+        let predicted_ms = duration_ms(timing.first_token_ns, timing.last_token_ns);
+        let offered = timing.offered_drafts;
+        let accepted = timing.accepted_drafts;
+        let mut value = json!({
+            "cache_n": cache_n,
+            "prompt_n": prompt_n,
+            "prompt_ms": prompt_ms,
+            "prompt_per_token_ms": finite_ratio(prompt_ms, prompt_n as f64),
+            "prompt_per_second": finite_ratio(prompt_n as f64 * 1000.0, prompt_ms),
+            "predicted_n": predicted_n,
+            "predicted_ms": predicted_ms,
+            "predicted_per_token_ms": finite_ratio(predicted_ms, intervals as f64),
+            "predicted_per_second": finite_ratio(intervals as f64 * 1000.0, predicted_ms),
+        });
+        if offered > 0 {
+            value["draft_n"] = json!(offered);
+            value["draft_n_accepted"] = json!(accepted);
+        }
+        Some(value)
+    }
+
     pub fn usage_value(&self) -> Value {
         let prompt_tokens: usize = self.prompts.iter().map(|p| p.tokens).sum();
         let image_tokens: usize = self.prompts.iter().map(|p| p.image_tokens).sum();
         let generated: u64 = self.usage.iter().map(|u| u.generated as u64).sum();
         let reasoning: u64 = self.usage.iter().map(|u| u.reasoning as u64).sum();
-        // Prompt usage counts each input once even with n > 1. Use its first
-        // choice's admission lookup, independent of completion order or reuse
-        // by later siblings after that choice has published a checkpoint.
-        let cached: u64 = self
-            .usage
-            .iter()
-            .step_by(self.choices_per_prompt)
-            .map(|u| u.cached)
-            .sum();
+        let cached = self.cached_tokens();
         match self.protocol {
             Protocol::Chat | Protocol::Completions => {
                 let mut details = json!({"cached_tokens":cached});
@@ -820,10 +963,21 @@ impl Encoder {
     pub fn response(&self) -> Value {
         match self.protocol {
             Protocol::Chat => {
-                let mut response = json!({"id":self.id,"object":"chat.completion","created":self.created,"model":self.model,"choices":[{"index":0,"message":self.chats[0].message(),"finish_reason":self.reasons[0]}],"usage":self.usage_value()});
-                if self.logprob_format.is_some() {
-                    response["choices"][0]["logprobs"] = crate::server::logprobs::chat(&self.logprob_entries[0]);
-                }
+                let choices: Vec<Value> = (0..self.chats.len())
+                    .map(|i| {
+                        let mut choice = json!({
+                            "index": i,
+                            "message": self.chats[i].message(),
+                            "finish_reason": self.reasons[i],
+                        });
+                        if self.logprob_format.is_some() {
+                            choice["logprobs"] =
+                                crate::server::logprobs::chat(&self.logprob_entries[i]);
+                        }
+                        choice
+                    })
+                    .collect();
+                let mut response = json!({"id":self.id,"object":"chat.completion","created":self.created,"model":self.model,"choices":choices,"usage":self.usage_value()});
                 if self.prompt_format.is_some() { response["prompt_logprobs"] = json!(self.prompt_values[0]); }
                 response
             }
@@ -861,11 +1015,20 @@ impl Encoder {
                     .text_format
                     .clone()
                     .unwrap_or_else(|| json!({"type": "text"}));
-                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
+                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
             }
         }
     }
+    pub fn complete_response(&self) -> Value {
+        let mut response = self.response();
+        if let Some(timings) = self.timings_value() {
+            response["timings"] = timings;
+        }
+        response
+    }
+
     pub fn failure(&mut self, error: &crate::Error) -> Frame {
+        self.suppress_timings = true;
         let body = self.protocol.failure(error);
         match self.protocol {
             Protocol::Messages => Frame::named("error", body),

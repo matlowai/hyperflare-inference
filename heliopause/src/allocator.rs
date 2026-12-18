@@ -492,7 +492,9 @@ extern "C" fn flare_core_initialize_window(
                     device,
                 ),
             )?;
-            let gpudirect_rdma = gpudirect != 0 && integrated == 0;
+            // Windows (WDDM) reports GPU_DIRECT_RDMA_SUPPORTED on discrete GPUs, but cannot map
+            // virtual-memory allocations created with the RDMA-capable flag.
+            let gpudirect_rdma = gpudirect != 0 && integrated == 0 && !cfg!(windows);
             driver.check(
                 "cuMemGetAllocationGranularity",
                 (driver.granularity)(&mut granularity, &properties(device, gpudirect_rdma), 0),
@@ -519,7 +521,7 @@ extern "C" fn flare_core_initialize_window(
             // out-of-range fixed addresses can hang even when D3DKMT width lookup fails.
             let mut held_host: Option<(u64, usize)> = None;
             let (host_reserved, host_error, host_base, host_extent) = if !cfg!(windows) && host_vmm {
-                match host::host_numa_properties(&driver, device) {
+                match host::host_vmm_properties(&driver, device) {
                     Ok(Some((_, host_granularity))) => {
                         let host_align = granularity.max(host_granularity);
                         let plan = HostWindowPlan {
@@ -601,7 +603,7 @@ extern "C" fn flare_core_initialize_window(
             driver,
             device,
             granularity,
-            gpudirect: gpudirect != 0 && integrated == 0,
+            gpudirect: gpudirect != 0 && integrated == 0 && !cfg!(windows),
             host_vmm,
             host_reserved,
             host_error,

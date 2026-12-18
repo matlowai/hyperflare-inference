@@ -235,6 +235,33 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                 .map(|value| value.extract::<usize>()).transpose()?.unwrap_or(0),
             prefill_capacity: field!(graph, "prefill_capacity", usize),
             estimated_duration_ns: field!(graph, "estimated_duration_ns", u64),
+            output_bindings: match graph.get_item("output_bindings") {
+                Ok(bindings) if !bindings.is_none() => {
+                    let mut parsed = Vec::new();
+                    for item in bindings.try_iter()? {
+                        let item = item?;
+                        parsed.push(helios_core::execution::OutputReadback {
+                            buffer_name: field!(item, "buffer_name", String),
+                            rank_zero_only: item
+                                .get_item("rank_zero_only")
+                                .ok()
+                                .filter(|v| !v.is_none())
+                                .map(|v| v.extract::<bool>())
+                                .transpose()?
+                                .unwrap_or(false),
+                        });
+                    }
+                    parsed
+                }
+                _ => Vec::new(),
+            },
+            grammar_delivery: graph
+                .get_item("grammar_delivery")
+                .ok()
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract::<bool>())
+                .transpose()?
+                .unwrap_or(false),
             input_bindings,
             tuned_bindings,
         });
@@ -323,24 +350,89 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => {}
         Err(error) => return Err(error),
     }
-    Ok(ExecutionManifest {
-        collectives: None,
-        engram: crate::embedding_tables::binding(value)?,
-        cache: None,
-        offload: None,
-        abi_version: field!(value, "abi_version", u32),
-        completion_token_capacity: helios_core::execution::resolve_completion_token_capacity(match value.get_item("completion_token_capacity") {
+    let context = field!(value, "context", usize);
+    let device = field!(value, "device", i32);
+    let max_active = field!(value, "max_active", usize);
+    let completion_token_capacity = helios_core::execution::resolve_completion_token_capacity(
+        match value.get_item("completion_token_capacity") {
             Ok(value) => value.extract::<u32>()?,
             Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => 0,
             Err(error) => return Err(error),
-        }),
-        context: field!(value, "context", usize),
-        device: field!(value, "device", i32),
-        max_active: field!(value, "max_active", usize),
+        },
+    );
+    let grammar_delivery = match value.get_item("grammar_delivery") {
+        Ok(gd) if !gd.is_none() => {
+            let desc = helios_core::grammar_delivery::Descriptor {
+                mailbox_buffer: field!(gd, "mailbox_buffer", String),
+                row_mask_index_buffer: field!(gd, "row_mask_index_buffer", String),
+                masks_buffer: field!(gd, "masks_buffer", String),
+                ready_event: field!(gd, "ready_event", String),
+                max_packed_rows: field!(gd, "max_packed_rows", usize),
+                mask_words: field!(gd, "mask_words", usize),
+                commit_token_capacity: field!(gd, "commit_token_capacity", usize),
+                readiness_interval: match gd.get_item("readiness_interval") {
+                    Ok(v) if !v.is_none() => Some(v.extract::<usize>()?),
+                    Ok(_) => None,
+                    Err(error)
+                        if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(error),
+                },
+            };
+            let request_capacity = max_active.checked_next_power_of_two().ok_or_else(|| {
+                PyValueError::new_err("max_active overflow while sizing grammar delivery")
+            })?;
+            desc.validate(request_capacity, completion_token_capacity)
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            let event = match gd.get_item("ready_event_handle") {
+                Ok(v) if !v.is_none() => v.extract::<usize>()?,
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "grammar_delivery requires ready_event_handle for in-process execution",
+                    ));
+                }
+            };
+            if event == 0 {
+                return Err(PyValueError::new_err(
+                    "grammar_delivery ready_event_handle must be nonzero",
+                ));
+            }
+            let controller = helios_core::grammar_delivery::Controller::new(
+                desc,
+                request_capacity,
+                completion_token_capacity,
+                context,
+                device,
+            )
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            Some(helios_core::grammar_delivery::Binding { controller, event })
+        }
+        Ok(_) => None,
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => None,
+        Err(error) => return Err(error),
+    };
+    Ok(ExecutionManifest {
+        collectives: None,
+        async_transfers: None,
+        engram: crate::embedding_tables::binding(value)?,
+        grammar_delivery,
+        cache: None,
+        offload: None,
+        abi_version: field!(value, "abi_version", u32),
+        completion_token_capacity,
+        context,
+        device,
+        max_active,
         input_frame_bytes: field!(value, "input_frame_bytes", usize),
         buffers,
         graphs,
+        async_transfer_channels: 0,
+        queued_upload_module: None,
         peer_copy_graphs: Vec::new(),
+        video_outputs: Vec::new(),
+        audio_output_graphs: Vec::new(),
         tuning_graphs,
         persistent_workers,
     })
@@ -386,22 +478,40 @@ fn reject_in_process_persistent_worker(manifest: &ExecutionManifest) -> PyResult
     Ok(())
 }
 
+fn bind_contract_outputs(
+    manifest: &mut ExecutionManifest,
+    contract_json: Option<&str>,
+) -> PyResult<()> {
+    let Some(contract_json) = contract_json else {
+        return Ok(());
+    };
+    let contract: crate::model::PreparedContract = serde_json::from_str(contract_json)
+        .map_err(|error| PyValueError::new_err(format!("invalid prepared storage contract: {error}")))?;
+    manifest
+        .bind_video_outputs(&contract)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    manifest.bind_audio_outputs(&contract);
+    Ok(())
+}
+
 #[pymethods]
 impl PreparedGraphExecutor {
     #[new]
-    #[pyo3(signature = (owner, manifest, *, peer_fds=None))]
+    #[pyo3(signature = (owner, manifest, *, peer_fds=None, contract_json=None))]
     fn new(
         py: Python<'_>,
         owner: Py<PyAny>,
         manifest: &Bound<'_, PyAny>,
         peer_fds: Option<Vec<i32>>,
+        contract_json: Option<&str>,
     ) -> PyResult<Self> {
         if owner.bind(py).is_none() {
             return Err(PyValueError::new_err(
                 "owner must retain prepared execution resources",
             ));
         }
-        let manifest = execution_manifest(manifest)?;
+        let mut manifest = execution_manifest(manifest)?;
+        bind_contract_outputs(&mut manifest, contract_json)?;
         manifest
             .validate()
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -535,6 +645,7 @@ fn rank_socket(_fd: i32) -> PyResult<crate::execution::RankStream> {
 }
 
 #[pyfunction]
+#[pyo3(signature = (owner, manifest, socket_fd, rank, world, *, contract_json=None))]
 fn serve_tensor_parallel_rank(
     py: Python<'_>,
     owner: Py<PyAny>,
@@ -542,13 +653,15 @@ fn serve_tensor_parallel_rank(
     socket_fd: i32,
     rank: usize,
     world: usize,
+    contract_json: Option<&str>,
 ) -> PyResult<()> {
     if owner.bind(py).is_none() {
         return Err(PyValueError::new_err(
             "owner must retain prepared rank resources",
         ));
     }
-    let manifest = execution_manifest(manifest)?;
+    let mut manifest = execution_manifest(manifest)?;
+    bind_contract_outputs(&mut manifest, contract_json)?;
     manifest
         .validate()
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -679,6 +792,7 @@ fn flare_heliopause(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(memory_inventory, module)?)?;
     module.add_function(wrap_pyfunction!(roce_devices, module)?)?;
     module.add_function(wrap_pyfunction!(roce_gid_index, module)?)?;
+    crate::roce::register(module)?;
     module.add_function(wrap_pyfunction!(serve_tensor_parallel_rank, module)?)?;
     #[cfg(target_os = "linux")]
     module.add_function(wrap_pyfunction!(bind_parent_lifetime, module)?)?;
@@ -702,6 +816,20 @@ fn memory_inventory(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> 
     Ok(result)
 }
 
+/// The RoCE devices native serving opens on this host: those `devices` names when it names any,
+/// otherwise every eligible device. A named device that cannot serve is an error naming it.
+#[cfg(target_os = "linux")]
+fn discover_roce(
+    devices: Option<Vec<String>>,
+) -> PyResult<crate::execution::roce_fabric::Fabric> {
+    let selection = crate::execution::roce_fabric::Selection {
+        devices: devices.unwrap_or_default(),
+        ..Default::default()
+    };
+    crate::execution::roce_fabric::discover(&selection)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+}
+
 /// The first selected RoCE device's GID index by the rule native serving uses: each active device
 /// prefers index 3 when it has a RoCEv2 IPv4 GID there, otherwise its own lowest RoCEv2 IPv4 GID
 /// index. Prefer `roce_devices` when HCAs on the host may have distinct GID indices.
@@ -709,33 +837,34 @@ fn memory_inventory(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> 
 fn roce_gid_index() -> PyResult<u32> {
     #[cfg(target_os = "linux")]
     {
-        crate::execution::roce_fabric::discover()
-            .map(|fabric| fabric.gid_index())
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        discover_roce(None).map(|fabric| fabric.gid_index())
     }
     #[cfg(not(target_os = "linux"))]
     Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
 }
 
 /// This host's discovered RoCE devices and their per-device RoCEv2 IPv4 GID indices, in the same
-/// name-sorted order as native serving discovery.
+/// name-sorted order as native serving discovery. `devices`, the host's `[roce] devices`
+/// configuration, restricts discovery to the devices it names, as native serving does.
 #[pyfunction]
-fn roce_devices() -> PyResult<Vec<(String, u32)>> {
+#[pyo3(signature = (devices=None))]
+fn roce_devices(devices: Option<Vec<String>>) -> PyResult<Vec<(String, u32)>> {
     #[cfg(target_os = "linux")]
     {
-        crate::execution::roce_fabric::discover()
-            .map(|fabric| {
-                fabric
-                    .endpoints
-                    .into_iter()
-                    .zip(fabric.gid_indices)
-                    .map(|(endpoint, gid_index)| (endpoint.name, gid_index))
-                    .collect()
-            })
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        discover_roce(devices).map(|fabric| {
+            fabric
+                .endpoints
+                .into_iter()
+                .zip(fabric.gid_indices)
+                .map(|(endpoint, gid_index)| (endpoint.name, gid_index))
+                .collect()
+        })
     }
     #[cfg(not(target_os = "linux"))]
-    Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
+    {
+        let _ = devices;
+        Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
+    }
 }
 
 #[cfg(test)]
@@ -916,6 +1045,162 @@ mod binding_tests {
             assert!(oob_err.is_instance_of::<PyValueError>(py));
         });
     }
+
+    #[test]
+    fn bind_contract_outputs_populates_audio_output_graphs_for_peer_ranks() {
+        use helios_core::model::contract::{
+            AudioInputCapabilities, CacheContract, FrontendContract, GraphContract, GraphOperation,
+            OutputBinding, OutputKind, PreparedContract,
+        };
+        use helios_core::model::VisionCapabilities;
+
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "flare_heliopause").unwrap();
+            flare_heliopause(&module).unwrap();
+            let manifest = py
+                .eval(
+                    c"dict(
+                        abi_version=6,
+                        completion_token_capacity=8,
+                        context=0x1234,
+                        device=0,
+                        max_active=4,
+                        input_frame_bytes=16,
+                        buffers=[
+                            dict(name='frame_index', address=0x10000, nbytes=4, dtype='int32', shape=[1], strides=[1]),
+                            dict(name='submission_sequence', address=0x20000, nbytes=8, dtype='int64', shape=[1], strides=[1]),
+                            dict(name='completion_records', address=0x30000, nbytes=2*4*24*8, dtype='int64', shape=[2, 4, 24], strides=[96, 24, 1]),
+                            dict(name='audio_pcm', address=0x40000, nbytes=4*1*64*4, dtype='float32', shape=[4, 1, 64], strides=[64, 64, 1]),
+                        ],
+                        graphs=[
+                            dict(
+                                name='decode',
+                                kind='decode',
+                                sampling_mode='general',
+                                handle=101,
+                                batch_capacity=4,
+                                token_capacity=1,
+                                prefill_capacity=0,
+                                confidence_width=0,
+                                estimated_duration_ns=0,
+                                input_bindings=[
+                                    dict(buffer_name='frame_index', host_offset=0, nbytes=4),
+                                    dict(buffer_name='submission_sequence', host_offset=8, nbytes=8),
+                                ],
+                                output_bindings=[
+                                    dict(buffer_name='audio_pcm', rank_zero_only=True),
+                                ],
+                                tuned_bindings=[],
+                            )
+                        ],
+                        tuning_graphs=[],
+                        persistent_workers=[],
+                    )",
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            let contract = PreparedContract {
+                version: 1,
+                vocabulary: 32,
+                input_vocabulary: 32,
+                vision: VisionCapabilities::disabled(),
+                cache: CacheContract {
+                    codec_layout: None,
+                    page_tokens: 16,
+                    regions: vec![],
+                    page_tables: vec![],
+                },
+                graphs: vec![GraphContract {
+                    graph: "decode".into(),
+                    kind: GraphOperation::Decode,
+                    inputs: vec![],
+                    state: vec![],
+                    state_rows_per_request: 1,
+                    draft_cursor: None,
+                    embedding_tables: vec![],
+                    pending_token: None,
+                    tuned_bindings: vec![],
+                    outputs: vec![OutputBinding {
+                        buffer: "audio_pcm".into(),
+                        kind: OutputKind::AudioPcmF32,
+                        rate_hz: 24_000,
+                        default_variant: true,
+                    }],
+                }],
+                frontend: FrontendContract {
+                    tools: None,
+                    reasoning: None,
+                    image_preparation: None,
+                    image_layout: None,
+                    rejected_tokens: vec![],
+                    position_dimensions: 1,
+                    assistant_marker: String::new(),
+                    message_end_markers: vec![],
+                    prefix_boundary: None,
+                    image_tokens: None,
+                    speech: None,
+                },
+                core_parameters: vec![],
+                iteration_bounds: None,
+                audio_input: AudioInputCapabilities::default(),
+            };
+            let contract_json = serde_json::to_string(&contract).unwrap();
+
+            let mut parsed = execution_manifest(&manifest).unwrap();
+            assert!(!parsed.allows_audio_output_samples(0));
+            bind_contract_outputs(&mut parsed, Some(&contract_json)).unwrap();
+            parsed.validate().unwrap();
+            assert!(parsed.allows_audio_output_samples(0));
+
+            // Invalid contract_json is rejected before socket or CUDA setup on both entry points.
+            let owner = py.eval(c"object()", None, None).unwrap();
+            let kwargs = pyo3::types::PyDict::new(py);
+            kwargs.set_item("contract_json", "not-json").unwrap();
+            let rank_err = module
+                .getattr("serve_tensor_parallel_rank")
+                .unwrap()
+                .call((&owner, &manifest, -1, 1usize, 2usize), Some(&kwargs))
+                .unwrap_err();
+            assert!(rank_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                rank_err
+                    .to_string()
+                    .contains("invalid prepared storage contract"),
+                "unexpected serve_tensor_parallel_rank error: {rank_err}"
+            );
+
+            let exec_err = module
+                .getattr("GraphExecutor")
+                .unwrap()
+                .call((&owner, &manifest), Some(&kwargs))
+                .unwrap_err();
+            assert!(exec_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                exec_err
+                    .to_string()
+                    .contains("invalid prepared storage contract"),
+                "unexpected GraphExecutor error: {exec_err}"
+            );
+
+            // Valid contract_json passes binding + validation and reaches socket validation.
+            kwargs.set_item("contract_json", &contract_json).unwrap();
+            let sock_err = module
+                .getattr("serve_tensor_parallel_rank")
+                .unwrap()
+                .call((&owner, &manifest, -1, 1usize, 2usize), Some(&kwargs))
+                .unwrap_err();
+            assert!(sock_err.is_instance_of::<PyValueError>(py));
+            assert!(
+                sock_err
+                    .to_string()
+                    .contains("rank socket descriptor must be nonnegative"),
+                "expected socket validation after binding contract outputs, got: {sock_err}"
+            );
+        });
+    }
 }
 
 #[cfg(all(feature = "server", feature = "qualification"))]
@@ -951,9 +1236,14 @@ impl NativeServer {
                     .collect::<PyResult<Vec<_>>>()
             })
             .transpose()?;
+        let mut manifest = manifest;
         let bootstrap = py
             .detach(|| crate::server::Bootstrap::load(config_json, &manifest))
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        manifest
+            .bind_video_outputs(&bootstrap.model.contract)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        manifest.bind_audio_outputs(&bootstrap.model.contract);
         let server = match py.detach(|| {
             // SAFETY: The prepared owner retains every captured allocation and
             // handle and relinquishes external mutation during native execution.

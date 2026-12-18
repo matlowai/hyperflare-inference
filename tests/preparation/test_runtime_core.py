@@ -87,6 +87,23 @@ def test_invalid_serving_metadata_fails_before_cuda_or_weight_copy(tmp_path, gra
 
 @pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires explicit CUDA test opt-in")
 def test_native_graph_export_preserves_construction_order_across_branches(tmp_path):
+    assert os.environ.get("CUDA_VISIBLE_DEVICES"), "assign CUDA_VISIBLE_DEVICES before running GPU tests"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; "
+            "from tests.preparation.test_runtime_core import check_native_graph_export_construction_order; "
+            "check_native_graph_export_construction_order(Path(sys.argv[1]))",
+            str(tmp_path),
+        ],
+        check=True,
+        timeout=120,
+        cwd=Path(__file__).resolve().parents[2],
+    )
+
+
+def check_native_graph_export_construction_order(tmp_path):
     import ctypes as C
     from types import SimpleNamespace
 
@@ -97,10 +114,9 @@ def test_native_graph_export_preserves_construction_order_across_branches(tmp_pa
     from ignition.preparation import runtime_core_pb2 as proto
     from ignition.preparation.runtime_core import Allocation, RuntimeCore, _Cuda
 
-    assert os.environ.get("CUDA_VISIBLE_DEVICES"), "assign CUDA_VISIBLE_DEVICES before running GPU tests"
-    data = torch.zeros(256, dtype=torch.uint8, device="cuda:0")
     cuda = _Cuda()
     with ModuleImages() as images:
+        data = torch.zeros(256, dtype=torch.uint8, device="cuda:0")
         data.add_(1)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph(keep_graph=True)
@@ -409,3 +425,56 @@ def test_captured_shared_memory_exceeds_function_allowance(tmp_path):
         "captured_shared_memory_exceeding_function_allowance_replays", "--", "--ignored",
     ], check=True, cwd=root, timeout=180,
         env={**os.environ, "FLARE_SHARED_MEMORY_TEST_CORE": str(tmp_path)})
+
+
+def test_runtime_core_pb2_batch_mem_op_round_trip():
+    from ignition.preparation import runtime_core_pb2 as pb
+
+    node = pb.Node(
+        batch_mem_op=pb.BatchMemOp(
+            ops=[
+                pb.BatchMemOpEntry(
+                    operation=1,
+                    address=pb.Reference(allocation="flag32", offset=0),
+                    value=7,
+                    flags=1 | (1 << 30),
+                ),
+                pb.BatchMemOpEntry(
+                    operation=2,
+                    address=pb.Reference(allocation="flag32", offset=4),
+                    value=0xCAFE_BABE,
+                    flags=1,
+                ),
+                pb.BatchMemOpEntry(operation=3, value=0, flags=0),
+                pb.BatchMemOpEntry(
+                    operation=4,
+                    address=pb.Reference(allocation="flag64", offset=8),
+                    value=0x0123_4567_89AB_CDEF,
+                    flags=3,
+                ),
+                pb.BatchMemOpEntry(
+                    operation=5,
+                    address=pb.Reference(allocation="flag64", offset=16),
+                    value=0xFEDC_BA98_7654_3210,
+                    flags=1,
+                ),
+                pb.BatchMemOpEntry(operation=6, value=0, flags=1),
+            ],
+            flags=0,
+        )
+    )
+    decoded = pb.Node()
+    decoded.ParseFromString(node.SerializeToString())
+    assert decoded.WhichOneof("operation") == "batch_mem_op"
+    assert decoded.batch_mem_op.flags == 0
+    assert [(op.operation, op.address.allocation, op.address.offset, op.value, op.flags)
+            for op in decoded.batch_mem_op.ops] == [
+        (1, "flag32", 0, 7, 1 | (1 << 30)),
+        (2, "flag32", 4, 0xCAFE_BABE, 1),
+        (3, "", 0, 0, 0),
+        (4, "flag64", 8, 0x0123_4567_89AB_CDEF, 3),
+        (5, "flag64", 16, 0xFEDC_BA98_7654_3210, 1),
+        (6, "", 0, 0, 1),
+    ]
+    assert not decoded.batch_mem_op.ops[2].HasField("address")
+    assert not decoded.batch_mem_op.ops[5].HasField("address")

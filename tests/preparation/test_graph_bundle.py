@@ -38,6 +38,23 @@ def test_invalid_identity_rejected_before_cuda_import(arguments):
         bundle(**arguments)
 
 
+def test_rank_bundle_keeps_its_recipe_architectures_after_capture():
+    from ignition.preparation.graphs import capture_capabilities
+    from ignition.planning import SUPPORTED_CAPABILITIES
+
+    with capture_capabilities(SUPPORTED_CAPABILITIES):
+        ordinary = bundle()
+        with capture_capabilities(((8, 9),)):
+            ada = bundle()
+        another = bundle()
+    for prepared in (ordinary, another):
+        with pytest.raises(ValueError, match="CUDA device 0 is SM89"):
+            prepared._validate_device((8, 9))
+    ada._validate_device((8, 9))
+    with pytest.raises(ValueError, match="CUDA device 0 is SM120"):
+        ada._validate_device((12, 0))
+
+
 def test_registration_metadata_is_copied_and_read_only():
     graphs = {"decode": object(), "prefill": object()}
     buffers = {"state": object()}

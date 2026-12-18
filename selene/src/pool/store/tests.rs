@@ -45,6 +45,7 @@ struct LocalState {
     fetches: Vec<(HostHit, InboundTicket)>,
     events: Vec<StoreEvent>,
     reject_fetch: bool,
+    fetch_busy: bool,
     pinned: Vec<(Tier, PrefixKey)>,
     refuse_pin: Option<ExportRefusal>,
     announced: bool,
@@ -90,6 +91,10 @@ impl HostStore for FakeLocal {
         let mut state = self.0.lock().unwrap();
         state.stored.push(checkpoint.key);
         Ok(state.store_outcome.unwrap_or(StoreOutcome::Queued))
+    }
+
+    fn can_fetch(&self, _: &HostHit) -> bool {
+        !self.0.lock().unwrap().fetch_busy
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -615,6 +620,50 @@ fn a_source_without_headroom_is_skipped_on_the_next_lookup() {
     });
     assert_eq!(fetched(&rig.poll()), [(rig.key(1600), false)]);
     assert!(rig.lookup().is_none());
+}
+
+#[test]
+fn inbound_counts_follow_a_pool_restore_through_local_fallback() {
+    use crate::{memory::MemoryStore, slab::SlabPool, testing::SimulatedGpu};
+
+    let rig = rig();
+    let (copier, _) = SimulatedGpu::shared_mapped(&[geometry(PT, &[("k", 4096)], 4096)]).unwrap();
+    let slots = SlabPool::new(4096, 8, 0).unwrap();
+    let memory = MemoryStore::new(identity().model, slots, copier).unwrap();
+    let mut store = PooledStore::new(memory, rig.store.pool.clone(), identity(), &layout());
+    let mut checkpoint = rig.publication(PT);
+    checkpoint.bucket = rig.history.bucket_at(PT).unwrap();
+    assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+    let mut events = Vec::new();
+    store.poll(&mut events).unwrap();
+
+    // Prefer a neighbouring GPU over the local DRAM copy of the same endpoint.
+    let mut candidate = rig.candidate(Level::NeighbourGpu, 1, 0, 0, &[PT], 0);
+    candidate.tier = Tier::Gpu;
+    let refused = (candidate.source.clone(), candidate.tier);
+    rig.answer(vec![candidate]);
+    let lookup = store.begin_lookup(&rig.history, 0);
+    let hit = store
+        .lookup_for(lookup.as_ref(), &rig.history, 0, u64::MAX)
+        .unwrap();
+    assert!(hit.pooled);
+    let ticket = rig.ticket(&hit);
+    store.fetch(hit, ticket).unwrap();
+    let counts = |s: &dyn HostStore| (s.stats().inbound_in_flight, s.inbound_in_flight());
+    let pooled = counts(&store);
+
+    rig.pool.lock().unwrap().events.push(PoolEvent::Fetched {
+        id: 1,
+        result: Err(failure(refused, true)),
+        excluded_wait: Duration::ZERO,
+    });
+    store.poll(&mut events).unwrap();
+    assert!(fetched(&events).is_empty());
+    let local = counts(&store);
+    store.poll(&mut events).unwrap();
+    assert_eq!(fetched(&events), [(checkpoint.key, true)]);
+    assert_eq!([pooled, local, counts(&store)], [(1, 1), (1, 1), (0, 0)]);
+    store.close().unwrap();
 }
 
 #[test]
@@ -1891,7 +1940,7 @@ fn poll_suppresses_small_rate_recovery_policy_updates_until_threshold() {
 }
 
 #[test]
-fn pool_spill_policy_uses_active_rates_while_lookup_and_stats_keep_wall_rates() {
+fn pool_admission_and_spill_use_active_rates_while_stats_keep_wall_rates() {
     let mut rig = rig_with(Ranking::default());
     rig.answer(vec![rig.candidate(Level::HostNvme, 1, 0, 0, &[800], 0)]);
     let hit = rig.lookup().unwrap();
@@ -1919,19 +1968,22 @@ fn pool_spill_policy_uses_active_rates_while_lookup_and_stats_keep_wall_rates() 
         wall_nvme <= expected_wall_ceiling,
         "wall pool_inbound_rates[HostNvme] ({wall_nvme}) lost wall-clock wait"
     );
-    rig.answer(vec![rig.candidate(Level::HostNvme, 1, 0, 0, &[800], 0)]);
-    let contended_hit = rig.lookup().unwrap();
-    assert!(
-        contended_hit.estimated_seconds >= 0.150,
-        "PooledStore::lookup must keep wall-clock rate pricing: estimated={}s",
-        contended_hit.estimated_seconds
-    );
 
-    // Write-side `pool_spill_policy` uses `active_rates` (~1 ms active -> >> wall rate).
+    // Online lookup pricing and write-side `pool_spill_policy` both use `active_rates`
+    // (~1 ms active -> >> wall rate) so copier-gate contention does not trigger false refusals.
     let active_nvme = rig.store.active_rates.rates()[2];
     assert!(
         active_nvme > wall_nvme * 20.0,
         "active HostNvme rate ({active_nvme}) should stay well above contended wall rate ({wall_nvme})"
+    );
+    rig.answer(vec![rig.candidate(Level::HostNvme, 1, 0, 0, &[800], 0)]);
+    let contended_hit = rig.lookup().unwrap();
+    assert!(
+        crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+        "PooledStore::lookup must price with active_rates: estimated={}s (active_nvme={}, wall_nvme={})",
+        contended_hit.estimated_seconds,
+        active_nvme,
+        wall_nvme
     );
     let policy = rig
         .local
@@ -1947,6 +1999,32 @@ fn pool_spill_policy_uses_active_rates_while_lookup_and_stats_keep_wall_rates() 
         policy.level == Level::HostNvme
             && (policy.rate_bytes_per_sec - active_nvme).abs() <= active_nvme * 0.01,
         "pool_spill_policy ({policy:?}) should track active_rates ({active_nvme}), not wall ({wall_nvme})"
+    );
+
+    // Genuinely slow pool transfers (zero excluded_wait) still degrade active_rates and reject.
+    for fetch_id in 2..=4u64 {
+        rig.answer(vec![rig.candidate(Level::HostNvme, 1, 0, 0, &[800], 0)]);
+        let h = rig.lookup().unwrap();
+        let t = rig.ticket(&h);
+        rig.store.fetch(h, t).unwrap();
+        rig.store
+            .restores
+            .get_mut(&rig.key(800))
+            .unwrap()
+            .started = Instant::now() - Duration::from_millis(200);
+        rig.pool.lock().unwrap().events.push(PoolEvent::Fetched {
+            id: fetch_id,
+            result: Ok(bytes),
+            excluded_wait: Duration::ZERO,
+        });
+        assert_eq!(fetched(&rig.poll()), [(rig.key(800), true)]);
+    }
+    rig.answer(vec![rig.candidate(Level::HostNvme, 1, 0, 0, &[800], 0)]);
+    let slow_hit = rig.lookup().unwrap();
+    assert!(
+        !crate::worth_restore(slow_hit.estimated_seconds, 0.100),
+        "genuine slow pool transfer must still fail worth_restore: estimated={}s",
+        slow_hit.estimated_seconds
     );
 }
 
@@ -2062,4 +2140,25 @@ fn shutdown_drain_parks_in_wait_events_and_wakes_on_delayed_put() {
         elapsed < Duration::from_secs(2),
         "delayed put wakeups should finish promptly (elapsed={elapsed:?})"
     );
+}
+
+#[test]
+fn can_fetch_delegates_local_hits_and_allows_planned_pool_hits() {
+    let mut rig = rig();
+    rig.ready(true);
+    rig.local_hit(3 * PT, Tier::Nvme);
+    let local_hit = rig.lookup().unwrap();
+    assert!(!local_hit.pooled);
+    rig.local.0.lock().unwrap().fetch_busy = true;
+    assert!(!rig.store.can_fetch(&local_hit));
+    rig.local.0.lock().unwrap().fetch_busy = false;
+    assert!(rig.store.can_fetch(&local_hit));
+
+    // A planned remote pool hit remains fetchable even when local disk slots are full.
+    rig.local.0.lock().unwrap().hit = None;
+    rig.answer(vec![rig.candidate(Level::NeighbourGpu, 2, 0, 0, &[5 * PT], 10)]);
+    let pool_hit = rig.lookup().unwrap();
+    assert!(pool_hit.pooled);
+    rig.local.0.lock().unwrap().fetch_busy = true;
+    assert!(rig.store.can_fetch(&pool_hit));
 }

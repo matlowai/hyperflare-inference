@@ -42,10 +42,30 @@ pub fn join_peer(
     rank: usize,
     world: usize,
 ) -> Result<Option<Service>> {
+    join_peer_with_codecs(store, gpu_cubins, copy_gate, None, stream, rank, world)
+}
+
+pub fn join_peer_with_codecs(
+    store: Option<&Shared>,
+    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    gpu_codecs: Option<&super::GpuCodecSleepHandle>,
+    stream: &mut RankStream,
+    rank: usize,
+    world: usize,
+) -> Result<Option<Service>> {
+    let copiers = match gpu_codecs {
+        Some(codecs) => super::transfer::Copiers::with_shared_gpu_codecs(
+            gpu_cubins,
+            codecs.shared(),
+            copy_gate,
+        ),
+        None => super::transfer::Copiers::with_gate(gpu_cubins, copy_gate),
+    };
     Ok(flare_selene::offload::sharded::join_peer(
         store,
         rank,
-        &super::transfer::Copiers::with_gate(gpu_cubins, copy_gate),
+        &copiers,
         |record| Ok(rendezvous::exchange_record(stream, record, world)?),
     )?)
 }

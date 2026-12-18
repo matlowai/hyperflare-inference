@@ -17,7 +17,7 @@ pub use crate::execution::WorkerState;
 use crate::execution::{PersistentWorkerControl, PersistentWorkerSnapshot};
 
 use super::driver::{
-    CU_DEV_RESOURCE_TYPE_SM, CU_DEV_SM_RESOURCE_GROUP_BACKFILL,
+    CU_DEV_RESOURCE_TYPE_INVALID, CU_DEV_RESOURCE_TYPE_SM, CU_DEV_SM_RESOURCE_GROUP_BACKFILL,
     CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE, CU_GREEN_CTX_DEFAULT_STREAM,
     CU_STREAM_NON_BLOCKING, CUDA_ERROR_NOT_READY, DevResource, DevSmResource,
     DevSmResourceGroupParams, Driver, Handle,
@@ -102,6 +102,11 @@ pub(super) struct GreenContextPartition {
     pub(super) codec_sm_count: u32,
     pub(super) compute_sm_count: u32,
     pub(super) compute_coscheduled_alignment: u32,
+    /// True when created via CUDA 13.1+ `cuDevSmResourceSplit` (where
+    /// `compute_coscheduled_alignment` reflects the requested `coscheduled_sm_count`),
+    /// false when created via CUDA 13.0 `cuDevSmResourceSplitByCount` (where
+    /// `cuGreenCtxGetDevResource` may report TPC re-split granularity rather than max cluster size).
+    pub(super) structured_split: bool,
 }
 
 // SAFETY: CUDA green contexts and streams may be transferred across threads while owned by
@@ -121,6 +126,7 @@ struct SmSplitPlan {
     baseline_coscheduled: u32,
     min_compute_coscheduled: u32,
     min_compute_sms: u32,
+    max_cluster_size: u32,
     required_compute_sms: u32,
 }
 
@@ -264,6 +270,7 @@ fn plan_sm_split(
         baseline_coscheduled: coscheduled,
         min_compute_coscheduled: required_compute_coscheduled,
         min_compute_sms,
+        max_cluster_size,
         required_compute_sms,
     })
 }
@@ -300,9 +307,246 @@ fn plan_split_by_count(
     Ok((compute_target, reserved_sms, flags))
 }
 
+/// Validate structured `cuDevSmResourceSplit` output groups against the planned worker, codec,
+/// compute SM floor, cluster SM bound, and co-scheduled alignment requirements.
+fn validate_structured_split_groups(
+    plan: &SmSplitPlan,
+    device_sm_info: DevSmResource,
+    groups: &[DevResource],
+    group_params: &[DevSmResourceGroupParams],
+) -> Result<(Option<DevResource>, Option<DevResource>, DevResource)> {
+    let suffix = plan.request.cpu_codec_hint();
+    if let Some(idx) = plan.worker_index {
+        let worker_split = groups[idx]
+            .sm()
+            .ok_or_else(|| invalid("worker SM split did not return an SM resource"))?;
+        if worker_split.sm_count < group_params[idx].sm_count {
+            return Err(invalid(format!(
+                "SM split for persistent worker ({} requested out of {}) returned {} SMs",
+                group_params[idx].sm_count, device_sm_info.sm_count, worker_split.sm_count
+            )));
+        }
+    }
+    if let Some(idx) = plan.codec_index {
+        let codec_split = groups[idx]
+            .sm()
+            .ok_or_else(|| invalid("codec SM split did not return an SM resource"))?;
+        if codec_split.sm_count < group_params[idx].sm_count {
+            return Err(invalid(format!(
+                "SM split for GPU codec ({} requested out of {}) returned {} SMs{suffix}",
+                group_params[idx].sm_count, device_sm_info.sm_count, codec_split.sm_count
+            )));
+        }
+    }
+    let compute_split = groups[plan.compute_index]
+        .sm()
+        .ok_or_else(|| invalid("compute SM split did not return an SM resource"))?;
+    validate_compute_sm_and_cluster_floor(
+        compute_split.sm_count,
+        Some(device_sm_info.sm_count),
+        plan.min_compute_sms,
+        plan.max_cluster_size,
+        suffix,
+    )?;
+    if compute_split.sm_coscheduled_alignment < plan.min_compute_coscheduled {
+        return Err(invalid(format!(
+            "compute SM partition co-scheduled alignment {} is below required {}{suffix}",
+            compute_split.sm_coscheduled_alignment, plan.min_compute_coscheduled
+        )));
+    }
+    Ok((
+        plan.worker_index.map(|idx| groups[idx]),
+        plan.codec_index.map(|idx| groups[idx]),
+        groups[plan.compute_index],
+    ))
+}
+
+fn validate_compute_sm_and_cluster_floor(
+    sm_count: u32,
+    total_device_sms: Option<u32>,
+    min_compute_sms: u32,
+    max_cluster_size: u32,
+    suffix: &str,
+) -> Result<()> {
+    let required_min = min_compute_sms.max(1);
+    if sm_count < required_min {
+        return Err(match total_device_sms {
+            Some(total) => invalid(format!(
+                "SM split left {sm_count} compute SMs out of {total}, below required minimum {required_min}{suffix}"
+            )),
+            None => invalid(format!(
+                "compute green context partition has {sm_count} SMs, below required minimum {required_min}{suffix}"
+            )),
+        });
+    }
+    if max_cluster_size > sm_count {
+        return Err(match total_device_sms {
+            Some(total) => invalid(format!(
+                "SM split left {sm_count} compute SMs out of {total}, below required cluster size {max_cluster_size}{suffix}"
+            )),
+            None => invalid(format!(
+                "compute green context partition has {sm_count} SMs, below required cluster size {max_cluster_size}{suffix}"
+            )),
+        });
+    }
+    Ok(())
+}
+
+enum CountSplitError {
+    Geometry(Error),
+    NonGeometry(Error),
+}
+
+/// Select `(compute_out, remainder_out)` from `cuDevSmResourceSplitByCount`.
+///
+/// Always prefers the maximal aligned `compute_target` across `flag_attempts` without sacrificing
+/// compute SMs when a valid split succeeds at `compute_target`. Only when `plan.max_cluster_size > 1`
+/// and every flag attempt at `compute_target` fails due to a geometry or remainder shortfall (for
+/// example, `MAX_POTENTIAL_CLUSTER_SIZE` rounding `compute_target` upward to the full device and
+/// leaving insufficient remainder SMs) does this probe a single bounded step-down
+/// (`compute_target - baseline_coscheduled`), validating returned `compute_sm.sm_count` against
+/// `min_compute_sms` and `max_cluster_size` so upward CUDA rounding (such as requesting 32 and
+/// receiving 36) remains eligible without unbounded SM loss.
+fn choose_split_by_count(
+    device_sm_info: DevSmResource,
+    plan: &SmSplitPlan,
+    compute_target: u32,
+    reserved_sms: u32,
+    flag_attempts: &[c_uint],
+    mut invoke: impl FnMut(
+        c_uint,
+        u32,
+    )
+        -> std::result::Result<(c_uint, DevResource, DevResource), (c_int, Error)>,
+) -> Result<(DevResource, DevResource)> {
+    let suffix = plan.request.cpu_codec_hint();
+
+    let mut try_target =
+        |target: u32| -> std::result::Result<(DevResource, DevResource), CountSplitError> {
+            let mut geometry_error: Option<Error> = None;
+            let mut non_geometry_error: Option<Error> = None;
+            for &flags in flag_attempts {
+                let (nb_groups, compute_out, remainder_out) = match invoke(flags, target) {
+                    Ok(out) => out,
+                    Err((status, err)) => {
+                        if matches!(
+                            status,
+                            super::driver::CUDA_ERROR_INVALID_VALUE
+                                | super::driver::CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION
+                        ) {
+                            geometry_error.get_or_insert(err);
+                        } else {
+                            non_geometry_error.get_or_insert(err);
+                        }
+                        continue;
+                    }
+                };
+                if nb_groups == 0 {
+                    geometry_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "cuDevSmResourceSplitByCount returned 0 compute groups (expected 1){suffix}"
+                        ))
+                    });
+                    continue;
+                }
+                if nb_groups != 1 {
+                    non_geometry_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "cuDevSmResourceSplitByCount returned {nb_groups} compute groups (expected 1){suffix}"
+                        ))
+                    });
+                    continue;
+                }
+                let Some(compute_sm) = compute_out.sm() else {
+                    non_geometry_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "compute SM split did not return an SM resource{suffix}"
+                        ))
+                    });
+                    continue;
+                };
+                let rem_sm_count = if let Some(rem_sm) = remainder_out.sm() {
+                    rem_sm.sm_count
+                } else if remainder_out.kind == CU_DEV_RESOURCE_TYPE_INVALID && reserved_sms > 0 {
+                    // Per CUDA's cuDevSmResourceSplitByCount contract, consuming all input SMs
+                    // writes CU_DEV_RESOURCE_TYPE_INVALID (0) into `remaining`; treat that as
+                    // zero remaining SMs so geometry/remainder shortfalls still reach Pass-2
+                    // bounded step-down.
+                    0
+                } else {
+                    non_geometry_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "SM split remainder did not return an SM resource{suffix}"
+                        ))
+                    });
+                    continue;
+                };
+                if let Err(err) = validate_compute_sm_and_cluster_floor(
+                    compute_sm.sm_count,
+                    Some(device_sm_info.sm_count),
+                    plan.min_compute_sms,
+                    plan.max_cluster_size,
+                    suffix,
+                ) {
+                    geometry_error.get_or_insert(err);
+                    continue;
+                }
+                if rem_sm_count < reserved_sms {
+                    geometry_error.get_or_insert_with(|| {
+                        invalid(format!(
+                            "SM split remainder ({rem_sm_count} SMs) is below reserved {reserved_sms} SMs{suffix}"
+                        ))
+                    });
+                    continue;
+                }
+                return Ok((compute_out, remainder_out));
+            }
+            if let Some(err) = non_geometry_error {
+                return Err(CountSplitError::NonGeometry(err));
+            }
+            Err(match geometry_error {
+                Some(err) => CountSplitError::Geometry(err),
+                None => CountSplitError::NonGeometry(invalid(format!(
+                    "cuDevSmResourceSplitByCount could not partition SMs{suffix}"
+                ))),
+            })
+        };
+
+    // Pass 1: try the maximal aligned compute target first.
+    let primary_error = match try_target(compute_target) {
+        Ok(split) => return Ok(split),
+        Err(CountSplitError::NonGeometry(err)) => return Err(err),
+        Err(CountSplitError::Geometry(err)) => err,
+    };
+
+    // Pass 2: for clustered cores only, if the maximal target failed across all flag attempts due
+    // to a geometry/remainder shortfall, probe one bounded step-down
+    // (`compute_target - baseline_coscheduled`) so upward driver rounding under
+    // `MAX_POTENTIAL_CLUSTER_SIZE` can still leave the reserved remainder without silently
+    // shedding arbitrary compute SMs. Preserve `primary_error` if the retry also fails.
+    if plan.max_cluster_size > 1
+        && let Some(stepped_target) = compute_target.checked_sub(plan.baseline_coscheduled)
+        && stepped_target > 0
+        && let Ok(split) = try_target(stepped_target)
+    {
+        return Ok(split);
+    }
+
+    Err(primary_error)
+}
+
 /// Validate the actual SM geometry reported by `cuGreenCtxGetDevResource` for the compute
 /// green context without inflating or overriding driver-reported alignment.
-fn validate_actual_compute_partition(
+///
+/// For structured splits (`cuDevSmResourceSplit`, CUDA 13.1+), `sm_coscheduled_alignment` is
+/// enforced strictly against `required_compute_coscheduled`. For count-based splits
+/// (`cuDevSmResourceSplitByCount`, CUDA 13.0 / R580), `cuGreenCtxGetDevResource` can report
+/// TPC re-split granularity (such as `2` on GB10), which does not by itself establish the green
+/// context's maximum launchable cluster limit. This validates non-zero alignment and
+/// `sm_count >= max_cluster_size` and defers cluster-width validation to fail-closed per-kernel
+/// `cuOccupancyMaxPotentialClusterSize` and
+/// `cuOccupancyMaxActiveClusters` checks in `prepare_graphs`.
+pub(super) fn validate_actual_compute_partition(
     actual_compute_sm: DevSmResource,
     required_min_compute_sms: u32,
     required_compute_coscheduled: u32,
@@ -311,13 +555,13 @@ fn validate_actual_compute_partition(
     request: PartitionRequest,
 ) -> Result<()> {
     let suffix = request.cpu_codec_hint();
-    if actual_compute_sm.sm_count == 0 || actual_compute_sm.sm_count < required_min_compute_sms {
-        return Err(invalid(format!(
-            "compute green context partition has {} SMs, below required minimum {}{suffix}",
-            actual_compute_sm.sm_count,
-            required_min_compute_sms.max(1)
-        )));
-    }
+    validate_compute_sm_and_cluster_floor(
+        actual_compute_sm.sm_count,
+        None,
+        required_min_compute_sms,
+        max_cluster_size,
+        suffix,
+    )?;
     if structured_split {
         if actual_compute_sm.sm_coscheduled_alignment < required_compute_coscheduled {
             return Err(invalid(format!(
@@ -325,13 +569,9 @@ fn validate_actual_compute_partition(
                 actual_compute_sm.sm_coscheduled_alignment
             )));
         }
-    } else if actual_compute_sm.sm_coscheduled_alignment == 0
-        || (max_cluster_size > 1 && actual_compute_sm.sm_coscheduled_alignment < max_cluster_size)
-    {
+    } else if actual_compute_sm.sm_coscheduled_alignment == 0 {
         return Err(invalid(format!(
-            "compute green context partition returned co-scheduled alignment {}, below required cluster size {}{suffix}",
-            actual_compute_sm.sm_coscheduled_alignment,
-            max_cluster_size.max(1)
+            "compute green context partition returned zero co-scheduled alignment{suffix}"
         )));
     }
     Ok(())
@@ -354,7 +594,237 @@ fn split_sm_groups(
     (status, active)
 }
 
+#[cfg(test)]
+fn preflight_structured_split(
+    device_sm_info: DevSmResource,
+    request: PartitionRequest,
+    min_compute_sms: u32,
+    max_cluster_size: u32,
+    mut invoke_split: impl FnMut(&mut [DevResource], &mut [DevSmResourceGroupParams]) -> c_int,
+    mut check_status: impl FnMut(c_int) -> Result<()>,
+) -> Result<()> {
+    let plan = plan_sm_split(device_sm_info, request, min_compute_sms, max_cluster_size)?;
+    let group_count = plan.primary.len();
+    let mut groups = vec![DevResource::zeroed(); group_count];
+    let (status, group_params) = split_sm_groups(&plan, |params| {
+        groups.fill(DevResource::zeroed());
+        invoke_split(&mut groups, params)
+    });
+    check_status(status)?;
+    let _ = validate_structured_split_groups(&plan, device_sm_info, &groups, &group_params)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn preflight_count_split(
+    device_sm_info: DevSmResource,
+    request: PartitionRequest,
+    min_compute_sms: u32,
+    max_cluster_size: u32,
+    invoke_split: impl FnMut(
+        c_uint,
+        u32,
+    )
+        -> std::result::Result<(c_uint, DevResource, DevResource), (c_int, Error)>,
+) -> Result<()> {
+    let plan = plan_sm_split(device_sm_info, request, min_compute_sms, max_cluster_size)?;
+    let (compute_target, reserved_sms, flag_attempts) = plan_split_by_count(device_sm_info, &plan)?;
+    let _ = choose_split_by_count(
+        device_sm_info,
+        &plan,
+        compute_target,
+        reserved_sms,
+        flag_attempts,
+        invoke_split,
+    )?;
+    Ok(())
+}
+
+fn require_green_ctx(
+    driver: &Driver,
+    request: PartitionRequest,
+) -> Result<&super::driver::GreenCtxDriver> {
+    driver.green_ctx.as_ref().ok_or_else(|| {
+        if request.worker_sms().is_some() {
+            invalid("persistent worker requires CUDA driver Green Context APIs")
+        } else {
+            invalid(format!(
+                "GPU prefix-cache compression requires CUDA driver Green Context APIs{CPU_CODEC_HINT}"
+            ))
+        }
+    })
+}
+
+type SplitByCountFn = unsafe extern "C" fn(
+    *mut DevResource,
+    *mut c_uint,
+    *const DevResource,
+    *mut DevResource,
+    c_uint,
+    u32,
+) -> c_int;
+
+enum InitialSmSplit {
+    Structured {
+        worker: Option<DevResource>,
+        codec: Option<DevResource>,
+        compute: DevResource,
+    },
+    Count {
+        compute: DevResource,
+        remainder: DevResource,
+        split_by_count: SplitByCountFn,
+    },
+}
+
+unsafe fn split_initial_sm_resources(
+    driver: &Driver,
+    gc: &super::driver::GreenCtxDriver,
+    device: i32,
+    request: PartitionRequest,
+    min_compute_sms: u32,
+    max_cluster_size: u32,
+    prefer_structured_split: bool,
+) -> Result<(DevSmResource, SmSplitPlan, InitialSmSplit)> {
+    // SAFETY: Output structs satisfy cuda.h contracts; neither `cuDeviceGetDevResource` nor
+    // SM resource split calls allocate GPU memory or create CUDA contexts.
+    unsafe {
+        let mut device_sm = DevResource::zeroed();
+        driver.check(
+            "cuDeviceGetDevResource(SM)",
+            (gc.device_get_dev_resource)(device, &mut device_sm, CU_DEV_RESOURCE_TYPE_SM),
+        )?;
+        let device_sm_info = device_sm
+            .sm()
+            .ok_or_else(|| invalid("device did not report an SM resource"))?;
+        let plan = plan_sm_split(device_sm_info, request, min_compute_sms, max_cluster_size)?;
+        let suffix = request.cpu_codec_hint();
+        if let Some(split_structured) = gc.dev_sm_resource_split.filter(|_| prefer_structured_split)
+        {
+            let group_count = plan.primary.len();
+            let mut groups = vec![DevResource::zeroed(); group_count];
+            let (status, group_params) = split_sm_groups(&plan, |params| {
+                groups.fill(DevResource::zeroed());
+                split_structured(
+                    groups.as_mut_ptr(),
+                    group_count as u32,
+                    &device_sm,
+                    null_mut(),
+                    0,
+                    params.as_mut_ptr(),
+                )
+            });
+            driver.check("cuDevSmResourceSplit", status)?;
+            let (worker, codec, compute) =
+                validate_structured_split_groups(&plan, device_sm_info, &groups, &group_params)?;
+            Ok((
+                device_sm_info,
+                plan,
+                InitialSmSplit::Structured {
+                    worker,
+                    codec,
+                    compute,
+                },
+            ))
+        } else if let Some(split_by_count) = gc.dev_sm_resource_split_by_count {
+            let (compute_target, reserved_sms, flag_attempts) =
+                plan_split_by_count(device_sm_info, &plan)?;
+            let (compute, remainder) = choose_split_by_count(
+                device_sm_info,
+                &plan,
+                compute_target,
+                reserved_sms,
+                flag_attempts,
+                |flags, target| {
+                    let mut compute_out = DevResource::zeroed();
+                    let mut remainder_out = DevResource::zeroed();
+                    let mut nb_groups: c_uint = 1;
+                    let status = split_by_count(
+                        &mut compute_out,
+                        &mut nb_groups,
+                        &device_sm,
+                        &mut remainder_out,
+                        flags,
+                        target,
+                    );
+                    if status != 0 {
+                        let err = driver
+                            .check("cuDevSmResourceSplitByCount(compute)", status)
+                            .unwrap_err();
+                        return Err((status, err));
+                    }
+                    Ok((nb_groups, compute_out, remainder_out))
+                },
+            )?;
+            Ok((
+                device_sm_info,
+                plan,
+                InitialSmSplit::Count {
+                    compute,
+                    remainder,
+                    split_by_count,
+                },
+            ))
+        } else {
+            Err(invalid(format!(
+                "CUDA driver exports neither cuDevSmResourceSplit nor cuDevSmResourceSplitByCount{suffix}"
+            )))
+        }
+    }
+}
+
 impl GreenContextPartition {
+    /// Preflight initial SM-partition feasibility against `cuDeviceGetDevResource` before model
+    /// memory allocation and weight loading, without creating green contexts or reserving VA.
+    ///
+    /// On CUDA 13.1+ structured splits (`cuDevSmResourceSplit`), this validates the complete
+    /// planned 2-way or 3-way SM split. On CUDA 13.0 count-based splits
+    /// (`cuDevSmResourceSplitByCount`), this validates the initial compute/remainder split;
+    /// created green-context geometry (`cuGreenCtxGetDevResource`), three-way remainder
+    /// re-splitting through a temporary green context, and per-kernel cluster occupancy checks
+    /// run after fixed-VA reservations in `prepare_kernels` and `prepare_graphs`.
+    pub(super) unsafe fn preflight(
+        driver: &Driver,
+        device: i32,
+        request: PartitionRequest,
+        min_compute_sms: u32,
+        max_cluster_size: u32,
+    ) -> Result<()> {
+        unsafe {
+            Self::preflight_with_strategy(
+                driver,
+                device,
+                request,
+                min_compute_sms,
+                max_cluster_size,
+                true,
+            )
+        }
+    }
+
+    unsafe fn preflight_with_strategy(
+        driver: &Driver,
+        device: i32,
+        request: PartitionRequest,
+        min_compute_sms: u32,
+        max_cluster_size: u32,
+        prefer_structured_split: bool,
+    ) -> Result<()> {
+        let gc = require_green_ctx(driver, request)?;
+        let _ = unsafe {
+            split_initial_sm_resources(
+                driver,
+                gc,
+                device,
+                request,
+                min_compute_sms,
+                max_cluster_size,
+                prefer_structured_split,
+            )?
+        };
+        Ok(())
+    }
+
     /// Split the device's SMs into disjoint partitions:
     /// an optional worker partition, an optional GPU codec partition, and a compute partition
     /// satisfying `min_compute_sms` and `max_cluster_size`.
@@ -380,7 +850,7 @@ impl GreenContextPartition {
         }
     }
 
-    unsafe fn create_with_strategy(
+    pub(super) unsafe fn create_with_strategy(
         driver: &Driver,
         device: i32,
         request: PartitionRequest,
@@ -388,15 +858,7 @@ impl GreenContextPartition {
         max_cluster_size: u32,
         prefer_structured_split: bool,
     ) -> Result<Self> {
-        let gc = driver.green_ctx.as_ref().ok_or_else(|| {
-            if request.worker_sms().is_some() {
-                invalid("persistent worker requires CUDA driver Green Context APIs")
-            } else {
-                invalid(format!(
-                    "GPU prefix-cache compression requires CUDA driver Green Context APIs{CPU_CODEC_HINT}"
-                ))
-            }
-        })?;
+        let gc = require_green_ctx(driver, request)?;
         let mut partition = Self {
             worker_green_ctx: null_mut(),
             codec_green_ctx: null_mut(),
@@ -410,25 +872,21 @@ impl GreenContextPartition {
             codec_sm_count: 0,
             compute_sm_count: 0,
             compute_coscheduled_alignment: 0,
+            structured_split: false,
         };
         let mut temp_green_ctx: Handle = null_mut();
         let setup = (|| -> Result<()> {
             // SAFETY: Output structs and pointers satisfy cuda.h contracts; any handles created
             // before an error are released by `cleanup` below.
             unsafe {
-                let mut device_sm = DevResource::zeroed();
-                driver.check(
-                    "cuDeviceGetDevResource(SM)",
-                    (gc.device_get_dev_resource)(device, &mut device_sm, CU_DEV_RESOURCE_TYPE_SM),
-                )?;
-                let device_sm_info = device_sm
-                    .sm()
-                    .ok_or_else(|| invalid("device did not report an SM resource"))?;
-                let plan = plan_sm_split(
-                    device_sm_info,
+                let (device_sm_info, plan, initial_split) = split_initial_sm_resources(
+                    driver,
+                    gc,
+                    device,
                     request,
                     min_compute_sms,
                     max_cluster_size,
+                    prefer_structured_split,
                 )?;
                 let suffix = request.cpu_codec_hint();
                 let required_compute_coscheduled = plan.min_compute_coscheduled;
@@ -438,216 +896,97 @@ impl GreenContextPartition {
                     Option<DevResource>,
                     Option<DevResource>,
                     DevResource,
-                ) = if let Some(split_structured) =
-                    gc.dev_sm_resource_split.filter(|_| prefer_structured_split)
-                {
-                    structured_split = true;
-                    let group_count = plan.primary.len();
-                    let mut groups = vec![DevResource::zeroed(); group_count];
-                    let (status, group_params) = split_sm_groups(&plan, |params| {
-                        groups.fill(DevResource::zeroed());
-                        split_structured(
-                            groups.as_mut_ptr(),
-                            group_count as u32,
-                            &device_sm,
-                            null_mut(),
-                            0,
-                            params.as_mut_ptr(),
-                        )
-                    });
-                    driver.check("cuDevSmResourceSplit", status)?;
-                    if let Some(idx) = plan.worker_index {
-                        let worker_split = groups[idx].sm().ok_or_else(|| {
-                            invalid("worker SM split did not return an SM resource")
-                        })?;
-                        if worker_split.sm_count < group_params[idx].sm_count {
-                            return Err(invalid(format!(
-                                "SM split for persistent worker ({} requested out of {}) returned {} SMs",
-                                group_params[idx].sm_count,
-                                device_sm_info.sm_count,
-                                worker_split.sm_count
-                            )));
-                        }
+                ) = match initial_split {
+                    InitialSmSplit::Structured {
+                        worker,
+                        codec,
+                        compute,
+                    } => {
+                        structured_split = true;
+                        (worker, codec, compute)
                     }
-                    if let Some(idx) = plan.codec_index {
-                        let codec_split = groups[idx].sm().ok_or_else(|| {
-                            invalid("codec SM split did not return an SM resource")
-                        })?;
-                        if codec_split.sm_count < group_params[idx].sm_count {
-                            return Err(invalid(format!(
-                                "SM split for GPU codec ({} requested out of {}) returned {} SMs",
-                                group_params[idx].sm_count,
-                                device_sm_info.sm_count,
-                                codec_split.sm_count
-                            )));
-                        }
-                    }
-                    let compute_split = groups[plan.compute_index].sm().ok_or_else(|| {
-                        invalid("compute SM split did not return an SM resource")
-                    })?;
-                    if compute_split.sm_count == 0
-                        || compute_split.sm_count < required_min_compute_sms
-                    {
-                        return Err(invalid(format!(
-                            "SM split left {} compute SMs out of {}, below required minimum {}{suffix}",
-                            compute_split.sm_count,
-                            device_sm_info.sm_count,
-                            required_min_compute_sms.max(1)
-                        )));
-                    }
-                    if compute_split.sm_coscheduled_alignment < required_compute_coscheduled {
-                        return Err(invalid(format!(
-                            "compute SM partition co-scheduled alignment {} is below required {required_compute_coscheduled}{suffix}",
-                            compute_split.sm_coscheduled_alignment
-                        )));
-                    }
-                    (
-                        plan.worker_index.map(|idx| groups[idx]),
-                        plan.codec_index.map(|idx| groups[idx]),
-                        groups[plan.compute_index],
-                    )
-                } else if let Some(split_by_count) = gc.dev_sm_resource_split_by_count {
-                    structured_split = false;
-                    let (compute_target, reserved_sms, flag_attempts) =
-                        plan_split_by_count(device_sm_info, &plan)?;
-                    let mut chosen: Option<(DevResource, DevResource)> = None;
-                    let mut last_error: Option<Error> = None;
-                    for &flags in flag_attempts {
-                        let mut compute_out = DevResource::zeroed();
-                        let mut remainder_out = DevResource::zeroed();
-                        let mut nb_groups: c_uint = 1;
-                        let status = split_by_count(
-                            &mut compute_out,
-                            &mut nb_groups,
-                            &device_sm,
-                            &mut remainder_out,
-                            flags,
-                            compute_target,
-                        );
-                        if status != 0 {
-                            last_error =
-                                driver.check("cuDevSmResourceSplitByCount(compute)", status).err();
-                            continue;
-                        }
-                        if nb_groups != 1 {
-                            last_error = Some(invalid(format!(
-                                "cuDevSmResourceSplitByCount returned {nb_groups} compute groups (expected 1){suffix}"
-                            )));
-                            continue;
-                        }
-                        let Some(compute_sm) = compute_out.sm() else {
-                            last_error = Some(invalid(
-                                "compute SM split did not return an SM resource",
-                            ));
-                            continue;
-                        };
-                        let Some(rem_sm) = remainder_out.sm() else {
-                            last_error = Some(invalid(
-                                "SM split remainder did not return an SM resource",
-                            ));
-                            continue;
-                        };
-                        if compute_sm.sm_count < required_min_compute_sms.max(1) {
-                            last_error = Some(invalid(format!(
-                                "SM split left {} compute SMs out of {}, below required minimum {}{suffix}",
-                                compute_sm.sm_count,
-                                device_sm_info.sm_count,
-                                required_min_compute_sms.max(1)
-                            )));
-                            continue;
-                        }
-                        if rem_sm.sm_count < reserved_sms {
-                            last_error = Some(invalid(format!(
-                                "SM split remainder ({} SMs) is below reserved {reserved_sms} SMs{suffix}",
-                                rem_sm.sm_count
-                            )));
-                            continue;
-                        }
-                        chosen = Some((compute_out, remainder_out));
-                        break;
-                    }
-                    let (compute_out, mut remainder_out) = chosen.ok_or_else(|| {
-                        last_error.unwrap_or_else(|| {
-                            invalid(format!(
-                                "cuDevSmResourceSplitByCount could not partition SMs{suffix}"
-                            ))
-                        })
-                    })?;
-                    match request {
-                        PartitionRequest::Worker(_) => (Some(remainder_out), None, compute_out),
-                        PartitionRequest::Codec => (None, Some(remainder_out), compute_out),
-                        PartitionRequest::WorkerAndCodec(_) => {
-                            // Refresh remainder through a temporary green context because
-                            // cuDevSmResourceSplitByCount outputs cannot be re-split directly.
-                            let worker_sms = plan.aligned_worker_sms.unwrap();
-                            let codec_sms = plan.aligned_codec_sms.unwrap();
-                            let mut rem_desc = null_mut();
-                            driver.check(
-                                "cuDevResourceGenerateDesc(remainder)",
-                                (gc.dev_resource_generate_desc)(&mut rem_desc, &mut remainder_out, 1),
-                            )?;
-                            driver.check(
-                                "cuGreenCtxCreate(remainder)",
-                                (gc.green_ctx_create)(
-                                    &mut temp_green_ctx,
-                                    rem_desc,
-                                    device,
-                                    CU_GREEN_CTX_DEFAULT_STREAM,
-                                ),
-                            )?;
-                            let mut rem_actual = DevResource::zeroed();
-                            driver.check(
-                                "cuGreenCtxGetDevResource(remainder)",
-                                (gc.green_ctx_get_dev_resource)(
-                                    temp_green_ctx,
-                                    &mut rem_actual,
-                                    CU_DEV_RESOURCE_TYPE_SM,
-                                ),
-                            )?;
-                            let mut worker_out = DevResource::zeroed();
-                            let mut codec_out = DevResource::zeroed();
-                            let mut nb_worker: c_uint = 1;
-                            driver.check(
-                                "cuDevSmResourceSplitByCount(worker)",
-                                split_by_count(
-                                    &mut worker_out,
-                                    &mut nb_worker,
-                                    &rem_actual,
-                                    &mut codec_out,
-                                    0,
-                                    worker_sms,
-                                ),
-                            )?;
-                            if nb_worker != 1 {
-                                return Err(invalid(format!(
-                                    "cuDevSmResourceSplitByCount returned {nb_worker} worker groups (expected 1){suffix}"
-                                )));
+                    InitialSmSplit::Count {
+                        compute: compute_out,
+                        remainder: mut remainder_out,
+                        split_by_count,
+                    } => {
+                        structured_split = false;
+                        match request {
+                            PartitionRequest::Worker(_) => (Some(remainder_out), None, compute_out),
+                            PartitionRequest::Codec => (None, Some(remainder_out), compute_out),
+                            PartitionRequest::WorkerAndCodec(_) => {
+                                // Refresh remainder through a temporary green context because
+                                // cuDevSmResourceSplitByCount outputs cannot be re-split directly.
+                                let worker_sms = plan.aligned_worker_sms.unwrap();
+                                let codec_sms = plan.aligned_codec_sms.unwrap();
+                                let mut rem_desc = null_mut();
+                                driver.check(
+                                    "cuDevResourceGenerateDesc(remainder)",
+                                    (gc.dev_resource_generate_desc)(
+                                        &mut rem_desc,
+                                        &mut remainder_out,
+                                        1,
+                                    ),
+                                )?;
+                                driver.check(
+                                    "cuGreenCtxCreate(remainder)",
+                                    (gc.green_ctx_create)(
+                                        &mut temp_green_ctx,
+                                        rem_desc,
+                                        device,
+                                        CU_GREEN_CTX_DEFAULT_STREAM,
+                                    ),
+                                )?;
+                                let mut rem_actual = DevResource::zeroed();
+                                driver.check(
+                                    "cuGreenCtxGetDevResource(remainder)",
+                                    (gc.green_ctx_get_dev_resource)(
+                                        temp_green_ctx,
+                                        &mut rem_actual,
+                                        CU_DEV_RESOURCE_TYPE_SM,
+                                    ),
+                                )?;
+                                let mut worker_out = DevResource::zeroed();
+                                let mut codec_out = DevResource::zeroed();
+                                let mut nb_worker: c_uint = 1;
+                                driver.check(
+                                    "cuDevSmResourceSplitByCount(worker)",
+                                    split_by_count(
+                                        &mut worker_out,
+                                        &mut nb_worker,
+                                        &rem_actual,
+                                        &mut codec_out,
+                                        0,
+                                        worker_sms,
+                                    ),
+                                )?;
+                                if nb_worker != 1 {
+                                    return Err(invalid(format!(
+                                        "cuDevSmResourceSplitByCount returned {nb_worker} worker groups (expected 1){suffix}"
+                                    )));
+                                }
+                                let worker_sm = worker_out.sm().ok_or_else(|| {
+                                    invalid("worker SM split did not return an SM resource")
+                                })?;
+                                if worker_sm.sm_count < worker_sms {
+                                    return Err(invalid(format!(
+                                        "SM split for persistent worker ({worker_sms} requested out of {}) returned {} SMs",
+                                        device_sm_info.sm_count, worker_sm.sm_count
+                                    )));
+                                }
+                                let codec_sm = codec_out.sm().ok_or_else(|| {
+                                    invalid("codec SM split did not return an SM resource")
+                                })?;
+                                if codec_sm.sm_count < codec_sms {
+                                    return Err(invalid(format!(
+                                        "SM split for GPU codec ({codec_sms} requested out of {}) returned {} SMs{suffix}",
+                                        device_sm_info.sm_count, codec_sm.sm_count
+                                    )));
+                                }
+                                (Some(worker_out), Some(codec_out), compute_out)
                             }
-                            let worker_sm = worker_out.sm().ok_or_else(|| {
-                                invalid("worker SM split did not return an SM resource")
-                            })?;
-                            if worker_sm.sm_count < worker_sms {
-                                return Err(invalid(format!(
-                                    "SM split for persistent worker ({worker_sms} requested out of {}) returned {} SMs",
-                                    device_sm_info.sm_count, worker_sm.sm_count
-                                )));
-                            }
-                            let codec_sm = codec_out.sm().ok_or_else(|| {
-                                invalid("codec SM split did not return an SM resource")
-                            })?;
-                            if codec_sm.sm_count < codec_sms {
-                                return Err(invalid(format!(
-                                    "SM split for GPU codec ({codec_sms} requested out of {}) returned {} SMs{suffix}",
-                                    device_sm_info.sm_count, codec_sm.sm_count
-                                )));
-                            }
-                            (Some(worker_out), Some(codec_out), compute_out)
                         }
                     }
-                } else {
-                    return Err(invalid(format!(
-                        "CUDA driver exports neither cuDevSmResourceSplit nor cuDevSmResourceSplitByCount{suffix}"
-                    )));
                 };
 
                 let mut worker_desc = null_mut();
@@ -732,6 +1071,7 @@ impl GreenContextPartition {
                     .ok_or_else(|| invalid("compute green context did not report an SM resource"))?;
                 partition.compute_sm_count = actual_compute_sm.sm_count;
                 partition.compute_coscheduled_alignment = actual_compute_sm.sm_coscheduled_alignment;
+                partition.structured_split = structured_split;
                 if codec_res.is_some() {
                     let mut actual_codec = DevResource::zeroed();
                     driver.check(
@@ -941,6 +1281,47 @@ impl PersistentWorkerMachine {
         }
     }
 
+    /// Store `1u32` (Release) to the mapped-host stop flag, drain the worker stream, and return to
+    /// `Idle` so a subsequent `start()` can relaunch the persistent worker graph on wake.
+    ///
+    /// Idempotent when `Idle`. Transitions to `FailedDrain` if `sync` fails.
+    ///
+    /// # Safety
+    /// `stop_flag_address` must point to live, 4-byte-aligned, host-writable memory.
+    unsafe fn pause_with_hook(
+        &mut self,
+        on_draining: impl FnOnce(),
+        sync: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        match self.state {
+            WorkerState::Idle => Ok(()),
+            WorkerState::Running => {
+                on_draining();
+                // SAFETY: Validated mapped-host address aligned to 4 bytes and retained through drain.
+                unsafe {
+                    AtomicU32::from_ptr(self.stop_flag_address as *mut u32)
+                        .store(1, Ordering::Release);
+                }
+                match sync() {
+                    Ok(()) => {
+                        self.state = WorkerState::Idle;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.state = WorkerState::FailedDrain;
+                        Err(error)
+                    }
+                }
+            }
+            WorkerState::Draining => Err(invalid("persistent worker is already draining")),
+            WorkerState::Stopped => Err(invalid("persistent worker has already been stopped")),
+            WorkerState::FailedDrain => Err(Error::execution(
+                ExecutionError::Drain,
+                "persistent worker failed to drain",
+            )),
+        }
+    }
+
     /// Store `1u32` (Release) to the mapped-host stop flag and invoke `sync` to drain the worker.
     ///
     /// Idempotent when `Idle` or `Stopped`. Transitions to `FailedDrain` if `sync` fails.
@@ -1135,6 +1516,34 @@ impl PersistentWorkerRuntime {
                     )
                 })
             })
+        };
+        self.atomic_state
+            .store(machine.state().to_u8(), Ordering::Release);
+        result
+    }
+
+    pub(super) fn pause(&self) -> Result<()> {
+        let mut machine = self
+            .machine
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: Mapped-host stop flag remains owned by `NativeResources` through teardown.
+        let result = unsafe {
+            machine.pause_with_hook(
+                || {
+                    self.atomic_state
+                        .store(WorkerState::Draining.to_u8(), Ordering::Release);
+                },
+                || {
+                    self.with_context(|| {
+                        poll_stream_drain(
+                            self.drain_timeout,
+                            || (self.driver.stream_query)(self.worker_stream),
+                            |status| self.driver.check("cuStreamQuery(persistent_worker)", status),
+                        )
+                    })
+                },
+            )
         };
         self.atomic_state
             .store(machine.state().to_u8(), Ordering::Release);
@@ -1441,6 +1850,78 @@ mod tests {
     }
 
     #[test]
+    fn pause_transitions_to_idle_allows_restart_and_drain_failure_is_sticky() {
+        let flag = AtomicU32::new(7);
+        let mut machine = PersistentWorkerMachine::new((&flag as *const AtomicU32) as usize);
+        let mut launches = 0usize;
+        let mut drains = 0usize;
+        unsafe {
+            // Pausing while Idle is a no-op.
+            machine
+                .pause_with_hook(
+                    || {},
+                    || {
+                        drains += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(drains, 0);
+            assert_eq!(machine.state(), WorkerState::Idle);
+
+            // Idle -> Running -> pause -> Idle -> start -> Running -> stop -> Stopped.
+            machine
+                .start(|| {
+                    launches += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(launches, 1);
+            assert_eq!(machine.state(), WorkerState::Running);
+            assert_eq!(flag.load(Ordering::Acquire), 0);
+
+            machine
+                .pause_with_hook(
+                    || {},
+                    || {
+                        drains += 1;
+                        assert_eq!(flag.load(Ordering::Acquire), 1);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(drains, 1);
+            assert_eq!(machine.state(), WorkerState::Idle);
+
+            machine
+                .start(|| {
+                    launches += 1;
+                    assert_eq!(flag.load(Ordering::Acquire), 0);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(launches, 2);
+            assert_eq!(machine.state(), WorkerState::Running);
+
+            // Pause drain failure transitions to sticky FailedDrain and blocks restart.
+            assert!(
+                machine
+                    .pause_with_hook(
+                        || {},
+                        || Err(Error::execution(
+                            ExecutionError::Drain,
+                            "stuck during pause"
+                        ))
+                    )
+                    .is_err()
+            );
+            assert_eq!(machine.state(), WorkerState::FailedDrain);
+            assert!(machine.start(|| Ok(())).is_err());
+            assert!(machine.pause_with_hook(|| {}, || Ok(())).is_err());
+        }
+    }
+
+    #[test]
     fn dev_sm_resource_group_params_matches_cuda_abi() {
         assert_eq!(std::mem::size_of::<DevSmResourceGroupParams>(), 64);
         assert_eq!(std::mem::align_of::<DevSmResourceGroupParams>(), 4);
@@ -1729,8 +2210,10 @@ mod tests {
         validate_actual_compute_partition(honored, 128, 16, 16, true, PartitionRequest::Codec)
             .unwrap();
 
-        // Count-based split on GB10 R580 accepts TPC granularity 2 when no graph needs > 2 clusters,
-        // rejects 0 alignment, and rejects any graph declaring max_cluster_size > 2.
+        // Count-based split on GB10 R580 reports TPC re-split granularity 2 on created green
+        // contexts; allow cluster sizes within sm_count (4 <= 40) to be checked fail-closed per
+        // kernel via cuOccupancyMaxPotentialClusterSize + cuOccupancyMaxActiveClusters, while
+        // rejecting zero alignment, cluster sizes exceeding sm_count, and structured downgrades.
         let gb10_tpc2 = DevSmResource {
             sm_count: 40,
             min_sm_partition_size: 2,
@@ -1741,8 +2224,18 @@ mod tests {
             .unwrap();
         validate_actual_compute_partition(gb10_tpc2, 0, 8, 1, false, PartitionRequest::Codec)
             .unwrap();
+        validate_actual_compute_partition(gb10_tpc2, 0, 8, 4, false, PartitionRequest::Codec)
+            .unwrap();
+        let too_wide_err =
+            validate_actual_compute_partition(gb10_tpc2, 0, 8, 48, false, PartitionRequest::Codec)
+                .unwrap_err()
+                .to_string();
         assert!(
-            validate_actual_compute_partition(gb10_tpc2, 0, 8, 4, false, PartitionRequest::Codec)
+            too_wide_err.contains("--lossless-kv-compression cpu"),
+            "{too_wide_err}"
+        );
+        assert!(
+            validate_actual_compute_partition(gb10_tpc2, 0, 8, 4, true, PartitionRequest::Codec)
                 .is_err()
         );
         let zero_align = DevSmResource {
@@ -1752,6 +2245,456 @@ mod tests {
         assert!(
             validate_actual_compute_partition(zero_align, 0, 8, 0, false, PartitionRequest::Codec)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn choose_split_by_count_keeps_full_valid_partition_and_bounds_fallback_step_down() {
+        let make_sm = |sm_count: u32, align: u32| -> DevResource {
+            let mut res = DevResource::zeroed();
+            res.kind = CU_DEV_RESOURCE_TYPE_SM;
+            res.data.sm = DevSmResource {
+                sm_count,
+                min_sm_partition_size: align,
+                sm_coscheduled_alignment: align,
+                flags: 0,
+            };
+            res
+        };
+        let gb10 = DevSmResource {
+            sm_count: 48,
+            min_sm_partition_size: 8,
+            sm_coscheduled_alignment: 8,
+            flags: 0,
+        };
+
+        // 1. GB10 R580 with max_cluster_size=4: 40 with MAX_POTENTIAL_CLUSTER_SIZE rounds to 48
+        // (0 remainder), then 40 with flags=0 returns 40 SMs (align=2) + 8 codec SMs. Must retain
+        // the full 40-SM partition without sacrificing SMs on reported alignment alone.
+        let plan4 = plan_sm_split(gb10, PartitionRequest::Codec, 0, 4).unwrap();
+        let (compute_target, reserved, flags) = plan_split_by_count(gb10, &plan4).unwrap();
+        assert_eq!((compute_target, reserved), (40, 8));
+        assert_eq!(
+            flags,
+            &[CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE, 0]
+        );
+        let mut seen = Vec::new();
+        let (comp, rem) = choose_split_by_count(
+            gb10,
+            &plan4,
+            compute_target,
+            reserved,
+            flags,
+            |fl, target| {
+                seen.push((fl, target));
+                if target == 40 && fl == CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE {
+                    Ok((1, make_sm(48, 8), DevResource::zeroed()))
+                } else {
+                    Ok((1, make_sm(target, 2), make_sm(48 - target, 2)))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(comp.sm().unwrap().sm_count, 40);
+        assert_eq!(rem.sm().unwrap().sm_count, 8);
+        assert_eq!(
+            seen,
+            vec![
+                (CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE, 40),
+                (0, 40),
+            ]
+        );
+
+        // 2. When Pass 1 fails across all flag attempts (40 rounds up to 48 with 0 remainder) and
+        // min_compute_sms=36, one bounded step-down requests 32 which CUDA rounds upward to 36
+        // SMs + 12 remainder SMs, satisfying min_compute_sms=36.
+        let plan_round_up = plan_sm_split(gb10, PartitionRequest::Codec, 36, 4).unwrap();
+        let (target_ru, reserved_ru, flags_ru) = plan_split_by_count(gb10, &plan_round_up).unwrap();
+        assert_eq!((target_ru, reserved_ru), (40, 8));
+        let (comp_ru, rem_ru) = choose_split_by_count(
+            gb10,
+            &plan_round_up,
+            target_ru,
+            reserved_ru,
+            flags_ru,
+            |fl, target| {
+                if target == 40 && fl == CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE {
+                    Ok((1, make_sm(48, 8), DevResource::zeroed()))
+                } else if target == 40 {
+                    Err((
+                        super::super::driver::CUDA_ERROR_INVALID_VALUE,
+                        invalid("unflagged 40 rejected"),
+                    ))
+                } else if target == 32 && fl == CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE
+                {
+                    Ok((1, make_sm(36, 2), make_sm(12, 2)))
+                } else {
+                    Err((
+                        super::super::driver::CUDA_ERROR_INVALID_VALUE,
+                        invalid("unexpected target"),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(comp_ru.sm().unwrap().sm_count, 36);
+        assert_eq!(rem_ru.sm().unwrap().sm_count, 12);
+
+        // 3. Step-down is strictly bounded to ONE baseline quantum (never collapses a 152-SM GPU
+        // down to 16 SMs), and when the single retry also fails, the primary (maximal target)
+        // error is preserved.
+        let sm103 = DevSmResource {
+            sm_count: 152,
+            min_sm_partition_size: 8,
+            sm_coscheduled_alignment: 8,
+            flags: 0,
+        };
+        let plan16 = plan_sm_split(sm103, PartitionRequest::Codec, 0, 16).unwrap();
+        let (target16, reserved16, flags16) = plan_split_by_count(sm103, &plan16).unwrap();
+        assert_eq!((target16, reserved16), (144, 8));
+        assert_eq!(
+            flags16,
+            &[CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE]
+        );
+        let mut probed_targets = Vec::new();
+        let err = choose_split_by_count(
+            sm103,
+            &plan16,
+            target16,
+            reserved16,
+            flags16,
+            |_fl, target| {
+                probed_targets.push(target);
+                if target == 144 {
+                    Ok((1, make_sm(152, 8), DevResource::zeroed()))
+                } else {
+                    Err((
+                        super::super::driver::CUDA_ERROR_INVALID_VALUE,
+                        invalid("stepped-down probe error"),
+                    ))
+                }
+            },
+        )
+        .err()
+        .expect("must fail after single bounded step-down")
+        .to_string();
+        assert_eq!(probed_targets, vec![144, 136]);
+        assert!(
+            err.contains("SM split remainder (0 SMs) is below reserved 8 SMs"),
+            "must preserve primary maximal-target error, got: {err}"
+        );
+        assert!(err.contains("--lossless-kv-compression cpu"), "{err}");
+
+        // 4. Unclustered cores (max_cluster_size == 0) never step down on failure.
+        let plan0 = plan_sm_split(gb10, PartitionRequest::Codec, 0, 0).unwrap();
+        let (target0, reserved0, flags0) = plan_split_by_count(gb10, &plan0).unwrap();
+        let mut unclustered_targets = Vec::new();
+        assert!(
+            choose_split_by_count(gb10, &plan0, target0, reserved0, flags0, |_fl, target| {
+                unclustered_targets.push(target);
+                Ok((1, make_sm(48, 8), DevResource::zeroed()))
+            })
+            .is_err()
+        );
+        assert_eq!(unclustered_targets, vec![40, 40]);
+
+        // 5. SM8x (baseline < 8) preserves flags=[0] without injecting MAX_POTENTIAL_CLUSTER_SIZE.
+        let sm80 = DevSmResource {
+            sm_count: 108,
+            min_sm_partition_size: 2,
+            sm_coscheduled_alignment: 2,
+            flags: 0,
+        };
+        let plan_sm80 = plan_sm_split(sm80, PartitionRequest::Codec, 0, 2).unwrap();
+        let (target80, reserved80, flags80) = plan_split_by_count(sm80, &plan_sm80).unwrap();
+        assert_eq!((target80, reserved80), (106, 2));
+        assert_eq!(flags80, &[0]);
+
+        // 6. Arbitrary non-geometry driver failures (for example CUDA_ERROR_NOT_SUPPORTED = 801)
+        // must never trigger Pass-2 step-down.
+        let mut non_geom_targets = Vec::new();
+        let non_geom_err = choose_split_by_count(
+            gb10,
+            &plan4,
+            compute_target,
+            reserved,
+            flags,
+            |_fl, target| {
+                non_geom_targets.push(target);
+                Err((
+                    801,
+                    invalid("cuDevSmResourceSplitByCount failed with status 801"),
+                ))
+            },
+        )
+        .err()
+        .expect("non-geometry driver failure must fail without step-down")
+        .to_string();
+        assert_eq!(non_geom_targets, vec![40, 40]);
+        assert!(non_geom_err.contains("status 801"), "{non_geom_err}");
+
+        // 7. Mixed non-geometry failure (malformed nb_groups != 1) on an earlier flag attempt
+        // followed by a remainder shortfall on a later flag attempt must NOT trigger Pass-2
+        // step-down and must surface the non-geometry failure deterministically.
+        let mut mixed_targets = Vec::new();
+        let mixed_err = choose_split_by_count(
+            gb10,
+            &plan4,
+            compute_target,
+            reserved,
+            flags,
+            |fl, target| {
+                mixed_targets.push(target);
+                if fl == CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE {
+                    Ok((2, make_sm(40, 2), make_sm(8, 2)))
+                } else {
+                    Ok((1, make_sm(48, 8), DevResource::zeroed()))
+                }
+            },
+        )
+        .err()
+        .expect("mixed non-geometry + geometry failure must fail without step-down")
+        .to_string();
+        assert_eq!(mixed_targets, vec![40, 40]);
+        assert!(
+            mixed_err.contains("returned 2 compute groups"),
+            "{mixed_err}"
+        );
+
+        // 8. CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION (915) at the maximal target is a documented
+        // geometry shortfall for cuDevSmResourceSplitByCount and triggers Pass-2 bounded step-down.
+        let mut geom_915_targets = Vec::new();
+        let (c915, r915) = choose_split_by_count(
+            gb10,
+            &plan4,
+            compute_target,
+            reserved,
+            flags,
+            |fl, target| {
+                geom_915_targets.push((fl, target));
+                if target == 40 {
+                    Err((
+                        super::super::driver::CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION,
+                        invalid("cuDevSmResourceSplitByCount returned 915"),
+                    ))
+                } else {
+                    Ok((1, make_sm(32, 2), make_sm(16, 2)))
+                }
+            },
+        )
+        .expect("status 915 at maximal target must trigger Pass-2 step-down");
+        assert_eq!(c915.sm().unwrap().sm_count, 32);
+        assert_eq!(r915.sm().unwrap().sm_count, 16);
+        assert_eq!(
+            geom_915_targets,
+            vec![
+                (CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE, 40),
+                (0, 40),
+                (CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE, 32),
+            ]
+        );
+
+        // 9. nb_groups == 0 at the maximal target is also a documented geometry shortfall and
+        // triggers Pass-2 bounded step-down.
+        let mut zero_grp_targets = Vec::new();
+        let (c0, r0) = choose_split_by_count(
+            gb10,
+            &plan4,
+            compute_target,
+            reserved,
+            flags,
+            |fl, target| {
+                zero_grp_targets.push((fl, target));
+                if target == 40 {
+                    Ok((0, DevResource::zeroed(), make_sm(48, 8)))
+                } else {
+                    Ok((1, make_sm(32, 2), make_sm(16, 2)))
+                }
+            },
+        )
+        .expect("nb_groups == 0 at maximal target must trigger Pass-2 step-down");
+        assert_eq!(c0.sm().unwrap().sm_count, 32);
+        assert_eq!(r0.sm().unwrap().sm_count, 16);
+        assert_eq!(
+            zero_grp_targets,
+            vec![
+                (CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE, 40),
+                (0, 40),
+                (CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE, 32),
+            ]
+        );
+
+        // 10. Unexpected non-zero, non-SM resource kinds still fail immediately as NonGeometry
+        // without stepping down and preserve the CPU codec fallback hint.
+        let mut bogus_rem = DevResource::zeroed();
+        bogus_rem.kind = 99;
+        let mut bogus_rem_targets = Vec::new();
+        let bogus_rem_err = choose_split_by_count(
+            gb10,
+            &plan4,
+            compute_target,
+            reserved,
+            flags,
+            |_fl, target| {
+                bogus_rem_targets.push(target);
+                Ok((1, make_sm(40, 8), bogus_rem))
+            },
+        )
+        .err()
+        .expect("unexpected non-SM remainder kind must fail without step-down")
+        .to_string();
+        assert_eq!(bogus_rem_targets, vec![40, 40]);
+        assert!(
+            bogus_rem_err.contains("SM split remainder did not return an SM resource"),
+            "{bogus_rem_err}"
+        );
+        assert!(
+            bogus_rem_err.contains("--lossless-kv-compression cpu"),
+            "{bogus_rem_err}"
+        );
+
+        let mut bogus_compute = DevResource::zeroed();
+        bogus_compute.kind = 99;
+        let bogus_compute_err = choose_split_by_count(
+            gb10,
+            &plan4,
+            compute_target,
+            reserved,
+            flags,
+            |_fl, _target| Ok((1, bogus_compute, make_sm(8, 8))),
+        )
+        .err()
+        .expect("unexpected non-SM compute kind must fail")
+        .to_string();
+        assert!(
+            bogus_compute_err.contains("compute SM split did not return an SM resource"),
+            "{bogus_compute_err}"
+        );
+        assert!(
+            bogus_compute_err.contains("--lossless-kv-compression cpu"),
+            "{bogus_compute_err}"
+        );
+    }
+
+    #[test]
+    fn preflight_structured_and_count_splits_validate_same_plan_bounds_as_create() {
+        let make_sm = |sm_count: u32, align: u32| -> DevResource {
+            let mut res = DevResource::zeroed();
+            res.kind = CU_DEV_RESOURCE_TYPE_SM;
+            res.data.sm = DevSmResource {
+                sm_count,
+                min_sm_partition_size: align,
+                sm_coscheduled_alignment: align,
+                flags: 0,
+            };
+            res
+        };
+        let sm103 = DevSmResource {
+            sm_count: 152,
+            min_sm_partition_size: 8,
+            sm_coscheduled_alignment: 8,
+            flags: 0,
+        };
+
+        // Structured split preflight: passes valid 2-way (codec=8, compute=144, align=16),
+        // rejects downgraded alignment (8 < 16) and short compute SMs with CPU codec guidance.
+        preflight_structured_split(
+            sm103,
+            PartitionRequest::Codec,
+            128,
+            16,
+            |groups, _params| {
+                groups[0] = make_sm(8, 8);
+                groups[1] = make_sm(144, 16);
+                0
+            },
+            |status| {
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(invalid("split err"))
+                }
+            },
+        )
+        .unwrap();
+
+        let align_err = preflight_structured_split(
+            sm103,
+            PartitionRequest::Codec,
+            128,
+            16,
+            |groups, _params| {
+                groups[0] = make_sm(8, 8);
+                groups[1] = make_sm(144, 8);
+                0
+            },
+            |status| {
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(invalid("split err"))
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            align_err.contains("--lossless-kv-compression cpu"),
+            "{align_err}"
+        );
+
+        let short_codec_err = preflight_structured_split(
+            sm103,
+            PartitionRequest::Codec,
+            128,
+            16,
+            |groups, _params| {
+                groups[0] = make_sm(4, 4);
+                groups[1] = make_sm(144, 16);
+                0
+            },
+            |status| {
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(invalid("split err"))
+                }
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            short_codec_err.contains("--lossless-kv-compression cpu"),
+            "{short_codec_err}"
+        );
+
+        // Count-based preflight on GB10 (48 SMs): 2-way (40+8) and 3-way (32+16) initial splits
+        // pass when remainder covers reserved_sms, and fail closed when min_compute_sms exceeds
+        // the aligned compute target.
+        let gb10 = DevSmResource {
+            sm_count: 48,
+            min_sm_partition_size: 8,
+            sm_coscheduled_alignment: 8,
+            flags: 0,
+        };
+        preflight_count_split(gb10, PartitionRequest::Codec, 0, 4, |_fl, target| {
+            Ok((1, make_sm(target, 2), make_sm(48 - target, 2)))
+        })
+        .unwrap();
+        let three_way = PartitionRequest::WorkerAndCodec(NonZeroU32::new(8).unwrap());
+        preflight_count_split(gb10, three_way, 32, 4, |_fl, target| {
+            Ok((1, make_sm(target, 2), make_sm(48 - target, 2)))
+        })
+        .unwrap();
+        let over_err =
+            preflight_count_split(gb10, PartitionRequest::Codec, 44, 4, |_fl, target| {
+                Ok((1, make_sm(target, 2), make_sm(48 - target, 2)))
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            over_err.contains("--lossless-kv-compression cpu"),
+            "{over_err}"
         );
     }
 
@@ -2252,9 +3195,11 @@ extern "C" __global__ void cluster_2cta(int* out) {
                     max_cluster_size: 0,
                 },
             ],
+            // Reserve 512 MiB so CUDA honors the high fixed virtual address outside the small-VMM
+            // slab and va_guard's upper bookend lands outside the 512 MiB CUDA VMM granule.
             reservations: vec![Reservation {
                 address: device_va,
-                nbytes: 64 << 20,
+                nbytes: 512 << 20,
             }],
             execution: Some(wire::Execution {
                 abi_version: 5,
@@ -2693,7 +3638,9 @@ extern "C" __global__ void step_emit_completion(
                 Graph { name: "startup_tune".into(), flags: 0, resource: "g_tune".into(), node_count: 1, edge_count: 0, functions: vec![1], min_compute_sms: 0, max_cluster_size: 0 },
                 Graph { name: "decode_b1".into(), flags: 0, resource: "g_decode".into(), node_count: 1, edge_count: 0, functions: vec![2], min_compute_sms: 0, max_cluster_size: 0 },
             ],
-            reservations: vec![Reservation { address: device_va, nbytes: 64 << 20 }],
+            // Reserve 512 MiB so CUDA honors the high fixed virtual address outside the small-VMM
+            // slab and va_guard's upper bookend lands outside the 512 MiB CUDA VMM granule.
+            reservations: vec![Reservation { address: device_va, nbytes: 512 << 20 }],
             execution: Some(wire::Execution {
                 abi_version: 5,
                 max_active: 1,
@@ -2743,12 +3690,14 @@ extern "C" __global__ void step_emit_completion(
                 ..Default::default()
             }),
             // Exercise PyTorch's cuCtxGetFlags() value (CU_CTX_MAP_HOST = 0x08), which
-            // cuDevicePrimaryCtxSetFlags_v2 rejects unless masked, and verify recorded
-            // CUDA context limits propagate into both Green Contexts.
+            // cuDevicePrimaryCtxSetFlags_v2 rejects unless masked, and verify both automatic
+            // ELF64 CU_LIMIT_STACK_SIZE lowering (4096 -> 32 B for 0-stack test kernels) and
+            // verbatim propagation of non-stack limits (CU_LIMIT_PRINTF_FIFO_SIZE) into both
+            // Green Contexts.
             context: Context {
                 flags: 0x08,
                 cache: 0,
-                limits: vec![[0, 4096]],
+                limits: vec![[0, 4096], [1, 2_097_152]],
             },
             events: vec![],
         };
@@ -2761,12 +3710,24 @@ extern "C" __global__ void step_emit_completion(
         let compute_stack_limit =
             unsafe { query_context_limit(&driver, partition.compute_context, 0) };
         assert_eq!(
-            worker_stack_limit, 4096,
-            "worker Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            worker_stack_limit, 32,
+            "worker Green Context did not receive automatically sized CU_LIMIT_STACK_SIZE"
         );
         assert_eq!(
-            compute_stack_limit, 4096,
-            "compute Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            compute_stack_limit, 32,
+            "compute Green Context did not receive automatically sized CU_LIMIT_STACK_SIZE"
+        );
+        let worker_printf_limit =
+            unsafe { query_context_limit(&driver, partition.worker_context, 1) };
+        let compute_printf_limit =
+            unsafe { query_context_limit(&driver, partition.compute_context, 1) };
+        assert_eq!(
+            worker_printf_limit, 2_097_152,
+            "worker Green Context did not receive recorded CU_LIMIT_PRINTF_FIFO_SIZE"
+        );
+        assert_eq!(
+            compute_printf_limit, 2_097_152,
+            "compute Green Context did not receive recorded CU_LIMIT_PRINTF_FIFO_SIZE"
         );
 
         let manifest = owner.execution_manifest().unwrap();
@@ -2978,9 +3939,11 @@ extern "C" __global__ void worker_ignore_stop(
                 min_compute_sms: 0,
                 max_cluster_size: 0,
             }],
+            // Reserve 512 MiB so CUDA honors the high fixed virtual address outside the small-VMM
+            // slab and va_guard's upper bookend lands outside the 512 MiB CUDA VMM granule.
             reservations: vec![Reservation {
                 address: device_va,
-                nbytes: 64 << 20,
+                nbytes: 512 << 20,
             }],
             execution: Some(wire::Execution {
                 abi_version: 5,
@@ -3089,7 +4052,7 @@ extern "C" __global__ void worker_ignore_stop(
         use std::sync::atomic::{AtomicBool, AtomicU64};
 
         let driver = Driver::load().unwrap();
-        let (major, minor, total_sms, max_smem_per_sm, max_smem_optin) = unsafe {
+        let (major, minor, total_sms, max_smem_per_sm, max_smem_optin, sm_resource) = unsafe {
             driver.check("cuInit", (driver.init)(0)).unwrap();
             let mut device = 0;
             driver
@@ -3105,9 +4068,12 @@ extern "C" __global__ void worker_ignore_stop(
                     .unwrap();
                 val
             };
-            (attr(75), attr(76), attr(16), attr(81), attr(97))
+            let mut resource = DevResource::zeroed();
+            let gc = driver.green_ctx.as_ref().unwrap();
+            driver.check("cuDeviceGetDevResource(SM)",
+                (gc.device_get_dev_resource)(device, &mut resource, CU_DEV_RESOURCE_TYPE_SM)).unwrap();
+            (attr(75), attr(76), attr(16), attr(81), attr(97), resource.sm().unwrap())
         };
-        assert!(driver.green_ctx.is_some());
         assert!(total_sms >= 24, "3-way test requires >= 24 SMs, got {total_sms}");
         let one_block_smem = ((max_smem_per_sm as u32) / 2 + 4096).min(max_smem_optin as u32);
 
@@ -3421,13 +4387,17 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             owner.allocate(&core, &phase).unwrap();
             owner.load_payload(&files, &core, &phase, 1).unwrap();
             owner
-                .prepare_kernels(&files, &core, &phase, None, true)
+                .prepare_kernels_with_codec(
+                    &files, &core, &phase, None, true, Some(&codec_cubin), None,
+                )
                 .unwrap();
             owner.prepare_graphs(&files, &core, &phase).unwrap();
         }
         let partition = owner.green_partition.as_ref().unwrap();
         assert!(partition.worker_sm_count >= 8);
-        assert!(partition.codec_sm_count >= 8);
+        let alignment = sm_resource.sm_coscheduled_alignment.max(2);
+        assert!(partition.codec_sm_count >= sm_resource.min_sm_partition_size.max(alignment));
+        assert_eq!(partition.codec_sm_count % alignment, 0);
         assert!(partition.compute_sm_count > 0);
         assert!(
             partition.worker_sm_count + partition.codec_sm_count + partition.compute_sm_count
@@ -3436,20 +4406,33 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         assert_eq!(owner.offload_context(), partition.codec_context);
         assert_ne!(owner.offload_context(), owner.execution_context());
         assert_ne!(owner.offload_context(), owner.context);
+        let applied = owner
+            .applied_stack_limit
+            .as_ref()
+            .expect("3-way partition with bounded worker/compute/codec cubins must lower stack");
+        assert_eq!(applied.recorded, 4096);
+        assert_eq!(applied.target, 32);
+        // Green Contexts share CU_LIMIT_STACK_SIZE with the primary context; all four contexts
+        // must observe the unified lowered bound without codec_context clobbering back to 4096.
+        assert_eq!(
+            unsafe { query_context_limit(&driver, owner.context, 0) },
+            32,
+            "primary context did not keep lowered CU_LIMIT_STACK_SIZE"
+        );
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.worker_context, 0) },
-            4096,
-            "worker Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            32,
+            "worker Green Context did not receive lowered CU_LIMIT_STACK_SIZE"
         );
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.compute_context, 0) },
-            4096,
-            "compute Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            32,
+            "compute Green Context did not receive lowered CU_LIMIT_STACK_SIZE"
         );
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.codec_context, 0) },
-            4096,
-            "codec Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+            32,
+            "codec Green Context did not receive lowered CU_LIMIT_STACK_SIZE"
         );
 
         // 3. Load GpuRankCodec on codec_context BEFORE starting the persistent worker (#698).
@@ -3956,7 +4939,15 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         }
         let err = unsafe {
             oversized_owner
-                .prepare_kernels(&files, &oversized, &phase_err, None, true)
+                .prepare_kernels_with_codec(
+                    &files,
+                    &oversized,
+                    &phase_err,
+                    None,
+                    true,
+                    Some(&codec_cubin),
+                    None,
+                )
                 .expect_err("min_compute_sms == total_sms must fail 2-way codec split")
         }
         .to_string();
@@ -3975,8 +4966,25 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             owner.reserve(&core).unwrap();
             owner.allocate(&core, &phase).unwrap();
             owner.load_payload(&files, &core, &phase, 1).unwrap();
-            owner
+            // Requesting a codec Green Context partition without supplying its cubin fails closed.
+            let missing_codec_err = owner
                 .prepare_kernels(&files, &core, &phase, None, true)
+                .expect_err("codec partition without codec cubin must fail closed")
+                .to_string();
+            assert!(
+                missing_codec_err.contains("codec cubin"),
+                "unexpected missing codec cubin rejection: {missing_codec_err}"
+            );
+            owner
+                .prepare_kernels_with_codec(
+                    &files,
+                    &core,
+                    &phase,
+                    None,
+                    true,
+                    Some(&codec_cubin),
+                    None,
+                )
                 .unwrap();
             owner.prepare_graphs(&files, &core, &phase).unwrap();
         }
@@ -3992,13 +5000,20 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         assert_eq!(owner.execution_context(), partition.compute_context);
         assert_ne!(owner.offload_context(), owner.execution_context());
         assert_ne!(owner.offload_context(), owner.context);
+        // Bounded serving + codec cubins automatically lower CU_LIMIT_STACK_SIZE uniformly.
+        let applied = owner
+            .applied_stack_limit
+            .as_ref()
+            .expect("2-way partition with bounded compute/codec cubins must lower stack");
+        assert_eq!(applied.recorded, 4096);
+        assert_eq!(applied.target, 32);
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.compute_context, 0) },
-            4096
+            32
         );
         assert_eq!(
             unsafe { query_context_limit(&driver, partition.codec_context, 0) },
-            4096
+            32
         );
 
         let row_bytes = 16 * 65_536 + 65_536;
@@ -4192,6 +5207,24 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             driver.check("cuInit", (driver.init)(0)).unwrap();
             let mut device = 0;
             driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            // Exercise 2-way preflight on a fresh scoped thread with no current CUDA context
+            // (matching production `load_agreeing` scoped-thread preflight).
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    GreenContextPartition::preflight_with_strategy(
+                        &driver,
+                        device,
+                        PartitionRequest::Codec,
+                        16,
+                        8,
+                        false,
+                    )
+                    .unwrap();
+                })
+                .join()
+                .unwrap();
+            });
+
             let mut primary = null_mut();
             driver
                 .check("cuDevicePrimaryCtxRetain", (driver.primary_ctx_retain)(&mut primary, device))
@@ -4200,7 +5233,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                 .check("cuCtxSetCurrent", (driver.context_set)(primary))
                 .unwrap();
 
-            // 2-way (codec, compute) through cuDevSmResourceSplitByCount.
+            // 2-way (codec, compute) creation through cuDevSmResourceSplitByCount.
             let mut two_way = GreenContextPartition::create_with_strategy(
                 &driver,
                 device,
@@ -4210,12 +5243,19 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                 false,
             )
             .unwrap();
+            assert!(!two_way.structured_split);
             assert!(two_way.worker_green_ctx.is_null());
             assert!(!two_way.codec_green_ctx.is_null());
             assert!(!two_way.compute_green_ctx.is_null());
             assert!(two_way.codec_sm_count >= 8);
             assert!(two_way.compute_sm_count >= 16);
-            assert!(two_way.compute_coscheduled_alignment >= 8);
+            // A smaller reported alignment is not proof of the requested width.
+            assert!(two_way.compute_coscheduled_alignment >= 1);
+            if two_way.compute_coscheduled_alignment < 8 {
+                super::super::cluster_probe_tests::check_partition_occupancy(
+                    &driver, primary, &two_way, 8,
+                );
+            }
             // Also verify Stream::open_lowest_priority detects green context (while primary
             // context reports false) and copy_batch succeeds from registered host memory into a
             // cuMemMap VMM allocation on the green-context stream.
@@ -4290,7 +5330,16 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             two_way.destroy_streams(&driver);
             two_way.destroy_green_contexts(&driver);
 
-            // 3-way (worker, codec, compute) through cuDevSmResourceSplitByCount.
+            // 3-way (worker, codec, compute) preflight + creation through cuDevSmResourceSplitByCount.
+            GreenContextPartition::preflight_with_strategy(
+                &driver,
+                device,
+                PartitionRequest::WorkerAndCodec(NonZeroU32::new(8).unwrap()),
+                16,
+                8,
+                false,
+            )
+            .unwrap();
             let mut three_way = GreenContextPartition::create_with_strategy(
                 &driver,
                 device,
@@ -4300,13 +5349,19 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                 false,
             )
             .unwrap();
+            assert!(!three_way.structured_split);
             assert!(!three_way.worker_green_ctx.is_null());
             assert!(!three_way.codec_green_ctx.is_null());
             assert!(!three_way.compute_green_ctx.is_null());
             assert!(three_way.worker_sm_count >= 8);
             assert!(three_way.codec_sm_count >= 8);
             assert!(three_way.compute_sm_count >= 16);
-            assert!(three_way.compute_coscheduled_alignment >= 8);
+            assert!(three_way.compute_coscheduled_alignment >= 1);
+            if three_way.compute_coscheduled_alignment < 8 {
+                super::super::cluster_probe_tests::check_partition_occupancy(
+                    &driver, primary, &three_way, 8,
+                );
+            }
             three_way.destroy_streams(&driver);
             three_way.destroy_green_contexts(&driver);
 
@@ -4617,5 +5672,144 @@ extern "C" __global__ void record_coop_grid(int* out, int slot) {
         assert_eq!(slot1, 16, "fixed cooperative kernel must retain exact captured grid");
         assert!(worker.close().drained);
         drop(mixed_owner);
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU and nvcc"]
+    fn cuda_automatic_stack_limit_raises_above_recorded_within_vram_budget() {
+        use super::super::{
+            NativeResources,
+            format::{Context, Core, Function, Module},
+        };
+        use std::collections::HashMap;
+
+        let driver = Driver::load().unwrap();
+        let (major, minor) = unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let attr = |code: i32| {
+                let mut val = 0;
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(&mut val, code, device),
+                    )
+                    .unwrap();
+                val
+            };
+            (attr(75), attr(76))
+        };
+        let nvcc = [
+            "/usr/local/cuda-13.2/bin/nvcc",
+            "/usr/local/cuda/bin/nvcc",
+            "/opt/cuda/bin/nvcc",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or("nvcc");
+        let arch = if (major, minor) == (10, 3) {
+            format!("-arch=sm_{major}{minor}a")
+        } else {
+            format!("-arch=sm_{major}{minor}")
+        };
+        let unique = format!(
+            "flare-stack-raise-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let cu_path = std::env::temp_dir().join(format!("{unique}.cu"));
+        let cubin_path = std::env::temp_dir().join(format!("{unique}.cubin"));
+        std::fs::write(
+            &cu_path,
+            r#"
+extern "C" __global__ void stack_256(int* out, int i) {
+    volatile int buf[64];
+    buf[i & 63] = i;
+    *out = buf[(i + 1) & 63];
+}
+"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new(nvcc)
+            .args([
+                "-cubin",
+                "-O3",
+                &arch,
+                cu_path.to_str().unwrap(),
+                "-o",
+                cubin_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to execute nvcc");
+        assert!(
+            compiled.status.success(),
+            "nvcc failed ({}): {}",
+            compiled.status,
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let cubin_bytes = std::fs::read(&cubin_path).unwrap();
+        let _ = std::fs::remove_file(&cu_path);
+        let _ = std::fs::remove_file(&cubin_path);
+
+        let mut blobs = HashMap::new();
+        blobs.insert("raise.cubin".to_string(), cubin_bytes);
+        let files = TestFiles(blobs);
+        let core = Core {
+            resources: HashMap::new(),
+            architecture: [major, minor],
+            strided_initializers: vec![],
+            allocations: vec![],
+            modules: vec![Module {
+                name: "raise_mod".into(),
+                file: "raise.cubin".into(),
+                globals: vec![],
+            }],
+            functions: vec![Function {
+                id: 0,
+                module: "raise_mod".into(),
+                symbol: "stack_256".into(),
+                parameter_sizes: vec![8, 4],
+                attributes: vec![],
+            }],
+            events: vec![],
+            graphs: vec![],
+            context: Context {
+                flags: 0x08,
+                cache: 0,
+                limits: vec![[0, 64]],
+            },
+            reservations: vec![],
+            execution: None,
+            external_extents: vec![],
+        };
+
+        let phase = crate::startup::StartupProgress::silent().phase("Raise stack test", None);
+        let mut owner =
+            unsafe { NativeResources::initialize_with_options(&core, 0, false).unwrap() };
+        unsafe {
+            owner.reserve(&core).unwrap();
+            owner.allocate(&core, &phase).unwrap();
+            owner.load_payload(&files, &core, &phase, 1).unwrap();
+            owner
+                .prepare_kernels_with_codec(&files, &core, &phase, None, false, None, None)
+                .unwrap();
+        }
+        let applied = owner
+            .applied_stack_limit
+            .as_ref()
+            .expect("verified stack >= 256 B should automatically raise recorded 64 B limit");
+        assert_eq!(applied.recorded, 64);
+        assert!(
+            applied.target >= 256 && applied.target % 32 == 0,
+            "unexpected raised target: {applied:?}"
+        );
+        assert_eq!(
+            unsafe { query_context_limit(&driver, owner.context, 0) },
+            applied.target
+        );
+        drop(owner);
     }
 }

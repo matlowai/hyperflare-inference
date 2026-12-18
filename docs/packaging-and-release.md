@@ -51,8 +51,8 @@ verify-asset`; delete a failed draft before rerunning.
 
 See `.github/workflows/release.yml` and `packaging/archive.py` for build and
 verification steps: Linux jobs check `GLIBC <= 2.35`, absent `libibverbs.so`
-`DT_NEEDED`, notices, and CLI help in clean `ubuntu:22.04`/`24.04` containers
-without RDMA packages; Windows jobs verify isolated `flare.exe` (`dumpbin
+and `libstdc++.so` `DT_NEEDED`, notices, and CLI help in clean
+`ubuntu:22.04`/`24.04` containers without RDMA packages; Windows jobs verify isolated `flare.exe` (`dumpbin
 /dependents` without dynamic VC++ CRT, CLI help, non-zero `agent` exit) and
 isolated `flare-app.exe` launch staying alive for 15 seconds (x86_64 desktop
 launch runs in a separate `windows-2025` job because NVIDIA self-hosted Windows
@@ -96,15 +96,23 @@ docker run --rm --name flare \
 
 - **User and mounts.** Runs as `10001:10001`; mounted files and parent
   directories must be readable by that UID/GID. Flare resolves its home
-  directory from `/etc/passwd` and exits with `cannot resolve home directory`
-  if `--user` picks an undefined UID. Mount runtime files and public keys only
+  directory from the system user database first and falls back to `HOME` only
+  when the running UID has no user-database entry and `HOME` is an absolute path
+  without `..` components. When `--user` picks an undefined UID, pass
+  `-e HOME=/path` pointing to an absolute, user-controlled directory (default
+  config, caches, and `~/.config/flare/trust.toml` resolve under `HOME`; pass
+  `--trust-store` and `--core-cache` when mounting those paths separately), or
+  Flare exits with `cannot resolve home directory`. Mount runtime files and
+  public keys only
   (never private signing keys). Use `-it` with a writable trust mount for
   first-use approval, or unattended flags
   ([signing and local development](cli-design.md#signing-and-local-development)).
 - **GPU mapping.** Docker `--gpus` selects host devices with
   `capabilities=compute` (no CUDA runtime, cuBLAS, or NCCL required in the
-  image); Flare `--gpus` indexes container-visible devices (host `device=4,5`
-  maps to Flare `--gpus 0,1`).
+  image); video-generation cores require `capabilities=compute,video` so the
+  NVIDIA container runtime exposes the host NVENC library
+  (`libnvidia-encode.so.1`). Flare `--gpus` indexes container-visible devices
+  (host `device=4,5` maps to Flare `--gpus 0,1`).
 - **Signals, auth, and mDNS.** `flare` runs as PID 1 and drains replay on
   `SIGTERM` within `--stop-timeout` (pass `--api-key-file` for auth). A
   `0.0.0.0` listener triggers [mDNS advertisement](api.md#mdns-advertisement),

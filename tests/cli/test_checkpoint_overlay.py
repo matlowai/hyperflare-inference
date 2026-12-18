@@ -1143,6 +1143,78 @@ def test_publisher_reads_model_license_through_overlay_assets_root(tmp_path):
         _publisher(config, args, missing_carrier_model, hub_cache)
 
 
+def test_overlay_carrier_index_without_total_size_across_local_and_hub(tmp_path, monkeypatch):
+    import huggingface_hub
+    from huggingface_hub.errors import EntryNotFoundError
+    from huggingface_hub.hf_api import RepoFile
+
+    recipe = _sample_recipe()
+    hub_cache = tmp_path / "hub"
+    config = Configuration(tmp_path / "cfg" / "config.toml", {"paths": {"hub_cache": str(hub_cache)}}, False)
+
+    # Local overlay whose carrier index omits metadata.total_size sums carrier shard file sizes.
+    local_root, _, sidecar_bytes = _build_overlay_dir(tmp_path / "local-no-total-size")
+    carrier_index = local_root / "carrier" / "model.safetensors.index.json"
+    carrier_shard = local_root / "carrier" / "shard-00001.safetensors"
+    carrier_index.write_text(json.dumps({"weight_map": {"weight": "shard-00001.safetensors"}}))
+    carrier_file_bytes = carrier_shard.stat().st_size
+
+    assert check_overlay(local_root, SAMPLE_OVERLAY) == (
+        local_root / "carrier",
+        carrier_file_bytes + sidecar_bytes,
+    )
+    local_model = resolve_model(config, str(local_root), recipes=(recipe,))
+    assert local_model.checkpoint.stored_bytes == carrier_file_bytes + sidecar_bytes
+    assert local_model.cached(hub_cache) is True
+
+    # Missing carrier shard on a local omitted-total_size overlay fails resolve() and verify(complete=True).
+    carrier_shard.unlink()
+    assert local_model.cached(hub_cache) is False
+    with pytest.raises(UsageError, match="shard-00001.safetensors"):
+        resolve(str(local_root), recipes=(recipe,))
+    with pytest.raises(UsageError, match="shard-00001.safetensors"):
+        local_model.verify(hub_cache, complete=True)
+
+    # Cold metadata-only Hub overlay omitting metadata.total_size queries prefixed carrier shard paths.
+    commit = "fedcba9876543210fedcba9876543210fedcba98"
+    snap = hub_cache / "models--other--Cold-Overlay" / "snapshots" / commit
+    _, _, hub_sidecar_bytes = _build_overlay_dir(snap, write_payloads=False)
+    (snap / "carrier" / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {"weight": "shard-00001.safetensors"}})
+    )
+
+    def fake_download(repo_id, filename, *, revision=None, cache_dir=None):
+        target = snap / filename
+        if not target.is_file():
+            raise EntryNotFoundError(f"missing {filename}")
+        return str(target)
+
+    path_info_calls = []
+
+    def fake_get_paths_info(repo_id, paths, *, revision=None, **kwargs):
+        path_info_calls.append((repo_id, list(paths), revision))
+        return [RepoFile(path="carrier/shard-00001.safetensors", size=8192, oid="e" * 40)]
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+    monkeypatch.setattr(huggingface_hub, "get_paths_info", fake_get_paths_info)
+
+    hub_model = resolve_model(config, f"other/Cold-Overlay@{commit}", recipes=(recipe,))
+    assert hub_model.directory is None
+    assert hub_model.checkpoint.overlay is SAMPLE_OVERLAY
+    assert hub_model.checkpoint.stored_bytes == 8192 + hub_sidecar_bytes
+    assert hub_model.cached(hub_cache) is False
+    assert path_info_calls == [("other/Cold-Overlay", ["carrier/shard-00001.safetensors"], commit)]
+    with pytest.raises(UsageError):
+        hub_model.verify(hub_cache, complete=True)
+
+    # Malformed carrier weight_map without total_size fails pre-download verify() as well.
+    (snap / "carrier" / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"weight": "../escape.safetensors"}})
+    )
+    with pytest.raises(UsageError, match="invalid carrier shard path"):
+        hub_model.verify(hub_cache, complete=False)
+
+
 def test_core_declaration_and_overlay_imports_stay_model_dependency_free():
     root = Path(__file__).resolve().parents[2]
     result = subprocess.run(

@@ -66,12 +66,27 @@ alive until native replay drains.
 When `warmup_storage` (`CoreStorage` in `ignition/preparation/core_storage.py`)
 is supplied, eager warmups allocate from transient pools and release them
 before capture so warmup workspaces never coexist with graph intermediates,
-while cuBLAS warmup workspaces are seeded in `CoreStorage.warmup_pool()` inside
-declared core mappings. Entering `CoreStorage` binds
+cuBLAS warmup workspaces are seeded in `CoreStorage.warmup_pool()`, and
+capture- and side-stream cuBLAS workspaces are routed into
+`CoreStorage.cublas_workspace_pool()` (a core-backed preparation pool outside
+`graph_pool` whose inactive tails are emitted by `unused_ranges()` for
+granule trimming). During `export_model()`, Ignition marks both
+`CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
+disposable (`zero_ranges`) so export never archives cuBLAS workspace scratch as
+`"snapshot"` data. Inductor's
+`"combined"` memory pool uses deterministic flat 1D offset packing with
+multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
+for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while
+falling back to Inductor's allocator on symbolic, deferred, or degenerate
+live ranges. Entering `CoreStorage` binds
 `b12x._lib.device_constants.persistent_constant_allocator` (when present) to
 route immutable b12x device constants into persistent VMM storage
 (`persistent_empty`), clearing the scope before unmapping in
-`CoreStorage.close()`. Callers with asymmetric auxiliary-stream forks may pass
+`CoreStorage.close()`. Recipes that allocate many small symmetric peer-IPC
+buffers on tight-VRAM topologies may pack them into a single VMM granule via
+`PeerSlab` (`ignition/preparation/peer_storage.py`), either carving explicit
+`PeerSlabSlice` views or passing the slab directly as an `ipc=` provider, and
+wrap raw device byte buffers with `CudaByteBufferView`. Callers with asymmetric auxiliary-stream forks may pass
 a `compile_options` override (for example, `{'reorder_for_peak_memory': False}`)
 through `capture_forwards` to `ForwardCache`, merging over defaults without
 mutating them.
@@ -89,9 +104,17 @@ slot with `memory_pool="combined"`; `writes=()` updates carry in place without
 allocating; explicit named slot targets (`str` or `(slot_name, count)` pairs)
 set `CompiledStage.isolate_outputs`, switching `memory_pool` to
 `"intermediates"` so live carries do not pin upstream intermediate pools. When
-staged forwards declare positive carry estimates, `capture_forwards` primes the
-shared CUDA graph pool once with disjoint work, carry, and 32 MiB
-stream-workspace segments before the first capture.
+staged forwards declare positive carry estimates and the catalog's largest work
+allocation is at least 32 MiB, `capture_forwards` primes the shared CUDA graph
+pool once before the first capture with a work segment, adds a disjoint carry
+segment only when a staged forward has large-pool carry (`> 1 MiB` per carry
+allocation, excluding small-pool allocations) and either cuBLAS workspace
+trimming is inactive or its single-segment upper bound exceeds the work segment
+(raising `(1 MiB, 10 MiB)` carry primes to 10 MiB so PyTorch's caching allocator
+allocates a 10 MiB segment instead of the 20 MiB `kLargeBuffer` bucket), and
+adds a 32 MiB stream-workspace segment only when cuBLAS workspace trimming is
+inactive (export captures already bind capture and side-stream cuBLAS workspaces
+in `CoreStorage.cublas_workspace_pool()`).
 
 **Separate tuning and forward namespaces.** Place forward-only settings in
 `RecordedPreparationSession.forward_namespace` rather than `session.namespace`
@@ -125,10 +148,16 @@ pointer traversal, downloads, serialization, zstd level-3 compression, signing,
 conversion, rank transfers, and publication. Retain graph templates,
 instantiated executables, pools, kernel owners, and buffers until native drain
 confirms (failed drains retain owners). `--reuse-weights` pins and authenticates
-the cached default core and rebinds declared numeric weight ranges only
-(pointer-bearing storage and undeclared initial state keep live export);
-`--no-weights` requires exact cached stored-data blobs; neither falls back on
-missing or incompatible metadata. See
+the cached default core and rebinds each retained declared tensor view's
+occupied numeric byte ranges from the cached weight initializers independently
+(skipping cached allocations that disappear or hold only omitted views, allowing
+views to move, split, merge, reorder, or untie without a single allocation-wide
+offset shift, coalescing adjacent contiguous spans, and keeping zero-elided
+ranges elided; pointer-bearing storage and undeclared initial state keep live
+export, while overlap with cached non-weight or strided initializers,
+conflicting destination aliases, or declared weight-group spans lacking a
+matching retained view fail closed); `--no-weights` requires exact cached
+stored-data blobs; neither falls back on missing or incompatible metadata. See
 [native export transfers](runtime-core-design.md#native-export-transfers-and-progress).
 
 ## Persistent model tensor storage
@@ -136,7 +165,9 @@ missing or incompatible metadata. See
 Weights and immutable constants use `persistent_empty`, `persistent_zeros`,
 `persistent_copy`, and `persistent_cat` (`ignition/preparation/persistent.py`),
 placing aligned, disjoint descriptors in `CoreStorage`'s persistent arena, which
-grows physically at device allocation granularity without moving addresses.
+grows physically at device allocation granularity without moving addresses and
+spills into successive slabs of at most 32 GiB so each slab stays below
+Heliopause's single-blob publish limit.
 Shared loaders target it by default; pass `temporary=True` for discarded
 conversion inputs, and pass allocation callbacks for retained quantized output
 planes while keeping conversion arithmetic transient. Never move bound tensors
@@ -198,6 +229,20 @@ across TP ranks; uncompiled forwards follow in catalog order). Escaping values
 belong in explicit storage, and pools, kernel owners, graph executables, and
 library allocations must survive drain.
 
+Graphs returned by `capture_forwards` on the same `(device, stream)` share a
+process-local cuBLAS/cuBLASLt workspace lifetime group (direct `capture_graph()`
+and raw `torch.cuda.CUDAGraph` captures outside `capture_forwards` are not
+tracked). Reset sibling graphs together via `reset_captured_graphs(...)` (or
+`close_captured_graphs(...)`), or isolate independent capture groups with
+`isolated_capture_stream(...)`; resetting a subset while live siblings remain
+raises `RuntimeError`, and once a shared stream is
+invalidated by reset or un-reset sibling garbage collection, surviving
+`graph.replay()` calls and new captures on that stream fail closed with
+`RuntimeError` until all siblings on that stream are torn down. If a multi-graph
+capture fails on a stream that already holds live siblings, partially captured
+graphs are retained as orphans (blocking stream destruction) until the surviving
+group tears down.
+
 Every serving graph writes scratch before reading it; export zeros disposable
 storage and omits preparation contents. Derive constants from geometry, rewrite
 them per graph, or store them persistently, and validate native replay with
@@ -220,10 +265,46 @@ Retire loading, conversion, tuning, and warmup pools once their owners drop
 from hardware in `ignition/preparation/host_memory.py` and admit tuning
 candidates under one shared rank scratch limit. Warmup reuses one transient
 Torch pool: normal exit from `CoreStorage.transient()` and teardown of
-`retain_transient_backing()` raise `RuntimeError` if any allocation stays
-pinned. `allow_pinned=True` is allowed only outside `retain_transient_backing()`
+`retain_transient_backing()` run garbage collection and, when only ephemeral
+cuBLAS/cuBLASLt workspace blocks remain outside `capture_forwards` warmup
+retention with no live captured workspaces, clear them before raising
+`RuntimeError` if any allocation stays pinned. `allow_pinned=True` is allowed only outside `retain_transient_backing()`
 (for retired-pool fixtures in `RecordedPreparationSession.benchmark_resource`);
 retire the pool before releasing native physical-retention references.
+Mutable allocations that must outlive an enclosing `CoreStorage.transient()`
+scope (such as `RecordedPreparationSession.tune()` finalization and retained
+scratch) allocate inside `CoreStorage.retained_storage()`, which routes them to
+a distinct core-backed preparation pool registered with `CoreStorage`.
+
+For tight-VRAM exports where resident weights approach GPU capacity:
+- `Recipe.host_offload_bytes(world_size)` subtracts per-rank weights parked in
+  device-visible host memory from `Recipe.base_weights_bytes()` (clamped at `0`).
+- `ScratchPool.retire(discard_unbacked=True)` runs GC, frees all-inactive
+  unbacked segments at zero VRAM cost via `empty_cache()`, and only remaps
+  remaining live segments; calling `ScratchPool.retire()` without
+  `discard_unbacked=True` raises `RuntimeError` while backing is released (and
+  both paths re-raise any sticky `storage.error`). `ScratchPool.materialize()`
+  reconciles against segments still owned by the pool before remapping, forwards
+  `gpudirect`, and synchronizes after async zeroing.
+- `set_declaration_pool(examples, pool, exclude_prefixes=())`,
+  `flush_declaration_pool(examples, next_pool=..., retire=...)`, and
+  `retire_declaration_pools(examples)` route declaration tensors into
+  explicitly flushed and retired `ScratchPool` instances at phase boundaries
+  (passing `pool=None` unbinds future allocations while retaining prior pools
+  for `retire_declaration_pools()`).
+- `worker_device_bytes_override(nbytes)` and `tuning_growth_bytes_override(nbytes)`
+  scope tighter per-worker and tuning-growth estimates without changing defaults.
+- `RecordedPreparationSession.add_auxiliary_streams(streams)` registers extra
+  side streams for cuBLAS workspace seeding outside transient pools,
+  `RecordedPreparationSession.set_skip_arena_aux_cublas_seed(skip=True)` omits
+  seeding `ScratchArena._auxiliary_stream` when no cuBLAS operations run on it
+  (while still seeding explicitly registered extra auxiliary streams),
+  `CoreStorage.trial_graph_pool()` owns a
+  core-backed graph pool for non-exported trial captures that stays registered
+  in `_preparation_pools` and blocks premature cuBLAS workspace clears while
+  live, and `set_graph_instantiation_flags(graph, flags)` /
+  `graph_instantiation_flags(graph)` manage validated CUDA graph instantiation
+  flag overrides on recorded retained graph templates.
 
 ## Tensor-parallel compilation
 

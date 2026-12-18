@@ -12,6 +12,10 @@ as DGX Spark go further, while keeping generation responsive.
 This is a research prototype, and is made available via open-source to enable
 technical collaboration and collect early feedback.
 
+**Run a prepared model:** follow the [serving quickstart](QUICKSTART.md) for a
+single machine or a cluster managed through Orbit. Serving requires no Python
+or Ignition.
+
 The design rests on a few principles:
 
 - **Embrace the standard PyTorch ecosystem at build time; serve from Rust.**
@@ -44,8 +48,8 @@ will never be, a replacement for production inference engines like vLLM.
 Think of Hyperflare as a specialized option when its hardware and model coverage
 fit your machine.
 
-Start with [model preparation and serving](docs/model-preparation.md) and the
-official model recipes in
+To prepare a core from a checkpoint, follow [model preparation](docs/model-preparation.md)
+and the official model recipes in
 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
 For native Windows development and serving prebuilt model cores, follow
 [Windows serving](docs/windows.md#build-and-test-on-windows).

@@ -111,11 +111,6 @@ pub fn edit(request: &EditRequest<'_>) -> Result<()> {
                     .ranks
                     .iter()
                     .any(|r| r.payloads.iter().any(|p| p.id == previous));
-            let still_used = still_used || metadata.derivations.as_ref().is_some_and(|set| {
-                set.derivations.iter().any(|d| d.target_payload_id == previous || d.operations.iter().any(|op| {
-                    matches!(&op.operation, Some(wire::derivation_operation::Operation::Copy(c)) if c.source_payload_id == previous)
-                }))
-            });
             if !still_used {
                 core.payloads.retain(|p| p.id != previous);
                 if let Some(old) = locations

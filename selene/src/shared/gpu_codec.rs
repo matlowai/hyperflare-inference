@@ -62,6 +62,111 @@ pub struct TransformOp {
     pub encoding: Encoding,
 }
 
+/// Each field's blocks are consecutive within each homogeneous rANS lane.
+/// A byte-wide split therefore needs only two source offsets, even across chunks.
+#[derive(Clone, Copy, Debug)]
+enum CpuSource<T> {
+    Bytes(T),
+    Rows { values: T, suffix: T },
+    Shuffled(usize),
+}
+
+#[derive(Clone, Debug)]
+struct CpuRestore {
+    sources: Vec<CpuSource<usize>>,
+    gather: Vec<CopyOp>,
+    scratch_bytes: usize,
+}
+
+/// Validate the direct read against every block before keeping just its start.
+#[derive(Default)]
+struct Lane {
+    start: Option<usize>,
+    length: usize,
+}
+
+impl Lane {
+    fn append(&mut self, copy: CopyOp, offset: usize) -> Result<()> {
+        let start = *self.start.get_or_insert(copy.ans_offset);
+        if offset != self.length || copy.ans_offset != start + offset {
+            return Err(invalid("noncontiguous GKV1 CPU restore lane"));
+        }
+        self.length += copy.length;
+        Ok(())
+    }
+
+    fn finish(self, length: usize) -> Result<usize> {
+        self.start
+            .filter(|_| self.length == length)
+            .ok_or_else(|| invalid("incomplete GKV1 CPU restore lane"))
+    }
+}
+
+impl CpuRestore {
+    fn new(ops: &[TransformOp], copies: &[CopyOp]) -> Result<Self> {
+        let mut scratch_bytes = 0;
+        let mut sources: Vec<_> = ops
+            .iter()
+            .map(|op| match op.encoding.page_spec() {
+                Some(s) if s.block == s.rows * s.cols => CpuSource::Bytes(Lane::default()),
+                Some(s) if s.scale_w == 1 && s.planar == 0 => CpuSource::Rows {
+                    values: Lane::default(),
+                    suffix: Lane::default(),
+                },
+                None if op.encoding == Encoding::Bytes => CpuSource::Bytes(Lane::default()),
+                _ => {
+                    let offset = scratch_bytes;
+                    scratch_bytes += op.length;
+                    CpuSource::Shuffled(offset)
+                }
+            })
+            .collect();
+        let mut gather = Vec::new();
+        for &copy in copies {
+            let i = ops.partition_point(|op| op.offset <= copy.trans_offset) - 1;
+            let within = copy.trans_offset - ops[i].offset;
+            match &mut sources[i] {
+                CpuSource::Bytes(lane) => lane.append(copy, within)?,
+                CpuSource::Rows { values, suffix } => {
+                    let spec = ops[i].encoding.page_spec().unwrap();
+                    let width = spec.rows * spec.cols;
+                    let block = within / spec.block;
+                    match within % spec.block {
+                        0 => values.append(copy, block * width)?,
+                        n if n == width => suffix.append(copy, block * (spec.block - width))?,
+                        _ => return Err(invalid("unexpected GKV1 CPU restore lane")),
+                    }
+                }
+                CpuSource::Shuffled(start) => gather.push(CopyOp {
+                    trans_offset: *start + within,
+                    ..copy
+                }),
+            }
+        }
+        let sources = sources
+            .into_iter()
+            .zip(ops)
+            .map(|(source, op)| match source {
+                CpuSource::Bytes(lane) => Ok(CpuSource::Bytes(lane.finish(op.length)?)),
+                CpuSource::Rows { values, suffix } => {
+                    let spec = op.encoding.page_spec().unwrap();
+                    let n = op.length / spec.block * spec.rows * spec.cols;
+                    Ok(CpuSource::Rows {
+                        values: values.finish(n)?,
+                        suffix: suffix.finish(op.length - n)?,
+                    })
+                }
+                CpuSource::Shuffled(start) => Ok(CpuSource::Shuffled(start)),
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            sources,
+            gather,
+            scratch_bytes,
+        })
+    }
+}
+
 /// Validated `GKV1/v2` packet header, chunk directory, and matrix lane table shared by CPU and
 /// GPU decoders so both enforce identical wire invariants.
 #[derive(Clone, Debug)]
@@ -83,6 +188,7 @@ pub struct GpuPlan {
     matrix_offsets: Vec<u64>,
     transforms: Vec<TransformOp>,
     coalesce: Vec<CopyOp>,
+    cpu_restore: CpuRestore,
     chunk_offsets: Vec<usize>,
     chunk_sizes: Vec<usize>,
     ans_total_bytes: usize,
@@ -287,6 +393,7 @@ impl GpuPlan {
             original_bytes,
             num_mats,
             matrix_offsets,
+            cpu_restore: CpuRestore::new(&transforms, &coalesce)?,
             transforms,
             coalesce,
             chunk_offsets,
@@ -301,6 +408,12 @@ impl GpuPlan {
 
     pub fn original_bytes(&self) -> usize {
         self.original_bytes
+    }
+
+    /// Intermediate transform bytes requested per CPU decode, excluding entropy and output.
+    #[cfg(feature = "test-support")]
+    pub fn cpu_transform_scratch_bytes(&self) -> usize {
+        self.cpu_restore.scratch_bytes
     }
 
     pub fn num_chunks(&self) -> usize {
@@ -384,9 +497,37 @@ impl GpuPlan {
 
     /// Validate a `GKV1/v2` packet header, chunk directory, and matrix lane table.
     pub fn parse_packet_header(&self, pkt: &[u8]) -> Result<ParsedHeader> {
-        let total = pkt.len();
+        self.parse_packet_header_prefix(pkt, pkt.len())
+    }
+
+    /// Parse and validate a `GKV1/v2` packet header directly from scattered packet chunks
+    /// without copying the payload into a contiguous staging buffer.
+    pub fn parse_packet_header_chunks(&self, chunks: &[&[u8]]) -> Result<(usize, ParsedHeader)> {
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
         let meta = self.metadata_bytes();
         if total < meta || total > self.max_packet() {
+            return Err(invalid("invalid GKV1 packet length"));
+        }
+        if let Some(first) = chunks.first()
+            && first.len() >= meta
+        {
+            return Ok((total, self.parse_packet_header_prefix(&first[..meta], total)?));
+        }
+        let mut header = Vec::with_capacity(meta);
+        for c in chunks {
+            let need = meta - header.len();
+            if need == 0 {
+                break;
+            }
+            let take = c.len().min(need);
+            header.extend_from_slice(&c[..take]);
+        }
+        Ok((total, self.parse_packet_header_prefix(&header, total)?))
+    }
+
+    fn parse_packet_header_prefix(&self, pkt: &[u8], total: usize) -> Result<ParsedHeader> {
+        let meta = self.metadata_bytes();
+        if total < meta || total > self.max_packet() || pkt.len() < meta {
             return Err(invalid("invalid GKV1 packet length"));
         }
         let word = |p: usize| u32::from_le_bytes(pkt[p..p + 4].try_into().unwrap());
@@ -601,57 +742,72 @@ impl GpuPlan {
                 }
             }
 
-            // 3. Uncoalesce & invert non-matrix transforms (parallelized across transforms when `pool` is provided).
+            // Only multi-byte shuffles need a contiguous intermediate. Read the
+            // other fields straight from the decoded streams into their final rows.
             if !self.transforms.is_empty() {
-                if scratch.trans_buf.len() < self.original_bytes {
-                    scratch.trans_buf.resize(self.original_bytes, 0);
+                let restore = &self.cpu_restore;
+                if scratch.trans_buf.len() < restore.scratch_bytes {
+                    scratch.trans_buf.resize(restore.scratch_bytes, 0);
                 }
-                let trans_buf = &mut scratch.trans_buf[..self.original_bytes];
-                for c in &self.coalesce {
+                let trans_buf = &mut scratch.trans_buf[..restore.scratch_bytes];
+                for c in &restore.gather {
                     trans_buf[c.trans_offset..c.trans_offset + c.length]
                         .copy_from_slice(&ans_buf[c.ans_offset..c.ans_offset + c.length]);
                 }
-                let apply_op = |op: &TransformOp, dst: &mut [u8], tmp: &mut [u8; PAGE_SCALE_TMP]| -> Result<()> {
-                    let src = &trans_buf[op.offset..op.offset + op.length];
-                    match op.encoding {
-                        Encoding::Bytes => {
-                            dst.copy_from_slice(src);
-                            Ok(())
+                let apply_op =
+                    |i: usize, dst: &mut [u8], tmp: &mut [u8; PAGE_SCALE_TMP]| -> Result<()> {
+                        let op = &self.transforms[i];
+                        match restore.sources[i] {
+                            CpuSource::Bytes(start) => {
+                                dst.copy_from_slice(&ans_buf[start..start + op.length]);
+                            }
+                            CpuSource::Rows { values, suffix } => {
+                                let spec = op.encoding.page_spec().unwrap();
+                                let width = spec.stride - spec.cols;
+                                for ((row, data), tail) in dst
+                                    .chunks_exact_mut(spec.stride)
+                                    .zip(ans_buf[values..].chunks_exact(spec.cols))
+                                    .zip(ans_buf[suffix..].chunks_exact(width))
+                                {
+                                    row[..spec.cols].copy_from_slice(data);
+                                    row[spec.cols..].copy_from_slice(tail);
+                                }
+                            }
+                            CpuSource::Shuffled(start) => {
+                                let src = &trans_buf[start..start + op.length];
+                                if op.encoding == Encoding::Bfloat16 {
+                                    byte_shuffle_decode(dst, src, 2);
+                                } else {
+                                    let kind = op.encoding.page_spec().unwrap().kind;
+                                    page_split_decode(dst, src, kind, tmp)?;
+                                }
+                            }
                         }
-                        Encoding::Bfloat16 => {
-                            byte_shuffle_decode(dst, src, 2);
-                            Ok(())
-                        }
-                        enc => {
-                            let spec = enc.page_spec().unwrap();
-                            page_split_decode(dst, src, spec.kind, tmp)
-                        }
-                    }
-                };
+                        Ok(())
+                    };
                 if let Some(p) =
                     pool.filter(|p| p.current_num_threads() > 1 && self.transforms.len() > 1)
                 {
-                    let mut op_slices: Vec<(&TransformOp, &mut [u8])> =
-                        Vec::with_capacity(self.transforms.len());
+                    let mut op_slices = Vec::with_capacity(self.transforms.len());
                     let mut cursor = 0usize;
                     let mut rest = &mut *out;
                     for op in &self.transforms {
                         let (_, tail) = rest.split_at_mut(op.offset - cursor);
                         let (dst, after) = tail.split_at_mut(op.length);
-                        op_slices.push((op, dst));
+                        op_slices.push(dst);
                         cursor = op.offset + op.length;
                         rest = after;
                     }
                     p.install(|| {
-                        op_slices.into_par_iter().try_for_each_init(
+                        op_slices.into_par_iter().enumerate().try_for_each_init(
                             || [0u8; PAGE_SCALE_TMP],
-                            |tmp, (op, dst)| apply_op(op, dst, tmp),
+                            |tmp, (i, dst)| apply_op(i, dst, tmp),
                         )
                     })?;
                 } else {
                     let mut tmp = [0u8; PAGE_SCALE_TMP];
-                    for op in &self.transforms {
-                        apply_op(op, &mut out[op.offset..op.offset + op.length], &mut tmp)?;
+                    for (i, op) in self.transforms.iter().enumerate() {
+                        apply_op(i, &mut out[op.offset..op.offset + op.length], &mut tmp)?;
                     }
                 }
             }
@@ -859,6 +1015,9 @@ pub(crate) fn rans32_decode_chunk(src: &[u8], dst: &mut [u8]) -> Result<()> {
 }
 
 #[cfg(test)]
+mod restore_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::shared::codec::Field;
@@ -916,7 +1075,7 @@ mod tests {
                 &[Field {
                     offset: 0,
                     length: orig_bytes,
-                    encoding: Encoding::Bytes,
+                    encoding: Encoding::Bfloat16,
                 }],
             )
             .unwrap();
@@ -943,6 +1102,7 @@ mod tests {
         };
 
         let (big_plan, big_pkt, big_sc, big_oc) = make_rle_pkt(3 << 20, 0x3C);
+        assert!(big_plan.cpu_restore.scratch_bytes > MAX_RETAINED_DECODE_SCRATCH);
         let mut big_out = vec![0u8; 3 << 20];
         big_plan
             .decode_checked_cpu(&[&big_pkt], &mut big_out, big_sc, big_oc, None)
@@ -950,8 +1110,16 @@ mod tests {
         assert!(big_out.iter().all(|&b| b == 0x3C));
         CPU_DECODE_SCRATCH.with(|cell| {
             let s = cell.borrow();
-            assert_eq!(s.ans_buf.capacity(), 0, "oversized ans_buf must be released");
-            assert_eq!(s.trans_buf.capacity(), 0, "oversized trans_buf must be released");
+            assert_eq!(
+                s.ans_buf.capacity(),
+                0,
+                "oversized ans_buf must be released"
+            );
+            assert_eq!(
+                s.trans_buf.capacity(),
+                0,
+                "oversized trans_buf must be released"
+            );
             assert!(s.pkt_buf.capacity() <= MAX_RETAINED_DECODE_SCRATCH);
         });
 
@@ -965,8 +1133,42 @@ mod tests {
             let s = cell.borrow();
             assert!(s.ans_buf.capacity() >= (64 << 10));
             assert!(s.ans_buf.capacity() <= MAX_RETAINED_DECODE_SCRATCH);
+            assert!(s.trans_buf.capacity() >= sm_out.len());
             assert!(s.trans_buf.capacity() <= MAX_RETAINED_DECODE_SCRATCH);
         });
+    }
+
+    #[test]
+    fn direct_lanes_require_complete_contiguous_copies() {
+        let length = 2 * 73_728;
+        let fields = [Field {
+            offset: 0,
+            length,
+            encoding: Encoding::Latent576,
+        }];
+        let plan = GpuPlan::from_plan(&Plan::new(length, &fields).unwrap()).unwrap();
+        let ops = plan.transforms();
+        let copies = plan.coalesce();
+        let reject = |spans: &[CopyOp]| {
+            let err = CpuRestore::new(ops, spans).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidData);
+        };
+        reject(&copies[..2]); // missing suffix lane
+        reject(&copies[..3]); // missing final suffix block
+        for index in [1, 3] {
+            let mut split = copies.to_vec();
+            split[index].ans_offset -= 1;
+            reject(&split);
+        }
+        let bytes = [TransformOp {
+            offset: 0,
+            length,
+            encoding: Encoding::Bytes,
+        }];
+        assert_eq!(
+            CpuRestore::new(&bytes, &[]).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -1045,5 +1247,51 @@ mod tests {
             bad_geo.codec_fields[0].encoding = bad_id;
             assert!(plans_and_profile(&bad_geo, REVISION_GPU).is_err());
         }
+    }
+
+    #[test]
+    fn parse_packet_header_chunks_matches_contiguous_across_splits() {
+        let plan = Plan::new(
+            4096,
+            &[Field {
+                offset: 0,
+                length: 4096,
+                encoding: Encoding::Bfloat16,
+            }],
+        )
+        .unwrap();
+        let gplan = GpuPlan::from_plan(&plan).unwrap();
+        let mut pkt = Vec::with_capacity(gplan.metadata_bytes() + 4096);
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&VERSION.to_le_bytes());
+        pkt.extend_from_slice(&(gplan.original_bytes() as u32).to_le_bytes());
+        pkt.extend_from_slice(&(gplan.num_chunks() as u32).to_le_bytes());
+        pkt.extend_from_slice(&(gplan.num_mats() as u32).to_le_bytes());
+        pkt.extend_from_slice(&0u32.to_le_bytes());
+        for &sz in gplan.chunk_sizes() {
+            pkt.extend_from_slice(&(RAW_FLAG | (sz as u32)).to_le_bytes());
+        }
+        assert_eq!(pkt.len(), gplan.metadata_bytes());
+        for &sz in gplan.chunk_sizes() {
+            pkt.extend(std::iter::repeat_n(0x5Au8, sz));
+        }
+        let len = pkt.len();
+        let expected = gplan.parse_packet_header(&pkt).unwrap();
+
+        let (total_one, one) = gplan.parse_packet_header_chunks(&[&pkt]).unwrap();
+        assert_eq!(total_one, len);
+        assert_eq!(one.chunk_pkt_offs, expected.chunk_pkt_offs);
+        assert_eq!(one.chunk_words, expected.chunk_words);
+        assert_eq!(one.low_offset, expected.low_offset);
+
+        // Split right through the middle of the packet header/directory.
+        let split_a = 11.min(len);
+        let split_b = (gplan.metadata_bytes() - 3).min(len);
+        let chunks = [&pkt[..split_a], &pkt[split_a..split_b], &pkt[split_b..]];
+        let (total_split, split) = gplan.parse_packet_header_chunks(&chunks).unwrap();
+        assert_eq!(total_split, len);
+        assert_eq!(split.chunk_pkt_offs, expected.chunk_pkt_offs);
+        assert_eq!(split.chunk_words, expected.chunk_words);
+        assert_eq!(split.low_offset, expected.low_offset);
     }
 }

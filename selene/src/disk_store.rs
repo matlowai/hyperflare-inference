@@ -80,11 +80,39 @@ const MAINTENANCE_DEFER_LIMIT: usize = 8;
 pub struct DiskRecord {
     pub path: PathBuf,
     pub header: Header,
+    /// Shard-wide packed summary across every rank holding this record (default when
+    /// single-process or all ranks hold raw v3 files).
+    pub shard_packed: crate::shared::packed::ShardPacked,
     /// Reserved or committed file length. Unreserved DRAM records and
     /// discarded writes consume zero disk bytes.
     pub bytes: u64,
     /// A failed record remains indexed while its children refer to it.
     failed: bool,
+}
+
+impl DiskRecord {
+    pub(crate) fn is_packed(&self) -> bool {
+        self.header.packed.is_some() || self.shard_packed.packed
+    }
+
+    pub(crate) fn announced_packed(&self, row: bool, raw_bytes: u64) -> Option<(u64, Vec<Vec<u8>>)> {
+        let mut merged = crate::shared::packed::ShardPacked::from_header(&self.header);
+        merged.merge(&self.shard_packed);
+        if !merged.packed {
+            return None;
+        }
+        let bytes = match &self.header.packed {
+            Some(layout) => {
+                if row {
+                    layout.physical_bytes()
+                } else {
+                    layout.page_offset(layout.page_count())
+                }
+            }
+            None => raw_bytes,
+        };
+        Some((bytes, merged.required_profiles(row)))
+    }
 }
 
 /// Completion the transport reports to the disk store.
@@ -167,7 +195,14 @@ pub trait DiskTransport {
     fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
         Vec::new()
     }
+    /// Peers whose directories must remain in agreement with this index.
+    fn peer_count(&self) -> usize {
+        0
+    }
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
+        None
+    }
+    fn take_shard_packed(&mut self, _id: super::JobId) -> Option<crate::shared::packed::ShardPacked> {
         None
     }
 }
@@ -1393,6 +1428,7 @@ impl HostInbound {
                     window: window.plan.index,
                     first: window.plan.first,
                     buffers: window.pages.clone(),
+                    expand_replicas: true,
                 })?;
                 #[cfg(any(test, feature = "test-support"))]
                 if !window.disk_read_counted {
@@ -1411,7 +1447,11 @@ impl HostInbound {
                     if !resources.disk_space() {
                         return Ok(());
                     }
-                    resources.submit_disk(disk::Job::ReadRow { id: disk, buffers })?;
+                    resources.submit_disk(disk::Job::ReadRow {
+                        id: disk,
+                        buffers,
+                        expand_replicas: true,
+                    })?;
                     #[cfg(any(test, feature = "test-support"))]
                     if !window.disk_read_counted {
                         window.disk_read_counted = true;
@@ -2011,10 +2051,37 @@ impl DiskTransport for Staged {
         ticket: &InboundTicket,
     ) -> Result<()> {
         self.accept(id)?;
-        if self.resources.pool.is_none() {
+        let Some(pool) = &self.resources.pool else {
             return Err(invalid(
                 "the staged transport has no slot pool; records move only through caller-owned buffers",
             ));
+        };
+        // Reads can be queued before Open replies. Check the entire chain
+        // before attaching any segment or reserving destinations for raw I/O.
+        {
+            let transfers = lock(&self.resources.transfers);
+            let layout = transfers.layout();
+            for segment in &plan {
+                let header = &segment.header;
+                if header.packed.is_some() {
+                    continue;
+                }
+                if pool.page_bytes() as u64 != layout.page_record_bytes {
+                    return Err(invalid(
+                        "slot sizes disagree with the transfer record layout",
+                    ));
+                }
+                if header.page_tokens != layout.page_tokens
+                    || header.ranks.len() != layout.ranks.len()
+                    || header.ranks.iter().zip(&layout.ranks).any(|(sizes, rank)| {
+                        sizes.planes != rank.plane_bytes || sizes.row_bytes != rank.row_bytes
+                    })
+                {
+                    return Err(invalid(
+                        "raw fetch geometry disagrees with the transfer layout",
+                    ));
+                }
+            }
         }
         self.device.start_fetch(id, plan, ticket)?;
         self.pump_device_inbound();
@@ -2200,6 +2267,18 @@ struct Replacement {
     row: bool,
 }
 
+/// Recency-bounded reclamation window active only during
+/// `CompositeStore::drain_on_shutdown`.
+///
+/// Only committed records strictly older than `cutoff_accessed` and absent from
+/// `protected` (drain-generation writes) may be row-thinned or evicted to make
+/// room for a warmer incoming DRAM record.
+#[derive(Default)]
+pub(crate) struct DrainEviction {
+    pub(crate) cutoff_accessed: u64,
+    pub(crate) protected: HashSet<PrefixKey>,
+}
+
 pub struct DiskStore {
     index: Index<DiskRecord>,
     identity: [u8; 32],
@@ -2220,6 +2299,10 @@ pub struct DiskStore {
     inbound: HashMap<JobId, Inbound>,
     /// Unlink and truncate jobs whose replies are awaited.
     maintenance: HashMap<JobId, Reclaim>,
+    /// Count of in-flight maintenance jobs per prefix key for O(1) pending-reclaim lookups.
+    pending_reclaims: HashMap<PrefixKey, usize>,
+    /// Monotonic counter incremented whenever `pending_reclaims` changes.
+    reclaim_epoch: u64,
     replacements: HashMap<PrefixKey, Replacement>,
     /// Keys whose files were unlinked since the last `take_evicted`.
     evicted: Vec<PrefixKey>,
@@ -2230,6 +2313,7 @@ pub struct DiskStore {
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
     pub(crate) preserve_committed: bool,
+    pub(crate) drain_eviction: Option<DrainEviction>,
     /// Records chosen for the manager and not yet taken by the pool store.
     retiring: Vec<Retiring>,
     /// Records held in place until their move ends, with the bytes freed when
@@ -2239,6 +2323,10 @@ pub struct DiskStore {
     finishing: Vec<PrefixKey>,
     largest: u64,
     maintenance_progress: u64,
+    /// Parked spills and streamed captures write to the same filesystem.
+    pub(crate) retry_after: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) test_now: Option<Instant>,
     /// Committed children made these parents eligible for row truncation.
     thinning: HashSet<PrefixKey>,
     /// Pool spill destination level and measured restore rate when attached to a pool.
@@ -2326,22 +2414,34 @@ fn disk_pool_eligible_node(
     )
 }
 
+/// The layout fingerprint omits codec fields. Keep readable records in parent-first order
+/// and leave the rest in the tail for local cleanup or the all-rank agreement.
+pub(crate) fn readable_records(
+    scanned: &mut [Scanned],
+    receive_profiles: impl FnOnce() -> Vec<[u8; 32]>,
+) -> &[Scanned] {
+    let caps =
+        std::cell::LazyCell::new(|| crate::codec_copy::reader_caps_many(&receive_profiles()));
+    let mut kept = 0;
+    for i in 0..scanned.len() {
+        let record = &scanned[i];
+        if let Some(layout) = &record.header.packed
+            && !layout.permits(&caps, record.row)
+        {
+            continue;
+        }
+        if i != kept {
+            scanned.swap(i, kept);
+        }
+        kept += 1;
+    }
+    &scanned[..kept]
+}
+
 impl DiskStore {
-    /// Open a store over the locked directory, already scanned by
-    /// [`super::record::scan`], whose records are inserted parents first and
-    /// take their access order from file age, oldest first.
-    pub fn new(
-        directory_lock: record::DirectoryLock,
-        identity: [u8; 32],
-        fingerprint: [u8; 16],
-        limit: u64,
-        geometry: Vec<CacheGeometry>,
-        scanned: Vec<Scanned>,
-        transport: Box<dyn DiskTransport>,
-    ) -> Result<Self> {
-        let layout = Layout::new(&geometry)?;
-        let mut index = Index::new(layout.page_tokens);
-        let receive_profiles = transport.codec_receive_profiles();
+    /// Compare in-place recovery with the explicit profile lists used for pool holdings.
+    #[cfg(all(test, feature = "codec"))]
+    fn assert_recovery_matches_profile_lists(scanned: &[Scanned], receive_profiles: Vec<[u8; 32]>) {
         let can_read = |record: &Scanned| match &record.header.packed {
             None => true,
             Some(layout) => {
@@ -2352,19 +2452,41 @@ impl DiskStore {
                         .all(|p| receive_profiles.iter().any(|r| r.as_slice() == p.as_slice()))
             }
         };
-        let scanned = if scanned.iter().any(|record| !can_read(record)) {
-            let mut kept = Vec::with_capacity(scanned.len());
-            for record in scanned {
-                if can_read(&record) {
-                    kept.push(record);
-                } else {
-                    record::remove(&record.path)?;
-                }
+        let expected: Vec<_> = scanned.iter().filter(|r| can_read(r)).collect();
+        let mut records = scanned.to_vec();
+        let readable = readable_records(&mut records, || receive_profiles);
+        assert!(readable.iter().eq(expected));
+    }
+
+    /// Index a locked directory in parent-first scan order, with oldest files coldest.
+    /// Local recovery removes unreadable branches. A mirrored directory must instead
+    /// honor the agreement with its peers or fail to open.
+    pub fn new(
+        directory_lock: record::DirectoryLock,
+        identity: [u8; 32],
+        fingerprint: [u8; 16],
+        limit: u64,
+        geometry: Vec<CacheGeometry>,
+        mut scanned: Vec<Scanned>,
+        mut transport: Box<dyn DiskTransport>,
+    ) -> Result<Self> {
+        let layout = Layout::new(&geometry)?;
+        let kept = readable_records(&mut scanned, || transport.codec_receive_profiles()).len();
+        if kept != scanned.len() {
+            if transport.peer_count() != 0 {
+                // A local unlink after agreement would strand every peer's copy and charge.
+                transport.close()?;
+                return Err(invalid(format!(
+                    "rank zero's disk copier cannot read agreed checkpoint {}",
+                    scanned[kept].path.display()
+                )));
             }
-            record::remove_orphans(kept)?
-        } else {
-            scanned
-        };
+            for record in scanned.drain(kept..) {
+                record::remove(&record.path)?;
+            }
+            scanned = record::remove_orphans(scanned)?;
+        }
+        let mut index = Index::new(layout.page_tokens);
         let mut used = 0u64;
         for record in &scanned {
             index.insert(
@@ -2376,6 +2498,7 @@ impl DiskStore {
                 true,
                 DiskRecord {
                     path: record.path.clone(),
+                    shard_packed: crate::shared::packed::ShardPacked::from_header(&record.header),
                     header: record.header.clone(),
                     bytes: record.bytes,
                     failed: false,
@@ -2409,6 +2532,8 @@ impl DiskStore {
             outbound: HashMap::new(),
             inbound: HashMap::new(),
             maintenance: HashMap::new(),
+            pending_reclaims: HashMap::new(),
+            reclaim_epoch: 0,
             replacements: HashMap::new(),
             evicted: Vec::new(),
             outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
@@ -2417,11 +2542,15 @@ impl DiskStore {
             announce: None,
             spill: false,
             preserve_committed: false,
+            drain_eviction: None,
             retiring: Vec::new(),
             held: HashMap::new(),
             finishing: Vec::new(),
             largest: scanned.iter().map(|r| r.bytes).max().unwrap_or(0),
             maintenance_progress: 0,
+            retry_after: None,
+            #[cfg(test)]
+            test_now: None,
             thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
             pool_spill_policy: None,
             directory_lock,
@@ -2447,6 +2576,28 @@ impl DiskStore {
         self.flush_announcements();
     }
 
+    /// Merge shard-wide packed summaries gathered during multi-process startup agreement
+    /// onto scanned records before pool announcements begin.
+    pub fn set_shard_packed(
+        &mut self,
+        packed: HashMap<PrefixKey, crate::shared::packed::ShardPacked>,
+    ) {
+        for (key, summary) in packed {
+            if summary.packed
+                && let Some(node) = self.index.node_mut(&key)
+            {
+                node.location.shard_packed.merge(&summary);
+            }
+        }
+    }
+
+    pub(crate) fn take_shard_packed(
+        &mut self,
+        id: JobId,
+    ) -> Option<crate::shared::packed::ShardPacked> {
+        self.transport.take_shard_packed(id)
+    }
+
     /// What this tier announced for a complete record, as the next tier below
     /// memory: the entry a record spilled here is announced as.
     pub fn announced_entry(&self, key: &PrefixKey) -> Option<IndexEntry> {
@@ -2454,27 +2605,17 @@ impl DiskStore {
         if !self.announce.as_ref()?.view.contains(key) {
             return None;
         }
-        let (bytes, packed, required_profiles) = match &node.location.header.packed {
-            Some(layout) => (
-                if node.row {
-                    layout.physical_bytes()
-                } else {
-                    layout.page_offset(layout.page_count())
-                },
-                true,
-                layout.required_profiles(node.row),
-            ),
-            None => (
-                node.tail_pages as u64 * self.layout.page_record_bytes
-                    + if node.row {
-                        self.layout.row_record_bytes
-                    } else {
-                        0
-                    },
-                false,
-                Vec::new(),
-            ),
-        };
+        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+            + if node.row {
+                self.layout.row_record_bytes
+            } else {
+                0
+            };
+        let (bytes, packed, required_profiles) =
+            match node.location.announced_packed(node.row, raw_bytes) {
+                Some((bytes, profiles)) => (bytes, true, profiles),
+                None => (raw_bytes, false, Vec::new()),
+            };
         Some(IndexEntry {
             key: *key,
             parent: node.parent,
@@ -2494,8 +2635,11 @@ impl DiskStore {
             return;
         };
         for key in a.releases.drain() {
-            let _ = self.index.unpin(&key);
-            self.stats.progress += 1;
+            if self.index.unpin(&key).is_ok()
+                && self.index.node(&key).is_none_or(|node| !node.pinned())
+            {
+                self.stats.progress += 1;
+            }
         }
         for notice in a.view.drain() {
             match notice.event {
@@ -2505,14 +2649,13 @@ impl DiskStore {
                         .node(&notice.key)
                         .filter(|n| !n.location.header.replicated())
                     {
-                        let packed = node.location.header.packed.as_ref().map(|layout| {
-                            let bytes = if notice.row {
-                                layout.physical_bytes()
+                        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+                            + if notice.row {
+                                self.layout.row_record_bytes
                             } else {
-                                layout.page_offset(layout.page_count())
+                                0
                             };
-                            (bytes, layout.required_profiles(notice.row))
-                        });
+                        let packed = node.location.announced_packed(notice.row, raw_bytes);
                         a.view.announce_packed(&notice, notice.parent, packed);
                     }
                 }
@@ -2669,8 +2812,114 @@ impl DiskStore {
         self.outbound.get(&id).map(|job| job.key)
     }
 
+    fn insert_maintenance(&mut self, id: JobId, reclaim: Reclaim) {
+        let key = reclaim.key;
+        let replaced = self.maintenance.insert(id, reclaim);
+        debug_assert!(replaced.is_none());
+        let entry = self.pending_reclaims.entry(key).or_insert(0);
+        if *entry == 0 {
+            self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
+        *entry += 1;
+    }
+
+    fn remove_maintenance(&mut self, id: &JobId) -> Option<Reclaim> {
+        let reclaim = self.maintenance.remove(id)?;
+        let count = self.pending_reclaims.get_mut(&reclaim.key);
+        debug_assert!(
+            count.is_some(),
+            "pending_reclaims missing key for removed maintenance job"
+        );
+        if let Some(count) = count {
+            *count -= 1;
+            if *count == 0 {
+                self.pending_reclaims.remove(&reclaim.key);
+                self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+            }
+        }
+        Some(reclaim)
+    }
+
     pub(crate) fn has_pending_reclaim(&self, key: PrefixKey) -> bool {
-        self.maintenance.values().any(|job| job.key == key)
+        self.pending_reclaims.contains_key(&key)
+    }
+
+    pub(crate) fn reclaim_epoch(&self) -> u64 {
+        self.reclaim_epoch
+    }
+
+    fn retry_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
+    }
+
+    pub(crate) fn back_off_writes(&mut self) {
+        self.retry_after = Some(self.retry_now() + Duration::from_millis(50));
+    }
+
+    /// Wake deferred publications even if no other store work remains in flight.
+    pub(crate) fn poll_write_backoff(&mut self) -> bool {
+        if self.retry_after.is_some_and(|at| self.retry_now() >= at) {
+            self.retry_after = None;
+            self.stats.progress += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Monotonic progress counter (local + shared budget) without running
+    /// debug-only `stats()` accounting scans.
+    pub(crate) fn progress(&self) -> u64 {
+        self.stats.progress
+            + self.budget.as_ref().map_or(0, |budget| budget.progress())
+    }
+
+    /// Release an external pin on a disk record and advance `stats.progress`
+    /// once its pin count reaches zero so deferred spill/reservation retries
+    /// reconsider newly evictable disk space without waking on non-final unpins.
+    pub(crate) fn unpin_record(&mut self, key: &PrefixKey) -> Result<()> {
+        self.index.unpin(key)?;
+        if self.index.node(key).is_none_or(|node| !node.pinned()) {
+            self.stats.progress += 1;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_reclaim_for_test(&mut self, key: PrefixKey) -> JobId {
+        let id = self.next_job();
+        self.insert_maintenance(
+            id,
+            Reclaim {
+                key,
+                bytes: 0,
+                kind: ReclaimKind::Unlink {
+                    truncate: None,
+                    failed_truncate_bytes: 0,
+                },
+            },
+        );
+        id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_maintenance_for_test(&mut self, id: &JobId) {
+        let _ = self.remove_maintenance(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_pending_reclaim_for_test(&mut self, id: JobId) {
+        let mut events = Vec::new();
+        self.apply(
+            TransportEvent::Unlinked {
+                id,
+                result: Ok(()),
+            },
+            &mut events,
+        );
     }
 
     pub(crate) fn has_held_spills(&self) -> bool {
@@ -2701,6 +2950,7 @@ impl DiskStore {
                 || root.pinned()
                 || root.children() == 0
                 || protected_chain.contains(&root.key)
+                || !self.drain_node_reclaimable(root)
             {
                 continue;
             }
@@ -3056,6 +3306,7 @@ impl DiskStore {
         let temporary = self.directory().join(record::temporary_name(&key));
         let location = DiskRecord {
             path: path.clone(),
+            shard_packed: crate::shared::packed::ShardPacked::from_header(&header),
             header: header.clone(),
             bytes,
             failed: false,
@@ -3105,7 +3356,17 @@ impl DiskStore {
         result: Result<u64>,
         header: Option<Header>,
     ) -> Result<()> {
-        self.finish_record(key, result, header, true)
+        self.finish_record(key, result, header, None, true)
+    }
+
+    pub(crate) fn commit_record_with_packed(
+        &mut self,
+        key: PrefixKey,
+        result: Result<u64>,
+        header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
+    ) -> Result<()> {
+        self.finish_record(key, result, header, shard_packed, true)
     }
 
     fn finish_record(
@@ -3113,6 +3374,7 @@ impl DiskStore {
         key: PrefixKey,
         result: Result<u64>,
         header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
         prior_readable: bool,
     ) -> Result<()> {
         self.stats.progress += 1;
@@ -3123,6 +3385,11 @@ impl DiskStore {
                 .ok_or_else(|| invalid("cannot commit an unindexed host record"))?;
             if let Some(header) = header {
                 node.location.header = header;
+            }
+            node.location.shard_packed =
+                crate::shared::packed::ShardPacked::from_header(&node.location.header);
+            if let Some(summary) = shard_packed {
+                node.location.shard_packed.merge(&summary);
             }
             if node.location.header.replicated() {
                 self.stats.packed_records[1] += 1;
@@ -3217,8 +3484,103 @@ impl DiskStore {
         Ok(())
     }
 
+    pub(crate) fn preserves_all_committed(&self) -> bool {
+        self.preserve_committed
+            && self
+                .drain_eviction
+                .as_ref()
+                .is_none_or(|drain| drain.cutoff_accessed == 0)
+    }
+
+    fn drain_node_reclaimable(&self, node: &Node<DiskRecord>) -> bool {
+        let Some(drain) = &self.drain_eviction else {
+            return !self.preserve_committed;
+        };
+        node.accessed() < drain.cutoff_accessed && !drain.protected.contains(&node.key)
+    }
+
+    /// Report whether free retention bytes plus committed records strictly colder than
+    /// the active drain cutoff (and not written during this drain) can cover `bytes`
+    /// without mutating warmer or drain-protected records.
+    fn drain_can_reclaim(&self, bytes: u64) -> bool {
+        let Some(drain) = &self.drain_eviction else {
+            return false;
+        };
+        if drain.cutoff_accessed == 0 {
+            return false;
+        }
+        let effective_limit = self
+            .budget
+            .as_ref()
+            .map_or(self.limit, |budget| budget.checkpoint_limit())
+            .min(self.limit);
+        if bytes > effective_limit {
+            return false;
+        }
+        let needed = self
+            .used
+            .saturating_add(bytes)
+            .saturating_sub(effective_limit);
+        if needed == 0 {
+            return true;
+        }
+        let mut eligible: Vec<&Node<DiskRecord>> = self
+            .index
+            .ordered()
+            .take_while(|node| node.accessed() < drain.cutoff_accessed)
+            .filter(|node| node.ready && !node.pinned() && !drain.protected.contains(&node.key))
+            .collect();
+        if eligible.is_empty() {
+            return false;
+        }
+        // Visit deeper descendants before their parents so subtree evictability
+        // propagates bottom-up in one pass.
+        eligible.sort_unstable_by(|a, b| b.key.consumed_tokens.cmp(&a.key.consumed_tokens));
+        let mut whole_evictable: HashSet<PrefixKey> = HashSet::with_capacity(eligible.len());
+        let mut reclaimed = 0u64;
+        for node in &eligible {
+            if node
+                .child_keys()
+                .iter()
+                .all(|child| whole_evictable.contains(child))
+            {
+                whole_evictable.insert(node.key);
+                reclaimed = reclaimed.saturating_add(node.location.bytes);
+                if reclaimed >= needed {
+                    return true;
+                }
+            }
+        }
+        // Surviving cold ancestors with a redundant row can still be row-thinned if
+        // a surviving ready descendant retains a row below them.
+        for node in &eligible {
+            if whole_evictable.contains(&node.key) {
+                continue;
+            }
+            let can_thin = node.row
+                && node.location.header.capture_role() == crate::CaptureRole::Endpoint
+                && node.parent.is_some()
+                && self.index.has_row_below(&node.key, |desc| {
+                    desc.ready && desc.row && !whole_evictable.contains(&desc.key)
+                });
+            if can_thin {
+                let freed = node
+                    .location
+                    .bytes
+                    .saturating_sub(node.location.header.row_segment);
+                reclaimed = reclaimed.saturating_add(freed);
+                if reclaimed >= needed {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn thin_rows(&mut self) {
-        self.thin_rows_for(self.layout.row_record_bytes.saturating_mul(2));
+        if !self.preserve_committed {
+            self.thin_rows_for(self.layout.row_record_bytes.saturating_mul(2));
+        }
     }
 
     fn free_retention_bytes(&self) -> u64 {
@@ -3249,7 +3611,7 @@ impl DiskStore {
                 self.thinning.insert(key);
                 continue;
             }
-            if !node.ready || node.pinned() {
+            if !node.ready || node.pinned() || !self.drain_node_reclaimable(node) {
                 self.thinning.insert(key);
             } else if self.compact(&key).is_ok() {
                 self.index.drop_row(&key);
@@ -3273,14 +3635,17 @@ impl DiskStore {
         if bytes > self.limit {
             return Ok(false);
         }
-        if !self.preserve_committed && self.free_retention_bytes() < bytes {
+        if self.free_retention_bytes() < bytes {
+            if self.preserve_committed && !self.drain_can_reclaim(bytes) {
+                return Ok(false);
+            }
             self.thin_rows_for(bytes);
         }
         while self.free_retention_bytes() < bytes {
-            if self.preserve_committed {
+            if self.preserves_all_committed() {
                 return Ok(false);
             }
-            if self.spill && self.retire_for(bytes) {
+            if self.drain_eviction.is_none() && self.spill && self.retire_for(bytes) {
                 return Ok(false);
             }
             // At the truncate cap, whole-record eviction can precede further row reclaim.
@@ -3288,22 +3653,28 @@ impl DiskStore {
             let announce = self.announce.as_ref();
             let layout = &self.layout;
             let policy = self.pool_spill_policy;
+            let drain = self.drain_eviction.as_ref();
             match self.index.evict(
                 true,
                 |node| {
-                    node.children() == 0
+                    drain.is_none_or(|d| {
+                        node.accessed() < d.cutoff_accessed && !d.protected.contains(&node.key)
+                    }) && (node.children() == 0
                         || (node.parent.is_some()
-                            && node.location.header.capture_role() == crate::CaptureRole::Endpoint)
+                            && node.location.header.capture_role()
+                                == crate::CaptureRole::Endpoint))
                 },
                 |node| {
-                    spill
+                    drain.is_some_and(|d| {
+                        node.accessed() >= d.cutoff_accessed || d.protected.contains(&node.key)
+                    }) || (spill
                         && announce.is_some_and(|a| a.view.contains(&node.key))
                         && policy.is_none_or(|p| {
                             p.standalone_profitable(
                                 disk_pool_chain_bytes_for_node(layout, node),
                                 node.prefill_saved_ns,
                             )
-                        })
+                        }))
                 },
             ) {
                 Some(Eviction::Leaves(nodes)) => {
@@ -3356,7 +3727,7 @@ impl DiskStore {
                     .min(self.limit))
     }
 
-    fn pending_bytes(&self) -> u64 {
+    pub(crate) fn pending_bytes(&self) -> u64 {
         self.maintenance
             .values()
             .map(|reclaim| match reclaim.kind {
@@ -3520,7 +3891,7 @@ impl DiskStore {
                 break;
             }
         }
-        self.maintenance.insert(
+        self.insert_maintenance(
             id,
             Reclaim {
                 key: node.key,
@@ -3721,6 +4092,10 @@ impl DiskStore {
             self.stats.store_skipped += 1;
             return Ok(StoreOutcome::Unprofitable);
         }
+        if self.retry_after.is_some() {
+            self.stats.store_skipped += 1;
+            return Ok(StoreOutcome::Retry(StoreReason::Budget));
+        }
         let Some((header, temporary, path)) = self.reserve_capture(
             checkpoint.key,
             parent,
@@ -3776,7 +4151,7 @@ impl DiskStore {
         self.used = self.used.saturating_sub(freed);
         self.adjust_node_bytes(ready, failed, freed, false);
         let id = self.next_job();
-        self.maintenance.insert(
+        self.insert_maintenance(
             id,
             Reclaim {
                 key: *key,
@@ -3887,7 +4262,7 @@ impl DiskStore {
         Ok(plan)
     }
 
-    /// A hit for `chain` priced at this store's measured inbound rate.
+    /// A hit for `chain` priced at this store's measured active inbound rate.
     pub fn hit(&self, chain: Match) -> HostHit {
         let bytes = self.layout.record_bytes(chain.pages as u64);
         HostHit {
@@ -3898,7 +4273,7 @@ impl DiskStore {
             bytes,
             tier: Tier::Nvme,
             pooled: false,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
             chain,
         }
     }
@@ -3908,6 +4283,7 @@ impl DiskStore {
         self.stats.progress += 1;
         match event {
             TransportEvent::Stored { id, result, header } => {
+                let shard_packed = self.transport.take_shard_packed(id);
                 if self.outbound.contains_key(&id)
                     && result.as_ref().err().is_some_and(|e| {
                         e.carried().is_some_and(|e| e.is::<disk::ReplicaMismatch>())
@@ -3915,10 +4291,11 @@ impl DiskStore {
                 {
                     self.stats.abandoned_stores += 1;
                 }
-                self.finish_outbound(id, result, header.map(|h| *h), true, events);
+                self.finish_outbound(id, result, header.map(|h| *h), shard_packed, true, events);
             }
             TransportEvent::StoreInvalidated { id, error } => {
-                self.finish_outbound(id, Err(error), None, false, events);
+                let _ = self.transport.take_shard_packed(id);
+                self.finish_outbound(id, Err(error), None, None, false, events);
             }
             TransportEvent::Fetched {
                 id,
@@ -3978,7 +4355,7 @@ impl DiskStore {
                 });
             }
             TransportEvent::Truncated { id, result } | TransportEvent::Unlinked { id, result } => {
-                let Some(reclaim) = self.maintenance.remove(&id) else {
+                let Some(reclaim) = self.remove_maintenance(&id) else {
                     return;
                 };
                 match reclaim.kind {
@@ -4058,6 +4435,7 @@ impl DiskStore {
         id: JobId,
         result: Result<u64>,
         header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
         prior_readable: bool,
         events: &mut Vec<StoreEvent>,
     ) {
@@ -4068,13 +4446,20 @@ impl DiskStore {
             self.outbound_rate.observe(*bytes, job.started.elapsed());
         }
         let pressure = result.as_ref().err().is_some_and(Error::no_space);
-        let result = match self.finish_record(job.key, result.clone(), header, prior_readable) {
+        let result = match self.finish_record(
+            job.key,
+            result.clone(),
+            header,
+            shard_packed,
+            prior_readable,
+        ) {
             Ok(()) => result,
             Err(error) => Err(error),
         };
         self.stats.dropped[5] += u64::from(result.is_err() && !pressure);
         self.stats.held[1] += u64::from(pressure);
         events.push(if pressure {
+            self.back_off_writes();
             StoreEvent::Deferred {
                 checkpoint: job.checkpoint,
                 reason: StoreReason::Budget,
@@ -4107,6 +4492,11 @@ impl DiskStore {
         assert_eq!(self.committed_bytes, committed_bytes);
         assert_eq!(self.reserved_records, reserved_records);
         assert_eq!(self.reserved_bytes, reserved_bytes);
+        let mut expected_reclaims: HashMap<PrefixKey, usize> = HashMap::new();
+        for reclaim in self.maintenance.values() {
+            *expected_reclaims.entry(reclaim.key).or_insert(0) += 1;
+        }
+        assert_eq!(self.pending_reclaims, expected_reclaims);
     }
 }
 
@@ -4139,6 +4529,14 @@ impl HostStore for DiskStore {
 
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
         self.store_excluding(checkpoint, None, None)
+    }
+
+    fn can_fetch(&self, _hit: &HostHit) -> bool {
+        self.inbound.len() < RECORDS_IN_FLIGHT
+    }
+
+    fn inbound_in_flight(&self) -> usize {
+        self.inbound.len()
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -4211,6 +4609,7 @@ impl HostStore for DiskStore {
     }
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
+        self.poll_write_backoff();
         for key in self.index.expired(|node| !node.pinned()) {
             self.expire(key)?;
         }
@@ -4246,10 +4645,11 @@ impl HostStore for DiskStore {
             disk_bytes: self.committed_bytes,
             disk_reserved_records: self.reserved_records,
             disk_reserved_bytes: self.reserved_bytes,
-            progress: self.stats.progress
-                + self.budget.as_ref().map_or(0, |budget| budget.progress()),
+            progress: self.progress(),
+            disk_write_backoff: self.retry_after.is_some(),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
+            active_inbound_rate: self.active_inbound_rate.get(),
             ..self.stats
         }
     }
@@ -4304,7 +4704,7 @@ impl crate::store::TierStore for DiskStore {
     fn record_is_packed(&self, key: PrefixKey) -> bool {
         self.index
             .node(&key)
-            .is_some_and(|node| node.location.header.packed.is_some())
+            .is_some_and(|node| node.location.is_packed())
     }
     fn retirement_predecessor(&self, key: PrefixKey, candidates: bool) -> Option<Retiring> {
         let node = self.index.node(&key)?;
@@ -5315,6 +5715,8 @@ mod tests {
             StateSlotId(0),
         );
         let (mut store, _) = store_with(Vec::new(), 1 << 30);
+        let t0 = Instant::now();
+        store.test_now = Some(t0);
         assert_eq!(store.store(&record).unwrap(), StoreOutcome::Queued);
         let id = *store.outbound.keys().next().unwrap();
         let mut events = Vec::new();
@@ -5336,6 +5738,89 @@ mod tests {
         assert_eq!(store.stats().dropped, [0; 8]);
         assert_eq!(store.stats().held[1], 1);
         assert!(!store.index.contains(&record.key));
+        assert!(store.stats().disk_write_backoff);
+        let progress_before = store.stats().progress;
+        store.test_now = Some(t0 + Duration::from_millis(49));
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(store.stats().disk_write_backoff);
+        assert_eq!(store.stats().progress, progress_before);
+        store.test_now = Some(t0 + Duration::from_millis(50));
+        store.poll(&mut Vec::new()).unwrap();
+        assert!(!store.stats().disk_write_backoff);
+        assert_eq!(store.stats().progress, progress_before + 1);
+        store.poll(&mut Vec::new()).unwrap();
+        assert_eq!(store.stats().progress, progress_before + 1);
+    }
+
+    #[test]
+    fn backoff_blocks_fresh_and_reoffered_streamed_captures_without_eviction_or_sliding_timer() {
+        let mut ids = Ids::new();
+        let committed_history = history(64);
+        let committed_header = header(&geometry(), &committed_history, 64, None);
+        let committed_bytes = committed_header.length_with_row();
+        // Budget fits two 64-token records (the committed record + one new record) so a third
+        // capture would normally force make_room() eviction of the committed record.
+        let (mut store, _) = store_with(
+            vec![scanned(&directory(), committed_header, 0, true)],
+            committed_bytes * 2,
+        );
+        let t0 = Instant::now();
+        store.test_now = Some(t0);
+
+        let mut h1 = PrefixHistory::new(IDENTITY);
+        h1.append(&(1000..1064).collect::<Vec<_>>(), &[]).unwrap();
+        let failed = checkpoint(&mut ids, &h1, 64, None, vec![PageId(1)], 1, StateSlotId(1));
+        assert_eq!(store.store(&failed).unwrap(), StoreOutcome::Queued);
+        let id = *store.outbound.keys().next().unwrap();
+        let mut events = Vec::new();
+        store.apply(
+            TransportEvent::Stored {
+                header: None,
+                id,
+                result: Err(Error::caused_by(
+                    "disk full",
+                    std::io::Error::from(std::io::ErrorKind::StorageFull),
+                )),
+            },
+            &mut events,
+        );
+        let retry_at = store.retry_after.expect("ENOSPC must arm retry_after");
+        assert_eq!(store.stats().disk_records, 1);
+
+        // Advance partway through the 50 ms backoff: both a fresh streamed capture and a
+        // reoffer of the failed capture must defer immediately with Budget without issuing
+        // disk writes, evicting the committed record, or sliding retry_after forward.
+        store.test_now = Some(t0 + Duration::from_millis(25));
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        h2.append(&(2000..2128).collect::<Vec<_>>(), &[]).unwrap();
+        let fresh_big = checkpoint(
+            &mut ids,
+            &h2,
+            128,
+            None,
+            vec![PageId(2), PageId(3)],
+            2,
+            StateSlotId(2),
+        );
+        let skipped_before = store.stats().store_skipped;
+        assert_eq!(
+            store.store(&fresh_big).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(
+            store.store(&failed).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert!(store.outbound.is_empty());
+        assert_eq!(store.stats().disk_records, 1);
+        assert_eq!(store.retry_after, Some(retry_at));
+        assert_eq!(store.stats().store_skipped, skipped_before + 2);
+
+        // Once backoff expires and poll() clears retry_after, streamed admission resumes.
+        store.test_now = Some(t0 + Duration::from_millis(50));
+        store.poll(&mut Vec::new()).unwrap();
+        assert_eq!(store.retry_after, None);
+        assert_eq!(store.store(&failed).unwrap(), StoreOutcome::Queued);
     }
 
     #[test]
@@ -6025,6 +6510,46 @@ mod tests {
         // dropped.
         assert_eq!(store.lookup(&full, 0, u64::MAX).unwrap().key, root.key);
         assert!(store.lookup(&full, 700, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn can_fetch_tracks_records_in_flight_limit() {
+        let geometry = geometry();
+        let directory = directory();
+        let full = history(1000);
+        let root = header(&geometry, &full, 700, None);
+        let record = scanned(&directory, root.clone(), 0, true);
+        let bytes = record.bytes;
+        let (mut store, log) = store_with(vec![record], 2 * bytes);
+        let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        let ticket = InboundTicket {
+            key: hit.key,
+            pages: (100..100 + hit.pages as u32).map(PageId).collect(),
+            slot: StateSlotId(1),
+        };
+
+        for idx in 0..RECORDS_IN_FLIGHT {
+            assert!(store.can_fetch(&hit), "slot {idx} should be available");
+            store.fetch(hit.clone(), ticket.clone()).unwrap();
+        }
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
+        assert!(!store.can_fetch(&hit));
+        assert!(store.fetch(hit.clone(), ticket.clone()).is_err());
+
+        let events = complete(
+            &log,
+            TransportEvent::Fetched {
+                id: JobId(1),
+                result: Ok(hit.bytes),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT - 1);
+        assert!(store.can_fetch(&hit));
+        store.fetch(hit, ticket).unwrap();
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
     }
 
     #[test]
@@ -8805,6 +9330,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scanned.len(), 3);
+        for profiles in [
+            vec![],
+            vec![profile_a],
+            vec![profile_b],
+            vec![profile_b, profile_a],
+        ] {
+            DiskStore::assert_recovery_matches_profile_lists(&scanned, profiles);
+        }
         let pool = SlabPool::new(layout.page_record_bytes, 16, 0).unwrap();
         let (raw_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
         let mut store = DiskStore::new(
@@ -10603,6 +11136,7 @@ mod tests {
                 true,
                 DiskRecord {
                     header: p_side.clone(),
+                    shard_packed: crate::shared::packed::ShardPacked::default(),
                     path: p_side_path,
                     bytes: p_side.length_with_row(),
                     failed: false,
@@ -10694,7 +11228,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_disk_spill_uses_active_inbound_rate_while_hit_keeps_wall_rate() {
+    fn standalone_disk_admission_and_spill_use_active_inbound_rate_while_stats_keep_wall_rate() {
         let full = history(500);
         let rec_header = header(&geometry(), &full, 2 * PAGE_TOKENS, None);
         let (mut store, log) = store_with(
@@ -10730,13 +11264,22 @@ mod tests {
             &mut store,
         );
 
-        // Online restore admission (`DiskStore::hit` and `StoreStats::inbound_rate`) retains wall clock.
+        // `StoreStats::inbound_rate` preserves contended wall-clock throughput for observability,
+        // while `DiskStore::hit` uses `active_inbound_rate` to match uncontended prefill pricing.
+        let stats = store.stats();
+        let wall_seconds = bytes as f64 / stats.inbound_rate.max(1.0);
+        assert!(
+            !crate::worth_restore(wall_seconds, 0.100),
+            "StoreStats::inbound_rate lost wall-clock wait: wall_seconds={wall_seconds}s (inbound_rate={})",
+            stats.inbound_rate
+        );
         let contended_hit = store.lookup(&full, 0, u64::MAX).unwrap();
         assert!(
-            !crate::worth_restore(contended_hit.estimated_seconds, 0.100),
-            "DiskStore::hit lost wall-clock wait: estimated={}s (inbound_rate={})",
+            crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "DiskStore::hit must price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
             contended_hit.estimated_seconds,
-            store.stats().inbound_rate
+            stats.active_inbound_rate,
+            stats.inbound_rate
         );
 
         // Standalone write-side NVMe spill profitability uses active_inbound_rate.
@@ -10758,7 +11301,8 @@ mod tests {
             store.stats().inbound_rate
         );
 
-        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects spills.
+        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects
+        // both online restores and spills.
         for seq in 0..3u32 {
             let h = store.lookup(&full, 0, u64::MAX).unwrap();
             let b = h.bytes;
@@ -10785,6 +11329,13 @@ mod tests {
                 &mut store,
             );
         }
+        let slow_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(slow_hit.estimated_seconds, 0.100),
+            "genuine slow NVMe must reject online restores: estimated={}s (active_rate={})",
+            slow_hit.estimated_seconds,
+            store.active_inbound_rate.get()
+        );
         assert!(
             !store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
             "genuine slow NVMe must degrade active_inbound_rate ({}) and skip unprofitable spills",

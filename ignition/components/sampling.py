@@ -18,7 +18,12 @@ import torch
 import triton
 import triton.language as tl
 
-from .completion import CompletionOutputs, completion_record_capacity
+from .completion import (
+    CompletionOutputs,
+    EMITTED_COUNT_FIELD,
+    TOKEN_FIELD,
+    completion_record_capacity,
+)
 from .logprobs import PreparedLogprobs
 from .capacity import MAX_CONCURRENCY
 from .flashinfer_sampling import (
@@ -86,16 +91,29 @@ class DeviceRequestState:
     eos_count: torch.Tensor
     grammar_mask: torch.Tensor
     grammar_enabled: torch.Tensor
+    grammar_delivery: object | None = None
 
     @classmethod
     def allocate(cls, device, *, vocab_size: int,
-                 consumed_tokens: torch.Tensor | None = None, capacity: int = 4) -> DeviceRequestState:
+                 consumed_tokens: torch.Tensor | None = None, capacity: int = 4,
+                 host_allocator=None, grammar_delivery=None) -> DeviceRequestState:
         """Allocate physical request slots for the supplied vocabulary.
 
         ``parameters`` columns are temperature, top-p, min-p, repetition,
         presence and frequency. Grammar words are little-bit-order int32 words:
         bit ``token % 32`` of word ``token // 32`` permits that token. Seeds and
         counters are uint64. Other field dtypes are explicit in this allocator.
+
+        When ``host_allocator`` is explicitly provided, ``histogram`` is placed
+        in zero-copy ``MappedHost`` memory as ``int32`` (lossless >32K counts,
+        reclaiming VRAM). Neutral and grammar-only decode steps skip the
+        full-vocab ``histogram`` scan in ``_scores``, while ``_complete`` still
+        performs one scalar ``MappedHost`` read-modify-write per emitted token to
+        keep ``state.histogram[slot]`` accurate. When repetition, presence, or
+        frequency penalties are active, ``_scores`` streams
+        ``rows * vocab_size * 4`` bytes from host memory over PCIe. Callers that
+        pack ``DeviceRequestState`` afterwards leave ``host_allocator=None`` so
+        no discarded host region is allocated.
         """
         if type(vocab_size) is not int or not 1 <= vocab_size <= 2**31 - 1:
             raise ValueError("vocab_size must be a positive int32 value")
@@ -108,16 +126,38 @@ class DeviceRequestState:
         _check_tensor(consumed, (capacity,), torch.int64, actual_device, "consumed_tokens", contiguous=False)
         if consumed.stride(0) <= 0:
             raise ValueError("consumed_tokens requires positive row stride")
-        return cls(zeros(capacity), consumed, zeros(capacity),
+        if host_allocator is not None:
+            region = host_allocator("request_histogram", (capacity, vocab_size), torch.int32)
+            region.host_view.zero_()
+            histogram = region.device_view
+        else:
+            histogram = zeros((capacity, vocab_size), torch.int32)
+        _check_tensor(histogram, (capacity, vocab_size), torch.int32, actual_device, "histogram")
+        state = cls(zeros(capacity), consumed, zeros(capacity),
             torch.full((capacity,), -1, dtype=torch.int64, device=device),
             zeros(capacity, torch.int32), zeros(capacity, torch.int32),
             zeros(capacity, torch.uint64), zeros(capacity, torch.uint64),
-            zeros((capacity, vocab_size), torch.int32), zeros((capacity, 6), torch.float32),
+            histogram, zeros((capacity, 6), torch.float32),
             zeros(capacity, torch.int32), zeros(capacity),
             torch.full((capacity, EOS_CAPACITY), -1, dtype=torch.int64, device=device),
             zeros(capacity, torch.int32),
             torch.full((capacity, triton.cdiv(vocab_size, 32)), -1, dtype=torch.int32, device=device),
             zeros(capacity, torch.int32))
+        if grammar_delivery is not None:
+            state.attach_grammar_delivery(grammar_delivery)
+        return state
+
+    def attach_grammar_delivery(self, grammar_delivery):
+        """Bind a persistent ``GrammarDeliveryState`` so downstream ops use it automatically."""
+        if grammar_delivery is None:
+            self.grammar_delivery = None
+            return None
+        if grammar_delivery.max_lanes != self.capacity:
+            raise ValueError("grammar_delivery capacity must match DeviceRequestState capacity")
+        if grammar_delivery.mask_words < triton.cdiv(self.vocab_size, 32):
+            raise ValueError("grammar_delivery.mask_words must cover DeviceRequestState vocabulary")
+        self.grammar_delivery = grammar_delivery
+        return grammar_delivery
 
     @property
     def capacity(self) -> int:
@@ -167,6 +207,8 @@ class DeviceRequestState:
         self.eos_count[slot] = len(admission.eos_token_ids)
         self.grammar_mask[slot].fill_(-1)
         self.grammar_enabled[slot] = 0
+        if self.grammar_delivery is not None:
+            self.grammar_delivery.reset_slot(slot)
 
 
 @dataclass(frozen=True)
@@ -201,7 +243,8 @@ class AdmissionBuffers:
         def zeros(shape, dtype=torch.int32):
             return torch.zeros(shape, dtype=dtype, device=device)
         return cls(zeros(1), torch.full((capacity,), -1, dtype=torch.int32, device=device),
-            zeros(capacity, torch.int64), zeros(capacity, torch.int64), zeros((capacity, 6), torch.float32),
+            zeros(capacity, torch.int64), zeros(capacity, torch.int64),
+            zeros((capacity, 6), torch.float32),
             zeros(capacity), zeros(capacity, torch.int64),
             torch.full((capacity, 8), -1, dtype=torch.int64, device=device), zeros(capacity),
             zeros((capacity, vocab_size)),
@@ -278,19 +321,83 @@ def _scores(Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Par
         & (frequency.to(tl.int32, bitcast=True) == 0))
     enabled = tl.load(GrammarEnabled + slot, valid, other=0)
     allowed = tl.full((BLOCK,), True, tl.int1)
-    if not (neutral & (enabled == 0)):
+    if not neutral:
         counts = tl.load(Counts + slot * V + token, valid & (token < V), other=0)
         x = tl.where(counts > 0, tl.where(x > 0., x / repetition, x * repetition) - presence, x)
         x = x - frequency * counts
+    if enabled != 0:
         bits = tl.load(Grammar + slot * WORDS + token // 32, valid & (token < V), other=0).to(tl.uint32)
-        allowed = (enabled == 0) | ((bits >> (token % 32)) & 1 != 0)
+        allowed = (bits >> (token % 32)) & 1 != 0
     x = x / tl.where(valid, temperature, 1.)
     tl.store(Scores + row * V + token, tl.where(valid & allowed, x, -float("inf")), token < V)
 
 
 @triton.jit
+def _scores_row_masks(
+    Logits, Scores, Slots, Epochs, Live, Generation, Status, Counts, Params,
+    GrammarMask, GrammarEnabled, RowMaskIndex, CompactMasks,
+    V: tl.constexpr, GRAMMAR_WORDS: tl.constexpr, WORDS: tl.constexpr, MAX_MASK_ROWS: tl.constexpr,
+    BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4,
+):
+    row, block = tl.program_id(0), tl.program_id(1)
+    token = block * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.load(Slots + row)
+    valid = (row < tl.load(Live)) & (slot >= 0) & (slot < SLOTS)
+    valid &= tl.load(Generation + slot, valid, other=-1) == tl.load(Epochs + row)
+    valid &= tl.load(Status + slot, valid, other=0) == 1
+    x = tl.load(Logits + row * V + token, token < V, other=-float("inf")).to(tl.float32)
+    temperature = tl.load(Params + slot * 6, valid, other=1.)
+    repetition = tl.load(Params + slot * 6 + 3, valid, other=1.)
+    presence = tl.load(Params + slot * 6 + 4, valid, other=0.)
+    frequency = tl.load(Params + slot * 6 + 5, valid, other=0.)
+    neutral = ((repetition == 1.) & (presence.to(tl.int32, bitcast=True) == 0)
+        & (frequency.to(tl.int32, bitcast=True) == 0))
+    mask_idx = tl.load(RowMaskIndex + row, valid, other=-1)
+    allowed = tl.full((BLOCK,), True, tl.int1)
+    if not neutral:
+        counts = tl.load(Counts + slot * V + token, valid & (token < V), other=0)
+        x = tl.where(counts > 0, tl.where(x > 0., x / repetition, x * repetition) - presence, x)
+        x = x - frequency * counts
+    if mask_idx >= 0:
+        in_bounds = valid & (mask_idx < MAX_MASK_ROWS) & (token < V)
+        bits = tl.load(CompactMasks + mask_idx.to(tl.int64) * WORDS + (token // 32), in_bounds, other=0).to(tl.uint32)
+        allowed = ((bits >> (token % 32)) & 1) != 0
+    elif tl.load(GrammarEnabled + slot, valid, other=0) != 0:
+        bits = tl.load(GrammarMask + slot * GRAMMAR_WORDS + (token // 32), valid & (token < V), other=0).to(tl.uint32)
+        allowed = ((bits >> (token % 32)) & 1) != 0
+    x = x / tl.where(valid, temperature, 1.)
+    tl.store(Scores + row * V + token, tl.where(valid & allowed, x, -float("inf")), token < V)
+
+
+@triton.jit
+def _record_single_token_grammar_commit(
+    Slots, Epochs, Live, Generation, Records, Frame, Sequence,
+    LastCommitSeq, LastEmittedCount, LastEmittedTokens,
+    CAPACITY: tl.constexpr, RECORD_FIELDS: tl.constexpr, COMMIT_CAP: tl.constexpr, BLOCK_T: tl.constexpr,
+    EMITTED_COUNT_OFFSET: tl.constexpr = EMITTED_COUNT_FIELD,
+    TOKEN_OFFSET: tl.constexpr = TOKEN_FIELD,
+):
+    row = tl.program_id(0)
+    if row < tl.load(Live):
+        slot = tl.load(Slots + row).to(tl.int64)
+        epoch = tl.load(Epochs + row).to(tl.int64)
+        valid = (slot >= 0) & (slot < CAPACITY)
+        valid &= tl.load(Generation + slot, valid, other=-1).to(tl.int64) == epoch
+        rec_base = (tl.load(Frame).to(tl.int64) * CAPACITY + slot) * RECORD_FIELDS
+        emitted_cnt = tl.load(Records + rec_base + EMITTED_COUNT_OFFSET, valid, other=0)
+        token = tl.load(Records + rec_base + TOKEN_OFFSET, valid, other=-1)
+        if valid & (emitted_cnt > 0) & (token >= 0):
+            tl.store(LastCommitSeq + slot, tl.load(Sequence).to(tl.int64))
+            tl.store(LastEmittedCount + slot, tl.full((), 1, tl.int32))
+            cols = tl.arange(0, BLOCK_T)
+            val = tl.where(cols == 0, token, -1)
+            tl.store(LastEmittedTokens + slot * COMMIT_CAP + cols, val, cols < COMMIT_CAP)
+
+
+@triton.jit
 def _sampling_metadata(Slots, Epochs, Live, Generation, Status, Params, TopK, Seed, Counter,
-                       PackedK, PackedP, PackedMinP, PackedSeed, PackedOffset, V: tl.constexpr, SLOTS: tl.constexpr = 4):
+                       PackedK, PackedP, PackedMinP, PackedSeed, PackedOffset, V: tl.constexpr,
+                       SLOTS: tl.constexpr = 4):
     row = tl.program_id(0)
     slot = tl.load(Slots + row)
     valid = (row < tl.load(Live)) & (slot >= 0) & (slot < SLOTS)
@@ -486,7 +593,7 @@ class PreparedSampling:
 
     def __init__(self, logits, state: DeviceRequestState, row_slot_ids, row_generations, live_rows,
                  completion: CompletionOutputs, frame_index, submission_sequence, *, sample_enabled: torch.Tensor | None = None,
-                 workspace=None):
+                 workspace=None, grammar_delivery=None):
         records = completion.records
         rows, vocab = logits.shape
         if not 1 <= rows <= state.capacity or vocab != state.vocab_size or logits.dtype not in (torch.float32, torch.bfloat16):
@@ -501,6 +608,21 @@ class PreparedSampling:
             _check_tensor(tensor, shape, dtype, device, name)
         self.state, self.logits, self.slots = state, logits, row_slot_ids
         self.generations, self.live_rows = row_generations, live_rows
+        if grammar_delivery is False:
+            grammar_delivery = None
+        elif grammar_delivery is None:
+            grammar_delivery = state.grammar_delivery
+        self.grammar_delivery = grammar_delivery
+        self._grammar_wait = None
+        self._grammar_commit = None
+        if grammar_delivery is not None:
+            from .grammar_delivery import PreparedGrammarWait
+
+            if grammar_delivery.max_packed_rows < rows:
+                raise ValueError("grammar_delivery.max_packed_rows must cover sampling rows")
+            if grammar_delivery.mask_words < triton.cdiv(vocab, 32):
+                raise ValueError("grammar_delivery.mask_words must cover sampling vocabulary")
+            self._grammar_wait = PreparedGrammarWait(grammar_delivery)
         self.sample_enabled = (persistent_empty((rows,), dtype=torch.int32, device=device).fill_(1)
                                if sample_enabled is None else sample_enabled)
         _check_tensor(self.sample_enabled, (rows,), torch.int32, device, "sample_enabled")
@@ -509,9 +631,25 @@ class PreparedSampling:
             setattr(self, name, tensor)
         self._rows = rows
         self._grid = (rows, triton.cdiv(vocab, 1024), 1)
-        self._score_args = (logits, self.scores, row_slot_ids, row_generations, live_rows, state.generation,
-            state.status, state.histogram, state.parameters, state.grammar_mask, state.grammar_enabled,
-            vocab, state.grammar_mask.shape[1], 1024, state.capacity)
+        if grammar_delivery is not None:
+            self._score_kernel = _scores_row_masks
+            self._score_args = (logits, self.scores, row_slot_ids, row_generations, live_rows, state.generation,
+                state.status, state.histogram, state.parameters, state.grammar_mask, state.grammar_enabled,
+                grammar_delivery.row_mask_index, grammar_delivery.masks, vocab,
+                state.grammar_mask.shape[1], grammar_delivery.mask_words,
+                grammar_delivery.max_packed_rows, 1024, state.capacity)
+            commit_cap = grammar_delivery.commit_token_capacity
+            self._grammar_commit_args = (row_slot_ids, row_generations, live_rows, state.generation,
+                records, frame_index, submission_sequence,
+                grammar_delivery.last_commit_seq, grammar_delivery.last_emitted_count,
+                grammar_delivery.last_emitted_tokens, state.capacity, record_fields, commit_cap,
+                triton.next_power_of_2(max(commit_cap, 1)))
+        else:
+            self._score_kernel = _scores
+            self._score_args = (logits, self.scores, row_slot_ids, row_generations, live_rows, state.generation,
+                state.status, state.histogram, state.parameters, state.grammar_mask, state.grammar_enabled,
+                vocab, state.grammar_mask.shape[1], 1024, state.capacity)
+            self._grammar_commit_args = None
         from flashinfer import sampling
         self._flashinfer = sampling
         self._metadata_args = (row_slot_ids, row_generations, live_rows, state.generation, state.status,
@@ -545,7 +683,11 @@ class PreparedSampling:
         """Compile and warm all operators before CUDA graph capture."""
         self.logprobs = PreparedLogprobs(*self._logprob_args)
         self.logprobs.prepare()
-        self._scores = _compile(_scores, self._score_args, self._grid)
+        self._scores = _compile(self._score_kernel, self._score_args, self._grid)
+        if self._grammar_commit_args is not None:
+            self._grammar_commit = _compile(
+                _record_single_token_grammar_commit, self._grammar_commit_args, (self._rows, 1, 1)
+            )
         self._complete = _compile(_complete, self._complete_args, (self.state.capacity, 1, 1))
         self._record = _compile(_complete, (*self._complete_args[:-2], False, self.state.capacity), (self.state.capacity, 1, 1))
         self._metadata = _compile(_sampling_metadata, self._metadata_args, (self._rows, 1, 1))
@@ -602,11 +744,15 @@ class PreparedSampling:
     def __call__(self) -> None:
         if not self._prepared:
             raise RuntimeError("sampling prepare() must complete before capture")
+        if self._grammar_wait is not None:
+            self._grammar_wait(self.logits)
         self._scores()
         self._filter_scores(self.scratch_tensors)
         if self.broadcast is not None:
             self.broadcast()
         self._complete()
+        if self._grammar_commit is not None:
+            self._grammar_commit()
         self.logprobs()
 
     def functional(self, *, session, dynamic_inputs=False):
@@ -622,15 +768,21 @@ class PreparedSampling:
             slots = {index for index, _ in operation.scratch_slots}
             operation.args = tuple(None if index in slots else value for index, value in enumerate(operation.args))
         self._scores.args = (None, *self._scores.args[1:])
-        for operation, indices in ((self._scores, (2, 3, 4)), (self._metadata, (0, 1, 2)),
-                                   (self._complete, (4, 5, 6, 7)), (self._record, (4, 5, 6, 7))):
+        row_ops = [(self._scores, (2, 3, 4)), (self._metadata, (0, 1, 2)),
+                   (self._complete, (4, 5, 6, 7)), (self._record, (4, 5, 6, 7))]
+        if self._grammar_commit is not None:
+            row_ops.append((self._grammar_commit, (0, 1, 2)))
+        for operation, indices in row_ops:
             operation.row_slots = tuple(zip(indices, ("slots", "generations", "live_rows", "sample_enabled"), strict=False))
             if dynamic_inputs:
                 args = list(operation.args)
                 for index in indices:
                     args[index] = None
                 operation.args = tuple(args)
+        if self._grammar_commit is not None:
+            self._grammar_commit.scratch_slots = ()
         self._score_args = self._metadata_args = self._sanitize_args = self._normalize_args = self._complete_args = ()
+        self._grammar_commit_args = None
         if self.broadcast is not None:
             self.broadcast.functional(session=session)
         self.logits = None
@@ -661,6 +813,8 @@ class PreparedSampling:
 
         if not self._prepared:
             raise RuntimeError("sampling prepare() must complete before capture")
+        if self._grammar_wait is not None:
+            self._grammar_wait(logits)
         row_inputs = self._runtime_rows(slots, generations, live_rows, sample_enabled)
         scratch = {name: (torch.zeros(shape, dtype=dtype, device=logits.device)
                           if name == "flashinfer_top_k_row_states" else torch.empty(shape, dtype=dtype, device=logits.device))
@@ -679,6 +833,8 @@ class PreparedSampling:
             self.broadcast((scratch["sampled_tokens"], scratch["sample_valid"],
                             scratch["maximum"], scratch["probability_mass"]))
         self._launch_with_scratch(self._complete, scratch, row_inputs)
+        if self._grammar_commit is not None:
+            self._launch_with_scratch(self._grammar_commit, scratch, row_inputs)
         self.logprobs.run(logits, slots=row_inputs["slots"], generations=row_inputs["generations"],
                           live_rows=row_inputs["live_rows"])
 
@@ -708,7 +864,8 @@ class PreparedSampling:
 
 @triton.jit
 def _admission_validate(Count, Slots, Epochs, Params, TopK, Budget, Eos, EosCount, Histogram, GrammarEnabled,
-                        Generation, Errors, V: tl.constexpr, CAPACITY: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+                        Generation, Errors, V: tl.constexpr, CAPACITY: tl.constexpr, BLOCK: tl.constexpr,
+                        SLOTS: tl.constexpr = 4):
     row, block = tl.program_id(0), tl.program_id(1)
     count = tl.load(Count)
     if row < count:
@@ -721,7 +878,9 @@ def _admission_validate(Count, Slots, Epochs, Params, TopK, Budget, Eos, EosCoun
         params = tl.load(Params + row * 6 + pindex, pindex < 6, other=0.)
         finite = (params == params) & (tl.abs(params) != float("inf"))  # noqa: PLR0124
         scalar_valid &= tl.sum((~finite).to(tl.int32), 0) == 0
-        temperature, top_p, min_p = tl.load(Params + row * 6), tl.load(Params + row * 6 + 1), tl.load(Params + row * 6 + 2)
+        temperature = tl.load(Params + row * 6)
+        top_p = tl.load(Params + row * 6 + 1)
+        min_p = tl.load(Params + row * 6 + 2)
         repetition = tl.load(Params + row * 6 + 3)
         scalar_valid &= (temperature > 0.) & (top_p > 0.) & (top_p <= 1.) & (min_p >= 0.) & (min_p <= 1.) & (repetition > 0.)
         scalar_valid &= (temperature >= 1.1754943508222875e-38)
@@ -808,7 +967,8 @@ class PreparedAdmission:
     """
 
     def __init__(self, state: DeviceRequestState, buffers: AdmissionBuffers,
-                 completion: CompletionOutputs, frame_index, submission_sequence, *, capacity: int = 4):
+                 completion: CompletionOutputs, frame_index, submission_sequence, *, capacity: int = 4,
+                 grammar_delivery=None):
         if type(capacity) is not int or not 1 <= capacity <= state.capacity:
             raise ValueError("admission graph capacity must fit request storage")
         device, vocab = state.generation.device, state.vocab_size
@@ -826,6 +986,12 @@ class PreparedAdmission:
         for tensor, shape, dtype, name in ((frame_index, (1,), torch.int32, "frame_index"), (submission_sequence, (1,), torch.int64, "submission_sequence")):
             _check_tensor(tensor, shape, dtype, device, name)
         self.state, self.buffers = state, buffers
+        if grammar_delivery is False:
+            grammar_delivery = None
+        elif grammar_delivery is None:
+            grammar_delivery = state.grammar_delivery
+        self.grammar_delivery = grammar_delivery
+        self._reset_grammar = None
         self.errors = torch.zeros(slots, dtype=torch.int32, device=device)
         b = buffers
         self._validate_args = (b.admission_count, b.admission_slots, b.admission_generations, b.admission_parameters,
@@ -839,7 +1005,15 @@ class PreparedAdmission:
             state.parameters, state.top_k, state.max_new_tokens, state.eos_token_ids, state.eos_count, state.grammar_enabled,
             state.generated_tokens, state.pending_token, state.status, state.error_code, state.consumed_tokens,
             records, frame_index, submission_sequence, capacity, state.consumed_tokens.stride(0), record_fields, slots)
+        self._reset_grammar_args = None
+        if grammar_delivery is not None:
+            commit_cap = grammar_delivery.commit_token_capacity
+            self._reset_grammar_args = (b.admission_count, b.admission_slots, self.errors,
+                grammar_delivery.last_commit_seq, grammar_delivery.last_emitted_count,
+                grammar_delivery.last_emitted_tokens, slots, commit_cap,
+                triton.next_power_of_2(max(commit_cap, 1)))
         self._grid = (capacity, triton.cdiv(vocab, 1024), 1)
+        self._capacity = capacity
         self._prepared = False
         self.local_errors = False
 
@@ -847,6 +1021,10 @@ class PreparedAdmission:
         self._validate = _compile(_admission_validate, self._validate_args, self._grid)
         self._copy = _compile(_admission_copy, self._copy_args, self._grid)
         self._finish = _compile(_admission_finish, self._finish_args, (self.state.capacity, 1, 1))
+        if self._reset_grammar_args is not None:
+            from .grammar_delivery import _reset_grammar_commit
+
+            self._reset_grammar = _compile(_reset_grammar_commit, self._reset_grammar_args, (self._capacity, 1, 1))
         self._prepared = True
 
     def __call__(self) -> None:
@@ -856,10 +1034,14 @@ class PreparedAdmission:
     def functional(self):
         if not self._prepared:
             raise RuntimeError("admission prepare() must complete before functional conversion")
-        for operation, index in ((self._validate, 11), (self._copy, 2), (self._finish, 10)):
+        ops = [(self._validate, 11), (self._copy, 2), (self._finish, 10)]
+        if self._reset_grammar is not None:
+            ops.append((self._reset_grammar, 2))
+        for operation, index in ops:
             operation.error_index = index
             operation.args = tuple(None if i == index else value for i, value in enumerate(operation.args))
         self._validate_args = self._copy_args = self._finish_args = ()
+        self._reset_grammar_args = None
         self.errors = None
         self.local_errors = True
         return self
@@ -899,6 +1081,10 @@ class PreparedAdmission:
                 raise ValueError("functional admission requires validation errors")
             self._launch(self._copy, errors)
             self._launch(self._finish, errors)
+            if self._reset_grammar is not None:
+                self._launch(self._reset_grammar, errors)
         else:
             self._copy()
             self._finish()
+            if self._reset_grammar is not None:
+                self._reset_grammar()

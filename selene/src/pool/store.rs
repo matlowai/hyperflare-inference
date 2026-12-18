@@ -156,6 +156,8 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     row_record_bytes: u64,
     plans: HashMap<(PrefixKey, u64), Planned>,
     restores: HashMap<PrefixKey, Restore>,
+    /// Local fallbacks stay in `restores` to reject duplicates, but `inner` counts them.
+    pool_inbound_in_flight: usize,
     rates: Ranking,
     active_rates: Ranking,
     skip: HashMap<(SourceRef, Tier), Instant>,
@@ -240,6 +242,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             row_record_bytes: layout.row_record_bytes,
             plans: HashMap::new(),
             restores: HashMap::new(),
+            pool_inbound_in_flight: 0,
             rates,
             active_rates,
             skip: HashMap::new(),
@@ -462,6 +465,7 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
             return;
         };
         let mut restore = self.restores.remove(&key).expect("found");
+        self.pool_inbound_in_flight -= 1;
         match result {
             Ok(bytes) => {
                 if !restore.ticket.pages.is_empty() {
@@ -558,8 +562,8 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             .into_iter()
             .find(|c| c.plan.source == plan.part.source && c.plan.key == plan.endpoint())?;
         let bytes = plan.pages() as u64 * self.page_record_bytes + self.row_record_bytes;
-        let estimated_seconds = self.rates.part_seconds(plan.part.level, bytes);
-        if self.rates.is_degraded(plan.part.level)
+        let estimated_seconds = self.active_rates.part_seconds(plan.part.level, bytes);
+        if self.active_rates.is_degraded(plan.part.level)
             && let Some(local_hit) = local.as_ref()
             && local_hit.consumed_tokens == plan.endpoint().consumed_tokens
             && local_hit.estimated_seconds < estimated_seconds
@@ -635,6 +639,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             self.rates.started(level);
             self.active_rates.started(level);
         }
+        self.pool_inbound_in_flight += 1;
         self.restores.insert(
             hit.key,
             Restore {
@@ -736,6 +741,18 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
         self.inner.can_retry_slabs(checkpoint)
     }
 
+    fn can_fetch(&self, hit: &HostHit) -> bool {
+        if hit.pooled && self.plans.contains_key(&(hit.key, hit.resident_tokens)) {
+            true
+        } else {
+            self.inner.can_fetch(hit)
+        }
+    }
+
+    fn inbound_in_flight(&self) -> usize {
+        self.inner.inbound_in_flight() + self.pool_inbound_in_flight
+    }
+
     fn stats(&self) -> StoreStats {
         let mut stats = self.inner.stats();
         if let Some(counters) = &self.decode {
@@ -747,6 +764,7 @@ impl<S: crate::store::TierStore, P: PoolPort> HostStore for PooledStore<S, P> {
             stats.decode.stored_failures += pool.stored_failures;
             stats.decode.original_failures += pool.original_failures;
         }
+        stats.inbound_in_flight += self.pool_inbound_in_flight;
         stats.fetched += self.pool_fetched.iter().sum::<u64>();
         for (count, pool) in stats.restores_by_tier.iter_mut().zip(self.pool_fetched) {
             *count += pool;

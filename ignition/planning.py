@@ -39,8 +39,17 @@ MINIMUM_REQUEST_TOKENS = 8192
 # virtual capacity for about four recent exchanges per concurrent request.
 CACHE_STATES_PER_REQUEST = 8
 SUPPORTED_CAPABILITIES = ((8, 7), (10, 3), (11, 0), (12, 0), (12, 1))
+ENGINE_CAPABILITIES = (*SUPPORTED_CAPABILITIES, (8, 9))
 SUPPORTED_ARCHITECTURES = "SM87, SM103, SM110, SM120, or SM121"
 _GIB = 1 << 30
+
+
+def preparation_capabilities(recipe: Recipe) -> tuple[tuple[int, int], ...]:
+    capabilities = (SUPPORTED_CAPABILITIES if recipe.preparation_capabilities is None
+                    else recipe.preparation_capabilities)
+    if any(capability not in ENGINE_CAPABILITIES for capability in capabilities):
+        raise UsageError(f"{recipe.name} declares an unsupported preparation capability")
+    return capabilities
 
 
 @dataclass(frozen=True)
@@ -55,7 +64,8 @@ class Gpu:
 
     @property
     def supported(self) -> bool:
-        return self.capability in SUPPORTED_CAPABILITIES
+        """Whether Ignition can prepare this device for a recipe that declares it."""
+        return self.capability in ENGINE_CAPABILITIES
 
 
 def base_headroom_bytes(gpus: tuple[Gpu, ...]) -> int:
@@ -344,7 +354,7 @@ class Plan:
 
     @property
     def demand_pages(self) -> int:
-        return self.concurrency * (self.declared_context // self.page_tokens)
+        return 0 if self.page_tokens == 0 else self.concurrency * (self.declared_context // self.page_tokens)
 
     @property
     def page_tokens(self) -> int:
@@ -352,7 +362,7 @@ class Plan:
 
     @property
     def minimum_pages(self) -> int:
-        return self.concurrency * (MINIMUM_REQUEST_TOKENS // self.page_tokens)
+        return 0 if self.page_tokens == 0 else self.concurrency * (MINIMUM_REQUEST_TOKENS // self.page_tokens)
 
     @property
     def free_bytes(self) -> int:
@@ -360,7 +370,12 @@ class Plan:
 
     @property
     def headroom_bytes(self) -> int:
-        base = base_headroom_bytes(self.gpus) + max(0, self.prefill_chunk - HEADROOM_CHUNK_TOKENS) * HEADROOM_CHUNK_TOKEN_BYTES
+        chunk_extra = (
+            0
+            if self.page_tokens == 0
+            else max(0, self.prefill_chunk - HEADROOM_CHUNK_TOKENS) * HEADROOM_CHUNK_TOKEN_BYTES
+        )
+        base = base_headroom_bytes(self.gpus) + chunk_extra
         return self.parameters.adjust_headroom_bytes(base, self.parameter_context)
 
     @property
@@ -383,11 +398,13 @@ class Plan:
     @property
     def context(self) -> int:
         """The longest sequence one request may reach."""
-        return min(self.declared_context, self.tokens)
+        return self.declared_context if self.page_tokens == 0 else min(self.declared_context, self.tokens)
 
     @property
     def guaranteed_tokens(self) -> int:
         """Tokens every request can hold while all admitted requests are active."""
+        if self.page_tokens == 0:
+            return self.declared_context
         return min(self.declared_context, self.pages // self.concurrency * self.page_tokens)
 
     @property
@@ -440,6 +457,12 @@ class Plan:
 
 
 def _validate_declared_context(recipe: Recipe, checkpoint: Checkpoint, declared: int) -> None:
+    if recipe.page_tokens == 0:
+        if type(declared) is not int or not 1 <= declared < 2**31:
+            raise UsageError(
+                f"{checkpoint.alias} declared context ({declared!r}) must be a positive int32"
+            )
+        return
     if type(declared) is not int or not 64 <= declared < 2**31 or declared % 64:
         raise UsageError(
             f"{checkpoint.alias} declared context ({declared!r}) must be a 64-aligned positive int32"
@@ -516,14 +539,24 @@ def fit(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         lcm_shards=effective_lcm_shards,
     )
     available = plan.supply_bytes - plan.fixed_bytes
-    target = min(CACHE_STATES_PER_REQUEST * plan.concurrency, max(1, available // costs.state_row_bytes))
-    if cache_states is not None:
-        target = cache_states
+    if plan.page_tokens == 0 or costs.page_bytes == 0:
+        if plan.page_tokens != 0 or costs.page_bytes != 0:
+            raise UsageError(
+                f"{recipe.name} must declare both page_tokens and page_bytes as zero or both positive"
+            )
+        target = 0 if cache_states is None else cache_states
+        pages = 0
+    else:
+        row_limit = CACHE_STATES_PER_REQUEST * plan.concurrency
+        if costs.state_row_bytes > 0:
+            row_limit = min(row_limit, max(1, available // costs.state_row_bytes))
+        target = row_limit if cache_states is None else cache_states
+        pages = max(available // costs.page_bytes, plan.minimum_pages)
     return replace(
         plan,
         cache_target=target,
         cache_states=target,
-        pages=max(available // costs.page_bytes, plan.minimum_pages),
+        pages=pages,
     )
 
 
@@ -537,11 +570,18 @@ def _per_gpu(plan: Plan) -> str:
 
 def _shortfall(plan: Plan, options: list[str], scope: str) -> CapacityError:
     need = plan.fixed_bytes + plan.page_bytes
+    page_line = (
+        f"= {_gib(need)} GiB{_per_gpu(plan)};"
+        if plan.page_tokens == 0
+        else (
+            f"+ {_gib(plan.page_bytes)} GiB minimum pages ({plan.concurrency} × {MINIMUM_REQUEST_TOKENS:,} tokens)"
+            f" = {_gib(need)} GiB{_per_gpu(plan)};"
+        )
+    )
     lines = [
         f"needs {_gib(plan.weights_bytes)} GiB weights + {_gib(plan.graph_bytes)} GiB graphs"
         f" + {_gib(plan.live_bytes)} GiB live state",
-        f"+ {_gib(plan.page_bytes)} GiB minimum pages ({plan.concurrency} × {MINIMUM_REQUEST_TOKENS:,} tokens)"
-        f" = {_gib(need)} GiB{_per_gpu(plan)};",
+        page_line,
         f"has {_gib(plan.free_bytes)} GiB free − {_gib(plan.headroom_bytes)} GiB headroom"
         f" − {_gib(plan.reserve_bytes)} GiB reserve = {_gib(plan.supply_bytes)} GiB.",
         f"Options: {', or '.join(options)}." if options
@@ -593,7 +633,10 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     params.validate(pre_context)
 
     world_sizes = recipe.checkpoint_tensor_parallel(checkpoint)
-    supported = tuple(gpu for gpu in gpus if gpu.supported)
+    capabilities = preparation_capabilities(recipe)
+    architectures = (SUPPORTED_ARCHITECTURES if capabilities == SUPPORTED_CAPABILITIES else
+                     ", ".join(f"SM{major}{minor}" for major, minor in capabilities))
+    supported = tuple(gpu for gpu in gpus if gpu.capability in capabilities)
     chosen = None
     if selected is not None:
         if any(index >= len(gpus) for index in selected):
@@ -601,8 +644,8 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
                              f" it has {len(gpus)}")
         chosen = tuple(gpus[index] for index in selected)
         for gpu in chosen:
-            if not gpu.supported:
-                raise CapacityError(f"GPU {gpu.index} ({gpu.name}) is not an {SUPPORTED_ARCHITECTURES} device")
+            if gpu.capability not in capabilities:
+                raise CapacityError(f"GPU {gpu.index} ({gpu.name}) is not an {architectures} device")
     filter_gpus = chosen if chosen is not None else supported
     plan_sizes = params.filter_world_sizes(world_sizes, replace(pre_context, gpus=filter_gpus))
     if not plan_sizes:
@@ -618,7 +661,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
             example = format_gpus(range(first, first + size))
             raise CapacityError(f"{checkpoint.alias} needs {sizes} GPUs; {len(chosen)} selected; use --gpus {example}")
     elif len(supported) < plan_sizes[0]:
-        raise CapacityError(f"{checkpoint.alias} needs {sizes} {SUPPORTED_ARCHITECTURES} GPUs; this host has {len(supported)}")
+        raise CapacityError(f"{checkpoint.alias} needs {sizes} {architectures} GPUs; this host has {len(supported)}")
 
     def fitted(group: tuple[Gpu, ...], candidate_params: RecipeParameters = params, *,
                flags: frozenset[str] = explicit_flags) -> Plan:
@@ -649,7 +692,7 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
 
     result = attempt(params, flags=explicit_flags)
     if result is not None:
-        if params.prefill_chunk > result.context:
+        if result.page_tokens > 0 and params.prefill_chunk > result.context:
             raise UsageError(f"--prefill-chunk-size {params.prefill_chunk:,} exceeds the {result.context:,}-token context"
                              " this plan allows")
         return result

@@ -378,9 +378,6 @@ pub fn validate_core(body: &wire::CoreBody) -> Result<Catalog> {
     if body.frontend.is_none() {
         return Err(invalid("core has no frontend settings"));
     }
-    if body.sampling_defaults.is_none() {
-        return Err(invalid("core has no sampling defaults"));
-    }
     let mut catalog = Catalog::new();
     catalog.insert_all(&body.payloads)?;
     let mut names = BTreeSet::new();
@@ -431,8 +428,63 @@ pub fn effective_tensor_parallel(body: &wire::DeploymentBody) -> Option<u32> {
     }
 }
 
-/// Validate one deployment body and extend the catalog with its payloads.
-pub fn validate_deployment(body: &wire::DeploymentBody, catalog: &mut Catalog) -> Result<u32> {
+/// High-level serving modality derived from a `ModelContract`'s graph operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContractMode {
+    Text,
+    DiffusionOnly,
+    Omni,
+}
+
+/// Classify a protobuf `ModelContract` from its declared graph operations in one scan.
+pub fn contract_mode(model: &crate::runtime_core::wire::ModelContract) -> ContractMode {
+    let mut has_diffusion = false;
+    let mut has_text = false;
+    for graph in &model.graphs {
+        match crate::runtime_core::wire::GraphOperation::try_from(graph.kind) {
+            Ok(
+                crate::runtime_core::wire::GraphOperation::DiffusionEncode
+                | crate::runtime_core::wire::GraphOperation::DiffusionDenoise
+                | crate::runtime_core::wire::GraphOperation::DiffusionDecode,
+            ) => has_diffusion = true,
+            Ok(
+                crate::runtime_core::wire::GraphOperation::Prefill
+                | crate::runtime_core::wire::GraphOperation::TerminalPrefill
+                | crate::runtime_core::wire::GraphOperation::ScoredPrefill
+                | crate::runtime_core::wire::GraphOperation::Resume
+                | crate::runtime_core::wire::GraphOperation::Decode
+                | crate::runtime_core::wire::GraphOperation::Speculative
+                | crate::runtime_core::wire::GraphOperation::Mixed,
+            ) => has_text = true,
+            _ => {}
+        }
+    }
+    match (has_text, has_diffusion) {
+        (false, true) => ContractMode::DiffusionOnly,
+        (true, true) => ContractMode::Omni,
+        _ => ContractMode::Text,
+    }
+}
+
+/// Classify a deployment body's serving modality from its embedded `ModelContract`.
+pub fn deployment_contract_mode(body: &wire::DeploymentBody) -> ContractMode {
+    body.contract
+        .as_ref()
+        .and_then(|contract| contract.model_contract.as_ref())
+        .map_or(ContractMode::Text, contract_mode)
+}
+
+/// Whether a protobuf `ModelContract` declares diffusion graphs with no text-forward graphs.
+pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    contract_mode(model) == ContractMode::DiffusionOnly
+}
+
+/// Validate one deployment body against its owning core body and extend the catalog with its payloads.
+pub fn validate_deployment(
+    core: &wire::CoreBody,
+    body: &wire::DeploymentBody,
+    catalog: &mut Catalog,
+) -> Result<u32> {
     bounded_name(&body.deployment_id, 128, "deployment id")?;
     // Compute capability is (major, minor); a minor of zero is the normal core form.
     if body.architecture.len() != 2
@@ -446,6 +498,11 @@ pub fn validate_deployment(body: &wire::DeploymentBody, catalog: &mut Catalog) -
     }
     if body.contract.is_none() {
         return Err(invalid("deployment has no serving contract"));
+    }
+    if deployment_contract_mode(body) != ContractMode::DiffusionOnly
+        && core.sampling_defaults.is_none()
+    {
+        return Err(invalid("core has no sampling defaults"));
     }
     let ranks = u32::try_from(body.ranks.len()).map_err(|_| invalid("too many ranks"))?;
     if ranks == 0 {
@@ -728,6 +785,7 @@ fn allocation_extent(allocation: &wire::Allocation) -> Result<u64> {
                 || !allocation.relocations.is_empty()
                 || allocation.memory != runtime::Memory::Device as i32
                 || !matches!(sizing.capacity, 0 | 1 | 2)
+                || (sizing.pin_in_device && sizing.capacity != runtime::Capacity::KvPages as i32)
             {
                 return Err(invalid("invalid runtime-sized allocation"));
             }
@@ -2020,6 +2078,7 @@ mod tests {
                 unit_bytes: u64::MAX / 2,
                 maximum: 2,
                 minimum: 0,
+                pin_in_device: false,
             }),
             relocations: vec![],
         };
@@ -2030,8 +2089,17 @@ mod tests {
             unit_bytes: 300,
             maximum: 100,
             minimum: 10,
+            pin_in_device: false,
         });
         assert_eq!(allocation_extent(&ok).unwrap(), 32768);
+        ok.sizing.as_mut().unwrap().pin_in_device = true;
+        assert_eq!(allocation_extent(&ok).unwrap(), 32768);
+        for non_kv in [0, 2] {
+            ok.sizing.as_mut().unwrap().capacity = non_kv;
+            assert!(allocation_extent(&ok).is_err());
+        }
+        ok.sizing.as_mut().unwrap().capacity = 1;
+        ok.sizing.as_mut().unwrap().pin_in_device = false;
         ok.sizing.as_mut().unwrap().minimum = 101;
         assert!(allocation_extent(&ok).is_err());
     }
@@ -3225,6 +3293,7 @@ mod tests {
                 unit_bytes: 4096,
                 maximum: 4,
                 minimum: 1,
+                pin_in_device: false,
             }),
             relocations: vec![],
         });

@@ -80,9 +80,12 @@ impl Fixture {
                                 pins: node.pins,
                                 accessed: node.accessed,
                                 role: node.role,
+                                preserve_boundary: node.preserve_boundary,
                                 reused: node.reused,
-                                reused_at_evicted_pages: node.reused_at_evicted_pages,
-                                reused_at_evicted_nodes: node.reused_at_evicted_nodes,
+                                prefill_ns: node.prefill_ns,
+                                snapshot_backing_pages: node.snapshot_backing_pages,
+                                host_restore_ns: node.host_restore_ns,
+                                clock_base_l: node.clock_base_l,
                             },
                         )
                     })
@@ -98,8 +101,9 @@ impl Fixture {
                 unready_checkpoints: cache.unready_checkpoints,
                 tail_pages: cache.tail_pages,
                 ready_tail_pages: cache.ready_tail_pages,
-                evicted_pages: cache.evicted_pages,
-                evicted_checkpoints: cache.evicted_checkpoints,
+                pinned_tail_pages: cache.pinned_tail_pages,
+                direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
+                inflation_l: cache.inflation_l,
             },
             ids: self.ids,
             histories: self.histories.clone(),
@@ -419,6 +423,13 @@ impl Fixture {
         }
         assert_eq!(pages, self.cache.owned_pages);
         assert_eq!(snapshots, self.cache.owned_snapshots);
+        assert_eq!(
+            self.cache.has_pins(),
+            self.cache.nodes.values().any(|node| node.direct_pins != 0),
+            "has_pins drifted from direct_pins"
+        );
+        let stats = self.cache.stats();
+        assert_eq!(stats.owned_pages, self.cache.owned_pages.len());
     }
 
     fn assert_rejections_transactional(&self) {
@@ -508,23 +519,7 @@ impl Fixture {
         ordered.sort_by_key(|node| self.cache.eviction_key(node));
         for node in ordered {
             key.push(self.semantic(node.id) as u64);
-            if node.reused {
-                key.push(1);
-                key.push(
-                    self.cache
-                        .evicted_pages
-                        .saturating_sub(node.reused_at_evicted_pages),
-                );
-                key.push(
-                    self.cache
-                        .evicted_checkpoints
-                        .saturating_sub(node.reused_at_evicted_nodes),
-                );
-            } else {
-                key.push(0);
-                key.push(0);
-                key.push(0);
-            }
+            key.push(u64::from(node.reused));
         }
         key
     }

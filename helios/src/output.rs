@@ -13,6 +13,8 @@ mod gemma_call;
 #[cfg(feature = "server")]
 mod minimax_xml;
 #[cfg(feature = "server")]
+pub(crate) mod delimited_args;
+#[cfg(feature = "server")]
 pub mod chatml;
 #[cfg(feature = "server")]
 mod pipeline;
@@ -55,6 +57,7 @@ pub enum Termination {
     Eos,
     OutputLimit,
     UserStop,
+    ProtocolStop,
     Cancelled,
     ExecutionError,
 }

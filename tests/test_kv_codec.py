@@ -5,7 +5,8 @@
 """Unit tests for Ignition GPU KV-cache codec cubin compilation metadata."""
 
 from ignition.preparation import runtime_core_pb2
-from ignition.preparation.kv_codec import GPU_CODEC_MODULE_NAME, _target_arch
+from ignition.preparation.cubin import _target_arch
+from ignition.preparation.kv_codec import GPU_CODEC_MODULE_NAME
 
 
 def test_target_arch_formatting():

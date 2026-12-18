@@ -94,6 +94,16 @@ pub(crate) enum Msg {
     Disabled {
         reason: String,
     },
+    PackedQuery {
+        query: u64,
+        records: Vec<wire::Record>,
+    },
+    PackedReply {
+        query: u64,
+        ok: bool,
+        error: String,
+        entries: Vec<(bool, Option<wire::PackedOffer>)>,
+    },
 }
 
 /// Rank 0's links, in peer-rank order.
@@ -113,6 +123,8 @@ fn encode(message: Msg) -> Vec<u8> {
         Msg::WindowDone { .. } => 21,
         Msg::Done { .. } => 22,
         Msg::Disabled { .. } => 23,
+        Msg::PackedQuery { .. } => 24,
+        Msg::PackedReply { .. } => 25,
     };
     let mut w = Writer::new(tag);
     match message {
@@ -216,6 +228,27 @@ fn encode(message: Msg) -> Vec<u8> {
                 .text(&error)
                 .u8(quarantined as u8)
                 .u64(excluded_wait_nanos);
+        }
+        Msg::PackedQuery { query, records } => {
+            w.u64(query).u32(records.len() as u32);
+            for record in records {
+                w.blob(&record.encode_to_vec());
+            }
+        }
+        Msg::PackedReply {
+            query,
+            ok,
+            error,
+            entries,
+        } => {
+            w.u64(query).u8(ok as u8).text(&error);
+            w.u32(entries.len() as u32);
+            for (packed, offer) in entries {
+                w.u8(packed as u8).u8(offer.is_some() as u8);
+                if let Some(offer) = offer {
+                    w.blob(&offer.encode_to_vec());
+                }
+            }
         }
     }
     w.finish()
@@ -336,6 +369,42 @@ fn decode(tag: u8, bytes: &[u8]) -> Result<Msg> {
         23 => Msg::Disabled {
             reason: r.text()?.into(),
         },
+        24 => {
+            let query = r.u64()?;
+            let count = r.count(4)?;
+            let mut records = Vec::with_capacity(count);
+            for _ in 0..count {
+                records.push(
+                    wire::Record::decode(r.blob()?).map_err(|e| Error::new(e.to_string()))?,
+                );
+            }
+            Msg::PackedQuery { query, records }
+        }
+        25 => {
+            let query = r.u64()?;
+            let ok = r.boolean()?;
+            let error = r.text()?.into();
+            let count = r.count(2)?;
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let packed = r.boolean()?;
+                let offer = if r.boolean()? {
+                    Some(
+                        wire::PackedOffer::decode(r.blob()?)
+                            .map_err(|e| Error::new(e.to_string()))?,
+                    )
+                } else {
+                    None
+                };
+                entries.push((packed, offer));
+            }
+            Msg::PackedReply {
+                query,
+                ok,
+                error,
+                entries,
+            }
+        }
         _ => return Err(Error::new("unexpected pool link tag")),
     };
     r.end()?;
@@ -518,6 +587,52 @@ mod tests {
                 reason: "disabled".into(),
             },
             Msg::Cancel { xfer: 34 },
+            Msg::PackedQuery {
+                query: 35,
+                records: vec![wire::Record {
+                    packed: None,
+                    key: Some(wire::PrefixKey {
+                        consumed_tokens: 128,
+                        digest: vec![9; 16],
+                    }),
+                    first_page: 0,
+                    pages: 2,
+                    row: true,
+                }],
+            },
+            Msg::PackedReply {
+                query: 35,
+                ok: true,
+                error: String::new(),
+                entries: vec![
+                    (
+                        true,
+                        Some(wire::PackedOffer {
+                            first_page: 0,
+                            units: vec![wire::PackedUnit {
+                                kind: wire::packed_unit::Kind::Page as i32,
+                                logical_index: 0,
+                                stored_rank: 0,
+                                representation: wire::packed_unit::Representation::Packet as i32,
+                                profile: vec![1; 32],
+                                original_length: 4096,
+                                stored_length: 128,
+                                replicas: Vec::new(),
+                                stored_crc: 7,
+                                original_crc: 8,
+                                raw_xxh3: 0,
+                            }],
+                        }),
+                    ),
+                    (false, None),
+                ],
+            },
+            Msg::PackedReply {
+                query: 36,
+                ok: false,
+                error: "missing".into(),
+                entries: Vec::new(),
+            },
             Msg::Close,
         ];
         for message in messages {

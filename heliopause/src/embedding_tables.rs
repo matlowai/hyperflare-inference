@@ -10,8 +10,8 @@ use crate::engram::Binding;
 #[cfg(unix)]
 use crate::engram::{PlaneSource, PreparedTables, SourceSegment, TableSource};
 #[cfg(unix)]
-use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
-use pyo3::prelude::*;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::{exceptions::PyKeyError, prelude::*};
 #[cfg(unix)]
 use std::{collections::HashMap, path::PathBuf};
 

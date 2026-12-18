@@ -22,6 +22,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  UV_VERSION: "0.12.7"
 
 jobs:
   changes:
@@ -75,7 +76,9 @@ jobs:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v6
         with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
       - name: Install Rust toolchain
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
@@ -113,7 +116,6 @@ jobs:
           FLASHINFER_BUILD_NO_PIP: "1"
         run: |
           uv sync --extra prepare --extra test
-          uv pip install --python .venv/bin/python "nvidia-cutlass-dsl==4.8.1"
           uv pip install --python .venv/bin/python --no-deps --reinstall --config-settings 'build-args=--features=qualification' ./heliopause
       - name: Run Helios 1-GPU CUDA tests
         env:
@@ -125,7 +127,10 @@ jobs:
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --test-threads=1 \
             async_transfer::worker::cuda_tests \
-            runtime_core::payload::tests
+            runtime_core::payload::tests \
+            runtime_core::sleep::tests \
+            execution::transport::confidence_tests::video_nv12_graph_encodes_on_gpu_and_muxes_with_coemitted_audio \
+            offload::transfer::gpu_codec::imp::tests::live_cuda_gpu_codec_sleep_release_and_wake_reallocate_round_trips_bit_exact
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --ignored --exact --test-threads=1 \
             cuda::tests::host_registration_unregisters_when_dropped_on_another_thread \
@@ -133,7 +138,8 @@ jobs:
             execution::transport::confidence_tests::mapped_and_device_confidence_survive_repeated_graph_replay \
             runtime_core::cache_memory::tests::cuda_aliases_preserve_rows_while_unowned_pages_are_rewritten \
             runtime_core::cache_memory::tests::cuda_sentinel_row_with_exact_granule_stride_maps_without_tail \
-            runtime_core::memory::tests::cuda_memory_limits_account_for_context_and_allocations
+            runtime_core::memory::tests::cuda_memory_limits_account_for_context_and_allocations \
+            runtime_core::stack_limit::tests::real_nvcc_and_nvlink_cubins_verify_bounded_and_reject_recursive_kernels
       - name: Run Python 1-GPU CUDA tests
         env:
           CUDA_VISIBLE_DEVICES: "0"
@@ -190,7 +196,9 @@ jobs:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v6
         with:
+          version: ${{ env.UV_VERSION }}
           enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
       - name: Install Rust toolchain
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
@@ -228,7 +236,6 @@ jobs:
           FLASHINFER_BUILD_NO_PIP: "1"
         run: |
           uv sync --extra prepare --extra test
-          uv pip install --python .venv/bin/python "nvidia-cutlass-dsl==4.8.1"
           uv pip install --python .venv/bin/python --no-deps --reinstall --config-settings 'build-args=--features=qualification' ./heliopause
       - name: Run Helios 2-GPU CUDA test
         env:
@@ -239,13 +246,14 @@ jobs:
           sudo prlimit --pid $$ --memlock=67108864:67108864
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --ignored --exact --test-threads=1 \
-            offload::transfer::tests::split_pools_cost_each_device_its_part_and_round_trip_units
+            offload::transfer::tests::split_pools_cost_each_device_its_part_and_round_trip_units \
+            execution::threaded::cuda_tests::two_gpu_reclaimed_kv_masking_cuda_tests::two_gpu_local_threaded_and_parallel_mask_0xff_reclaimed_kv_pages_in_place
       - name: Run Python 2-GPU TP CUDA tests
         env:
           CUDA_VISIBLE_DEVICES: "0,1"
           FLARE_RUN_CUDA_TESTS: "1"
           FLARE_RUN_TP_CUDA_TESTS: "1"
         run: |
-          .venv/bin/python -m pytest tests/preparation/test_peer_storage_cuda.py -q
+          .venv/bin/python -m pytest tests/preparation/test_peer_storage_cuda.py tests/preparation/test_peer_slab_cuda.py -q
           .venv/bin/python -m pytest tests/direct/test_startup_tuning_cuda.py -k "[2]" -q
           .venv/bin/torchrun --standalone --nproc_per_node=2 -m pytest tests/preparation/test_staged_compilation.py -k test_staged_compilation_tp2_distributed -q

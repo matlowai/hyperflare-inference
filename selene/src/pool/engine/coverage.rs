@@ -17,6 +17,7 @@ pub(crate) struct Coverage {
     pub(crate) expected: Vec<ExpectedRecord>,
     packed: Vec<Option<crate::shared::packed::Layout>>,
     pub(crate) channel_rank: Option<u32>,
+    pub(crate) outbound: bool,
     taken: Vec<u32>,
     cursor: usize,
     windows: u32,
@@ -27,6 +28,7 @@ impl Coverage {
         Self {
             packed: vec![None; expected.len()],
             channel_rank: None,
+            outbound: false,
             taken: vec![0; expected.len()],
             expected,
             cursor: 0,
@@ -45,6 +47,28 @@ impl Coverage {
             return Ok(());
         }
         let caps = caps.ok_or("packed selection requires a negotiated profile")?;
+        self.select_packed_inner(records, Some(caps), page_tokens, ranks)
+    }
+
+    pub(crate) fn select_packed_outbound(
+        &mut self,
+        records: &[wire::Record],
+        page_tokens: u64,
+        ranks: impl FnOnce() -> Vec<crate::record::RankSizes>,
+    ) -> Result<(), &'static str> {
+        self.select_packed_inner(records, None, page_tokens, ranks)
+    }
+
+    fn select_packed_inner(
+        &mut self,
+        records: &[wire::Record],
+        inbound_caps: Option<&wire::CodecCaps>,
+        page_tokens: u64,
+        ranks: impl FnOnce() -> Vec<crate::record::RankSizes>,
+    ) -> Result<(), &'static str> {
+        if records.iter().all(|r| r.packed.is_none()) {
+            return Ok(());
+        }
         let ranks = ranks();
         for (i, r) in records.iter().enumerate() {
             let Some(offer) = &r.packed else { continue };
@@ -53,9 +77,8 @@ impl Coverage {
                 .ok_or("invalid packed first page")?;
             let layout = crate::shared::packed::Layout::new(offer.clone(), &ranks, first, r.pages)
                 .map_err(|_| "invalid packed selection")?;
-            if !crate::shared::packed::permits(Some(caps), &layout.required_profiles(r.row))
-                || r.row != (layout.row_bytes() != 0)
-            {
+            let authorized = inbound_caps.is_none_or(|caps| layout.permits(caps, r.row));
+            if !authorized || r.row != (layout.row_bytes() != 0) {
                 return Err("incompatible packed selection");
             }
             self.packed[i] = Some(layout);
@@ -82,8 +105,9 @@ impl Coverage {
                 .units(first, spec.page_count as usize, spec.row)?
                 .iter()
                 .filter(|u| {
-                    self.channel_rank
-                        .is_none_or(|r| r == u.stored_rank || u.replicas.contains(&r))
+                    self.channel_rank.is_none_or(|r| {
+                        r == u.stored_rank || (!self.outbound && u.replicas.contains(&r))
+                    })
                 })
                 .cloned()
                 .collect(),

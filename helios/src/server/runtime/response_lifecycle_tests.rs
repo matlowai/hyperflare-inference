@@ -24,7 +24,7 @@ struct Response {
 
 struct Responses {
     runtime: ModelRuntime,
-    receiver: mpsc::Receiver<Vec<Incoming>>,
+    receiver: mpsc::Receiver<WorkerMessage>,
     rows: [Response; RESPONSES],
     sizes: [u64; RESPONSES],
 }
@@ -128,7 +128,7 @@ impl Responses {
                 return;
             }
             let readers = result.unwrap();
-            let producers = self.receiver.try_recv().unwrap();
+            let producers = self.receiver.try_recv().unwrap().into_text();
             self.sizes[value as usize - 1] = slots.len() as u64;
             for ((slot, producer), reader) in slots.into_iter().zip(producers).zip(readers) {
                 self.rows[slot] = Response {
@@ -365,7 +365,7 @@ async fn terminal_stream_frames_retain_http_admission_after_native_retirement() 
             )
             .await;
             assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
-            let incoming = receiver.try_recv().unwrap().remove(0);
+            let incoming = receiver.try_recv().unwrap().into_text().remove(0);
             incoming.notify_admission(Ok(()));
             incoming.observe_token(1, 0);
             incoming.emit_token(1);
@@ -379,8 +379,8 @@ async fn terminal_stream_frames_retain_http_admission_after_native_retirement() 
             });
             drop(incoming);
             let mut reader = response.into_body().into_data_stream();
-            assert_eq!(state.model.capacity.available_permits(), 3);
-            while state.model.capacity.available_permits() < 4 {
+            assert_eq!(state.runtime.as_text().unwrap().capacity.available_permits(), 3);
+            while state.runtime.as_text().unwrap().capacity.available_permits() < 4 {
                 assert!(reader.next().await.unwrap().is_ok());
             }
             assert_eq!(

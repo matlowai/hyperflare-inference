@@ -2439,3 +2439,2286 @@ fn backpressured_pending_window_preserves_collective_excluded_wait() {
         "backpressured pending window must preserve copier gate wait rather than collapsing to zero, got {excluded:?}"
     );
 }
+
+#[test]
+fn multi_process_packed_put_and_export_merge_rank_offers_and_scatter_shared_window() {
+    use super::super::{
+        DeferredRecords, HostChain, HostPin, HostRecord, RankRecords,
+        pins::{FilePin, FileSpan},
+        rank::{Incoming, Msg, memory_links},
+        shared::{PutRequest, PutSource},
+        slice::{SliceLayout, SliceSums},
+    };
+    use super::ranks::{Identity as RankIdentity, Ranks};
+    use crate::{
+        record::{self, HEADER_BYTES, Header},
+        shared::{
+            packed::{self, crc32},
+            wire::{
+                PackedOffer, PackedUnit,
+                packed_unit::{Kind, Representation},
+            },
+        },
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "selene-engine-mp-packed-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir0 = base.join("r0");
+    let dir1 = base.join("r1");
+    std::fs::create_dir_all(&dir0).unwrap();
+    std::fs::create_dir_all(&dir1).unwrap();
+
+    let single_geo = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let world_geo = vec![single_geo[0].clone(), single_geo[0].clone()];
+    let fp0 = crate::geometry::shard_fingerprint(&single_geo[0], 0, 2);
+    let fp1 = crate::geometry::shard_fingerprint(&single_geo[0], 1, 2);
+    let world_scope = super::super::pool_scope([1; 32], &world_geo).unwrap();
+
+    let write_raw = |dir: &std::path::Path, fp: [u8; 16], k: PrefixKey, page_byte: u8, row_byte: u8| {
+        let mut h = Header::new(
+            &single_geo,
+            [1; 32],
+            fp,
+            k,
+            None,
+            [4; 16],
+            1,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        let pbytes = vec![page_byte; 4096];
+        let rbytes = vec![row_byte; 4096];
+        h.row_checksum = record::checksum(&rbytes);
+        let mut file_bytes = vec![0u8; h.length_with_row() as usize];
+        file_bytes[..HEADER_BYTES].copy_from_slice(&h.encode().unwrap());
+        let psum = record::checksum(&pbytes);
+        let c_at = h.checksum_segment() as usize;
+        file_bytes[c_at..c_at + 8].copy_from_slice(&psum.to_le_bytes());
+        let p_at = h.page_segment as usize;
+        file_bytes[p_at..p_at + 4096].copy_from_slice(&pbytes);
+        let r_at = h.row_segment as usize;
+        file_bytes[r_at..r_at + 4096].copy_from_slice(&rbytes);
+        std::fs::write(dir.join(record::file_name(&k)), file_bytes).unwrap();
+        h
+    };
+    let write_v4 = |dir: &std::path::Path, fp: [u8; 16], k: PrefixKey, p_pkt: &[u8], r_pkt: &[u8]| {
+        let offer = PackedOffer {
+            first_page: 0,
+            units: vec![
+                PackedUnit {
+                    kind: Kind::Page as i32,
+                    logical_index: 0,
+                    stored_rank: 0,
+                    representation: Representation::Packet as i32,
+                    profile: vec![0x77; 32],
+                    original_length: 4096,
+                    stored_length: p_pkt.len() as u64,
+                    replicas: Vec::new(),
+                    stored_crc: crc32(p_pkt),
+                    original_crc: 101,
+                    raw_xxh3: 0,
+                },
+                PackedUnit {
+                    kind: Kind::Row as i32,
+                    logical_index: 0,
+                    stored_rank: 0,
+                    representation: Representation::Packet as i32,
+                    profile: vec![0x77; 32],
+                    original_length: 4096,
+                    stored_length: r_pkt.len() as u64,
+                    replicas: Vec::new(),
+                    stored_crc: crc32(r_pkt),
+                    original_crc: 102,
+                    raw_xxh3: 0,
+                },
+            ],
+        };
+        let h = Header::new(
+            &single_geo,
+            [1; 32],
+            fp,
+            k,
+            None,
+            [4; 16],
+            1,
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+        .with_packed(offer)
+        .unwrap();
+        let mut file_bytes = h.packed_metadata().unwrap();
+        file_bytes.extend_from_slice(p_pkt);
+        file_bytes.extend_from_slice(r_pkt);
+        std::fs::write(dir.join(record::file_name(&k)), file_bytes).unwrap();
+        h
+    };
+
+    // Case A (Put): rank 0 has raw v3 (incompressible), rank 1 has packed v4!
+    let k_put = PrefixKey {
+        consumed_tokens: 64,
+        digest: [0x11; 16],
+    };
+    let h0_put = write_raw(&dir0, fp0, k_put, 0x33, 0x44);
+    let _h1_put = write_v4(&dir1, fp1, k_put, b"r1-put-page0-cmp", b"r1-put-row-cmp!");
+
+    // Case B (Export): both rank 0 and rank 1 have packed v4!
+    let k_exp = PrefixKey {
+        consumed_tokens: 64,
+        digest: [0x22; 16],
+    };
+    let h0_exp = write_v4(&dir0, fp0, k_exp, b"r0-exp-p0", b"r0-exp-row");
+    let _h1_exp = write_v4(&dir1, fp1, k_exp, b"r1-exp-page0-longer", b"r1-exp-row-2");
+
+    let mut records1 = DeferredRecords::default();
+    records1
+        .bind(
+            dir1.clone(),
+            [1; 32],
+            fp1,
+            single_geo.clone(),
+            crate::testing::directory_lock(&dir1).unwrap(),
+        )
+        .unwrap();
+
+    // Build a 2-rank Engine connected over loopback memory_links to our simulated rank 1 peer.
+    let (link0, mut link1) = memory_links();
+    let slice_layout = Arc::new(SliceLayout::new(&world_scope.geometry).unwrap());
+    let mut ranks = Ranks::new(
+        vec![link0],
+        slice_layout,
+        RankIdentity {
+            secret: [9; 32],
+            nonce: [2; 16],
+            fingerprint: world_scope.layout_fingerprint,
+            gpus: vec![[5; 16], [6; 16]],
+        },
+    )
+    .unwrap();
+    ranks.bind([7; 16]);
+    let mut copier = FakeCopier::new();
+    copier.codec_profile = Some([0x77; 32]);
+    let copier = Arc::new(Mutex::new(copier));
+    let wake = Arc::new(Notify::new());
+    let shared = Shared::new(wake.clone());
+    let announce = Announcer::new(wake);
+    let st = Arc::new(Settings {
+        pool_name: Some("mp-packed-test".into()),
+        instance_id: [7; 16],
+        nonce: [2; 16],
+        gpu_uuids: vec![[5; 16], [6; 16]],
+        scope: world_scope.clone(),
+        scope_id: [3; 32],
+        export_slots: 2,
+        claim_slots: 2,
+        context: 0,
+        rank_secret: Some([9; 32]),
+    });
+    let mut engine = Engine::new(
+        st,
+        shared.clone(),
+        announce,
+        copier,
+        Arc::new(NoRegistrar),
+    );
+    engine.set_ranks(ranks);
+    let regions = Arc::new(Regions {
+        arena: Region::heap(1 << 20),
+        staging: Region::heap(1 << 20),
+    });
+    let mut now = Instant::now();
+
+    // Complete rank 1 Hello/Bind/Attached handshake.
+    let wait_msg = |end: &mut super::super::rank::RankLink| -> Msg {
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            end.poll_rank(&mut got);
+            if let Some(Incoming::Message(m)) = got.into_iter().next() {
+                return m;
+            }
+            got = Vec::new();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for rank message");
+    };
+    assert!(matches!(wait_msg(&mut link1), Msg::Hello { .. }));
+    assert!(link1.send_rank(Msg::AgentHello {
+        rank: 1,
+        world: 2,
+        agent_nonce: vec![8; 16],
+        layout: world_scope.layout_fingerprint.to_vec(),
+        gpu_uuid: vec![6; 16],
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        let mut got = Vec::new();
+        link1.poll_rank(&mut got);
+        if got.iter().any(|m| matches!(m, Incoming::Message(Msg::Bind { .. }))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(link1.send_rank(Msg::Attached {
+        manager_incarnation: MANAGER,
+        generation: 1,
+        mode: wire::RankMode::RankShared as i32,
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        if engine.ranks.as_ref().unwrap().attached(MANAGER) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(engine.ranks.as_ref().unwrap().attached(MANAGER));
+
+    // Open codec-capable session on Engine.
+    let opened = wire::SessionOpened {
+        codec: Some(wire::CodecCaps {
+            envelope_revision: packed::REVISION,
+            receive_profiles: vec![vec![0x77; 32]],
+        }),
+        status: wire::OpenStatus::OpenOk as i32,
+        session_incarnation: SESSION,
+        scope_id: vec![3; 32],
+        export_slots: 2,
+        readiness: Some(wire::ReadinessInfo {
+            state: wire::ReadinessState::Ready as i32,
+        }),
+    };
+    engine.session_opened(
+        MANAGER,
+        &opened,
+        super::super::limits::wire_defaults(),
+        Some(regions.clone()),
+    );
+    for _ in 0..4 {
+        engine.pump(now);
+    }
+    let _ = engine.take_out();
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ResyncAck(wire::ResyncAck {})),
+        },
+    );
+    let _ = engine.take_out();
+
+    // ---- 1. Asymmetric multi-rank Put (rank 0 raw v3 + rank 1 v4 packed) ----
+    struct PinPutBytes(FilePin);
+    impl super::super::exporter::PutBytes for PinPutBytes {
+        fn fill(
+            &mut self,
+            first_page: u64,
+            page_count: u32,
+            row: bool,
+            dst: &mut [u8],
+        ) -> Result<SliceSums> {
+            self.0.read(
+                &super::super::exporter::HostWindow {
+                    record: 0,
+                    first_page: first_page as u32,
+                    page_count,
+                    row,
+                },
+                dst,
+            )
+        }
+        fn chain_records(&self) -> Option<Vec<HostRecord>> {
+            Some(self.0.chain().records.clone())
+        }
+        fn record_packed_offer(&self, record: usize) -> Option<PackedOffer> {
+            self.0.packed_offer_for(record)
+        }
+        fn record_literal_offer(&mut self, record: usize) -> Result<Option<PackedOffer>> {
+            self.0.literal_packed_offer_for(record)
+        }
+        fn fill_packed(
+            &mut self,
+            first_page: u64,
+            page_count: u32,
+            row: bool,
+            dst: &mut [u8],
+        ) -> Result<usize> {
+            self.0.read_packed(
+                &super::super::exporter::HostWindow {
+                    record: 0,
+                    first_page: first_page as u32,
+                    page_count,
+                    row,
+                },
+                dst,
+            )
+        }
+    }
+    let put_pin = FilePin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key: k_put,
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            total_pages: 1,
+            row: true,
+        },
+        spans: vec![FileSpan::new(dir0.join(record::file_name(&k_put)), h0_put.clone())],
+        page_bytes: 4096,
+        row_bytes: 4096,
+        keys: vec![k_put],
+        releases: crate::pool::Releases::default(),
+    };
+    engine.start_put(
+        now,
+        50,
+        PutRequest {
+            key: k_put,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [4; 16],
+            chain_pages: 1,
+            tail_pages: 1,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Host(Box::new(PinPutBytes(put_pin))),
+        },
+    );
+    // Engine must hold PutBegin until rank 1 replies to Msg::PackedQuery.
+    assert!(engine.take_out().is_empty());
+    let Msg::PackedQuery { query, records } = wait_msg(&mut link1) else {
+        panic!("expected PackedQuery on rank 1");
+    };
+    let (is_v4, offer1) = records1
+        .packed_offer(k_put, records[0].first_page, records[0].pages, records[0].row)
+        .unwrap();
+    assert!(is_v4);
+    assert!(link1.send_rank(Msg::PackedReply {
+        query,
+        ok: true,
+        error: String::new(),
+        entries: vec![(is_v4, offer1)],
+    }));
+    let mut put_begin = None;
+    for _ in 0..50 {
+        engine.pump(now);
+        if let Some(b) = pick!(engine.take_out(), PutBegin).into_iter().next() {
+            put_begin = Some(b);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let put_begin = put_begin.expect("expected PutBegin with merged world-wide PackedOffer");
+    let world_offer = put_begin.packed.expect("merged packed offer");
+    assert_eq!(world_offer.units.len(), 4);
+    assert_eq!(world_offer.units[0].representation, Representation::Literal as i32);
+    assert_eq!(world_offer.units[0].stored_rank, 0);
+    assert_eq!(world_offer.units[1].representation, Representation::Packet as i32);
+    assert_eq!(world_offer.units[1].stored_rank, 1);
+    // row: true preserves Kind::Row payloads in canonical page-then-row order.
+    assert_eq!(world_offer.units[0].kind, Kind::Page as i32);
+    assert_eq!(world_offer.units[0].raw_xxh3, checksum(&[0x33u8; 4096]));
+    assert_eq!(world_offer.units[1].kind, Kind::Page as i32);
+    assert_eq!(world_offer.units[2].kind, Kind::Row as i32);
+    assert_eq!(world_offer.units[2].stored_rank, 0);
+    assert_eq!(world_offer.units[2].representation, Representation::Literal as i32);
+    assert_eq!(world_offer.units[2].raw_xxh3, checksum(&[0x44u8; 4096]));
+    assert_eq!(world_offer.units[3].kind, Kind::Row as i32);
+    assert_eq!(world_offer.units[3].stored_rank, 1);
+    assert_eq!(world_offer.units[3].representation, Representation::Packet as i32);
+
+    let world_header = Header::new(
+        &world_geo,
+        [1; 32],
+        world_scope.layout_fingerprint,
+        k_put,
+        None,
+        [4; 16],
+        1,
+        std::time::SystemTime::now(),
+    )
+    .unwrap()
+    .with_capture_role(crate::CaptureRole::Endpoint)
+    .with_packed(world_offer.clone())
+    .unwrap();
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::PutAccept(wire::PutAccept {
+                put_id: 50,
+                first_page: 0,
+                has_parent: false,
+                parent: None,
+                record_bytes: world_header.length(true),
+                capture_role: crate::CaptureRole::Endpoint as i32,
+                channel: None,
+                rank_channels: Vec::new(),
+                packed: true,
+            })),
+        },
+    );
+    let Msg::Open(open_r1) = wait_msg(&mut link1) else {
+        panic!("expected Msg::Open on rank 1");
+    };
+    assert_eq!(open_r1.records[0].packed.as_ref(), Some(&world_offer));
+
+    // Issue packed PutGrant window covering page 0 + row in shared memory!
+    let win_len: u64 = world_offer.units.iter().map(|u| u.stored_length).sum();
+    let spec = wire::WindowSpec {
+        packed: Some(wire::PackedWindow {
+            units: world_offer.units.clone(),
+        }),
+        index: 0,
+        region: wire::Region::Staging as i32,
+        offset: 0,
+        length: win_len,
+        record: 0,
+        first_page: 0,
+        page_count: 1,
+        row: true,
+    };
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::PutGrant(wire::PutGrant {
+                put_id: 50,
+                window: Some(spec.clone()),
+            })),
+        },
+    );
+    let Msg::Window(win_r1) = wait_msg(&mut link1) else {
+        panic!("expected Msg::Window on rank 1");
+    };
+    let r1_spec = win_r1.spec.unwrap();
+    let r1_manifest = r1_spec.packed.as_ref().unwrap();
+    let r1_len = packed::owner_leg_bytes(r1_manifest, Some(1)).unwrap() as usize;
+    let mut r1_buf = vec![0u8; r1_len];
+    assert_eq!(records1.fill_packed(k_put, 0, 1, true, &mut r1_buf).unwrap(), r1_len);
+    let base_ptr = regions.staging.address(0, win_len).unwrap() as *mut u8;
+    unsafe {
+        packed::scatter_leg_disjoint(r1_manifest, 1, base_ptr, win_len as usize, &r1_buf).unwrap();
+    }
+    assert!(link1.send_rank(Msg::WindowDone {
+        xfer: open_r1.xfer,
+        index: 0,
+        ok: true,
+        error: String::new(),
+        sums: Some(SliceSums {
+            pages: Vec::new(),
+            row: None,
+        }),
+        excluded_wait: Duration::ZERO,
+    }));
+    let mut filled_msg = None;
+    let mut commit_msg = None;
+    for _ in 0..100 {
+        now += Duration::from_millis(5);
+        engine.tick(now);
+        engine.pump(now);
+        let out = engine.take_out();
+        if filled_msg.is_none() {
+            filled_msg = pick!(out, PutFilled).into_iter().next();
+        }
+        if commit_msg.is_none() {
+            commit_msg = pick!(out, PutCommit).into_iter().next();
+        }
+        if filled_msg.is_some() && commit_msg.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let filled_msg = filled_msg.expect("expected PutFilled");
+    assert!(filled_msg.page_xxh3.is_empty());
+    assert!(!filled_msg.has_row);
+    assert!(filled_msg.rank_sums.is_empty());
+    let commit_msg = commit_msg.expect("expected PutCommit");
+    let decoded = Header::decode(&commit_msg.metadata).unwrap();
+    assert_eq!(decoded.packed.as_ref().unwrap().offer(), &world_offer);
+    let assembled = regions.staging.bytes(0, win_len).unwrap();
+    packed::verify_units(&world_offer.units, assembled).expect("assembled mixed v3+v4 window must verify");
+
+    // ---- 1b. Same mixed world, row: false — the merged offer omits every
+    // Kind::Row unit even though rank 0's raw-v3 record stores a row. ----
+    let rowless_pin = FilePin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key: k_put,
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            total_pages: 1,
+            row: true,
+        },
+        spans: vec![FileSpan::new(dir0.join(record::file_name(&k_put)), h0_put.clone())],
+        page_bytes: 4096,
+        row_bytes: 4096,
+        keys: vec![k_put],
+        releases: crate::pool::Releases::default(),
+    };
+    engine.start_put(
+        now,
+        51,
+        PutRequest {
+            key: k_put,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [4; 16],
+            chain_pages: 1,
+            tail_pages: 1,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: false,
+            packed: None,
+            source: PutSource::Host(Box::new(PinPutBytes(rowless_pin))),
+        },
+    );
+    assert!(engine.take_out().is_empty());
+    let Msg::PackedQuery { query, records } = wait_msg(&mut link1) else {
+        panic!("expected PackedQuery on rank 1");
+    };
+    assert!(!records[0].row, "peer query carries the put's requested row");
+    let (is_v4, offer1) = records1
+        .packed_offer(k_put, records[0].first_page, records[0].pages, records[0].row)
+        .unwrap();
+    assert!(is_v4);
+    assert!(
+        !offer1
+            .as_ref()
+            .unwrap()
+            .units
+            .iter()
+            .any(|u| u.kind == Kind::Row as i32),
+        "peer rank strips its row units to the requested row"
+    );
+    assert!(link1.send_rank(Msg::PackedReply {
+        query,
+        ok: true,
+        error: String::new(),
+        entries: vec![(is_v4, offer1)],
+    }));
+    let mut rowless_begin = None;
+    for _ in 0..50 {
+        engine.pump(now);
+        if let Some(b) = pick!(engine.take_out(), PutBegin).into_iter().next() {
+            rowless_begin = Some(b);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rowless_offer = rowless_begin
+        .expect("expected PutBegin for the row:false put")
+        .packed
+        .expect("merged packed offer");
+    assert_eq!(rowless_offer.first_page, 0);
+    assert_eq!(rowless_offer.units.len(), 2, "row:false offer carries pages only");
+    assert!(!rowless_offer.units.iter().any(|u| u.kind == Kind::Row as i32));
+    assert_eq!(rowless_offer.units[0].kind, Kind::Page as i32);
+    assert_eq!(rowless_offer.units[0].logical_index, 0);
+    assert_eq!(rowless_offer.units[0].stored_rank, 0);
+    assert_eq!(rowless_offer.units[0].representation, Representation::Literal as i32);
+    assert_eq!(rowless_offer.units[0].raw_xxh3, checksum(&[0x33u8; 4096]));
+    assert_eq!(rowless_offer.units[1].kind, Kind::Page as i32);
+    assert_eq!(rowless_offer.units[1].logical_index, 0);
+    assert_eq!(rowless_offer.units[1].stored_rank, 1);
+    assert_eq!(rowless_offer.units[1].representation, Representation::Packet as i32);
+
+    // ---- 2. Multi-rank Host Export (all-v4 rank 0 + rank 1) ----
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ExportRequest(wire::ExportRequest {
+                export_id: 77,
+                claim_id: 2,
+                session_incarnation: SESSION,
+                key: Some(super::super::codec::key_to(k_exp)),
+                tier: wire::Tier::Nvme as i32,
+                begin_tokens: 0,
+                want_row: true,
+                pin_deadline_ms: 5000,
+                reserved_bytes: 0,
+                channel: None,
+                rank_channels: Vec::new(),
+            })),
+        },
+    );
+    let exp_pin = FilePin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key: k_exp,
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            total_pages: 1,
+            row: true,
+        },
+        spans: vec![FileSpan::new(dir0.join(record::file_name(&k_exp)), h0_exp)],
+        page_bytes: 4096,
+        row_bytes: 4096,
+        keys: vec![k_exp],
+        releases: crate::pool::Releases::default(),
+    };
+    engine.on_host_pinned(ExportId(77), Box::new(exp_pin));
+    assert!(engine.take_out().is_empty());
+    let Msg::PackedQuery {
+        query: exp_query,
+        records: exp_qrecs,
+    } = wait_msg(&mut link1)
+    else {
+        panic!("expected export PackedQuery on rank 1");
+    };
+    let (exp_v4, exp_offer1) = records1
+        .packed_offer(
+            k_exp,
+            exp_qrecs[0].first_page,
+            exp_qrecs[0].pages,
+            exp_qrecs[0].row,
+        )
+        .unwrap();
+    assert!(exp_v4);
+    assert!(link1.send_rank(Msg::PackedReply {
+        query: exp_query,
+        ok: true,
+        error: String::new(),
+        entries: vec![(exp_v4, exp_offer1)],
+    }));
+    let mut pin_ack = None;
+    for _ in 0..50 {
+        engine.pump(now);
+        if let Some(ack) = pick!(engine.take_out(), PinAck).into_iter().next() {
+            pin_ack = Some(ack);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pin_ack = pin_ack.expect("expected PinAck with merged world-wide PackedOffer");
+    assert_eq!(pin_ack.result, wire::PinResult::Pinned as i32);
+    let exp_world_offer = pin_ack.records[0].packed.clone().expect("merged export offer");
+    assert_eq!(exp_world_offer.units.len(), 4);
+    let Msg::Open(exp_open_r1) = wait_msg(&mut link1) else {
+        panic!("expected export Msg::Open on rank 1");
+    };
+    assert_eq!(exp_open_r1.records[0].packed.as_ref(), Some(&exp_world_offer));
+
+    let exp_win_len: u64 = exp_world_offer.units.iter().map(|u| u.stored_length).sum();
+    let exp_spec = wire::WindowSpec {
+        packed: Some(wire::PackedWindow {
+            units: exp_world_offer.units.clone(),
+        }),
+        index: 0,
+        region: wire::Region::Staging as i32,
+        offset: 65536,
+        length: exp_win_len,
+        record: 0,
+        first_page: 0,
+        page_count: 1,
+        row: true,
+    };
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ExportFill(wire::ExportFill {
+                export_id: 77,
+                windows: vec![exp_spec],
+            })),
+        },
+    );
+    let Msg::Window(exp_win_r1) = wait_msg(&mut link1) else {
+        panic!("expected export Msg::Window on rank 1");
+    };
+    let exp_r1_manifest = exp_win_r1.spec.as_ref().unwrap().packed.as_ref().unwrap();
+    let exp_r1_len = packed::owner_leg_bytes(exp_r1_manifest, Some(1)).unwrap() as usize;
+    let mut exp_r1_buf = vec![0u8; exp_r1_len];
+    assert_eq!(
+        records1
+            .read_packed(k_exp, 0, 1, true, &mut exp_r1_buf)
+            .unwrap(),
+        exp_r1_len
+    );
+    let exp_base_ptr = regions.staging.address(65536, exp_win_len).unwrap() as *mut u8;
+    unsafe {
+        packed::scatter_leg_disjoint(
+            exp_r1_manifest,
+            1,
+            exp_base_ptr,
+            exp_win_len as usize,
+            &exp_r1_buf,
+        )
+        .unwrap();
+    }
+    assert!(link1.send_rank(Msg::WindowDone {
+        xfer: exp_open_r1.xfer,
+        index: 0,
+        ok: true,
+        error: String::new(),
+        sums: Some(SliceSums {
+            pages: Vec::new(),
+            row: None,
+        }),
+        excluded_wait: Duration::ZERO,
+    }));
+    let mut exp_filled = None;
+    for _ in 0..100 {
+        now += Duration::from_millis(5);
+        engine.tick(now);
+        engine.pump(now);
+        let out = engine.take_out();
+        if let Some(wf) = pick!(out, WindowFilled).into_iter().next() {
+            exp_filled = Some(wf);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let exp_filled = exp_filled.expect("expected WindowFilled");
+    assert!(exp_filled.page_xxh3.is_empty());
+    assert!(!exp_filled.has_row);
+    assert!(exp_filled.rank_sums.is_empty());
+    let exp_assembled = regions.staging.bytes(65536, exp_win_len).unwrap();
+    packed::verify_units(&exp_world_offer.units, exp_assembled)
+        .expect("assembled all-v4 export window must verify");
+
+    drop(engine);
+    drop(records1);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cancel_during_gathering_packed_completes_cleanly_for_put_and_export() {
+    use super::super::{
+        HostChain, HostPin, HostRecord,
+        pins::{FilePin, FileSpan},
+        rank::{Incoming, Msg, memory_links},
+        shared::{PutRequest, PutSource},
+        slice::SliceLayout,
+    };
+    use super::ranks::{Identity as RankIdentity, Ranks};
+    use crate::{
+        record::{self, Header},
+        shared::{
+            packed::{self, crc32},
+            wire::{
+                PackedOffer, PackedUnit,
+                packed_unit::{Kind, Representation},
+            },
+        },
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "selene-engine-mp-cancel-gather-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir0 = base.join("r0");
+    std::fs::create_dir_all(&dir0).unwrap();
+
+    let single_geo = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let world_geo = vec![single_geo[0].clone(), single_geo[0].clone()];
+    let fp0 = crate::geometry::shard_fingerprint(&single_geo[0], 0, 2);
+    let world_scope = super::super::pool_scope([1; 32], &world_geo).unwrap();
+
+    let k = PrefixKey {
+        consumed_tokens: 64,
+        digest: [0x55; 16],
+    };
+    let p_pkt = b"r0-p0-compressed";
+    let r_pkt = b"r0-row-compressed";
+    let offer = PackedOffer {
+        first_page: 0,
+        units: vec![
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: p_pkt.len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(p_pkt),
+                original_crc: 101,
+                raw_xxh3: 0,
+            },
+            PackedUnit {
+                kind: Kind::Row as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: r_pkt.len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(r_pkt),
+                original_crc: 202,
+                raw_xxh3: 0,
+            },
+        ],
+    };
+    let h4 = Header::new(
+        &single_geo,
+        [1; 32],
+        fp0,
+        k,
+        None,
+        [4; 16],
+        1,
+        std::time::SystemTime::now(),
+    )
+    .unwrap()
+    .with_packed(offer)
+    .unwrap();
+    let mut file_bytes = h4.packed_metadata().unwrap();
+    file_bytes.extend_from_slice(p_pkt);
+    file_bytes.extend_from_slice(r_pkt);
+    std::fs::write(dir0.join(record::file_name(&k)), file_bytes).unwrap();
+
+    let (link0, mut link1) = memory_links();
+    let slice_layout = Arc::new(SliceLayout::new(&world_scope.geometry).unwrap());
+    let mut ranks = Ranks::new(
+        vec![link0],
+        slice_layout,
+        RankIdentity {
+            secret: [9; 32],
+            nonce: [2; 16],
+            fingerprint: world_scope.layout_fingerprint,
+            gpus: vec![[5; 16], [6; 16]],
+        },
+    )
+    .unwrap();
+    ranks.bind([7; 16]);
+    let mut copier = FakeCopier::new();
+    copier.codec_profile = Some([0x77; 32]);
+    let copier = Arc::new(Mutex::new(copier));
+    let wake = Arc::new(Notify::new());
+    let shared = Shared::new(wake.clone());
+    let announce = Announcer::new(wake);
+    let st = Arc::new(Settings {
+        pool_name: Some("mp-cancel-test".into()),
+        instance_id: [7; 16],
+        nonce: [2; 16],
+        gpu_uuids: vec![[5; 16], [6; 16]],
+        scope: world_scope.clone(),
+        scope_id: [3; 32],
+        export_slots: 2,
+        claim_slots: 2,
+        context: 0,
+        rank_secret: Some([9; 32]),
+    });
+    let mut engine = Engine::new(
+        st,
+        shared.clone(),
+        announce,
+        copier,
+        Arc::new(NoRegistrar),
+    );
+    engine.set_ranks(ranks);
+    let regions = Arc::new(Regions {
+        arena: Region::heap(1 << 20),
+        staging: Region::heap(1 << 20),
+    });
+    let mut now = Instant::now();
+
+    let wait_msg = |end: &mut super::super::rank::RankLink| -> Msg {
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            end.poll_rank(&mut got);
+            if let Some(Incoming::Message(m)) = got.into_iter().next() {
+                return m;
+            }
+            got = Vec::new();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for rank message");
+    };
+    assert!(matches!(wait_msg(&mut link1), Msg::Hello { .. }));
+    assert!(link1.send_rank(Msg::AgentHello {
+        rank: 1,
+        world: 2,
+        agent_nonce: vec![8; 16],
+        layout: world_scope.layout_fingerprint.to_vec(),
+        gpu_uuid: vec![6; 16],
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        let mut got = Vec::new();
+        link1.poll_rank(&mut got);
+        if got.iter().any(|m| matches!(m, Incoming::Message(Msg::Bind { .. }))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(link1.send_rank(Msg::Attached {
+        manager_incarnation: MANAGER,
+        generation: 1,
+        mode: wire::RankMode::RankShared as i32,
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        if engine.ranks.as_ref().unwrap().attached(MANAGER) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(engine.ranks.as_ref().unwrap().attached(MANAGER));
+
+    let opened = wire::SessionOpened {
+        codec: Some(wire::CodecCaps {
+            envelope_revision: packed::REVISION,
+            receive_profiles: vec![vec![0x77; 32]],
+        }),
+        status: wire::OpenStatus::OpenOk as i32,
+        session_incarnation: SESSION,
+        scope_id: vec![3; 32],
+        export_slots: 2,
+        readiness: Some(wire::ReadinessInfo {
+            state: wire::ReadinessState::Ready as i32,
+        }),
+    };
+    engine.session_opened(
+        MANAGER,
+        &opened,
+        super::super::limits::wire_defaults(),
+        Some(regions),
+    );
+    for _ in 0..4 {
+        engine.pump(now);
+    }
+    let _ = engine.take_out();
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ResyncAck(wire::ResyncAck {})),
+        },
+    );
+    let _ = engine.take_out();
+    let mut ev = Vec::new(); shared.drain_events(&mut ev);
+
+    struct PinPutBytes(FilePin, u64);
+    impl super::super::exporter::PutBytes for PinPutBytes {
+        fn min_first_page(&self) -> u64 {
+            self.1
+        }
+        fn chain_records(&self) -> Option<Vec<HostRecord>> {
+            Some(self.0.chain().records.clone())
+        }
+        fn fill(&mut self, first_page: u64, page_count: u32, row: bool, dst: &mut [u8]) -> Result<super::super::slice::SliceSums> {
+            self.0.read(
+                &super::super::exporter::HostWindow {
+                    record: 0,
+                    first_page: first_page as u32,
+                    page_count,
+                    row,
+                },
+                dst,
+            )
+        }
+        fn record_packed_offer(&self, record: usize) -> Option<PackedOffer> {
+            self.0.packed_offer_for(record)
+        }
+        fn record_literal_offer(&mut self, record: usize) -> Result<Option<PackedOffer>> {
+            self.0.literal_packed_offer_for(record)
+        }
+        fn fill_packed(&mut self, first_page: u64, page_count: u32, row: bool, dst: &mut [u8]) -> Result<usize> {
+            self.0.read_packed(
+                &super::super::exporter::HostWindow {
+                    record: 0,
+                    first_page: first_page as u32,
+                    page_count,
+                    row,
+                },
+                dst,
+            )
+        }
+    }
+    let make_pin = || FilePin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key: k,
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            total_pages: 1,
+            row: true,
+        },
+        spans: vec![FileSpan::new(dir0.join(record::file_name(&k)), h4.clone())],
+        page_bytes: 4096,
+        row_bytes: 4096,
+        keys: vec![k],
+        releases: crate::pool::Releases::default(),
+    };
+
+    // 1. Cancel Put while waiting for rank 1's PackedReply.
+    let put_id = 404;
+    engine.start_put(
+        now,
+        put_id,
+        PutRequest {
+            key: k,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [4; 16],
+            chain_pages: 1,
+            tail_pages: 1,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Host(Box::new(PinPutBytes(make_pin(), 0))),
+        },
+    );
+    assert!(matches!(wait_msg(&mut link1), Msg::PackedQuery { .. }));
+    assert!(pick!(engine.take_out(), PutBegin).is_empty());
+
+    engine.cancel_put(put_id);
+    let mut events = Vec::new();
+    shared.drain_events(&mut events);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            PoolEvent::Put {
+                id,
+                outcome: super::super::PutOutcome::Cancelled,
+            } if *id == put_id
+        )),
+        "cancelling Put during GatheringPacked must emit PutOutcome::Cancelled immediately, got {events:?}"
+    );
+    assert!(pick!(engine.take_out(), PutBegin).is_empty());
+
+    // 2. Cancel host Export while waiting for rank 1's PackedReply.
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ExportRequest(wire::ExportRequest {
+                export_id: 88,
+                claim_id: 2,
+                session_incarnation: SESSION,
+                key: Some(super::super::codec::key_to(k)),
+                tier: wire::Tier::Nvme as i32,
+                begin_tokens: 0,
+                want_row: true,
+                pin_deadline_ms: 5000,
+                reserved_bytes: 0,
+                channel: None,
+                rank_channels: Vec::new(),
+            })),
+        },
+    );
+    engine.on_host_pinned(ExportId(88), Box::new(make_pin()));
+    assert!(matches!(wait_msg(&mut link1), Msg::PackedQuery { .. }));
+    assert!(pick!(engine.take_out(), PinAck).is_empty());
+
+    now += Duration::from_millis(5);
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ExportCancel(wire::ExportCancel {
+                export_id: 88,
+                reason: wire::ClaimReason::Cancelled as i32,
+            })),
+        },
+    );
+    let acks = pick!(engine.take_out(), PinAck);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].export_id, 88);
+    assert_eq!(acks[0].result, wire::PinResult::Refused as i32);
+    assert_eq!(acks[0].refusal, wire::ClaimReason::Cancelled as i32);
+
+    // 3. Page-only Put (row = false) on a pin that retains its row on disk must strip
+    //    rank 0's Row unit so merge_rank_offers(..., row = false) succeeds.
+    let put_page_only = 405;
+    engine.start_put(
+        now,
+        put_page_only,
+        PutRequest {
+            key: k,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [4; 16],
+            chain_pages: 1,
+            tail_pages: 1,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: false,
+            packed: None,
+            source: PutSource::Host(Box::new(PinPutBytes(make_pin(), 0))),
+        },
+    );
+    let Msg::PackedQuery {
+        query: q_po,
+        records: q_po_recs,
+    } = wait_msg(&mut link1)
+    else {
+        panic!("expected PackedQuery for page-only put");
+    };
+    assert!(!q_po_recs[0].row);
+    let r1_po_offer = PackedOffer {
+        first_page: 0,
+        units: vec![PackedUnit {
+            kind: Kind::Page as i32,
+            logical_index: 0,
+            stored_rank: 0,
+            representation: Representation::Packet as i32,
+            profile: vec![0x77; 32],
+            original_length: 4096,
+            stored_length: b"r1-p0".len() as u64,
+            replicas: Vec::new(),
+            stored_crc: crc32(b"r1-p0"),
+            original_crc: 303,
+            raw_xxh3: 0,
+        }],
+    };
+    assert!(link1.send_rank(Msg::PackedReply {
+        query: q_po,
+        ok: true,
+        error: String::new(),
+        entries: vec![(true, Some(r1_po_offer))],
+    }));
+    let mut po_begins = Vec::new();
+    for _ in 0..50 {
+        engine.pump(now);
+        po_begins = pick!(engine.take_out(), PutBegin);
+        if !po_begins.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(po_begins.len(), 1, "page-only packed put must emit PutBegin");
+    let po_offer = po_begins[0].packed.as_ref().expect("merged page-only PackedOffer");
+    assert_eq!(po_offer.units.len(), 2);
+    assert!(po_offer.units.iter().all(|u| u.kind == Kind::Page as i32));
+    engine.cancel_put(put_page_only);
+    let _ = engine.take_out();
+
+    // 4. All-raw Export where a raw-only peer replies (false, None) must succeed as raw PinAck.
+    let k_raw = PrefixKey {
+        consumed_tokens: 64,
+        digest: [0x66; 16],
+    };
+    let h_raw = Header::new(
+        &single_geo,
+        [1; 32],
+        fp0,
+        k_raw,
+        None,
+        [4; 16],
+        1,
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    let raw_pin = FilePin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key: k_raw,
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            total_pages: 1,
+            row: true,
+        },
+        spans: vec![FileSpan::new(dir0.join(record::file_name(&k_raw)), h_raw)],
+        page_bytes: 4096,
+        row_bytes: 4096,
+        keys: vec![k_raw],
+        releases: crate::pool::Releases::default(),
+    };
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ExportRequest(wire::ExportRequest {
+                export_id: 89,
+                claim_id: 3,
+                session_incarnation: SESSION,
+                key: Some(super::super::codec::key_to(k_raw)),
+                tier: wire::Tier::Nvme as i32,
+                begin_tokens: 0,
+                want_row: true,
+                pin_deadline_ms: 5000,
+                reserved_bytes: 0,
+                channel: None,
+                rank_channels: Vec::new(),
+            })),
+        },
+    );
+    engine.on_host_pinned(ExportId(89), Box::new(raw_pin));
+    let Msg::PackedQuery { query: q_raw, .. } = wait_msg(&mut link1) else {
+        panic!("expected PackedQuery for raw export");
+    };
+    assert!(link1.send_rank(Msg::PackedReply {
+        query: q_raw,
+        ok: true,
+        error: String::new(),
+        entries: vec![(false, None)],
+    }));
+    let mut raw_acks = Vec::new();
+    for _ in 0..50 {
+        engine.pump(now);
+        raw_acks = pick!(engine.take_out(), PinAck);
+        if !raw_acks.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(raw_acks.len(), 1);
+    assert_eq!(raw_acks[0].export_id, 89);
+    assert_eq!(raw_acks[0].result, wire::PinResult::Pinned as i32);
+    assert!(raw_acks[0].records[0].packed.is_none());
+    assert!(matches!(wait_msg(&mut link1), Msg::Open { .. }));
+
+    // 5. Suffix-only page-only Put where chain_records() holds only the child record [2, 4)
+    //    of a 4-page chain (min_first_page = 2, row = false) must still issue PackedQuery
+    //    and emit a merged PutBegin with first_page = 2.
+    let k_parent = PrefixKey {
+        consumed_tokens: 128,
+        digest: [0x71; 16],
+    };
+    let k_child = PrefixKey {
+        consumed_tokens: 256,
+        digest: [0x72; 16],
+    };
+    let r0_child_offer = PackedOffer {
+        first_page: 2,
+        units: vec![
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: 2,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: b"r0-p2".len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"r0-p2"),
+                original_crc: 401,
+                raw_xxh3: 0,
+            },
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: 3,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: b"r0-p3".len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"r0-p3"),
+                original_crc: 402,
+                raw_xxh3: 0,
+            },
+        ],
+    };
+    let h_child = Header::new(
+        &single_geo,
+        [1; 32],
+        fp0,
+        k_child,
+        Some(k_parent),
+        [4; 16],
+        2,
+        std::time::SystemTime::now(),
+    )
+    .unwrap()
+    .with_packed(r0_child_offer)
+    .unwrap();
+    let child_pin = FilePin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key: k_child,
+                first_page: 0,
+                pages: 2,
+                row: false,
+            }],
+            total_pages: 2,
+            row: false,
+        },
+        spans: vec![FileSpan::new(dir0.join(record::file_name(&k_child)), h_child)],
+        page_bytes: 4096,
+        row_bytes: 4096,
+        keys: vec![k_child],
+        releases: crate::pool::Releases::default(),
+    };
+    let put_suffix = 406;
+    engine.start_put(
+        now,
+        put_suffix,
+        PutRequest {
+            key: k_child,
+            parent: Some(k_parent),
+            ancestor_keys: Vec::new(),
+            bucket: [4; 16],
+            chain_pages: 4,
+            tail_pages: 2,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: false,
+            packed: None,
+            source: PutSource::Host(Box::new(PinPutBytes(child_pin, 2))),
+        },
+    );
+    let Msg::PackedQuery {
+        query: q_suf,
+        records: q_suf_recs,
+    } = wait_msg(&mut link1)
+    else {
+        panic!("expected PackedQuery for child-only suffix put");
+    };
+    assert_eq!(q_suf_recs.len(), 1);
+    assert_eq!(q_suf_recs[0].pages, 2);
+    assert!(!q_suf_recs[0].row);
+    let r1_child_offer = PackedOffer {
+        first_page: 2,
+        units: vec![
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: 2,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: b"r1-p2".len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"r1-p2"),
+                original_crc: 403,
+                raw_xxh3: 0,
+            },
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: 3,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: b"r1-p3".len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"r1-p3"),
+                original_crc: 404,
+                raw_xxh3: 0,
+            },
+        ],
+    };
+    assert!(link1.send_rank(Msg::PackedReply {
+        query: q_suf,
+        ok: true,
+        error: String::new(),
+        entries: vec![(true, Some(r1_child_offer))],
+    }));
+    let mut suf_begins = Vec::new();
+    for _ in 0..50 {
+        engine.pump(now);
+        suf_begins = pick!(engine.take_out(), PutBegin);
+        if !suf_begins.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(suf_begins.len(), 1, "child-only suffix put must emit PutBegin");
+    let suf_offer = suf_begins[0].packed.as_ref().expect("merged suffix PackedOffer");
+    assert_eq!(suf_offer.first_page, 2);
+    assert_eq!(suf_offer.units.len(), 4);
+    engine.cancel_put(put_suffix);
+    let _ = engine.take_out();
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn open_mp_packed_engine(
+    pool_name: &str,
+) -> (
+    Engine,
+    Arc<Shared>,
+    super::super::rank::RankLink,
+    Instant,
+) {
+    use super::super::{
+        rank::{Incoming, Msg, memory_links},
+        slice::SliceLayout,
+    };
+    use super::ranks::{Identity as RankIdentity, Ranks};
+    use crate::shared::packed;
+
+    let single_geo = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let world_geo = vec![single_geo[0].clone(), single_geo[0].clone()];
+    let world_scope = super::super::pool_scope([1; 32], &world_geo).unwrap();
+    let (link0, mut link1) = memory_links();
+    let slice_layout = Arc::new(SliceLayout::new(&world_scope.geometry).unwrap());
+    let mut ranks = Ranks::new(
+        vec![link0],
+        slice_layout,
+        RankIdentity {
+            secret: [9; 32],
+            nonce: [2; 16],
+            fingerprint: world_scope.layout_fingerprint,
+            gpus: vec![[5; 16], [6; 16]],
+        },
+    )
+    .unwrap();
+    ranks.bind([7; 16]);
+    let mut copier = FakeCopier::new();
+    copier.codec_profile = Some([0x77; 32]);
+    let copier = Arc::new(Mutex::new(copier));
+    let wake = Arc::new(Notify::new());
+    let shared = Shared::new(wake.clone());
+    let announce = Announcer::new(wake);
+    let st = Arc::new(Settings {
+        pool_name: Some(pool_name.into()),
+        instance_id: [7; 16],
+        nonce: [2; 16],
+        gpu_uuids: vec![[5; 16], [6; 16]],
+        scope: world_scope.clone(),
+        scope_id: [3; 32],
+        export_slots: 2,
+        claim_slots: 2,
+        context: 0,
+        rank_secret: Some([9; 32]),
+    });
+    let mut engine = Engine::new(st, shared.clone(), announce, copier, Arc::new(NoRegistrar));
+    engine.set_ranks(ranks);
+    let regions = Arc::new(Regions {
+        arena: Region::heap(1 << 20),
+        staging: Region::heap(1 << 20),
+    });
+    let now = Instant::now();
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        link1.poll_rank(&mut got);
+        if got
+            .drain(..)
+            .any(|m| matches!(m, Incoming::Message(Msg::Hello { .. })))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(link1.send_rank(Msg::AgentHello {
+        rank: 1,
+        world: 2,
+        agent_nonce: vec![8; 16],
+        layout: world_scope.layout_fingerprint.to_vec(),
+        gpu_uuid: vec![6; 16],
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        let mut got = Vec::new();
+        link1.poll_rank(&mut got);
+        if got
+            .iter()
+            .any(|m| matches!(m, Incoming::Message(Msg::Bind { .. })))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(link1.send_rank(Msg::Attached {
+        manager_incarnation: MANAGER,
+        generation: 1,
+        mode: wire::RankMode::RankShared as i32,
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        if engine.ranks.as_ref().unwrap().attached(MANAGER) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let opened = wire::SessionOpened {
+        codec: Some(wire::CodecCaps {
+            envelope_revision: packed::REVISION,
+            receive_profiles: vec![vec![0x77; 32]],
+        }),
+        status: wire::OpenStatus::OpenOk as i32,
+        session_incarnation: SESSION,
+        scope_id: vec![3; 32],
+        export_slots: 2,
+        readiness: Some(wire::ReadinessInfo {
+            state: wire::ReadinessState::Ready as i32,
+        }),
+    };
+    engine.session_opened(
+        MANAGER,
+        &opened,
+        super::super::limits::wire_defaults(),
+        Some(regions),
+    );
+    for _ in 0..4 {
+        engine.pump(now);
+    }
+    let _ = engine.take_out();
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ResyncAck(wire::ResyncAck {})),
+        },
+    );
+    let _ = engine.take_out();
+    let mut ev = Vec::new();
+    shared.drain_events(&mut ev);
+    (engine, shared, link1, now)
+}
+
+struct TestPinPutBytes(super::super::pins::FilePin, u64);
+impl super::super::exporter::PutBytes for TestPinPutBytes {
+    fn min_first_page(&self) -> u64 {
+        self.1
+    }
+    fn chain_records(&self) -> Option<Vec<super::super::HostRecord>> {
+        Some(self.0.chain.records.clone())
+    }
+    fn fill(
+        &mut self,
+        first_page: u64,
+        page_count: u32,
+        row: bool,
+        dst: &mut [u8],
+    ) -> Result<super::super::slice::SliceSums> {
+        use super::super::HostPin;
+        self.0.read(
+            &super::super::exporter::HostWindow {
+                record: 0,
+                first_page: first_page as u32,
+                page_count,
+                row,
+            },
+            dst,
+        )
+    }
+    fn record_packed_offer(&self, record: usize) -> Option<wire::PackedOffer> {
+        use super::super::HostPin;
+        self.0.packed_offer_for(record)
+    }
+    fn record_literal_offer(&mut self, record: usize) -> Result<Option<wire::PackedOffer>> {
+        use super::super::HostPin;
+        self.0.literal_packed_offer_for(record)
+    }
+    fn fill_packed(
+        &mut self,
+        first_page: u64,
+        page_count: u32,
+        row: bool,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        use super::super::HostPin;
+        self.0.read_packed(
+            &super::super::exporter::HostWindow {
+                record: 0,
+                first_page: first_page as u32,
+                page_count,
+                row,
+            },
+            dst,
+        )
+    }
+}
+
+#[test]
+fn concurrent_puts_preserve_put_begin_order_across_async_packed_gather() {
+    use super::super::{
+        HostChain, HostRecord,
+        pins::{FilePin, FileSpan},
+        rank::{Incoming, Msg},
+        shared::{PutRequest, PutSource},
+    };
+    use crate::{
+        record::{self, Header},
+        shared::{
+            packed::crc32,
+            wire::{
+                PackedOffer, PackedUnit,
+                packed_unit::{Kind, Representation},
+            },
+        },
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "selene-engine-put-begin-order-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir0 = base.join("r0");
+    std::fs::create_dir_all(&dir0).unwrap();
+
+    let single_geo = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let fp0 = crate::geometry::shard_fingerprint(&single_geo[0], 0, 2);
+
+    let write_v4 = |k: PrefixKey, tag: &[u8]| -> (Header, std::path::PathBuf) {
+        let offer = PackedOffer {
+            first_page: 0,
+            units: vec![
+                PackedUnit {
+                    kind: Kind::Page as i32,
+                    logical_index: 0,
+                    stored_rank: 0,
+                    representation: Representation::Packet as i32,
+                    profile: vec![0x77; 32],
+                    original_length: 4096,
+                    stored_length: tag.len() as u64,
+                    replicas: Vec::new(),
+                    stored_crc: crc32(tag),
+                    original_crc: 1,
+                    raw_xxh3: 0,
+                },
+                PackedUnit {
+                    kind: Kind::Row as i32,
+                    logical_index: 0,
+                    stored_rank: 0,
+                    representation: Representation::Packet as i32,
+                    profile: vec![0x77; 32],
+                    original_length: 4096,
+                    stored_length: tag.len() as u64,
+                    replicas: Vec::new(),
+                    stored_crc: crc32(tag),
+                    original_crc: 2,
+                    raw_xxh3: 0,
+                },
+            ],
+        };
+        let h = Header::new(
+            &single_geo,
+            [1; 32],
+            fp0,
+            k,
+            None,
+            [4; 16],
+            1,
+            std::time::SystemTime::now(),
+        )
+        .unwrap()
+        .with_packed(offer)
+        .unwrap();
+        let path = dir0.join(record::file_name(&k));
+        let mut bytes = h.packed_metadata().unwrap();
+        bytes.extend_from_slice(tag);
+        bytes.extend_from_slice(tag);
+        std::fs::write(&path, bytes).unwrap();
+        (h, path)
+    };
+
+    let k1 = PrefixKey { consumed_tokens: 64, digest: [0x11; 16] };
+    let k2 = PrefixKey { consumed_tokens: 64, digest: [0x22; 16] };
+    let k3 = PrefixKey { consumed_tokens: 64, digest: [0x33; 16] };
+    let (h1, p1) = write_v4(k1, b"r0-k1");
+    let (h2, p2) = write_v4(k2, b"r0-k2");
+    let (h3, p3) = write_v4(k3, b"r0-k3");
+
+    let (mut engine, _shared, mut link1, mut now) = open_mp_packed_engine("mp-begin-order");
+
+    let wait_query = |end: &mut super::super::rank::RankLink| -> u64 {
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            end.poll_rank(&mut got);
+            for item in got.drain(..) {
+                if let Incoming::Message(Msg::PackedQuery { query, .. }) = item {
+                    return query;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for PackedQuery");
+    };
+
+    let make_req = |k: PrefixKey, h: Header, path: std::path::PathBuf| -> PutRequest {
+        let pin = FilePin {
+            chain: HostChain {
+                records: vec![HostRecord {
+                    key: k,
+                    first_page: 0,
+                    pages: 1,
+                    row: true,
+                }],
+                total_pages: 1,
+                row: true,
+            },
+            spans: vec![FileSpan::new(path, h)],
+            page_bytes: 4096,
+            row_bytes: 4096,
+            keys: vec![k],
+            releases: crate::pool::Releases::default(),
+        };
+        PutRequest {
+            key: k,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [4; 16],
+            chain_pages: 1,
+            tail_pages: 1,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+        }
+    };
+
+    let peer_offer = |tag: &[u8]| PackedOffer {
+        first_page: 0,
+        units: vec![
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: tag.len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(tag),
+                original_crc: 10,
+                raw_xxh3: 0,
+            },
+            PackedUnit {
+                kind: Kind::Row as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: tag.len() as u64,
+                replicas: Vec::new(),
+                stored_crc: crc32(tag),
+                original_crc: 20,
+                raw_xxh3: 0,
+            },
+        ],
+    };
+
+    // Case A: Put 101 (held open) and Put 102 (gather finishes first).
+    // Put 102 MUST NOT emit PutBegin before Put 101.
+    engine.start_put(now, 101, make_req(k1, h1, p1));
+    let q1 = wait_query(&mut link1);
+    engine.start_put(now, 102, make_req(k2, h2, p2));
+    let q2 = wait_query(&mut link1);
+
+    assert!(link1.send_rank(Msg::PackedReply {
+        query: q2,
+        ok: true,
+        error: String::new(),
+        entries: vec![(true, Some(peer_offer(b"r1-k2")))],
+    }));
+    for _ in 0..20 {
+        engine.pump(now);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let premature = pick!(engine.take_out(), PutBegin);
+    assert!(
+        premature.is_empty(),
+        "Put 102 must wait for earlier Put 101 before emitting PutBegin: {premature:?}"
+    );
+
+    assert!(link1.send_rank(Msg::PackedReply {
+        query: q1,
+        ok: true,
+        error: String::new(),
+        entries: vec![(true, Some(peer_offer(b"r1-k1")))],
+    }));
+    let mut emitted = Vec::new();
+    for _ in 0..50 {
+        engine.pump(now);
+        emitted.extend(pick!(engine.take_out(), PutBegin).into_iter().map(|b| b.put_id));
+        if emitted.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(emitted, vec![101, 102]);
+
+    // Case B: Cancel Put 103 while Put 104 is queued behind it -> Put 104 flushes immediately
+    // without emitting PutCancel(103).
+    now += Duration::from_millis(1);
+    engine.start_put(now, 103, make_req(k3, h3.clone(), p3.clone()));
+    let _q3 = wait_query(&mut link1);
+    engine.start_put(now, 104, make_req(k3, h3, p3));
+    let q4 = wait_query(&mut link1);
+    assert!(link1.send_rank(Msg::PackedReply {
+        query: q4,
+        ok: true,
+        error: String::new(),
+        entries: vec![(true, Some(peer_offer(b"r1-k4")))],
+    }));
+    for _ in 0..20 {
+        engine.pump(now);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(pick!(engine.take_out(), PutBegin).is_empty());
+
+    engine.cancel_put(103);
+    engine.pump(now);
+    let out = engine.take_out();
+    let begins: Vec<u64> = out
+        .iter()
+        .filter_map(|m| match &m.m {
+            Some(Out::PutBegin(b)) => Some(b.put_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(begins, vec![104], "cancelling Put 103 must flush Put 104");
+    assert!(
+        !out
+            .iter()
+            .any(|m| matches!(&m.m, Some(Out::PutCancel(c)) if c.put_id == 103)),
+        "Put 103 was never sent to the manager so must not emit PutCancel"
+    );
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rank0_mixed_raw_local_packed_peer_uses_meta_worker_and_discards_cancelled_reply() {
+    use super::super::{
+        HostChain, HostRecord,
+        pins::{FilePin, FileSpan},
+        rank::{Incoming, Msg},
+        shared::{PutRequest, PutSource},
+    };
+    use crate::{
+        record::{self, Header},
+        shared::{
+            packed::crc32,
+            wire::{
+                PackedOffer, PackedUnit,
+                packed_unit::{Kind, Representation},
+            },
+        },
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "selene-engine-meta-worker-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir0 = base.join("r0");
+    std::fs::create_dir_all(&dir0).unwrap();
+
+    let single_geo = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let fp0 = crate::geometry::shard_fingerprint(&single_geo[0], 0, 2);
+
+    // Rank 0 holds a RAW v3 file on disk while rank 1 holds a packed v4 file.
+    let k = PrefixKey { consumed_tokens: 64, digest: [0x44; 16] };
+    let raw_h = Header::new(
+        &single_geo,
+        [1; 32],
+        fp0,
+        k,
+        None,
+        [4; 16],
+        1,
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    let raw_path = dir0.join(record::file_name(&k));
+    let mut raw_bytes = vec![0u8; raw_h.length_with_row() as usize];
+    raw_bytes[..4096].copy_from_slice(&raw_h.encode().unwrap());
+    raw_bytes[4096..8192].fill(0x2A);
+    raw_bytes[8192..12288].fill(0x3B);
+    std::fs::write(&raw_path, &raw_bytes).unwrap();
+
+    let (mut engine, _shared, mut link1, now) = open_mp_packed_engine("mp-meta-worker");
+    let releases = crate::pool::Releases::default();
+    let pin = FilePin {
+        chain: HostChain {
+            records: vec![HostRecord {
+                key: k,
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            total_pages: 1,
+            row: true,
+        },
+        spans: vec![FileSpan::new(raw_path, raw_h)],
+        page_bytes: 4096,
+        row_bytes: 4096,
+        keys: vec![k],
+        releases: releases.clone(),
+    };
+    engine.start_put(
+        now,
+        201,
+        PutRequest {
+            key: k,
+            parent: None,
+            ancestor_keys: Vec::new(),
+            bucket: [4; 16],
+            chain_pages: 1,
+            tail_pages: 1,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+        },
+    );
+
+    let mut q = None;
+    for _ in 0..200 {
+        let mut got = Vec::new();
+        link1.poll_rank(&mut got);
+        for item in got {
+            if let Incoming::Message(Msg::PackedQuery { query, .. }) = item {
+                q = Some(query);
+            }
+        }
+        if q.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let peer_offer = PackedOffer {
+        first_page: 0,
+        units: vec![
+            PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: 5,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"r1p0!"),
+                original_crc: 10,
+                raw_xxh3: 0,
+            },
+            PackedUnit {
+                kind: Kind::Row as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: 5,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"r1row"),
+                original_crc: 20,
+                raw_xxh3: 0,
+            },
+        ],
+    };
+    assert!(link1.send_rank(Msg::PackedReply {
+        query: q.unwrap(),
+        ok: true,
+        error: String::new(),
+        entries: vec![(true, Some(peer_offer))],
+    }));
+    // MetaWorker asynchronously reads rank 0's raw file and produces Literal units,
+    // merging with rank 1's v4 packet units.
+    let mut begins = Vec::new();
+    for _ in 0..100 {
+        engine.pump(now);
+        begins = pick!(engine.take_out(), PutBegin);
+        if !begins.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(begins.len(), 1);
+    assert_eq!(begins[0].put_id, 201);
+    let merged = begins[0].packed.as_ref().expect("merged mixed-format offer");
+    assert_eq!(merged.units.len(), 4);
+    assert_eq!(merged.units[0].representation, Representation::Literal as i32);
+    assert_eq!(merged.units[1].representation, Representation::Packet as i32);
+    assert_eq!(merged.units[2].representation, Representation::Literal as i32);
+    assert_eq!(merged.units[3].representation, Representation::Packet as i32);
+
+    engine.cancel_put(201);
+    engine.pump(now);
+    let _ = engine.take_out();
+    assert_eq!(releases.drain(), vec![k]);
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn multi_record_packed_put_falls_back_to_longest_fitting_child_suffix_on_limit() {
+    use super::super::{
+        HostChain, HostRecord,
+        pins::{FilePin, FileSpan},
+        rank::{Incoming, Msg},
+        shared::{PutRequest, PutSource},
+    };
+    use crate::{
+        record::{self, Header},
+        shared::{
+            packed::crc32,
+            wire::{
+                PackedOffer, PackedUnit,
+                packed_unit::{Kind, Representation},
+            },
+        },
+    };
+
+    let base = std::env::temp_dir().join(format!(
+        "selene-engine-suffix-limit-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let dir0 = base.join("r0");
+    std::fs::create_dir_all(&dir0).unwrap();
+
+    let single_geo = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let fp0 = crate::geometry::shard_fingerprint(&single_geo[0], 0, 2);
+
+    // Parent has 8,192 pages (16,384 units across 2 ranks); child has 1 page + row (4 units).
+    // Combined chain = 16,388 > MAX_UNITS (16,384), while child alone = 4 <= MAX_UNITS.
+    let parent_pages = 8192u32;
+    let kp = PrefixKey {
+        consumed_tokens: u64::from(parent_pages) * 64,
+        digest: [0x91; 16],
+    };
+    let kc = PrefixKey {
+        consumed_tokens: u64::from(parent_pages + 1) * 64,
+        digest: [0x92; 16],
+    };
+
+    let make_units = |first: u32, count: u32, with_row: bool| -> Vec<PackedUnit> {
+        let mut units = Vec::with_capacity(count as usize + usize::from(with_row));
+        for p in 0..count {
+            units.push(PackedUnit {
+                kind: Kind::Page as i32,
+                logical_index: u64::from(first + p),
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: 1,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"x"),
+                original_crc: 1,
+                raw_xxh3: 0,
+            });
+        }
+        if with_row {
+            units.push(PackedUnit {
+                kind: Kind::Row as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: vec![0x77; 32],
+                original_length: 4096,
+                stored_length: 1,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"r"),
+                original_crc: 2,
+                raw_xxh3: 0,
+            });
+        }
+        units
+    };
+
+    let hp_offer = PackedOffer {
+        first_page: 0,
+        units: make_units(0, parent_pages, false),
+    };
+    let hp = Header::new(
+        &single_geo,
+        [1; 32],
+        fp0,
+        kp,
+        None,
+        [4; 16],
+        parent_pages,
+        std::time::SystemTime::now(),
+    )
+    .unwrap()
+    .with_packed(hp_offer.clone())
+    .unwrap();
+    let hc_offer = PackedOffer {
+        first_page: u64::from(parent_pages),
+        units: make_units(parent_pages, 1, true),
+    };
+    let hc = Header::new(
+        &single_geo,
+        [1; 32],
+        fp0,
+        kc,
+        Some(kp),
+        [4; 16],
+        1,
+        std::time::SystemTime::now(),
+    )
+    .unwrap()
+    .with_packed(hc_offer.clone())
+    .unwrap();
+
+    let (mut engine, _shared, mut link1, now) = open_mp_packed_engine("mp-suffix-limit");
+    let pin = FilePin {
+        chain: HostChain {
+            records: vec![
+                HostRecord {
+                    key: kp,
+                    first_page: 0,
+                    pages: parent_pages,
+                    row: false,
+                },
+                HostRecord {
+                    key: kc,
+                    first_page: 0,
+                    pages: 1,
+                    row: true,
+                },
+            ],
+            total_pages: u64::from(parent_pages) + 1,
+            row: true,
+        },
+        spans: vec![
+            FileSpan::new(dir0.join(record::file_name(&kp)), hp),
+            FileSpan::new(dir0.join(record::file_name(&kc)), hc),
+        ],
+        page_bytes: 4096,
+        row_bytes: 4096,
+        keys: vec![kp, kc],
+        releases: crate::pool::Releases::default(),
+    };
+    engine.start_put(
+        now,
+        301,
+        PutRequest {
+            key: kc,
+            parent: Some(kp),
+            ancestor_keys: vec![kp],
+            bucket: [4; 16],
+            chain_pages: u64::from(parent_pages) + 1,
+            tail_pages: 1,
+            capture_role: crate::CaptureRole::Endpoint,
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Host(Box::new(TestPinPutBytes(pin, 0))),
+        },
+    );
+
+    let mut q = None;
+    for _ in 0..200 {
+        let mut got = Vec::new();
+        link1.poll_rank(&mut got);
+        for item in got {
+            if let Incoming::Message(Msg::PackedQuery { query, .. }) = item {
+                q = Some(query);
+            }
+        }
+        if q.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(link1.send_rank(Msg::PackedReply {
+        query: q.unwrap(),
+        ok: true,
+        error: String::new(),
+        entries: vec![(true, Some(hp_offer)), (true, Some(hc_offer))],
+    }));
+    let mut begins = Vec::new();
+    for _ in 0..50 {
+        engine.pump(now);
+        begins = pick!(engine.take_out(), PutBegin);
+        if !begins.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(begins.len(), 1);
+    assert_eq!(begins[0].put_id, 301);
+    let offer = begins[0].packed.as_ref().expect("fallback child suffix offer");
+    assert_eq!(
+        offer.first_page,
+        u64::from(parent_pages),
+        "must fall back to child-only suffix when full chain exceeds MAX_UNITS"
+    );
+    assert_eq!(offer.units.len(), 4);
+
+    // Cold manager accepting at first_page = 0 (< suffix_first) must fail closed as permanent
+    // refusal rather than attempting a raw put on a packed source.
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::PutAccept(wire::PutAccept {
+                put_id: 301,
+                first_page: 0,
+                record_bytes: 16384,
+                packed: false,
+                ..Default::default()
+            })),
+        },
+    );
+    engine.pump(now);
+    let mut events = Vec::new();
+    _shared.drain_events(&mut events);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            PoolEvent::Put {
+                id: 301,
+                outcome: super::super::PutOutcome::Refused(_),
+            }
+        )),
+        "acceptance below suffix_first must permanently refuse the put, got {events:?}"
+    );
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&base);
+}

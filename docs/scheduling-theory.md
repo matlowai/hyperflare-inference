@@ -37,8 +37,8 @@ JSON timings (`[{"name", "duration_ms", "prefill_capacity", "decode_capacity", "
 | Dimension | Helios (`helios/src/scheduler/`) | Simulator (`scripts/scheduling_sim/`) |
 |---|---|---|
 | Price rebasing | `ServicePrice::rebase` preserves `p * m` across prefill chunks; `ServicePrice::rebase_upward` caps upward jumps into decode (`utility.rs`, `service.rs`) | `ServicePrice.rebase` in `utility.py` unconditionally preserves physical price on every normalizer change |
-| Timing estimator | 9-sample rolling medians; 6+1 stratified 3-parameter NNLS with upward floor and deep-context slope borrowing (`cost.rs`) | `retained-refresh` uses a 1/8 EMA over scalar graph costs (`learning_policy.py`) |
-| Execution pipeline | Up to two queued frames with projected service and deferred `published_output` delivery correction | Single graph in flight; output published immediately at completion |
+| Timing estimator | 9-sample rolling medians; 2×4 stratified (2 fill × 4 context strata) 3-parameter NNLS with upward floor and deep-context slope borrowing, 2-bin (`<64K` / `>=64K`) speculative decode timing (`cost.rs`), and Schema-3 persisted stale priors under `~/.cache/flare/scheduler-costs` on Linux (`cost_cache.rs`) | `retained-refresh` uses a 1/8 EMA over scalar graph costs (`learning_policy.py`) |
+| Execution pipeline | Up to two queued frames with projected service and deferred `published_output` delivery correction; disjoint state operations may chain, but prefill drains while age-priced streams are active ([execution queue](scheduling-runtime-design.md#planning-and-the-execution-queue)) | Single graph in flight; output published immediately at completion |
 | Operations and resources | `Init`, `Restore`, `Vision`, `Snapshot`, two-stage lookahead, terminal retirement, `TERMINAL_PREFILL`, admission/preemption, cache pages, `B/D/W/P` packed rounds | Pure prefill, decode, and mixed graphs only; no prerequisites, terminal retirement, cache capacity, or packed GPU allocation |
 | Waiting-cost model | Excluded-only waiting (`sigma_i = (K - b) * T / b`) | `utility.py` matches excluded-only waiting; `oracle.py` and `continuation.py` charge all live decoders during every graph |
 | Rate history | Entropy-dual service-weighted prices only (`ServicePrice`) | `--rate-history` selects `service`, `exponential`, or `cumulative` |
@@ -49,7 +49,12 @@ Maximizing immediate useful value per time (`sum_i w_i*(P_i + beta*D_i) / T(a)`)
 alone does not establish makespan optimality, starvation freedom, or fair
 sharing: `tests/test_scheduling_sim.py` encodes executable counterexamples for
 greedy 129-token prefill-tail splitting, continuous-decode starvation of
-prefill, and five-stream batch-four entitlement skew.
+prefill, and five-stream batch-four entitlement skew. Both `UtilityScheduler`
+(`scripts/scheduling_sim/utility.py`) and Helios (`helios/src/scheduler/policy.rs`)
+address solo prefill-tail splitting by capping non-finishing measured solo
+prefill launches off the cheapest measured cover of the remaining segment to
+the sequence value over sequence duration (charging decoder-age waiting only
+for the launch itself).
 
 For a frozen backlogged set, `analysis.py::fair_allocation` solves the concave
 rate-utility optimum `maximize sum_i [v_i * x_i + f_i * log(x_i)]` over

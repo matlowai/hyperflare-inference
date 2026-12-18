@@ -14,25 +14,42 @@ use crate::{
     Error, Result,
     cuda::{Event, PinnedHost, Stream},
     execution::{ExecutionManifest, GraphKind, Upload},
+    os::ThpAdvice,
+    startup::Phase,
 };
 #[cfg(unix)]
 pub use prepared::{PlaneSource, PreparedTables, SourceSegment, TableSource};
-pub(crate) use reader::{Plane, PlaneSegment, Planes};
+pub(crate) use reader::{LoaderBudget, MAX_LOAD_READERS, Plane, PlaneSegment, Planes};
+pub use reader::default_gather_threads;
 #[cfg(feature = "server")]
 use std::fmt::Write;
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatherOutcome {
+    Ram,
+    Cache,
+    Disk,
+    Mixed,
+}
 
 #[derive(Default)]
 pub(crate) struct Stats {
-    gathers: AtomicU64,
-    gather_ns: AtomicU64,
+    gathers_ram: AtomicU64,
+    gathers_cache: AtomicU64,
+    gathers_disk: AtomicU64,
+    gathers_mixed: AtomicU64,
+    gather_ram_ns: AtomicU64,
+    gather_cache_ns: AtomicU64,
+    gather_disk_ns: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
@@ -51,6 +68,49 @@ pub(crate) struct Stats {
 }
 
 impl Stats {
+    fn record_gather(
+        &self,
+        count: u64,
+        outcome: GatherOutcome,
+        ram_ns: u64,
+        cache_ns: u64,
+        disk_ns: u64,
+    ) {
+        let outcome_counter = match outcome {
+            GatherOutcome::Ram => &self.gathers_ram,
+            GatherOutcome::Cache => &self.gathers_cache,
+            GatherOutcome::Disk => &self.gathers_disk,
+            GatherOutcome::Mixed => &self.gathers_mixed,
+        };
+        outcome_counter.fetch_add(count, Ordering::Relaxed);
+        if ram_ns != 0 {
+            self.gather_ram_ns.fetch_add(ram_ns, Ordering::Relaxed);
+        }
+        if cache_ns != 0 {
+            self.gather_cache_ns.fetch_add(cache_ns, Ordering::Relaxed);
+        }
+        if disk_ns != 0 {
+            self.gather_disk_ns.fetch_add(disk_ns, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    fn total_gathers(&self) -> u64 {
+        self.gathers_ram
+            .load(Ordering::Relaxed)
+            .saturating_add(self.gathers_cache.load(Ordering::Relaxed))
+            .saturating_add(self.gathers_disk.load(Ordering::Relaxed))
+            .saturating_add(self.gathers_mixed.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    fn total_gather_ns(&self) -> u64 {
+        self.gather_ram_ns
+            .load(Ordering::Relaxed)
+            .saturating_add(self.gather_cache_ns.load(Ordering::Relaxed))
+            .saturating_add(self.gather_disk_ns.load(Ordering::Relaxed))
+    }
+
     #[cfg(all(test, feature = "server"))]
     pub(crate) fn record_for_test(
         &self,
@@ -59,12 +119,27 @@ impl Stats {
         prefetch_rows_loaded: u64,
         prefetch_errors: u64,
     ) {
-        self.gathers.store(gathers, Ordering::Relaxed);
+        self.gathers_ram.store(gathers, Ordering::Relaxed);
+        self.gathers_cache.store(0, Ordering::Relaxed);
+        self.gathers_disk.store(0, Ordering::Relaxed);
+        self.gathers_mixed.store(0, Ordering::Relaxed);
         self.cache_bytes.store(cache_bytes, Ordering::Relaxed);
         self.prefetch_rows_loaded
             .store(prefetch_rows_loaded, Ordering::Relaxed);
         self.prefetch_errors
             .store(prefetch_errors, Ordering::Relaxed);
+    }
+
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn record_gather_breakdown_for_test(
+        &self,
+        [ram, cache, disk, mixed]: [u64; 4],
+        [ram_ns, cache_ns, disk_ns]: [u64; 3],
+    ) {
+        self.record_gather(ram, GatherOutcome::Ram, ram_ns, 0, 0);
+        self.record_gather(cache, GatherOutcome::Cache, 0, cache_ns, 0);
+        self.record_gather(disk, GatherOutcome::Disk, 0, 0, disk_ns);
+        self.record_gather(mixed, GatherOutcome::Mixed, 0, 0, 0);
     }
 
     #[cfg(all(test, feature = "server"))]
@@ -83,19 +158,35 @@ impl Stats {
     #[cfg(feature = "server")]
     fn render_iter<'a>(stores: impl Iterator<Item = &'a Self> + Clone, text: &mut String) {
         type Field = fn(&Stats) -> &AtomicU64;
+        let (mut ram_gathers, mut cache_gathers, mut disk_gathers, mut mixed_gathers) =
+            (0u64, 0u64, 0u64, 0u64);
+        let (mut ram_ns, mut cache_ns, mut disk_ns) = (0u64, 0u64, 0u64);
+        for stats in stores.clone() {
+            ram_gathers = ram_gathers.saturating_add(stats.gathers_ram.load(Ordering::Relaxed));
+            cache_gathers =
+                cache_gathers.saturating_add(stats.gathers_cache.load(Ordering::Relaxed));
+            disk_gathers = disk_gathers.saturating_add(stats.gathers_disk.load(Ordering::Relaxed));
+            mixed_gathers =
+                mixed_gathers.saturating_add(stats.gathers_mixed.load(Ordering::Relaxed));
+            ram_ns = ram_ns.saturating_add(stats.gather_ram_ns.load(Ordering::Relaxed));
+            cache_ns = cache_ns.saturating_add(stats.gather_cache_ns.load(Ordering::Relaxed));
+            disk_ns = disk_ns.saturating_add(stats.gather_disk_ns.load(Ordering::Relaxed));
+        }
+        let total_gathers = ram_gathers
+            .saturating_add(cache_gathers)
+            .saturating_add(disk_gathers)
+            .saturating_add(mixed_gathers);
+        let total_gather_ns = ram_ns.saturating_add(cache_ns).saturating_add(disk_ns);
+        let _ = writeln!(
+            text,
+            "# HELP flare_engram_gathers_total Embedding row gathers, excluding the wait for GPU-produced IDs.
+# TYPE flare_engram_gathers_total counter
+flare_engram_gathers_total {total_gathers}
+# HELP flare_engram_gather_nanoseconds_total Wall time staging embedding row gathers before signaling readiness, excluding deferred row-cache insertion.
+# TYPE flare_engram_gather_nanoseconds_total counter
+flare_engram_gather_nanoseconds_total {total_gather_ns}"
+        );
         for (name, kind, help, field) in [
-            (
-                "gathers_total",
-                "counter",
-                "Embedding row gathers, excluding the wait for GPU-produced IDs.",
-                (|s: &Self| &s.gathers) as Field,
-            ),
-            (
-                "gather_nanoseconds_total",
-                "counter",
-                "Wall time staging embedding row gathers before signaling readiness, excluding deferred row-cache insertion.",
-                (|s: &Self| &s.gather_ns) as Field,
-            ),
             (
                 "row_cache_hits_total",
                 "counter",
@@ -195,6 +286,31 @@ impl Stats {
                 "# HELP flare_engram_{name} {help}\n# TYPE flare_engram_{name} {kind}\nflare_engram_{name} {total}"
             );
         }
+        let _ = writeln!(
+            text,
+            "# HELP flare_engram_gather_source_nanoseconds_total Wall time staging foreground embedding row gathers before signaling readiness by delivery phase: ram (resident tables and uncached padding-only gathers), cache (row-cache lookup and hit staging), and disk (foreground disk fetches and miss staging, including resident scale copies for disk-fetched rows). Excludes advisory warming and deferred row-cache insertion; sums to flare_engram_gather_nanoseconds_total for tables owned by this process.\n# TYPE flare_engram_gather_source_nanoseconds_total counter"
+        );
+        for (source, total) in [("ram", ram_ns), ("cache", cache_ns), ("disk", disk_ns)] {
+            let _ = writeln!(
+                text,
+                "flare_engram_gather_source_nanoseconds_total{{source=\"{source}\"}} {total}"
+            );
+        }
+        let _ = writeln!(
+            text,
+            "# HELP flare_engram_gather_outcomes_total Foreground embedding row gathers by delivery outcome: ram (resident tables or uncached padding-only gathers), cache (row-cache hits without disk reads, or cached padding-only gathers), disk (disk reads without row-cache hits), and mixed (row-cache hits and disk reads in the same gather or coalesced multi-lane batch). Sums to flare_engram_gathers_total for tables owned by this process.\n# TYPE flare_engram_gather_outcomes_total counter"
+        );
+        for (outcome, total) in [
+            ("ram", ram_gathers),
+            ("cache", cache_gathers),
+            ("disk", disk_gathers),
+            ("mixed", mixed_gathers),
+        ] {
+            let _ = writeln!(
+                text,
+                "flare_engram_gather_outcomes_total{{outcome=\"{outcome}\"}} {total}"
+            );
+        }
     }
 }
 
@@ -203,14 +319,348 @@ pub enum Storage {
     #[default]
     Disk,
     Ram,
+    /// Greedily retain complete embedding tables in host RAM in ascending layer order while they
+    /// fit inside the embedding cache budget, and serve remaining tables from disk using the
+    /// leftover cache budget.
+    Hybrid,
+}
+
+impl Storage {
+    pub(crate) const fn uses_disk_cache(self) -> bool {
+        matches!(self, Self::Disk | Self::Hybrid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TableStoragePlan {
+    pub(crate) resident: bool,
+    pub(crate) cache_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GroupsStoragePlan {
+    pub(crate) group_plans: Vec<Vec<TableStoragePlan>>,
+    pub(crate) resident_tables: usize,
+    pub(crate) total_tables: usize,
+    pub(crate) resident_bytes: u64,
+    pub(crate) cache_bytes: u64,
+}
+
+fn logical_table_promo_bytes(
+    groups: &[(Index, Vec<usize>)],
+    slots: &[(usize, usize)],
+    resident_scales: bool,
+) -> Result<u64> {
+    let mut slot_promo = 0u64;
+    for &(group_idx, table_idx) in slots {
+        let table = &groups[group_idx].0.tables[table_idx];
+        let weight_bytes = table.planes.weights.resident_bytes()? as u64;
+        let scale_bytes = match &table.planes.scales {
+            Some(plane) if !resident_scales => plane.resident_bytes()? as u64,
+            _ => 0,
+        };
+        let table_promo = weight_bytes
+            .checked_add(scale_bytes)
+            .ok_or("resident embedding tables exceed the memory budget")?;
+        slot_promo = slot_promo
+            .checked_add(table_promo)
+            .ok_or("resident embedding tables exceed the memory budget")?;
+    }
+    Ok(slot_promo)
+}
+
+/// Return the smallest atomic logical-table `(layer, event)` promotion cost across `groups`
+/// under `resident_scales` (matching [`plan_groups_storage`]).
+pub(crate) fn smallest_logical_table_promo_bytes(
+    groups: &[(Index, Vec<usize>)],
+    resident_scales: bool,
+) -> Result<u64> {
+    let mut logical_tables: std::collections::BTreeMap<(u32, &str), Vec<(usize, usize)>> =
+        std::collections::BTreeMap::new();
+    for (group_idx, (index, _)) in groups.iter().enumerate() {
+        for (table_idx, table) in index.tables.iter().enumerate() {
+            logical_tables
+                .entry((table.layer, table.event.as_str()))
+                .or_default()
+                .push((group_idx, table_idx));
+        }
+    }
+    let mut smallest: Option<u64> = None;
+    for slots in logical_tables.values() {
+        let promo = logical_table_promo_bytes(groups, slots, resident_scales)?;
+        if promo > 0 {
+            smallest = Some(smallest.map_or(promo, |cur| cur.min(promo)));
+        }
+    }
+    Ok(smallest.unwrap_or(0))
+}
+
+pub(crate) fn plan_groups_storage(
+    groups: &[(Index, Vec<usize>)],
+    group_tokens: &[usize],
+    storage: Storage,
+    cache_bytes: u64,
+    resident_scales: bool,
+    max_disk_row_cache_bytes: Option<u64>,
+) -> Result<GroupsStoragePlan> {
+    if groups.len() != group_tokens.len() {
+        return Err("embedding group token capacity count mismatch".into());
+    }
+    let total_tables: usize = groups.iter().map(|(index, _)| index.tables.len()).sum();
+    if storage == Storage::Ram {
+        if cache_bytes != 0 {
+            return Err("embedding row cache requires disk table storage".into());
+        }
+        let mut resident_bytes = 0u64;
+        let group_plans = groups
+            .iter()
+            .map(|(index, _)| {
+                for table in &index.tables {
+                    resident_bytes = resident_bytes
+                        .checked_add(table.planes.weights.resident_bytes()? as u64)
+                        .ok_or("resident embedding tables exceed the memory budget")?;
+                    if let Some(scale_plane) = &table.planes.scales {
+                        resident_bytes = resident_bytes
+                            .checked_add(scale_plane.resident_bytes()? as u64)
+                            .ok_or("resident embedding tables exceed the memory budget")?;
+                    }
+                }
+                Ok(vec![
+                    TableStoragePlan {
+                        resident: true,
+                        cache_bytes: 0,
+                    };
+                    index.tables.len()
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(GroupsStoragePlan {
+            group_plans,
+            resident_tables: total_tables,
+            total_tables,
+            resident_bytes,
+            cache_bytes: 0,
+        });
+    }
+
+    let mut group_plans: Vec<Vec<TableStoragePlan>> = groups
+        .iter()
+        .map(|(index, _)| {
+            vec![
+                TableStoragePlan {
+                    resident: false,
+                    cache_bytes: 0,
+                };
+                index.tables.len()
+            ]
+        })
+        .collect();
+
+    if storage == Storage::Disk {
+        let group_budget = if groups.is_empty() {
+            0
+        } else {
+            cache_bytes / groups.len() as u64
+        };
+        let mut resident_bytes = 0u64;
+        let mut total_cache_bytes = 0u64;
+        for ((index, _), plans) in groups.iter().zip(&mut group_plans) {
+            let disk_total: u128 = index
+                .tables
+                .iter()
+                .map(|table| table.planes.total_nbytes())
+                .sum::<u128>()
+                .max(1);
+            for (table, plan) in index.tables.iter().zip(plans.iter_mut()) {
+                if resident_scales
+                    && let Some(scale_plane) = &table.planes.scales
+                {
+                    resident_bytes = resident_bytes
+                        .checked_add(scale_plane.resident_bytes()? as u64)
+                        .ok_or("resident embedding tables exceed the memory budget")?;
+                }
+                let share = usize::try_from(
+                    group_budget as u128 * table.planes.total_nbytes() / disk_total,
+                )
+                .map_err(|_| "embedding row cache exceeds host address range")?;
+                plan.cache_bytes = share;
+                total_cache_bytes = total_cache_bytes
+                    .checked_add(share as u64)
+                    .ok_or("embedding row cache exceeds the memory budget")?;
+            }
+        }
+        return Ok(GroupsStoragePlan {
+            group_plans,
+            resident_tables: 0,
+            total_tables,
+            resident_bytes,
+            cache_bytes: total_cache_bytes,
+        });
+    }
+
+    // Storage::Hybrid: greedily promote complete logical tables atomically across all local
+    // groups in ascending `(layer, event)` order so partitioned TP ranks stay symmetric and
+    // no surplus is stranded across unequal shards.
+    let mut remaining = cache_bytes;
+    let mut resident_tables = 0usize;
+    if remaining > 0 {
+        let mut logical_tables: std::collections::BTreeMap<(u32, &str), Vec<(usize, usize)>> =
+            std::collections::BTreeMap::new();
+        for (group_idx, (index, _)) in groups.iter().enumerate() {
+            for (table_idx, table) in index.tables.iter().enumerate() {
+                logical_tables
+                    .entry((table.layer, table.event.as_str()))
+                    .or_default()
+                    .push((group_idx, table_idx));
+            }
+        }
+        for slots in logical_tables.values() {
+            let slot_promo = logical_table_promo_bytes(groups, slots, resident_scales)?;
+            if slot_promo > 0 && remaining >= slot_promo {
+                for &(group_idx, table_idx) in slots {
+                    group_plans[group_idx][table_idx].resident = true;
+                    resident_tables += 1;
+                }
+                remaining -= slot_promo;
+            }
+        }
+    }
+    if let Some(cap) = max_disk_row_cache_bytes {
+        remaining = remaining.min(cap);
+    }
+
+    // Distribute leftover budget proportionally across unpromoted disk tables. When at least one
+    // table was promoted, drop any unpromoted table whose proportional leftover falls below
+    // `CachedReader`'s exact minimum (leaving it uncached on disk and redistributing the surplus
+    // to remaining tables) so promotion thresholds never create a startup-failure cliff.
+    let mut eligible = Vec::new();
+    for (group_idx, plans) in group_plans.iter().enumerate() {
+        for (table_idx, plan) in plans.iter().enumerate() {
+            if !plan.resident {
+                eligible.push((group_idx, table_idx));
+            }
+        }
+    }
+    if remaining > 0 && !eligible.is_empty() {
+        loop {
+            let disk_total: u128 = eligible
+                .iter()
+                .map(|&(g, t)| groups[g].0.tables[t].planes.total_nbytes())
+                .sum::<u128>()
+                .max(1);
+            let mut shares = Vec::with_capacity(eligible.len());
+            for &(g, t) in &eligible {
+                let bytes = groups[g].0.tables[t].planes.total_nbytes();
+                let share = usize::try_from(remaining as u128 * bytes / disk_total)
+                    .map_err(|_| "embedding row cache exceeds host address range")?;
+                shares.push((g, t, share));
+            }
+            if resident_tables == 0 {
+                for (g, t, share) in shares {
+                    group_plans[g][t].cache_bytes = share;
+                }
+                break;
+            }
+            let mut next_eligible = Vec::with_capacity(eligible.len());
+            let mut dropped_any = false;
+            for &(g, t, share) in &shares {
+                let table = &groups[g].0.tables[t];
+                let max_rows = group_tokens[g]
+                    .checked_mul(table.heads)
+                    .ok_or("embedding row capacity exceeds host range")?;
+                if share > 0 && reader::CachedReader::supports_budget(&table.planes, share, max_rows)
+                {
+                    next_eligible.push((g, t));
+                } else {
+                    dropped_any = true;
+                }
+            }
+            if !dropped_any {
+                for (g, t, share) in shares {
+                    group_plans[g][t].cache_bytes = share;
+                }
+                break;
+            }
+            if next_eligible.is_empty() {
+                break;
+            }
+            eligible = next_eligible;
+        }
+    }
+
+    let mut resident_bytes = 0u64;
+    let mut total_cache_bytes = 0u64;
+    for ((index, _), plans) in groups.iter().zip(&group_plans) {
+        for (table, plan) in index.tables.iter().zip(plans) {
+            if plan.resident {
+                resident_bytes = resident_bytes
+                    .checked_add(table.planes.weights.resident_bytes()? as u64)
+                    .ok_or("resident embedding tables exceed the memory budget")?;
+                if let Some(scale_plane) = &table.planes.scales {
+                    resident_bytes = resident_bytes
+                        .checked_add(scale_plane.resident_bytes()? as u64)
+                        .ok_or("resident embedding tables exceed the memory budget")?;
+                }
+            } else {
+                if resident_scales
+                    && let Some(scale_plane) = &table.planes.scales
+                {
+                    resident_bytes = resident_bytes
+                        .checked_add(scale_plane.resident_bytes()? as u64)
+                        .ok_or("resident embedding tables exceed the memory budget")?;
+                }
+                total_cache_bytes = total_cache_bytes
+                    .checked_add(plan.cache_bytes as u64)
+                    .ok_or("embedding row cache exceeds the memory budget")?;
+            }
+        }
+    }
+
+    Ok(GroupsStoragePlan {
+        group_plans,
+        resident_tables,
+        total_tables,
+        resident_bytes,
+        cache_bytes: total_cache_bytes,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn plan_table_storage(
+    tables: &[Table],
+    max_tokens: usize,
+    storage: Storage,
+    cache_bytes: u64,
+    resident_scales: bool,
+) -> Result<Vec<TableStoragePlan>> {
+    let groups = [(
+        Index {
+            tables: tables.to_vec(),
+        },
+        vec![0usize],
+    )];
+    let mut planned = plan_groups_storage(
+        &groups,
+        &[max_tokens],
+        storage,
+        cache_bytes,
+        resident_scales,
+        None,
+    )?;
+    Ok(planned.group_plans.pop().unwrap_or_default())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Table {
+    pub(crate) layer: u32,
     pub(crate) planes: Planes,
     /// Owning partition rank (`None` for shared tables); keeps partitioned delivery groups distinct.
     pub(crate) partition: Option<usize>,
     pub(crate) heads: usize,
+    /// True when each rank stages only its own local head subset (e.g. 8 of 24 heads on TP3),
+    /// so every rank publishes distinct row IDs and receives its own staging frames even when
+    /// reading from a shared unpartitioned host table.
+    pub(crate) per_rank: bool,
     pub(crate) weights: String,
     pub(crate) scales: Option<String>,
     pub(crate) hashes: String,
@@ -234,34 +684,72 @@ impl Index {
 
 impl Table {
     fn staging_payload_bytes(&self, max_tokens: usize) -> Result<usize> {
-        self.planes.iter().try_fold(0usize, |total, plane| total.checked_add(plane.row_bytes))
+        self.planes
+            .iter()
+            .try_fold(0usize, |total, plane| total.checked_add(plane.row_bytes))
             .and_then(|bytes| bytes.checked_mul(self.heads))
             .and_then(|bytes| bytes.checked_mul(max_tokens))
             .ok_or_else(|| "embedding staging exceeds host range".into())
     }
 }
 
-pub(crate) fn staging_bytes(index: &Index, max_tokens: usize) -> Result<u64> {
+pub(crate) fn staging_bytes(index: &Index, max_tokens: usize, ranks: usize) -> Result<u64> {
     index.tables.iter().try_fold(0u64, |total, table| {
+        let lanes = if table.per_rank { ranks.max(1) } else { 1 } as u64;
         let payload = table.staging_payload_bytes(max_tokens)? as u64;
-        payload.checked_add(4).and_then(|bytes| bytes.checked_mul(STAGING_FRAMES as u64))
+        payload
+            .checked_add(4)
+            .and_then(|bytes| bytes.checked_mul(STAGING_FRAMES as u64))
+            .and_then(|bytes| bytes.checked_mul(lanes))
             .and_then(|bytes| total.checked_add(bytes))
             .ok_or_else(|| "embedding staging exceeds the memory budget".into())
     })
 }
 
-pub(crate) fn prefetch_queue_bytes(index: &Index) -> Result<u64> {
-    index.tables.iter().try_fold(0u64, |total, table| {
-        let queue = table
-            .prefetch
-            .as_ref()
-            .map_or(0u64, |&(_, cap)| cap as u64)
-            .checked_mul(std::mem::size_of::<i64>() as u64)
-            .ok_or("embedding prefetch queue exceeds the memory budget")?;
-        total
-            .checked_add(queue)
-            .ok_or_else(|| "embedding prefetch queue exceeds the memory budget".into())
-    })
+pub(crate) fn prefetch_queue_bytes(index: &Index, ranks: usize) -> Result<u64> {
+    prefetch_queue_bytes_filtered(index, ranks, None)
+}
+
+pub(crate) fn prefetch_queue_bytes_filtered(
+    index: &Index,
+    ranks: usize,
+    plans: Option<&[TableStoragePlan]>,
+) -> Result<u64> {
+    if let Some(plans) = plans
+        && plans.len() != index.tables.len()
+    {
+        return Err("embedding table plan count mismatch".into());
+    }
+    index
+        .tables
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| {
+            plans.is_none_or(|p| !p[idx].resident && p[idx].cache_bytes > 0)
+        })
+        .try_fold(0u64, |total, (_, table)| {
+            let lanes = if table.per_rank { ranks.max(1) } else { 1 } as u64;
+            let queue = table
+                .prefetch
+                .as_ref()
+                .map_or(0u64, |&(_, cap)| cap as u64)
+                .checked_mul(lanes)
+                .and_then(|rows| rows.checked_mul(std::mem::size_of::<i64>() as u64))
+                .ok_or("embedding prefetch queue exceeds the memory budget")?;
+            total
+                .checked_add(queue)
+                .ok_or_else(|| "embedding prefetch queue exceeds the memory budget".into())
+        })
+}
+
+/// Abstract staging frame interface shared between production pinned-host CUDA staging
+/// (`Staging`) and CPU-only worker unit tests (`TestStaging`) so unit tests execute the
+/// real production per-rank and multi-lane worker loops directly.
+trait StagingSlot: Sync {
+    fn data_ptr(&self) -> *mut u8;
+    fn data_bytes(&self) -> usize;
+    fn signal(&self, generation: u32);
+    fn error(&self) -> &Mutex<Option<Error>>;
 }
 
 struct Staging {
@@ -270,29 +758,69 @@ struct Staging {
     error: Mutex<Option<Error>>,
 }
 
-struct WorkerFrame<'a> {
-    data: usize,
-    data_bytes: usize,
-    ready: &'a AtomicU32,
-    error: &'a Mutex<Option<Error>>,
+impl Staging {
+    fn signal(&self, generation: u32) {
+        unsafe { &*(self.ready.address() as *const AtomicU32) }.store(generation, Ordering::Release);
+    }
 }
 
-impl Staging {
-    fn worker_frame(&self, data_bytes: usize) -> WorkerFrame<'_> {
-        WorkerFrame {
-            data: self.data.address(),
-            data_bytes,
-            ready: unsafe { &*(self.ready.address() as *const AtomicU32) },
-            error: &self.error,
+impl StagingSlot for Staging {
+    fn data_ptr(&self) -> *mut u8 {
+        self.data.address() as *mut u8
+    }
+
+    fn data_bytes(&self) -> usize {
+        self.data.bytes().len()
+    }
+
+    fn signal(&self, generation: u32) {
+        Staging::signal(self, generation);
+    }
+
+    fn error(&self) -> &Mutex<Option<Error>> {
+        &self.error
+    }
+}
+
+#[cfg(test)]
+struct TestStaging {
+    data: usize,
+    data_bytes: usize,
+    ready: AtomicU32,
+    error: Mutex<Option<Error>>,
+}
+
+#[cfg(test)]
+impl TestStaging {
+    fn new(buf: &mut [u8]) -> Self {
+        Self {
+            data: buf.as_mut_ptr() as usize,
+            data_bytes: buf.len(),
+            ready: AtomicU32::new(0),
+            error: Mutex::new(None),
         }
     }
 }
 
-impl WorkerFrame<'_> {
+#[cfg(test)]
+impl StagingSlot for TestStaging {
+    fn data_ptr(&self) -> *mut u8 {
+        self.data as *mut u8
+    }
+
+    fn data_bytes(&self) -> usize {
+        self.data_bytes
+    }
+
     fn signal(&self, generation: u32) {
         self.ready.store(generation, Ordering::Release);
     }
+
+    fn error(&self) -> &Mutex<Option<Error>> {
+        &self.error
+    }
 }
+
 #[derive(Clone, Copy)]
 struct AdvisoryMailbox {
     address: usize,
@@ -303,15 +831,7 @@ struct AdvisoryMailbox {
 
 impl AdvisoryMailbox {
     /// Snapshot advisory row IDs published for `sequence` into `out`.
-    ///
-    /// Safety relies on the reader-thread serialization: this copy completes before
-    /// `buffers.signal(job.generation)` releases the consuming graph, and every participating
-    /// rank must retire that graph before the next submission can launch the producer and
-    /// overwrite the mapped-host mailbox. The mailbox is not separately registered in
-    /// `State::prepare`/`finish`; `CachedReader::warm` clamps every copied ID against plane
-    /// bounds and drops negatives.
-    fn snapshot(self, sequence: u64, out: &mut Vec<i64>) {
-        out.clear();
+    fn append_snapshot(self, sequence: u64, out: &mut Vec<i64>) {
         let ready = unsafe { &*(self.flag as *const AtomicU64) };
         if ready.load(Ordering::Acquire) != sequence {
             return;
@@ -323,6 +843,12 @@ impl AdvisoryMailbox {
         let count = (raw_count as usize).min(self.max_rows);
         let slice = unsafe { std::slice::from_raw_parts(self.address as *const i64, count) };
         out.extend_from_slice(slice);
+    }
+
+    #[cfg(test)]
+    fn snapshot(self, sequence: u64, out: &mut Vec<i64>) {
+        out.clear();
+        self.append_snapshot(sequence, out);
     }
 }
 
@@ -337,6 +863,15 @@ enum Requests {
     },
 }
 impl Requests {
+    /// Whether `read` would return without waiting for the graph to publish its ids.
+    fn ready(&self) -> bool {
+        match self {
+            Self::Host(_) => true,
+            Self::Device { flag, sequence, .. } => {
+                unsafe { &*(*flag as *const AtomicU64) }.load(Ordering::Acquire) == *sequence
+            }
+        }
+    }
     fn rows(&self) -> usize {
         match self {
             Self::Host(ids) => ids.len(),
@@ -347,17 +882,22 @@ impl Requests {
         if cancelled.load(Ordering::Acquire) {
             return true;
         }
-        match self {
-            Self::Host(_) => true,
-            Self::Device { flag, sequence, .. } => {
-                let ready = unsafe { &*(*flag as *const AtomicU64) };
-                ready.load(Ordering::Acquire) == *sequence
-            }
-        }
+        self.ready()
     }
+    #[cfg(test)]
     fn read(self, cancelled: &AtomicBool) -> Result<Vec<i64>> {
+        let mut out = Vec::new();
+        self.read_into(cancelled, &mut out)?;
+        Ok(out)
+    }
+
+    fn read_into(self, cancelled: &AtomicBool, out: &mut Vec<i64>) -> Result<()> {
         match self {
-            Self::Host(ids) => Ok(ids),
+            Self::Host(ids) => {
+                out.clear();
+                out.extend_from_slice(&ids);
+                Ok(())
+            }
             Self::Device {
                 address,
                 flag,
@@ -365,72 +905,281 @@ impl Requests {
                 rows,
                 ..
             } => {
+                // SAFETY: in serving, `flag` is the last 8-byte slot of the table's request mailbox,
+                // a mapped pinned host buffer of the bound graph that `Transfers` resolves with
+                // `Stream::host_address` and checks against the staged capacity; the graph outlives
+                // every queued job. That memory is Normal and CPU-coherent with the GPU. Tests pass
+                // a live AtomicU64.
                 let ready = unsafe { &*(flag as *const AtomicU64) };
-                while ready.load(Ordering::Acquire) != sequence {
+                let mut spins = 0u32;
+                loop {
+                    let seen = ready.load(Ordering::Acquire);
+                    if seen == sequence {
+                        break;
+                    }
                     if cancelled.load(Ordering::Acquire) {
                         return Err("n-gram request cancelled".into());
                     }
-                    std::hint::spin_loop();
+                    wait_published_u64(ready, seen, &mut spins);
                 }
-                Ok(unsafe { std::slice::from_raw_parts(address as *const i64, rows) }.to_vec())
+                out.clear();
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(address as *const i64, rows)
+                });
+                Ok(())
             }
         }
     }
 }
+
+/// Coalesce spin window (microseconds) for multi-lane disk Engram batching.
+/// Sibling TP GPUs publish their mailbox flags within ~0.5 us of each other; 5 us captures
+/// all sibling ranks cleanly while bounding partial-arrival overhead.
+const ENGRAM_DISK_COALESCE_US: u64 = 5;
+
 const STAGING_FRAMES: usize = 2;
+const SPIN_ROUNDS: u32 = 1 << 12;
+
+/// Low-latency readiness wait backoff: bounded spin followed by `thread::yield_now()`
+/// (no `thread::sleep`, avoiding OS timer-slack wakeup quantization on the per-step path).
+#[inline]
+fn wait_backoff(spins: &mut u32) {
+    if *spins < SPIN_ROUNDS {
+        std::hint::spin_loop();
+        *spins += 1;
+    } else {
+        thread::yield_now();
+    }
+}
+
+/// Timer deadline of one `WFET` park in `wait_published_*`, in microseconds. Each park targets
+/// this deadline and may return early; callers recheck readiness, cancellation and retirement on
+/// return, subject to scheduling.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+const PUBLISHED_WAIT_LIMIT_US: u64 = 100;
+
+/// Counter ticks of one `WFET` park in `wait_published_*`, or 0 when the readers yield instead:
+/// parking needs FEAT_WFxT and a generic timer of at least 10 kHz (a `PUBLISHED_WAIT_LIMIT_US`
+/// deadline of zero ticks would end every park at once). CNTFRQ is 32 bits wide, so the product
+/// cannot overflow.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn published_park_ticks() -> u64 {
+    use crate::execution::host_wait;
+    if !host_wait::wfxt_available() {
+        return 0;
+    }
+    host_wait::frequency() * PUBLISHED_WAIT_LIMIT_US / 1_000_000
+}
+
+/// Test-only count of the `wait_published_*` steps a thread takes after the spin phase.
+#[cfg(test)]
+#[derive(Default)]
+struct PublishedProbe {
+    steps: AtomicU64,
+    /// Steps that took the `WFET` branch.
+    parks: AtomicU64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PUBLISHED_PROBE: std::cell::RefCell<Option<Arc<PublishedProbe>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Applies `count` to the current thread's `PublishedProbe`, if a test installed one.
+#[cfg(test)]
+fn probe_published(count: impl Fn(&PublishedProbe) -> u64) {
+    PUBLISHED_PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow().as_deref() {
+            count(probe);
+        }
+    });
+}
+
+/// Shared step of `wait_published_u64` and `wait_published_u32`. Spins like `wait_backoff` first.
+/// After that, on Linux aarch64 with FEAT_WFxT and a generic timer of at least 10 kHz, it calls
+/// `park` with the absolute deadline of one `WFET` park on the caller's word; elsewhere it yields.
+#[inline]
+fn published_wait_step(spins: &mut u32, park: impl FnOnce(u64)) {
+    if *spins < SPIN_ROUNDS {
+        std::hint::spin_loop();
+        *spins += 1;
+        return;
+    }
+    #[cfg(test)]
+    probe_published(|probe| probe.steps.fetch_add(1, Ordering::Relaxed));
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        let ticks = published_park_ticks();
+        if ticks != 0 {
+            #[cfg(test)]
+            probe_published(|probe| probe.parks.fetch_add(1, Ordering::Relaxed));
+            park(crate::execution::host_wait::ticks().saturating_add(ticks));
+            return;
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    let _ = park;
+    thread::yield_now();
+}
+
+/// One wait step for a 64-bit word the graph publishes from the GPU, after the caller saw `seen`.
+/// Past the spin phase, where `published_park_ticks` allows it, it parks in `WFET` with the
+/// exclusive monitor armed on `word`; the park returns at once if the whole word already differs
+/// from `seen`, and otherwise when a store may have changed it or the deadline
+/// (`PUBLISHED_WAIT_LIMIT_US`) passes. Elsewhere it yields. It never decides readiness: the
+/// caller reloads the word with Acquire and rechecks cancellation after every step.
+#[inline]
+fn wait_published_u64(word: &AtomicU64, seen: u64, spins: &mut u32) {
+    published_wait_step(spins, |deadline| {
+        // SAFETY: `word` borrows a live AtomicU64, so it stays allocated for the call and is
+        // naturally aligned; the callers document why it is Normal, CPU-coherent memory. The
+        // step calls this only when WFxT is available. The park only delays the caller's next
+        // Acquire load; the graph's publication protocol still orders the GPU's stores.
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        unsafe {
+            crate::execution::host_wait::wait_change_wfet_u64(word.as_ptr(), seen, deadline)
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        let _ = (word, seen, deadline);
+    });
+}
+
+/// `wait_published_u64` for a 32-bit word.
+#[inline]
+fn wait_published_u32(word: &AtomicU32, seen: u32, spins: &mut u32) {
+    published_wait_step(spins, |deadline| {
+        // SAFETY: as in `wait_published_u64`, for a live, naturally aligned AtomicU32.
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        unsafe {
+            crate::execution::host_wait::wait_change_wfet(word.as_ptr(), seen, deadline)
+        };
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        let _ = (word, seen, deadline);
+    });
+}
+
 /// Rows warmed per advisory disk micro-batch before re-checking for a ready real gather.
 const WARM_BATCH_ROWS: usize = 1024;
 
-#[derive(Debug, PartialEq, Eq)]
-enum ReaderAction {
-    Gather,
-    Warm,
-    WaitReady,
-    BlockRecv,
-    Exit,
+struct WarmAccumulator {
+    lanes: usize,
+    all_lanes_mask: u32,
+    current_sequence: u64,
+    served_mask: u32,
+    pending_warm: Vec<i64>,
+    warm_cursor: usize,
 }
 
-fn next_reader_action(
-    held: &mut Option<Job>,
-    receiver: &mpsc::Receiver<Job>,
-    has_warm_work: bool,
-    cancelled: &AtomicBool,
-) -> ReaderAction {
-    if held.is_none() {
-        match receiver.try_recv() {
-            Ok(job) => *held = Some(job),
-            Err(mpsc::TryRecvError::Disconnected) => return ReaderAction::Exit,
-            Err(mpsc::TryRecvError::Empty) => {}
+impl WarmAccumulator {
+    fn new(lanes: usize, prefetch_cap: usize) -> Self {
+        debug_assert!(lanes >= 1 && lanes <= u32::BITS as usize);
+        let all_lanes_mask = if lanes == u32::BITS as usize {
+            u32::MAX
+        } else {
+            (1u32 << lanes) - 1
+        };
+        Self {
+            lanes,
+            all_lanes_mask,
+            current_sequence: 0,
+            served_mask: 0,
+            pending_warm: Vec::with_capacity(prefetch_cap.saturating_mul(lanes)),
+            warm_cursor: 0,
         }
     }
-    if held
-        .as_ref()
-        .is_some_and(|job| job.requests.is_ready(cancelled))
-    {
-        return ReaderAction::Gather;
+
+    fn begin_gather(&mut self, sequence: u64) {
+        if sequence != self.current_sequence {
+            self.current_sequence = sequence;
+            self.served_mask = 0;
+            self.pending_warm.clear();
+            self.warm_cursor = 0;
+        }
     }
-    if has_warm_work && !cancelled.load(Ordering::Acquire) {
-        return ReaderAction::Warm;
+
+    fn finish_gather(&mut self, sequence: u64, lane: usize, advisory: Option<(u64, AdvisoryMailbox)>) {
+        if sequence != self.current_sequence {
+            return;
+        }
+        debug_assert!(lane < self.lanes);
+        self.served_mask |= 1u32 << lane;
+        if let Some((adv_seq, mailbox)) = advisory {
+            mailbox.append_snapshot(adv_seq, &mut self.pending_warm);
+            self.warm_cursor = 0;
+        }
     }
-    if held.is_some() {
-        ReaderAction::WaitReady
-    } else {
-        ReaderAction::BlockRecv
+
+    fn clear(&mut self) {
+        self.pending_warm.clear();
+        self.warm_cursor = 0;
     }
+
+    fn has_warm_work(&self) -> bool {
+        self.warm_cursor < self.pending_warm.len()
+            && (self.lanes <= 1 || self.served_mask == self.all_lanes_mask)
+    }
+
+    /// Abort stale prefill advisory warming when a newer decode-sized (or non-consecutive)
+    /// sequence is already queued in `held`, preventing a large prefill warm batch from
+    /// head-of-line blocking decode entry while preserving 2-frame pipelined lookahead
+    /// warming between consecutive large prefill chunks.
+    fn should_abort_for_held(&self, held: &[Job], decode_max_rows: usize) -> bool {
+        if !self.has_warm_work() {
+            return false;
+        }
+        held.iter().any(|job| {
+            job.sequence > self.current_sequence
+                && (job.requests.rows() <= decode_max_rows
+                    || job.sequence > self.current_sequence.saturating_add(1))
+        })
+    }
+
+    fn next_batch(&self, max_rows: usize) -> (&[i64], usize) {
+        let batch = WARM_BATCH_ROWS.min(max_rows).max(1);
+        let end = (self.warm_cursor + batch).min(self.pending_warm.len());
+        (&self.pending_warm[self.warm_cursor..end], end)
+    }
+
+    fn advance(&mut self, end: usize) {
+        self.warm_cursor = end;
+        if self.warm_cursor >= self.pending_warm.len() {
+            self.pending_warm.clear();
+            self.warm_cursor = 0;
+        }
+    }
+}
+
+fn poison_layer<S: StagingSlot>(
+    all_buffers: &[Arc<[S; STAGING_FRAMES]>],
+    stop: &AtomicBool,
+    error: Error,
+) {
+    for lane_buffers in all_buffers {
+        for frame in lane_buffers.iter() {
+            frame
+                .error()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_or_insert_with(|| error.clone());
+        }
+    }
+    stop.store(true, Ordering::Release);
 }
 
 struct Job {
+    lane: usize,
     frame: usize,
     generation: u32,
+    sequence: u64,
     requests: Requests,
 }
 
-fn commit_gathered_misses(
+fn commit_gathered_misses_to_error(
     reader: &mut reader::Reader,
-    buffers: &WorkerFrame<'_>,
+    error: &Mutex<Option<Error>>,
     stop: &AtomicBool,
-    pending_warm: &mut Vec<i64>,
-    warm_cursor: &mut usize,
+    on_panic: impl FnOnce(),
 ) {
     if stop.load(Ordering::Acquire) {
         reader.clear_pending_commit();
@@ -441,119 +1190,12 @@ fn commit_gathered_misses(
     }))
     .is_err()
     {
-        pending_warm.clear();
-        *warm_cursor = 0;
-        *buffers
-            .error
+        on_panic();
+        error
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some("Engram reader panicked".into());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_or_insert_with(|| "Engram reader panicked".into());
         stop.store(true, Ordering::Release);
-    }
-}
-
-fn run_reader_worker(
-    reader: &mut reader::Reader,
-    planes: Planes,
-    prefetch_cap: usize,
-    warm_batch: usize,
-    frames: [WorkerFrame<'_>; STAGING_FRAMES],
-    receiver: &mpsc::Receiver<Job>,
-    stop: &AtomicBool,
-) {
-    let row_bytes = planes.row_bytes();
-    let warm_batch = warm_batch.max(1);
-    let mut held: Option<Job> = None;
-    let mut pending_warm: Vec<i64> = Vec::with_capacity(prefetch_cap);
-    let mut warm_cursor = 0usize;
-    loop {
-        match next_reader_action(
-            &mut held,
-            receiver,
-            warm_cursor < pending_warm.len(),
-            stop,
-        ) {
-            ReaderAction::Gather => {
-                let job = held.take().unwrap();
-                // Any unconsumed advisory tail from the previous step is superseded.
-                pending_warm.clear();
-                warm_cursor = 0;
-                // Each frame stays owned until every rank retires its consuming graph.
-                // The reader alone writes its data before publishing the ready flag.
-                let buffers = &frames[job.frame];
-                let advisory = match job.requests {
-                    Requests::Device {
-                        sequence,
-                        advisory: Some(mailbox),
-                        ..
-                    } if prefetch_cap != 0 => Some((sequence, mailbox)),
-                    _ => None,
-                };
-                let output_bytes = job.requests.rows() * row_bytes;
-                assert!(output_bytes <= buffers.data_bytes);
-                let output = unsafe {
-                    std::slice::from_raw_parts_mut(buffers.data as *mut u8, output_bytes)
-                };
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if stop.load(Ordering::Acquire) {
-                        return Err("n-gram request cancelled".into());
-                    }
-                    let ids = job.requests.read(stop)?;
-                    reader.gather_into_output(&planes, &ids, output)
-                }))
-                .unwrap_or_else(|_| Err("Engram reader panicked".into()));
-                let has_pending_misses = match result {
-                    Ok(pending) => {
-                        if let Some((sequence, mailbox)) = advisory {
-                            // Copy advisory IDs before the consuming graph can
-                            // advance and overwrite the mailbox.
-                            mailbox.snapshot(sequence, &mut pending_warm);
-                        }
-                        pending
-                    }
-                    Err(error) => {
-                        output.fill(0);
-                        *buffers
-                            .error
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error);
-                        stop.store(true, Ordering::Release);
-                        false
-                    }
-                };
-                // Release failed reads too, so shutdown can drain the graph.
-                buffers.signal(job.generation);
-                if has_pending_misses {
-                    commit_gathered_misses(
-                        reader,
-                        buffers,
-                        stop,
-                        &mut pending_warm,
-                        &mut warm_cursor,
-                    );
-                }
-            }
-            ReaderAction::Warm => {
-                let end = (warm_cursor + warm_batch).min(pending_warm.len());
-                // Advisory warming is best-effort and never poisons a staging frame.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    reader.warm(&planes, &pending_warm[warm_cursor..end])
-                }));
-                warm_cursor = end;
-                if warm_cursor >= pending_warm.len() {
-                    pending_warm.clear();
-                    warm_cursor = 0;
-                }
-            }
-            ReaderAction::WaitReady => {
-                std::hint::spin_loop();
-            }
-            ReaderAction::BlockRecv => match receiver.recv() {
-                Ok(job) => held = Some(job),
-                Err(_) => break,
-            },
-            ReaderAction::Exit => break,
-        }
     }
 }
 #[derive(Clone, Copy, Default)]
@@ -606,19 +1248,1180 @@ impl State {
     }
 }
 
+/// Host-accessible (`MAPPED_HOST`) destination registered by a rank's `Transfers::new`
+/// when `engram_*_weights` and/or `engram_*_scales` live in mapped host memory rather
+/// than device memory. Direct CPU delivery skips `cuMemcpyHtoDAsync_v2` onto host
+/// destinations, avoiding CUDA's synchronous host-to-host stream drain deadlock.
+#[derive(Clone)]
+struct HostTarget {
+    weights: Option<(usize, usize)>,
+    scales: Option<(usize, usize)>,
+    free_word: Arc<PinnedHost>,
+    retired: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy)]
+struct HostTargetPtrs {
+    weights: Option<(usize, usize)>,
+    scales: Option<(usize, usize)>,
+    free_word_ptr: usize,
+}
+
+impl HostTarget {
+    fn ptrs(&self) -> HostTargetPtrs {
+        HostTargetPtrs {
+            weights: self.weights,
+            scales: self.scales,
+            free_word_ptr: self.free_word.address(),
+        }
+    }
+}
+
+struct DeliveryGuard<'a> {
+    targets: &'a HostTargets,
+}
+
+impl Drop for DeliveryGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .targets
+            .active_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.targets.idle_cv.notify_all();
+        }
+    }
+}
+
+/// Shared registry of per-rank `MAPPED_HOST` destinations for one Engram layer.
+pub(super) struct HostTargets {
+    per_rank: bool,
+    any_registered: AtomicBool,
+    ranks: Mutex<Vec<Option<HostTarget>>>,
+    active_deliveries: Mutex<usize>,
+    idle_cv: Condvar,
+}
+
+impl HostTargets {
+    fn new(ranks: usize, per_rank: bool) -> Self {
+        Self {
+            per_rank,
+            any_registered: AtomicBool::new(false),
+            ranks: Mutex::new(vec![None; ranks]),
+            active_deliveries: Mutex::new(0),
+            idle_cv: Condvar::new(),
+        }
+    }
+
+    fn register(&self, rank: usize, target: HostTarget) {
+        let mut slots = self
+            .ranks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if rank < slots.len() {
+            if let Some(prev) = slots[rank].take() {
+                prev.retired.store(true, Ordering::Release);
+            }
+            slots[rank] = Some(target);
+            self.any_registered.store(true, Ordering::Release);
+        }
+    }
+
+    fn unregister_and_drain(&self, rank: usize) {
+        let removed = {
+            let mut slots = self
+                .ranks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = if rank < slots.len() {
+                slots[rank].take()
+            } else {
+                None
+            };
+            let any = slots.iter().any(Option::is_some);
+            self.any_registered.store(any, Ordering::Release);
+            prev
+        };
+        if let Some(target) = removed {
+            target.retired.store(true, Ordering::Release);
+        }
+        let mut active = self
+            .active_deliveries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *active > 0 {
+            active = self
+                .idle_cv
+                .wait(active)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn begin_delivery(&self, lane: usize) -> Option<(Vec<HostTarget>, DeliveryGuard<'_>)> {
+        if !self.any_registered.load(Ordering::Acquire) {
+            return None;
+        }
+        {
+            let mut active = self
+                .active_deliveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active += 1;
+        }
+        let guard = DeliveryGuard { targets: self };
+        let targets: Vec<HostTarget> = {
+            let slots = self
+                .ranks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.per_rank {
+                slots.get(lane).and_then(Clone::clone).into_iter().collect()
+            } else {
+                slots.iter().filter_map(Clone::clone).collect()
+            }
+        };
+        if targets.is_empty() {
+            drop(guard);
+            return None;
+        }
+        Some((targets, guard))
+    }
+
+    /// Acquire one `DeliveryGuard` covering multiple coalesced lanes in a single lock acquisition.
+    fn begin_delivery_lanes(
+        &self,
+        lanes: &[usize],
+    ) -> Option<(Vec<Vec<HostTarget>>, DeliveryGuard<'_>)> {
+        if !self.any_registered.load(Ordering::Acquire) {
+            return None;
+        }
+        {
+            let mut active = self
+                .active_deliveries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active += 1;
+        }
+        let guard = DeliveryGuard { targets: self };
+        let per_lane: Vec<Vec<HostTarget>> = {
+            let slots = self
+                .ranks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            lanes
+                .iter()
+                .map(|&lane| {
+                    if self.per_rank {
+                        slots.get(lane).and_then(Clone::clone).into_iter().collect()
+                    } else {
+                        slots.iter().filter_map(Clone::clone).collect()
+                    }
+                })
+                .collect()
+        };
+        if per_lane.iter().all(Vec::is_empty) {
+            drop(guard);
+            return None;
+        }
+        Some((per_lane, guard))
+    }
+}
+
+fn wait_host_target_free(
+    free_word_ptr: usize,
+    sequence: u64,
+    stop: &AtomicBool,
+    retired: Option<&AtomicBool>,
+) -> Result<()> {
+    let expected = sequence as u32;
+    // SAFETY: in serving, `free_word_ptr` is the address of a host target's `free_word`, a mapped
+    // `PinnedHost` word kept alive by the `Arc` in the target and in `Transfer::host_free`; that
+    // memory is Normal and CPU-coherent with the GPU. Tests pass a live AtomicU32.
+    let flag = unsafe { &*(free_word_ptr as *const AtomicU32) };
+    let mut spins = 0u32;
+    loop {
+        let seen = flag.load(Ordering::Acquire);
+        if seen != 0 && (seen.wrapping_sub(expected) as i32) >= 0 {
+            return Ok(());
+        }
+        if stop.load(Ordering::Acquire) || retired.is_some_and(|r| r.load(Ordering::Acquire)) {
+            return Err("n-gram request cancelled".into());
+        }
+        wait_published_u32(flag, seen, &mut spins);
+    }
+}
+
+fn deliver_to_host_targets_ptrs_checked(
+    targets: &[HostTargetPtrs],
+    retired: &[&AtomicBool],
+    sequence: u64,
+    weights_bytes: usize,
+    scales_bytes: usize,
+    staging_output: &[u8],
+    stop: &AtomicBool,
+) -> Result<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let required = weights_bytes
+        .checked_add(scales_bytes)
+        .ok_or("Engram host delivery size overflow")?;
+    if staging_output.len() < required {
+        return Err("Engram staging output smaller than plane delivery extents".into());
+    }
+    for (idx, target) in targets.iter().enumerate() {
+        if let Some((_, cap)) = target.weights
+            && weights_bytes > cap
+        {
+            return Err("Engram mapped-host weights buffer smaller than staged rows".into());
+        }
+        if let Some((_, cap)) = target.scales
+            && scales_bytes > cap
+        {
+            return Err("Engram mapped-host scales buffer smaller than staged rows".into());
+        }
+        wait_host_target_free(
+            target.free_word_ptr,
+            sequence,
+            stop,
+            retired.get(idx).copied(),
+        )?;
+        unsafe {
+            if let Some((dst, _)) = target.weights
+                && weights_bytes > 0
+            {
+                std::ptr::copy_nonoverlapping(
+                    staging_output.as_ptr(),
+                    dst as *mut u8,
+                    weights_bytes,
+                );
+            }
+            if let Some((dst, _)) = target.scales
+                && scales_bytes > 0
+            {
+                std::ptr::copy_nonoverlapping(
+                    staging_output.as_ptr().add(weights_bytes),
+                    dst as *mut u8,
+                    scales_bytes,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let Some(a_end) = a_start.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b_end) = b_start.checked_add(b_len) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_and_deliver_ptrs_checked(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    ids: &[i64],
+    staging_output: &mut [u8],
+    targets: &[HostTargetPtrs],
+    retired: &[&AtomicBool],
+    sequence: u64,
+    stop: &AtomicBool,
+    direct_host_used: &mut bool,
+) -> Result<bool> {
+    let weights_bytes = ids
+        .len()
+        .checked_mul(planes.weights.row_bytes)
+        .ok_or("Engram host delivery size overflow")?;
+    let scales_bytes = ids
+        .len()
+        .checked_mul(planes.scale_row_bytes())
+        .ok_or("Engram host delivery size overflow")?;
+    // When a single MAPPED_HOST target owns every plane on a RAM-resident table (such as per-rank
+    // compact TP3), wait for GPU `free_word` and gather directly into mapped-host buffers with
+    // zero intermediate copy through `staging_output`.
+    if reader.ram_planes().is_some()
+        && let [target] = targets
+        && let Some((w_dst, w_cap)) = target.weights
+        && (planes.scales.is_none() || target.scales.is_some())
+    {
+        *direct_host_used = true;
+        let required = weights_bytes
+            .checked_add(scales_bytes)
+            .ok_or("Engram host delivery size overflow")?;
+        if staging_output.len() != required {
+            return Err("Engram staging size differs from row count".into());
+        }
+        if weights_bytes > w_cap {
+            return Err("Engram mapped-host weights buffer smaller than staged rows".into());
+        }
+        if let Some((_, s_cap)) = target.scales
+            && scales_bytes > s_cap
+        {
+            return Err("Engram mapped-host scales buffer smaller than staged rows".into());
+        }
+        reader::validate_row_ids(planes, ids)?;
+        let ptrs_valid = (weights_bytes == 0 || w_dst != 0)
+            && match target.scales {
+                Some((s_dst, _)) => {
+                    (scales_bytes == 0 || s_dst != 0)
+                        && !ranges_overlap(w_dst, weights_bytes, s_dst, scales_bytes)
+                }
+                None => true,
+            };
+        if ptrs_valid {
+            if stop.load(Ordering::Acquire)
+                || retired.first().is_some_and(|r| r.load(Ordering::Acquire))
+            {
+                return Err("n-gram request cancelled".into());
+            }
+            wait_host_target_free(
+                target.free_word_ptr,
+                sequence,
+                stop,
+                retired.first().copied(),
+            )?;
+            let out_weights = if weights_bytes == 0 {
+                &mut [][..]
+            } else {
+                unsafe { std::slice::from_raw_parts_mut(w_dst as *mut u8, weights_bytes) }
+            };
+            let mut out_scales = if planes.scales.is_some() {
+                let (s_dst, _) = target.scales.unwrap();
+                Some(if scales_bytes == 0 {
+                    &mut [][..]
+                } else {
+                    unsafe { std::slice::from_raw_parts_mut(s_dst as *mut u8, scales_bytes) }
+                })
+            } else {
+                None
+            };
+            let gather_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reader.gather_resident_split_with_sequence(
+                    planes,
+                    ids,
+                    out_weights,
+                    out_scales.as_deref_mut(),
+                    sequence,
+                )
+            }))
+            .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+            return match gather_result {
+                Ok(pending) => {
+                    std::sync::atomic::fence(Ordering::Release);
+                    Ok(pending)
+                }
+                Err(error) => {
+                    out_weights.fill(0);
+                    if let Some(scales) = out_scales {
+                        scales.fill(0);
+                    }
+                    std::sync::atomic::fence(Ordering::Release);
+                    Err(error)
+                }
+            };
+        }
+        *direct_host_used = false;
+    }
+    let pending = reader.gather_into_output_with_sequence(planes, ids, staging_output, sequence)?;
+    deliver_to_host_targets_ptrs_checked(
+        targets,
+        retired,
+        sequence,
+        weights_bytes,
+        scales_bytes,
+        staging_output,
+        stop,
+    )?;
+    Ok(pending)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_and_deliver(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    ids: &[i64],
+    staging_output: &mut [u8],
+    registry: &HostTargets,
+    lane: usize,
+    sequence: u64,
+    stop: &AtomicBool,
+    direct_host_used: &mut bool,
+) -> Result<bool> {
+    let Some((targets, _guard)) = registry.begin_delivery(lane) else {
+        return gather_and_deliver_ptrs_checked(
+            reader,
+            planes,
+            ids,
+            staging_output,
+            &[],
+            &[],
+            sequence,
+            stop,
+            direct_host_used,
+        );
+    };
+    match targets.as_slice() {
+        [single] => gather_and_deliver_ptrs_checked(
+            reader,
+            planes,
+            ids,
+            staging_output,
+            &[single.ptrs()],
+            &[single.retired.as_ref()],
+            sequence,
+            stop,
+            direct_host_used,
+        ),
+        many => {
+            let ptrs: Vec<HostTargetPtrs> = many.iter().map(HostTarget::ptrs).collect();
+            let retired: Vec<&AtomicBool> = many.iter().map(|t| t.retired.as_ref()).collect();
+            gather_and_deliver_ptrs_checked(
+                reader,
+                planes,
+                ids,
+                staging_output,
+                &ptrs,
+                &retired,
+                sequence,
+                stop,
+                direct_host_used,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_and_deliver_batch_ptrs_checked(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    lane_ids: &[&[i64]],
+    staging_outputs: &mut [&mut [u8]],
+    lane_targets: &[&[HostTargetPtrs]],
+    lane_retired: &[&[&AtomicBool]],
+    sequence: u64,
+    stop: &AtomicBool,
+    direct_host: bool,
+    direct_host_used: &mut [bool],
+) -> Result<bool> {
+    let count = lane_ids.len();
+    if count == 0
+        || staging_outputs.len() != count
+        || lane_targets.len() != count
+        || lane_retired.len() != count
+        || direct_host_used.len() != count
+    {
+        return Err("invalid coalesced Engram batch arguments".into());
+    }
+    direct_host_used.fill(false);
+    let weights_row_bytes = planes.weights.row_bytes;
+    let scales_row_bytes = planes.scale_row_bytes();
+    let has_scales = planes.scales.is_some();
+    for ids in lane_ids {
+        reader::validate_row_ids(planes, ids)?;
+    }
+
+    let mut direct_spans: Vec<(usize, usize)> = Vec::with_capacity(count * 2);
+    let mut direct_ptrs: Vec<Option<(usize, usize, Option<(usize, usize)>)>> = vec![None; count];
+
+    for k in 0..count {
+        let rows = lane_ids[k].len();
+        let weights_bytes = rows
+            .checked_mul(weights_row_bytes)
+            .ok_or("Engram host delivery size overflow")?;
+        let scales_bytes = rows
+            .checked_mul(scales_row_bytes)
+            .ok_or("Engram host delivery size overflow")?;
+        let required = weights_bytes
+            .checked_add(scales_bytes)
+            .ok_or("Engram host delivery size overflow")?;
+        if staging_outputs[k].len() != required {
+            return Err("Engram staging size differs from row count".into());
+        }
+        if direct_host
+            && let [target] = lane_targets[k]
+            && let Some((w_dst, w_cap)) = target.weights
+            && (!has_scales || target.scales.is_some())
+        {
+            if weights_bytes > w_cap {
+                return Err("Engram mapped-host weights buffer smaller than staged rows".into());
+            }
+            if let Some((_, s_cap)) = target.scales
+                && scales_bytes > s_cap
+            {
+                return Err("Engram mapped-host scales buffer smaller than staged rows".into());
+            }
+            let ptrs_valid = (weights_bytes == 0 || w_dst != 0)
+                && !direct_spans
+                    .iter()
+                    .any(|&(base, len)| ranges_overlap(base, len, w_dst, weights_bytes))
+                && match (has_scales, target.scales) {
+                    (true, Some((s_dst, _))) => {
+                        (scales_bytes == 0 || s_dst != 0)
+                            && !ranges_overlap(w_dst, weights_bytes, s_dst, scales_bytes)
+                            && !direct_spans
+                                .iter()
+                                .any(|&(base, len)| ranges_overlap(base, len, s_dst, scales_bytes))
+                    }
+                    (false, _) => true,
+                    (true, None) => false,
+                };
+            if ptrs_valid {
+                if stop.load(Ordering::Acquire)
+                    || lane_retired[k]
+                        .first()
+                        .is_some_and(|r| r.load(Ordering::Acquire))
+                {
+                    return Err("n-gram request cancelled".into());
+                }
+                wait_host_target_free(
+                    target.free_word_ptr,
+                    sequence,
+                    stop,
+                    lane_retired[k].first().copied(),
+                )?;
+                direct_host_used[k] = true;
+                let s_span = if has_scales {
+                    let (s_dst, _) = target.scales.unwrap();
+                    direct_spans.push((s_dst, scales_bytes));
+                    Some((s_dst, scales_bytes))
+                } else {
+                    None
+                };
+                direct_ptrs[k] = Some((w_dst, weights_bytes, s_span));
+                direct_spans.push((w_dst, weights_bytes));
+            }
+        }
+    }
+
+    let mut lane_outputs: Vec<reader::LaneOutput<'_>> = Vec::with_capacity(count);
+    for (k, staging) in staging_outputs.iter_mut().enumerate() {
+        let rows = lane_ids[k].len();
+        let weights_bytes = rows * weights_row_bytes;
+        let scales_bytes = rows * scales_row_bytes;
+        if let Some((w_dst, w_len, s_span)) = direct_ptrs[k] {
+            let weights = if w_len == 0 {
+                &mut [][..]
+            } else {
+                // SAFETY: `wait_host_target_free` observed the GPU release fence for `sequence`,
+                // capacities and pairwise non-overlap across all lanes were validated above, and
+                // targets remain live until `DeliveryGuard` drops after signaling.
+                unsafe { std::slice::from_raw_parts_mut(w_dst as *mut u8, w_len) }
+            };
+            let scales = s_span.map(|(s_dst, s_len)| {
+                if s_len == 0 {
+                    &mut [][..]
+                } else {
+                    // SAFETY: Same lifetime, ownership, and pairwise non-overlap invariants.
+                    unsafe { std::slice::from_raw_parts_mut(s_dst as *mut u8, s_len) }
+                }
+            });
+            lane_outputs.push(reader::LaneOutput { weights, scales });
+        } else {
+            let (weights, rest) = staging.split_at_mut(weights_bytes);
+            let scales = has_scales.then_some(&mut rest[..scales_bytes]);
+            lane_outputs.push(reader::LaneOutput { weights, scales });
+        }
+    }
+
+    let any_direct = direct_host_used.iter().any(|&used| used);
+    let gather_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.gather_batch_into_lanes(planes, lane_ids, &mut lane_outputs, sequence)
+    }))
+    .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+
+    match gather_result {
+        Ok(pending) => {
+            drop(lane_outputs);
+            if any_direct {
+                std::sync::atomic::fence(Ordering::Release);
+            }
+            for k in 0..count {
+                if !direct_host_used[k] && !lane_targets[k].is_empty() {
+                    let rows = lane_ids[k].len();
+                    deliver_to_host_targets_ptrs_checked(
+                        lane_targets[k],
+                        lane_retired[k],
+                        sequence,
+                        rows * weights_row_bytes,
+                        rows * scales_row_bytes,
+                        staging_outputs[k],
+                        stop,
+                    )?;
+                }
+            }
+            Ok(pending)
+        }
+        Err(error) => {
+            for out in &mut lane_outputs {
+                out.weights.fill(0);
+                if let Some(scales) = out.scales.as_deref_mut() {
+                    scales.fill(0);
+                }
+            }
+            drop(lane_outputs);
+            if any_direct {
+                std::sync::atomic::fence(Ordering::Release);
+            }
+            Err(error)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_and_deliver_batch(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    lane_ids: &[&[i64]],
+    staging_outputs: &mut [&mut [u8]],
+    registry: &HostTargets,
+    job_lanes: &[usize],
+    sequence: u64,
+    stop: &AtomicBool,
+    direct_host_used: &mut [bool],
+) -> Result<bool> {
+    let count = job_lanes.len();
+    let Some((per_lane, _guard)) = registry.begin_delivery_lanes(job_lanes) else {
+        let empty_targets = vec![&[][..]; count];
+        let empty_retired = vec![&[][..]; count];
+        return gather_and_deliver_batch_ptrs_checked(
+            reader,
+            planes,
+            lane_ids,
+            staging_outputs,
+            &empty_targets,
+            &empty_retired,
+            sequence,
+            stop,
+            true,
+            direct_host_used,
+        );
+    };
+    let ptrs_owned: Vec<Vec<HostTargetPtrs>> = per_lane
+        .iter()
+        .map(|targets| targets.iter().map(HostTarget::ptrs).collect())
+        .collect();
+    let retired_owned: Vec<Vec<&AtomicBool>> = per_lane
+        .iter()
+        .map(|targets| targets.iter().map(|t| t.retired.as_ref()).collect())
+        .collect();
+    let ptr_slices: Vec<&[HostTargetPtrs]> = ptrs_owned.iter().map(Vec::as_slice).collect();
+    let retired_slices: Vec<&[&AtomicBool]> = retired_owned.iter().map(Vec::as_slice).collect();
+    gather_and_deliver_batch_ptrs_checked(
+        reader,
+        planes,
+        lane_ids,
+        staging_outputs,
+        &ptr_slices,
+        &retired_slices,
+        sequence,
+        stop,
+        true,
+        direct_host_used,
+    )
+}
+
 struct Layer {
-    staging: Arc<[Staging; STAGING_FRAMES]>,
-    sender: Option<mpsc::SyncSender<Job>>,
-    worker: Option<JoinHandle<()>>,
-    state: Mutex<[State; STAGING_FRAMES]>,
+    per_rank: bool,
+    staging: Vec<Arc<[Staging; STAGING_FRAMES]>>,
+    host_targets: Arc<HostTargets>,
+    senders: Vec<Option<mpsc::SyncSender<Job>>>,
+    workers: Vec<JoinHandle<()>>,
+    states: Vec<Mutex<[State; STAGING_FRAMES]>>,
     cancelled: Arc<AtomicBool>,
+}
+impl Layer {
+    fn lane_routing(&self, rank: usize, ranks: usize) -> (usize, usize, usize) {
+        if self.per_rank {
+            (rank, 0, 1)
+        } else {
+            (0, rank, ranks)
+        }
+    }
 }
 impl Drop for Layer {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
-        self.sender.take();
-        if let Some(worker) = self.worker.take() {
+        for sender in &mut self.senders {
+            sender.take();
+        }
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve<S: StagingSlot>(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    buffers: &[S; STAGING_FRAMES],
+    host_targets: &HostTargets,
+    row_bytes: usize,
+    stop: &AtomicBool,
+    ids_buf: &mut Vec<i64>,
+    job: Job,
+) {
+    let buffers = &buffers[job.frame];
+    let rows = job.requests.rows();
+    let output_bytes = rows * row_bytes;
+    debug_assert!(output_bytes <= buffers.data_bytes());
+    let output = unsafe { std::slice::from_raw_parts_mut(buffers.data_ptr(), output_bytes) };
+    let mut direct_host_used = false;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if stop.load(Ordering::Acquire) {
+            return Err("n-gram request cancelled".into());
+        }
+        job.requests.read_into(stop, ids_buf)?;
+        gather_and_deliver(
+            reader,
+            planes,
+            ids_buf,
+            output,
+            host_targets,
+            job.lane,
+            job.sequence,
+            stop,
+            &mut direct_host_used,
+        )
+    }))
+    .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+    let has_pending_misses = match result {
+        Ok(pending) => pending,
+        Err(error) => {
+            if !direct_host_used {
+                output.fill(0);
+            }
+            buffers
+                .error()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get_or_insert(error);
+            stop.store(true, Ordering::Release);
+            false
+        }
+    };
+    buffers.signal(job.generation);
+    if has_pending_misses {
+        commit_gathered_misses_to_error(reader, buffers.error(), stop, || {});
+    }
+}
+
+/// Production per-rank RAM worker loop shared with unit tests.
+#[allow(clippy::too_many_arguments)]
+fn run_per_rank_worker<S: StagingSlot>(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    buffers: &[S; STAGING_FRAMES],
+    targets: &HostTargets,
+    row_bytes: usize,
+    max_rows: usize,
+    stop: &AtomicBool,
+    receiver: &mpsc::Receiver<Job>,
+) {
+    let mut ids_buf: Vec<i64> = Vec::with_capacity(max_rows);
+    while let Ok(job) = receiver.recv() {
+        serve(
+            reader,
+            planes,
+            buffers,
+            targets,
+            row_bytes,
+            stop,
+            &mut ids_buf,
+            job,
+        );
+    }
+}
+
+/// Production single-lane and coalesced multi-lane worker loop shared with unit tests.
+#[allow(clippy::too_many_arguments)]
+fn run_multi_lane_worker<S: StagingSlot>(
+    reader: &mut reader::Reader,
+    planes: &Planes,
+    all_buffers: &[Arc<[S; STAGING_FRAMES]>],
+    targets: &HostTargets,
+    lanes: usize,
+    prefetch_cap: usize,
+    max_rows: usize,
+    decode_max_rows: usize,
+    row_bytes: usize,
+    stop: &AtomicBool,
+    receiver: &mpsc::Receiver<Job>,
+) {
+    let mut held: Vec<Job> = Vec::with_capacity(STAGING_FRAMES * lanes);
+    let mut warm = WarmAccumulator::new(lanes, prefetch_cap);
+    let mut ids_buf: Vec<i64> = Vec::with_capacity(max_rows);
+    let mut batch_jobs: Vec<Job> = Vec::with_capacity(lanes);
+    let mut batch_ids_buf: Vec<i64> = Vec::with_capacity(decode_max_rows.saturating_mul(lanes));
+    let mut batch_id_ranges: Vec<(usize, usize)> = Vec::with_capacity(lanes);
+    let mut batch_advisories: Vec<Option<(u64, AdvisoryMailbox)>> = Vec::with_capacity(lanes);
+    let mut batch_lanes: Vec<usize> = Vec::with_capacity(lanes);
+    let mut batch_direct_used: Vec<bool> = Vec::with_capacity(lanes);
+    let disk_batch = lanes > 1 && lanes <= reader::MAX_COALESCED_LANES;
+    let mut multi_lane_spins = 0u32;
+    let mut channel_closed = false;
+    loop {
+        if !channel_closed {
+            loop {
+                match receiver.try_recv() {
+                    Ok(job) => held.push(job),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        channel_closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // Abort stale prefill advisory warming as soon as a newer decode-sized
+        // (or non-consecutive) sequence enters `held`.
+        if warm.should_abort_for_held(&held, decode_max_rows) {
+            warm.clear();
+        }
+
+        let ready_idx = held
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| job.requests.is_ready(stop))
+            .min_by_key(|(_, job)| (job.sequence, job.lane))
+            .map(|(idx, _)| idx);
+
+        // Coalesce sibling TP ranks of the same sequence into one
+        // `DiskReader::gather` (`io_uring` submission), scatter to all ranks,
+        // signal all ranks simultaneously, and commit misses post-signal.
+        if ready_idx.is_some() && disk_batch && !stop.load(Ordering::Acquire) {
+            let target_seq = held
+                .iter()
+                .filter(|job| job.requests.is_ready(stop))
+                .map(|job| job.sequence)
+                .min()
+                .unwrap();
+            if ENGRAM_DISK_COALESCE_US > 0 {
+                let ready_count = held
+                    .iter()
+                    .filter(|job| job.sequence == target_seq && job.requests.is_ready(stop))
+                    .count();
+                if ready_count < lanes {
+                    let deadline =
+                        std::time::Instant::now() + Duration::from_micros(ENGRAM_DISK_COALESCE_US);
+                    loop {
+                        if !channel_closed {
+                            loop {
+                                match receiver.try_recv() {
+                                    Ok(job) => held.push(job),
+                                    Err(mpsc::TryRecvError::Empty) => break,
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        channel_closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let ready_now = held
+                            .iter()
+                            .filter(|job| job.sequence == target_seq && job.requests.is_ready(stop))
+                            .count();
+                        if ready_now >= lanes || std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            batch_jobs.clear();
+            let mut i = 0;
+            while i < held.len() {
+                if held[i].sequence == target_seq && held[i].requests.is_ready(stop) {
+                    batch_jobs.push(held.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            batch_jobs.sort_unstable_by_key(|job| job.lane);
+            let total_rows: usize = batch_jobs
+                .iter()
+                .try_fold(0usize, |acc, job| acc.checked_add(job.requests.rows()))
+                .unwrap_or(usize::MAX);
+            let distinct_lanes = batch_jobs
+                .windows(2)
+                .all(|pair| pair[0].lane != pair[1].lane);
+            if batch_jobs.len() > 1
+                && batch_jobs.len() <= reader::MAX_COALESCED_LANES
+                && distinct_lanes
+                && total_rows <= reader.max_batch_rows()
+                && !stop.load(Ordering::Acquire)
+            {
+                multi_lane_spins = 0;
+                warm.begin_gather(target_seq);
+                batch_ids_buf.clear();
+                batch_id_ranges.clear();
+                batch_advisories.clear();
+                batch_lanes.clear();
+                batch_direct_used.clear();
+                batch_direct_used.resize(batch_jobs.len(), false);
+                let mut staging_outputs: Vec<&mut [u8]> = Vec::with_capacity(batch_jobs.len());
+                let mut job_meta: Vec<(usize, usize, u32)> = Vec::with_capacity(batch_jobs.len());
+                let mut read_err: Option<Error> = None;
+                for job in batch_jobs.drain(..) {
+                    let advisory = match job.requests {
+                        Requests::Device {
+                            sequence,
+                            advisory: Some(mailbox),
+                            ..
+                        } if prefetch_cap != 0 => Some((sequence, mailbox)),
+                        _ => None,
+                    };
+                    let rows = job.requests.rows();
+                    let buffers = &all_buffers[job.lane][job.frame];
+                    let output_bytes = rows * row_bytes;
+                    debug_assert!(output_bytes <= buffers.data_bytes());
+                    // SAFETY: `distinct_lanes` guarantees every job in this
+                    // batch owns a disjoint staging buffer.
+                    let output =
+                        unsafe { std::slice::from_raw_parts_mut(buffers.data_ptr(), output_bytes) };
+                    staging_outputs.push(output);
+                    batch_advisories.push(advisory);
+                    batch_lanes.push(job.lane);
+                    job_meta.push((job.lane, job.frame, job.generation));
+                    if read_err.is_none() {
+                        let start = batch_ids_buf.len();
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if stop.load(Ordering::Acquire) {
+                                return Err("n-gram request cancelled".into());
+                            }
+                            job.requests.read_into(stop, &mut ids_buf)?;
+                            batch_ids_buf.extend_from_slice(&ids_buf);
+                            Ok(())
+                        }))
+                        .unwrap_or_else(|_| Err("Engram reader panicked".into()))
+                        {
+                            Ok(()) => {
+                                batch_id_ranges.push((start, batch_ids_buf.len()));
+                            }
+                            Err(err) => {
+                                read_err = Some(err);
+                                batch_id_ranges.push((start, start));
+                            }
+                        }
+                    } else {
+                        let start = batch_ids_buf.len();
+                        batch_id_ranges.push((start, start));
+                    }
+                }
+                let result = if let Some(err) = read_err {
+                    Err(err)
+                } else {
+                    let lane_id_slices: Vec<&[i64]> = batch_id_ranges
+                        .iter()
+                        .map(|&(s, e)| &batch_ids_buf[s..e])
+                        .collect();
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        gather_and_deliver_batch(
+                            reader,
+                            planes,
+                            &lane_id_slices,
+                            &mut staging_outputs,
+                            targets,
+                            &batch_lanes,
+                            target_seq,
+                            stop,
+                            &mut batch_direct_used,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err("Engram reader panicked".into()))
+                };
+                let has_pending_misses = match result {
+                    Ok(pending) => {
+                        // Snapshot every rank's advisory mailbox before
+                        // releasing any rank's ready flag.
+                        for (&lane, advisory) in
+                            batch_lanes.iter().zip(batch_advisories.drain(..))
+                        {
+                            warm.finish_gather(target_seq, lane, advisory);
+                        }
+                        pending
+                    }
+                    Err(error) => {
+                        for (k, output) in staging_outputs.iter_mut().enumerate() {
+                            if !batch_direct_used[k] {
+                                output.fill(0);
+                            }
+                        }
+                        for &(lane, frame, _) in &job_meta {
+                            all_buffers[lane][frame]
+                                .error()
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .get_or_insert_with(|| error.clone());
+                        }
+                        stop.store(true, Ordering::Release);
+                        warm.clear();
+                        false
+                    }
+                };
+                // Signal all collected ranks together (zero rank skew).
+                for &(lane, frame, generation) in &job_meta {
+                    all_buffers[lane][frame].signal(generation);
+                }
+                // Commit misses to RowCache once after all ranks are released.
+                if has_pending_misses {
+                    if stop.load(Ordering::Acquire) {
+                        reader.clear_pending_commit();
+                    } else if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        reader.commit_misses();
+                    }))
+                    .is_err()
+                    {
+                        warm.clear();
+                        let err: Error = "Engram reader panicked".into();
+                        for &(lane, frame, _) in &job_meta {
+                            all_buffers[lane][frame]
+                                .error()
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .get_or_insert_with(|| err.clone());
+                        }
+                        stop.store(true, Ordering::Release);
+                    }
+                }
+                continue;
+            }
+            // Fall back to single-job path (e.g. 1 ready lane or giant prefill
+            // exceeding reader.max_batch_rows()): restore jobs into `held`.
+            held.extend(batch_jobs.drain(..));
+        }
+
+        let ready_idx = held
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| job.requests.is_ready(stop))
+            .min_by_key(|(_, job)| (job.sequence, job.lane))
+            .map(|(idx, _)| idx);
+
+        let action = if let Some(idx) = ready_idx {
+            Some(Ok(held.swap_remove(idx)))
+        } else if warm.has_warm_work() && !stop.load(Ordering::Acquire) {
+            None
+        } else if held.is_empty() {
+            if channel_closed {
+                break;
+            }
+            match receiver.recv() {
+                Ok(job) => {
+                    held.push(job);
+                    continue;
+                }
+                Err(_) => break,
+            }
+        } else if lanes == 1 {
+            Some(Ok(held.remove(0)))
+        } else {
+            Some(Err(()))
+        };
+
+        match action {
+            Some(Ok(job)) => {
+                multi_lane_spins = 0;
+                warm.begin_gather(job.sequence);
+                let buffers = &all_buffers[job.lane][job.frame];
+                let advisory = match job.requests {
+                    Requests::Device {
+                        sequence,
+                        advisory: Some(mailbox),
+                        ..
+                    } if prefetch_cap != 0 => Some((sequence, mailbox)),
+                    _ => None,
+                };
+                let rows = job.requests.rows();
+                let output_bytes = rows * row_bytes;
+                debug_assert!(output_bytes <= buffers.data_bytes());
+                let output =
+                    unsafe { std::slice::from_raw_parts_mut(buffers.data_ptr(), output_bytes) };
+                let mut direct_host_used = false;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if stop.load(Ordering::Acquire) {
+                        return Err("n-gram request cancelled".into());
+                    }
+                    job.requests.read_into(stop, &mut ids_buf)?;
+                    gather_and_deliver(
+                        reader,
+                        planes,
+                        &ids_buf,
+                        output,
+                        targets,
+                        job.lane,
+                        job.sequence,
+                        stop,
+                        &mut direct_host_used,
+                    )
+                }))
+                .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+                let has_pending_misses = match result {
+                    Ok(pending) => {
+                        warm.finish_gather(job.sequence, job.lane, advisory);
+                        pending
+                    }
+                    Err(error) => {
+                        if !direct_host_used {
+                            output.fill(0);
+                        }
+                        buffers
+                            .error()
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .get_or_insert(error);
+                        stop.store(true, Ordering::Release);
+                        warm.clear();
+                        false
+                    }
+                };
+                buffers.signal(job.generation);
+                if has_pending_misses {
+                    commit_gathered_misses_to_error(reader, buffers.error(), stop, || warm.clear());
+                }
+            }
+            None => {
+                multi_lane_spins = 0;
+                let (batch, end) = warm.next_batch(reader.max_warm_rows());
+                let warm_result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        reader.warm(planes, batch)
+                    }));
+                match warm_result {
+                    Ok(Ok(_)) => warm.advance(end),
+                    Ok(Err(_)) if !reader.is_poisoned() => {
+                        warm.advance(end);
+                    }
+                    Ok(Err(error)) => {
+                        eprintln!(
+                            "Engram advisory warm poisoned disk reader; failing the table: {error}"
+                        );
+                        poison_layer(all_buffers, stop, error);
+                        warm.clear();
+                    }
+                    Err(_) => {
+                        let error: Error = "Engram advisory warm panicked".into();
+                        eprintln!("{error}; failing the table");
+                        poison_layer(all_buffers, stop, error);
+                        warm.clear();
+                    }
+                }
+            }
+            Some(Err(())) => {
+                wait_backoff(&mut multi_lane_spins);
+            }
         }
     }
 }
@@ -630,6 +2433,139 @@ pub(crate) struct Shared {
     max_tokens: usize,
     stats: Arc<Stats>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredRowCache {
+    budget_bytes: usize,
+    max_rows: usize,
+}
+
+/// CPU/NVMe-loaded Engram table readers prior to binding CUDA staging memory and worker threads.
+/// Loading readers has zero CUDA driver interaction and can safely overlap with GPU weight loading.
+pub(crate) struct PreparedReaders {
+    index: Arc<Index>,
+    readers: Vec<reader::Reader>,
+    stats: Arc<Stats>,
+    deferred_caches: Vec<Option<DeferredRowCache>>,
+}
+
+/// Run indexed tasks in parallel scoped threads, returning outputs in index order and
+/// propagating the first error (cancelling siblings when `cancel` is provided) or panic.
+pub(crate) fn run_scoped_indexed<T: Send>(
+    prefix: &str,
+    label: &str,
+    cancel: Option<&AtomicBool>,
+    tasks: Vec<(usize, Box<dyn FnOnce() -> Result<T> + Send + '_>)>,
+) -> Result<Vec<(usize, T)>> {
+    std::thread::scope(|scope| -> Result<Vec<(usize, T)>> {
+        let mut handles = Vec::with_capacity(tasks.len());
+        for (idx, work) in tasks {
+            let handle = std::thread::Builder::new()
+                .name(format!("{prefix}-{idx}"))
+                .spawn_scoped(scope, work)
+                .map_err(|e| format!("start {label}: {e}"))?;
+            handles.push((idx, handle));
+        }
+        let mut out = Vec::with_capacity(handles.len());
+        let mut first_err: Option<Error> = None;
+        for (idx, handle) in handles {
+            match handle.join() {
+                Ok(Ok(value)) => out.push((idx, value)),
+                Ok(Err(err)) => {
+                    if let Some(flag) = cancel {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if let Some(flag) = cancel {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(format!("{label} panicked").into());
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(out)
+    })
+}
+
+impl PreparedReaders {
+    /// True when at least one table still holds a deferred disk row cache awaiting allocation.
+    pub(crate) fn has_deferred_caches(&self) -> bool {
+        self.deferred_caches.iter().any(Option::is_some)
+    }
+
+    /// Allocate and pre-fault any deferred disk row caches. Consumes `self` by value so a
+    /// partial allocation failure cannot leave an invalidated instance behind for retry.
+    pub(crate) fn materialize_deferred_caches(mut self) -> Result<Self> {
+        let deferred_count = self.deferred_caches.iter().filter(|d| d.is_some()).count();
+        if deferred_count == 0 {
+            return Ok(self);
+        }
+        let readers = std::mem::take(&mut self.readers);
+        let deferred = std::mem::take(&mut self.deferred_caches);
+        let index = &self.index;
+        let materialized = if deferred_count > 1 {
+            let mut slots: Vec<Option<reader::Reader>> =
+                (0..readers.len()).map(|_| None).collect();
+            let mut tasks: Vec<(usize, Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_>)> =
+                Vec::with_capacity(deferred_count);
+            for (table_idx, ((table, reader), cache)) in index
+                .tables
+                .iter()
+                .zip(readers)
+                .zip(deferred)
+                .enumerate()
+            {
+                if let Some(cache) = cache {
+                    tasks.push((
+                        table_idx,
+                        Box::new(move || {
+                            reader.into_cached(&table.planes, cache.budget_bytes, cache.max_rows)
+                        }),
+                    ));
+                } else {
+                    slots[table_idx] = Some(reader);
+                }
+            }
+            for (table_idx, reader) in run_scoped_indexed(
+                "flare-engram-cache",
+                "Engram row-cache allocator",
+                None,
+                tasks,
+            )? {
+                slots[table_idx] = Some(reader);
+            }
+            slots
+                .into_iter()
+                .map(|slot| slot.expect("every table reader slot populated"))
+                .collect()
+        } else {
+            index
+                .tables
+                .iter()
+                .zip(readers)
+                .zip(deferred)
+                .map(|((table, reader), cache)| match cache {
+                    Some(cache) => {
+                        reader.into_cached(&table.planes, cache.budget_bytes, cache.max_rows)
+                    }
+                    None => Ok(reader),
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        self.readers = materialized;
+        Ok(self)
+    }
+}
+
 impl Shared {
     #[cfg(test)]
     pub(crate) fn layout_fixture(index: Index, ranks: usize) -> Arc<Self> {
@@ -642,6 +2578,186 @@ impl Shared {
         })
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_readers_with_progress_cancel(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        max_tokens: usize,
+        storage: Storage,
+        cache_bytes: u64,
+        defer_row_cache: bool,
+        workers: usize,
+        gather_threads: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&reader::LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&AtomicU64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PreparedReaders> {
+        let table_storage =
+            plan_table_storage(&index.tables, max_tokens, storage, cache_bytes, resident_scales)?;
+        Self::load_readers_with_plans(
+            index,
+            files,
+            max_tokens,
+            &table_storage,
+            defer_row_cache,
+            workers,
+            gather_threads,
+            resident_scales,
+            thp,
+            load_readers,
+            budget,
+            progress_phase,
+            progress_bytes,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_readers_with_plans(
+        index: Index,
+        files: &[Arc<std::fs::File>],
+        max_tokens: usize,
+        table_storage: &[TableStoragePlan],
+        defer_row_cache: bool,
+        workers: usize,
+        gather_threads: usize,
+        resident_scales: bool,
+        thp: ThpAdvice,
+        load_readers: usize,
+        budget: Option<&reader::LoaderBudget>,
+        progress_phase: Option<&Phase>,
+        progress_bytes: Option<&AtomicU64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PreparedReaders> {
+        if table_storage.len() != index.tables.len() {
+            return Err("embedding table plan count mismatch".into());
+        }
+        let index = Arc::new(index);
+        let stats = Arc::new(Stats::default());
+        let table_readers = (load_readers / index.tables.len().max(1)).max(1);
+        let mut table_plans = Vec::with_capacity(index.tables.len());
+        let mut deferred_caches = Vec::with_capacity(index.tables.len());
+        for (table, storage_plan) in index.tables.iter().zip(table_storage) {
+            let budget_bytes = storage_plan.cache_bytes;
+            let rows = max_tokens
+                .checked_mul(table.heads)
+                .ok_or("embedding row capacity exceeds host range")?;
+            let (row_cache, deferred) = if storage_plan.resident || budget_bytes == 0 {
+                (reader::RowCacheInit::Disabled, None)
+            } else if defer_row_cache {
+                (
+                    reader::RowCacheInit::Deferred,
+                    Some(DeferredRowCache {
+                        budget_bytes,
+                        max_rows: rows,
+                    }),
+                )
+            } else {
+                (reader::RowCacheInit::Immediate(budget_bytes), None)
+            };
+            table_plans.push((storage_plan.resident, row_cache, rows));
+            deferred_caches.push(deferred);
+        }
+        let readers = if index.tables.len() > 1 {
+            let tasks = index
+                .tables
+                .iter()
+                .zip(&table_plans)
+                .enumerate()
+                .map(|(table_idx, (table, &(table_ram, row_cache, rows)))| {
+                    let stats = stats.clone();
+                    let work: Box<dyn FnOnce() -> Result<reader::Reader> + Send + '_> =
+                        Box::new(move || {
+                            reader::Reader::from_files_with_progress_cancel(
+                                files,
+                                &table.planes,
+                                table_ram,
+                                row_cache,
+                                rows,
+                                stats,
+                                workers,
+                                resident_scales && !table_ram,
+                                thp,
+                                table_readers,
+                                budget,
+                                progress_phase,
+                                progress_bytes,
+                                cancel,
+                            )
+                            .map(|reader| reader.with_gather_threads(gather_threads))
+                        });
+                    (table_idx, work)
+                })
+                .collect();
+            run_scoped_indexed("flare-engram-table", "Engram table loader", cancel, tasks)?
+                .into_iter()
+                .map(|(_, reader)| reader)
+                .collect()
+        } else {
+            index
+                .tables
+                .iter()
+                .zip(&table_plans)
+                .map(|(table, &(table_ram, row_cache, rows))| {
+                    reader::Reader::from_files_with_progress_cancel(
+                        files,
+                        &table.planes,
+                        table_ram,
+                        row_cache,
+                        rows,
+                        stats.clone(),
+                        workers,
+                        resident_scales && !table_ram,
+                        thp,
+                        table_readers,
+                        budget,
+                        progress_phase,
+                        progress_bytes,
+                        cancel,
+                    )
+                    .map(|reader| reader.with_gather_threads(gather_threads))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        Ok(PreparedReaders {
+            index,
+            readers,
+            stats,
+            deferred_caches,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attach_readers(
+        prepared: PreparedReaders,
+        ranks: usize,
+        max_tokens: usize,
+        context: usize,
+        device: i32,
+        pin_cpu_base: Option<usize>,
+        prefetch: bool,
+    ) -> Result<Arc<Self>> {
+        let prepared = prepared.materialize_deferred_caches()?;
+        Self::with_readers(
+            prepared.index,
+            prepared.readers,
+            ranks,
+            max_tokens,
+            context,
+            device,
+            prepared.stats,
+            pin_cpu_base,
+            prefetch,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         index: Index,
         files: &[Arc<std::fs::File>],
@@ -654,51 +2770,30 @@ impl Shared {
         workers: usize,
         resident_scales: bool,
         prefetch: bool,
+        thp: ThpAdvice,
+        progress: Option<&Phase>,
     ) -> Result<Arc<Self>> {
-        if storage == Storage::Ram && cache_bytes != 0 {
-            return Err("embedding row cache requires disk table storage".into());
-        }
-        let index = Arc::new(index);
-        let stats = Arc::new(Stats::default());
-        let table_bytes: u128 = index
-            .tables
-            .iter()
-            .map(|table| table.planes.total_nbytes())
-            .sum();
-        let readers = index
-            .tables
-            .iter()
-            .map(|table| {
-                let bytes = table.planes.total_nbytes();
-                let budget = usize::try_from(cache_bytes as u128 * bytes / table_bytes)
-                    .map_err(|_| "embedding row cache exceeds host address range")?;
-                let rows = max_tokens
-                    .checked_mul(table.heads)
-                    .ok_or("embedding row capacity exceeds host range")?;
-                reader::Reader::from_files(
-                    files,
-                    &table.planes,
-                    storage == Storage::Ram,
-                    budget,
-                    rows,
-                    stats.clone(),
-                    workers,
-                    resident_scales,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Self::with_readers(
+        let prepared = Self::load_readers_with_progress_cancel(
             index,
-            readers,
-            ranks,
+            files,
             max_tokens,
-            context,
-            device,
-            stats,
-            prefetch,
-        )
+            storage,
+            cache_bytes,
+            false,
+            workers,
+            default_gather_threads(),
+            resident_scales,
+            thp,
+            reader::MAX_LOAD_READERS,
+            None,
+            progress,
+            None,
+            None,
+        )?;
+        Self::attach_readers(prepared, ranks, max_tokens, context, device, None, prefetch)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_readers(
         index: Arc<Index>,
         readers: Vec<reader::Reader>,
@@ -707,6 +2802,7 @@ impl Shared {
         context: usize,
         device: i32,
         stats: Arc<Stats>,
+        pin_cpu_base: Option<usize>,
         prefetch: bool,
     ) -> Result<Arc<Self>> {
         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
@@ -714,55 +2810,134 @@ impl Shared {
         }
         let stream = Stream::open(context, device)?;
         let mut layers = Vec::new();
+        let mut next_pin_cpu = pin_cpu_base;
+        let min_layer = index.tables.iter().map(|t| t.layer).min().unwrap_or(0);
         for (table, mut reader) in index.tables.iter().zip(readers) {
+            let priority_layer = table.layer;
+            let preemptible = priority_layer > min_layer;
+            reader = reader.with_priority_layer(priority_layer, preemptible);
+            let per_rank = table.per_rank && ranks > 1;
+            let lanes = if per_rank { ranks } else { 1 };
             let staging_bytes = table.staging_payload_bytes(max_tokens)?;
-            let mut staging = Vec::with_capacity(STAGING_FRAMES);
-            for _ in 0..STAGING_FRAMES {
-                staging.push(Staging {
-                    data: stream.mapped_host_buffer(staging_bytes)?,
-                    ready: stream.mapped_host_buffer(4)?,
-                    error: Mutex::new(None),
-                });
+            let mut staging = Vec::with_capacity(lanes);
+            for _ in 0..lanes {
+                let mut frames = Vec::with_capacity(STAGING_FRAMES);
+                for _ in 0..STAGING_FRAMES {
+                    frames.push(Staging {
+                        data: stream.mapped_host_buffer(staging_bytes)?,
+                        ready: stream.mapped_host_buffer(4)?,
+                        error: Mutex::new(None),
+                    });
+                }
+                let frames: Arc<[Staging; STAGING_FRAMES]> = Arc::new(
+                    frames
+                        .try_into()
+                        .map_err(|_| "invalid Engram staging frame count")?,
+                );
+                staging.push(frames);
             }
-            let staging: Arc<[Staging; STAGING_FRAMES]> = Arc::new(
-                staging
-                    .try_into()
-                    .map_err(|_| "invalid Engram staging frame count")?,
-            );
-            let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
-            let buffers = staging.clone();
             let planes = table.planes.clone();
+            let row_bytes = planes.row_bytes();
             let cancelled = Arc::new(AtomicBool::new(false));
-            let stop = cancelled.clone();
-            let prefetch_cap = if prefetch {
+            let host_targets = Arc::new(HostTargets::new(ranks, per_rank));
+            let mut senders = Vec::with_capacity(lanes);
+            let mut workers = Vec::new();
+            let prefetch_cap = if prefetch && reader.has_row_cache() {
                 table.prefetch.as_ref().map_or(0, |&(_, cap)| cap)
             } else {
                 0
             };
-            let warm_batch = WARM_BATCH_ROWS
-                .min(max_tokens.saturating_mul(table.heads))
-                .max(1);
-            let worker = thread::Builder::new()
-                .name(format!("flare-{}", table.event))
-                .spawn(move || {
-                    let frames = std::array::from_fn(|i| buffers[i].worker_frame(staging_bytes));
-                    run_reader_worker(
-                        &mut reader,
-                        planes,
-                        prefetch_cap,
-                        warm_batch,
-                        frames,
-                        &receiver,
-                        &stop,
-                    );
-                })
-                .map_err(|e| format!("start Engram reader: {e}"))?;
+            if per_rank && reader.ram_planes().is_some() {
+                let (ram_weights, ram_scales) = {
+                    let (w, s) = reader.ram_planes().unwrap();
+                    (w.clone(), s.cloned())
+                };
+                let gather_threads = reader.gather_threads();
+                drop(reader);
+                for (lane, lane_staging) in staging.iter().enumerate() {
+                    let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+                    let buffers = lane_staging.clone();
+                    let targets = host_targets.clone();
+                    let stop = cancelled.clone();
+                    let lane_planes = planes.clone();
+                    let mut lane_reader =
+                        reader::Reader::resident(ram_weights.clone(), ram_scales.clone(), stats.clone())
+                            .with_gather_threads(gather_threads)
+                            .with_priority_layer(priority_layer, preemptible);
+                    let pin_cpu = next_pin_cpu.map(|cpu| {
+                        next_pin_cpu = Some(cpu + 1);
+                        cpu
+                    });
+                    let max_rows = max_tokens.saturating_mul(table.heads);
+                    let worker = thread::Builder::new()
+                        .name(format!("flare-{}-r{lane}", table.event))
+                        .spawn(move || {
+                            if let Some(cpu) = pin_cpu {
+                                crate::os::pin_current_thread(cpu);
+                            }
+                            run_per_rank_worker(
+                                &mut lane_reader,
+                                &lane_planes,
+                                &buffers,
+                                &targets,
+                                row_bytes,
+                                max_rows,
+                                &stop,
+                                &receiver,
+                            );
+                        })
+                        .map_err(|e| format!("start Engram reader: {e}"))?;
+                    senders.push(Some(sender));
+                    workers.push(worker);
+                }
+            } else {
+                let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES * lanes);
+                let all_buffers = staging.clone();
+                let targets = host_targets.clone();
+                let stop = cancelled.clone();
+                let pin_cpu = next_pin_cpu.map(|cpu| {
+                    next_pin_cpu = Some(cpu + 1);
+                    cpu
+                });
+                let max_rows = max_tokens.saturating_mul(table.heads);
+                let decode_max_rows = 128usize.saturating_mul(table.heads).max(128);
+                let worker = thread::Builder::new()
+                    .name(format!("flare-{}", table.event))
+                    .spawn(move || {
+                        if let Some(cpu) = pin_cpu {
+                            crate::os::pin_current_thread(cpu);
+                        }
+                        run_multi_lane_worker(
+                            &mut reader,
+                            &planes,
+                            &all_buffers,
+                            &targets,
+                            lanes,
+                            prefetch_cap,
+                            max_rows,
+                            decode_max_rows,
+                            row_bytes,
+                            &stop,
+                            &receiver,
+                        );
+                    })
+                    .map_err(|e| format!("start Engram reader: {e}"))?;
+                for _ in 0..lanes {
+                    senders.push(Some(sender.clone()));
+                }
+                workers.push(worker);
+            };
+            let states = (0..lanes)
+                .map(|_| Mutex::new(std::array::from_fn(|_| State::default())))
+                .collect();
             layers.push(Layer {
+                per_rank,
                 staging,
+                host_targets,
                 cancelled,
-                sender: Some(sender),
-                worker: Some(worker),
-                state: Mutex::new(std::array::from_fn(|_| State::default())),
+                senders,
+                workers,
+                states,
             });
         }
         Ok(Arc::new(Self {
@@ -782,19 +2957,35 @@ impl Shared {
     pub(crate) fn cache_bytes(&self) -> u64 {
         self.stats.cache_bytes.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn worker_count(&self) -> usize {
+        self.layers.iter().map(|layer| layer.workers.len()).sum()
+    }
+
     fn validate_start(&self, table: usize, rank: usize, sequence: u64, rows: usize) -> Result<()> {
+        if rank >= self.ranks {
+            return Err("invalid Engram submission identity".into());
+        }
         if rows > self.max_tokens * self.index.tables[table].heads {
             return Err("Engram input exceeds staged capacity".into());
         }
         let layer = &self.layers[table];
-        let states = layer.state.lock().unwrap();
-        for staging in layer.staging.iter() {
-            if let Some(error) = staging.error.lock().unwrap().as_ref() {
+        let (lane, state_rank, state_ranks) = layer.lane_routing(rank, self.ranks);
+        let states = layer.states[lane]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for staging in layer.staging[lane].iter() {
+            if let Some(error) = staging
+                .error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+            {
                 return Err(error.clone());
             }
         }
         let mut state = states[sequence as usize % STAGING_FRAMES];
-        state.prepare(rank, sequence, rows, self.ranks)?;
+        state.prepare(state_rank, sequence, rows, state_ranks)?;
         Ok(())
     }
 
@@ -805,28 +2996,40 @@ impl Shared {
         sequence: u64,
         requests: Requests,
     ) -> Result<(usize, u32)> {
+        if rank >= self.ranks {
+            return Err("invalid Engram submission identity".into());
+        }
         let rows = requests.rows();
         if rows > self.max_tokens * self.index.tables[table].heads {
             return Err("Engram input exceeds staged capacity".into());
         }
         let layer = &self.layers[table];
-        let mut states = layer.state.lock().unwrap();
-        for staging in layer.staging.iter() {
-            if let Some(error) = staging.error.lock().unwrap().as_ref() {
+        let (lane, state_rank, state_ranks) = layer.lane_routing(rank, self.ranks);
+        let mut states = layer.states[lane]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for staging in layer.staging[lane].iter() {
+            if let Some(error) = staging
+                .error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+            {
                 return Err(error.clone());
             }
         }
         let frame = sequence as usize % STAGING_FRAMES;
         let mut state = states[frame];
-        let fresh = state.prepare(rank, sequence, rows, self.ranks)?;
+        let fresh = state.prepare(state_rank, sequence, rows, state_ranks)?;
         if fresh {
-            layer
-                .sender
+            layer.senders[lane]
                 .as_ref()
                 .unwrap()
                 .send(Job {
+                    lane,
                     frame,
                     generation: state.generation,
+                    sequence,
                     requests,
                 })
                 .map_err(|_| "Engram reader disconnected")?;
@@ -834,13 +3037,26 @@ impl Shared {
         states[frame] = state;
         Ok((rows, state.generation))
     }
+
     fn finish(&self, rank: usize, sequence: u64) -> Result<()> {
+        if rank >= self.ranks {
+            return Err("invalid Engram submission identity".into());
+        }
         let mut error = None;
         for layer in &self.layers {
-            let mut states = layer.state.lock().unwrap();
+            let (lane, state_rank, _) = layer.lane_routing(rank, self.ranks);
+            let mut states = layer.states[lane]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let frame = sequence as usize % STAGING_FRAMES;
-            states[frame].finish(rank, sequence)?;
-            error = error.or_else(|| layer.staging[frame].error.lock().unwrap().clone());
+            states[frame].finish(state_rank, sequence)?;
+            error = error.or_else(|| {
+                layer.staging[lane][frame]
+                    .error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            });
         }
         error.map_or(Ok(()), Err)
     }
@@ -862,8 +3078,12 @@ impl std::fmt::Debug for Binding {
 struct Transfer {
     stream: Stream,
     flags: [usize; STAGING_FRAMES],
+    mapped_data: [usize; STAGING_FRAMES],
     weights: usize,
     scales: Option<usize>,
+    weights_host: bool,
+    scales_host: bool,
+    host_free: Option<(usize, Arc<PinnedHost>)>,
     event: usize,
     request: Option<(usize, usize)>,
     prefetch: Option<AdvisoryMailbox>,
@@ -872,28 +3092,60 @@ pub(crate) struct Transfers {
     binding: Binding,
     layers: Vec<Transfer>,
 }
+impl Drop for Transfers {
+    fn drop(&mut self) {
+        for (i, transfer) in self.layers.iter().enumerate() {
+            if transfer.host_free.is_some() {
+                let sync_ok = transfer.stream.synchronize().is_ok();
+                if let Some(layer) = self.binding.shared.layers.get(i) {
+                    if !sync_ok {
+                        layer.cancelled.store(true, Ordering::Release);
+                    }
+                    layer.host_targets.unregister_and_drain(self.binding.rank);
+                }
+            }
+        }
+    }
+}
 impl Transfers {
-    pub fn new(binding: Binding, manifest: &ExecutionManifest) -> Result<Self> {
+    pub fn new(binding: Binding, manifest: &ExecutionManifest, map_data: bool) -> Result<Self> {
         if let Some(buffer) = manifest
             .buffers
             .iter()
             .find(|buffer| buffer.name == "readiness_timestamps")
         {
-            if buffer.shape[1] / 3 != binding.shared.index.tables.len() {
+            let grammar_interval = manifest
+                .grammar_delivery
+                .as_ref()
+                .and_then(|binding| binding.controller.descriptor().readiness_interval);
+            let expected_intervals = binding.shared.index.tables.len()
+                + usize::from(grammar_interval.is_some());
+            if buffer.shape[1] / 3 != expected_intervals
+                || grammar_interval.is_some_and(|idx| idx != binding.shared.index.tables.len())
+            {
                 return Err(
                     "readiness interval count differs from the embedding table catalog".into(),
                 );
             }
         }
-        let mut layers = Vec::new();
+        let mut transfers = Self {
+            binding: binding.clone(),
+            layers: Vec::with_capacity(binding.shared.index.tables.len()),
+        };
         for (i, table) in binding.shared.index.tables.iter().enumerate() {
             let stream = Stream::open(manifest.context, manifest.device)?;
+            let lane = if binding.shared.layers[i].per_rank {
+                binding.rank
+            } else {
+                0
+            };
             let mut flags = [0; STAGING_FRAMES];
-            for (flag, staging) in flags
-                .iter_mut()
-                .zip(binding.shared.layers[i].staging.iter())
-            {
-                *flag = stream.mapped_address(&staging.ready)?;
+            let mut mapped_data = [0; STAGING_FRAMES];
+            for (frame, staging) in binding.shared.layers[i].staging[lane].iter().enumerate() {
+                flags[frame] = stream.mapped_address(&staging.ready)?;
+                if map_data {
+                    mapped_data[frame] = stream.mapped_address(&staging.data)?;
+                }
             }
             let resolve_mailbox = |name: &str| -> Result<(usize, usize)> {
                 let buffer = manifest.buffer(name)?;
@@ -940,21 +3192,52 @@ impl Transfers {
                     })
                 })
                 .transpose()?;
-            layers.push(Transfer {
+            let weights_buf = manifest.buffer(&table.weights)?;
+            let scales_buf = table
+                .scales
+                .as_deref()
+                .map(|name| manifest.buffer(name))
+                .transpose()?;
+            let weights_host_addr =
+                stream.mapped_host_address(weights_buf.address, weights_buf.nbytes)?;
+            let scales_host_addr = scales_buf
+                .as_ref()
+                .map(|buf| stream.mapped_host_address(buf.address, buf.nbytes))
+                .transpose()?
+                .flatten();
+            let host_free = if weights_host_addr.is_some() || scales_host_addr.is_some() {
+                let free_word = Arc::new(stream.mapped_host_buffer(4)?);
+                let free_gpu = stream.mapped_address(&free_word)?;
+                binding.shared.layers[i].host_targets.register(
+                    binding.rank,
+                    HostTarget {
+                        weights: weights_host_addr.map(|addr| (addr, weights_buf.nbytes)),
+                        scales: scales_host_addr
+                            .zip(scales_buf.as_ref())
+                            .map(|(addr, buf)| (addr, buf.nbytes)),
+                        free_word: Arc::clone(&free_word),
+                        retired: Arc::new(AtomicBool::new(false)),
+                    },
+                );
+                Some((free_gpu, free_word))
+            } else {
+                None
+            };
+            transfers.layers.push(Transfer {
                 stream,
                 flags,
-                weights: manifest.buffer(&table.weights)?.address,
-                scales: table
-                    .scales
-                    .as_deref()
-                    .map(|name| Ok::<_, Error>(manifest.buffer(name)?.address))
-                    .transpose()?,
+                mapped_data,
+                weights: weights_buf.address,
+                scales: scales_buf.map(|buf| buf.address),
+                weights_host: weights_host_addr.is_some(),
+                scales_host: scales_host_addr.is_some(),
+                host_free,
                 event: binding.events[i],
                 request,
                 prefetch,
             });
         }
-        Ok(Self { binding, layers })
+        Ok(transfers)
     }
     pub fn validate(&self, sequence: u64, tokens: usize, uploads: &[Upload<'_>]) -> Result<()> {
         for (i, (transfer, table)) in self
@@ -990,6 +3273,7 @@ impl Transfers {
         tokens: usize,
         uploads: &[Upload<'_>],
         inputs_ready: &Event,
+        compute: Option<&crate::queued_copy::QueuedCopy>,
     ) -> Result<()> {
         self.validate(sequence, tokens, uploads)?;
         for (i, (transfer, table)) in self
@@ -1028,32 +3312,63 @@ impl Transfers {
                     .shared
                     .start(i, self.binding.rank, sequence, requests)?;
             let frame = sequence as usize % STAGING_FRAMES;
-            let staging = &self.binding.shared.layers[i].staging[frame];
-            // The model stream records inputs_ready after the preceding graph, so DMA
+            let lane = if self.binding.shared.layers[i].per_rank {
+                self.binding.rank
+            } else {
+                0
+            };
+            let staging = &self.binding.shared.layers[i].staging[lane][frame];
+            // The model stream records inputs_ready after the preceding graph, so the upload
             // cannot overwrite tables still consumed by that graph. Each graph waits for
             // its host gather before the following graph can overwrite the mailbox.
             transfer.stream.wait(inputs_ready)?;
             unsafe {
-                transfer
-                    .stream
-                    .wait_value(transfer.flags[frame], generation)?;
-                transfer.stream.upload(
-                    transfer.weights,
-                    &staging.data,
-                    0,
-                    rows * table.planes.weights.row_bytes,
-                )?;
-                if let (Some(scales_dst), Some(scales_plane)) =
-                    (transfer.scales, &table.planes.scales)
+                // The reader publishes each staging generation on both success and failure.
+                // A queued stream memory wait can block the expert uploads the previous graph needs.
+                match compute {
+                    Some(kernel) => {
+                        if let Some((free_gpu, _)) = &transfer.host_free {
+                            transfer.stream.write_value(*free_gpu, sequence as u32)?;
+                        }
+                        kernel.wait_for_rows(&transfer.stream, transfer.flags[frame], generation)?;
+                    }
+                    None => {
+                        if let Some((free_gpu, _)) = &transfer.host_free {
+                            transfer.stream.write_then_wait_value(
+                                *free_gpu,
+                                sequence as u32,
+                                transfer.flags[frame],
+                                generation,
+                            )?;
+                        } else {
+                            transfer
+                                .stream
+                                .wait_value(transfer.flags[frame], generation)?;
+                        }
+                    }
+                }
+                let upload = |dst, offset, bytes| match compute {
+                    Some(kernel) => kernel.copy(
+                        &transfer.stream,
+                        dst,
+                        transfer.mapped_data[frame] + offset,
+                        bytes,
+                    ),
+                    None => transfer.stream.upload(dst, &staging.data, offset, bytes),
+                };
+                if !transfer.weights_host {
+                    upload(transfer.weights, 0, rows * table.planes.weights.row_bytes)?;
+                }
+                if !transfer.scales_host
+                    && let (Some(scales_dst), Some(scales_plane)) =
+                        (transfer.scales, &table.planes.scales)
                 {
-                    transfer.stream.upload(
+                    upload(
                         scales_dst,
-                        &staging.data,
                         rows * table.planes.weights.row_bytes,
                         rows * scales_plane.row_bytes,
                     )?;
                 }
-                // The consumer is enqueued before a following submission re-records this event.
                 transfer.stream.record_borrowed(transfer.event)?;
             }
         }
@@ -1090,23 +3405,48 @@ pub(crate) fn consumes(kind: GraphKind) -> bool {
 
 #[cfg(test)]
 mod tests {
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     use super::*;
 
     #[test]
     fn staging_budget_covers_two_payloads_and_ready_flags_per_table() {
         let table = Table {
+            layer: 1,
             planes: Planes::two(
                 Plane::single(0, 0, 1024, 64),
                 Plane::single(0, 1024, 128, 8),
             ),
             partition: None,
-            heads: 4, weights: "weights".into(), scales: Some("scales".into()),
+            heads: 4, per_rank: false, weights: "weights".into(), scales: Some("scales".into()),
             hashes: "hashes".into(), event: "ready".into(), request: None,
             prefetch: None,
         };
         let index = Index { tables: vec![table.clone(), table] };
-        assert_eq!(staging_bytes(&index, 128).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
-        assert!(staging_bytes(&index, usize::MAX).is_err());
+        assert_eq!(staging_bytes(&index, 128, 3).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
+        assert!(staging_bytes(&index, usize::MAX, 1).is_err());
+
+        // Per-rank compact staging multiplies staging frames by the rank count in the group.
+        let compact = Table {
+            layer: 1,
+            planes: Planes::two(
+                Plane::single(0, 0, 1024, 256),
+                Plane::single(0, 1024, 32, 8),
+            ),
+            partition: None,
+            heads: 8, per_rank: true, weights: "weights".into(), scales: Some("scales".into()),
+            hashes: "hashes".into(), event: "ready".into(), request: Some("requests".into()),
+            prefetch: None,
+        };
+        let legacy = Table { heads: 24, per_rank: false, ..compact.clone() };
+        let compact_bytes = staging_bytes(&Index { tables: vec![compact] }, 16384, 3).unwrap();
+        let legacy_bytes = staging_bytes(&Index { tables: vec![legacy] }, 16384, 3).unwrap();
+        assert_eq!(compact_bytes - 3 * 2 * 4, legacy_bytes - 2 * 4);
     }
 
     #[test]
@@ -1169,6 +3509,119 @@ mod tests {
         assert!(request().read(&cancelled).is_err());
     }
 
+    /// Runs `wait` on its own thread with a `PublishedProbe` installed. Once the waiter has taken
+    /// two wait steps after the spin phase, so at least one whole step ran on its still unchanged
+    /// word, runs `act` and returns the wait's result with the probe. If the waiter never gets
+    /// there or does not return within 10 s of `act`, runs `release` (which cancels and stores the
+    /// awaited value) and fails without joining, so a stuck waiter cannot hang the suite.
+    fn wait_past_spin_then<T: Send + 'static>(
+        wait: impl FnOnce() -> T + Send + 'static,
+        act: impl FnOnce(),
+        release: impl FnOnce(),
+    ) -> (T, Arc<PublishedProbe>) {
+        let probe = Arc::new(PublishedProbe::default());
+        let installed = Arc::clone(&probe);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            PUBLISHED_PROBE.with(|slot| *slot.borrow_mut() = Some(installed));
+            let _ = sender.send(wait());
+        });
+        let start = std::time::Instant::now();
+        while probe.steps.load(Ordering::Relaxed) < 2 {
+            if start.elapsed() > Duration::from_secs(10) {
+                release();
+                panic!("the waiter did not reach a post-spin wait step within 10 s");
+            }
+            thread::yield_now();
+        }
+        act();
+        match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(result) => (result, probe),
+            Err(_) => {
+                release();
+                panic!("the wait did not return within 10 s");
+            }
+        }
+    }
+
+    #[test]
+    fn published_word_waits_park_and_observe_stores_cancellation_and_retirement() {
+        // Where the readers park, the step that ran on the unchanged word must have parked in WFET.
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        let parks_expected = published_park_ticks() != 0;
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        let parks_expected = false;
+        let check_parks = |probe: &PublishedProbe| {
+            assert!(
+                !parks_expected || probe.parks.load(Ordering::Relaxed) > 0,
+                "no WFET park"
+            );
+        };
+
+        // The waiter threads are not joined when a case fails, so their data must outlive them.
+        let ids: &'static [i64; 3] = &[5, 8, 13];
+        let flag: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(3)));
+        let cancelled: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let published = 3u64 | (1u64 << 32);
+        let request = move |sequence| Requests::Device {
+            address: ids.as_ptr() as usize,
+            flag: flag as *const AtomicU64 as usize,
+            sequence,
+            rows: ids.len(),
+            advisory: None,
+        };
+        let cancel = move || cancelled.store(true, Ordering::Release);
+        let release = move |sequence| {
+            cancel();
+            flag.store(sequence, Ordering::Release);
+        };
+
+        // A publication that changes only the upper half of the flag.
+        let (read, probe) = wait_past_spin_then(
+            move || request(published).read(cancelled),
+            || flag.store(published, Ordering::Release),
+            || release(published),
+        );
+        assert_eq!(read.unwrap(), *ids);
+        check_parks(&probe);
+
+        // Cancellation while the reader waits; nothing stores to the flag.
+        let (read, probe) = wait_past_spin_then(
+            move || request(published + 1).read(cancelled),
+            cancel,
+            || release(published + 1),
+        );
+        assert!(read.is_err());
+        check_parks(&probe);
+
+        let free_word: &'static AtomicU32 = Box::leak(Box::new(AtomicU32::new(1)));
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let retired: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let free_ptr = free_word.as_ptr() as usize;
+        let release = move |value| {
+            stop.store(true, Ordering::Release);
+            free_word.store(value, Ordering::Release);
+        };
+
+        // The free word reaches the target.
+        let (freed, probe) = wait_past_spin_then(
+            move || wait_host_target_free(free_ptr, 2, stop, Some(retired)),
+            || free_word.store(2, Ordering::Release),
+            || release(2),
+        );
+        freed.unwrap();
+        check_parks(&probe);
+
+        // Retirement while the reader waits; nothing stores to the free word.
+        let (freed, probe) = wait_past_spin_then(
+            move || wait_host_target_free(free_ptr, 3, stop, Some(retired)),
+            || retired.store(true, Ordering::Release),
+            || release(3),
+        );
+        assert!(freed.is_err());
+        check_parks(&probe);
+    }
+
     #[test]
     fn advisory_mailbox_snapshot_validates_sequence_and_clamps_row_count() {
         let storage = [11i64, 22, 33, 44, 3, 9];
@@ -1196,76 +3649,129 @@ mod tests {
     }
 
     #[test]
-    fn reader_action_prefers_ready_or_cancelled_gather_over_advisory_warming() {
-        let ids = [3i64, 7];
-        let flag = AtomicU64::new(0);
-        let cancelled = AtomicBool::new(false);
+    fn multi_lane_worker_prefers_ready_or_cancelled_gather_over_advisory_warming() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-priority-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        let rows = 64;
+        let bytes: Vec<u8> = (0..rows * 90)
+            .map(|i| ((i * 23 + 3) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * 80, 80),
+            Plane::single(0, (rows * 80) as u64, rows * 10, 10),
+        );
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let stats = Arc::new(Stats::default());
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            8,
+            stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        let mut f0 = vec![0u8; 2 * 90];
+        let mut f1 = vec![0u8; 2 * 90];
+        let all_buffers = vec![Arc::new([TestStaging::new(&mut f0), TestStaging::new(&mut f1)])];
+        let targets = HostTargets::new(1, false);
+        let stop = AtomicBool::new(false);
         let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
-        let mut held = None;
 
-        // Idle with advisory work warms immediately.
-        assert_eq!(
-            next_reader_action(&mut held, &receiver, true, &cancelled),
-            ReaderAction::Warm
-        );
-        // Enqueue an unpublished device job: reader holds it and yields to warming.
-        sender
-            .send(Job {
-                frame: 0,
-                generation: 1,
-                requests: Requests::Device {
-                    address: ids.as_ptr() as usize,
-                    flag: &flag as *const AtomicU64 as usize,
-                    sequence: 5,
-                    rows: ids.len(),
-                    advisory: None,
-                },
-            })
-            .unwrap();
-        assert_eq!(
-            next_reader_action(&mut held, &receiver, true, &cancelled),
-            ReaderAction::Warm
-        );
-        assert!(held.is_some());
-        // Once published, the held gather immediately outranks warming.
-        flag.store(5, Ordering::Release);
-        assert_eq!(
-            next_reader_action(&mut held, &receiver, true, &cancelled),
-            ReaderAction::Gather
-        );
-        held = None;
+        let ids1 = [1i64, 2];
+        let flag1 = AtomicU64::new(1);
+        let adv1 = [10i64, 11, 2, 1];
+        let ids2 = [10i64, 11];
+        let flag2 = AtomicU64::new(0);
 
-        // An unpublished held job must still yield Gather when cancelled so its frame releases.
-        flag.store(0, Ordering::Release);
-        sender
-            .send(Job {
-                frame: 1,
-                generation: 2,
-                requests: Requests::Device {
-                    address: ids.as_ptr() as usize,
-                    flag: &flag as *const AtomicU64 as usize,
-                    sequence: 6,
-                    rows: ids.len(),
-                    advisory: None,
-                },
-            })
-            .unwrap();
-        assert_eq!(
-            next_reader_action(&mut held, &receiver, false, &cancelled),
-            ReaderAction::WaitReady
+        thread::scope(|scope| {
+            let stop_ref = &stop;
+            let buffers_ref = &all_buffers;
+            let targets_ref = &targets;
+            let worker_planes = planes.clone();
+            let handle = scope.spawn(move || {
+                run_multi_lane_worker(
+                    &mut reader,
+                    &worker_planes,
+                    buffers_ref,
+                    targets_ref,
+                    1,
+                    4,
+                    8,
+                    4,
+                    90,
+                    stop_ref,
+                    &receiver,
+                );
+            });
+
+            // Step 1 ready + advisory rows [10, 11]; step 2 unpublished -> worker warms [10, 11]
+            // while waiting on step 2, then serves step 2 from cache once published.
+            sender
+                .send(Job {
+                    lane: 0,
+                    frame: 0,
+                    generation: 1,
+                    sequence: 1,
+                    requests: Requests::Device {
+                        address: ids1.as_ptr() as usize,
+                        flag: &flag1 as *const AtomicU64 as usize,
+                        sequence: 1,
+                        rows: 2,
+                        advisory: Some(AdvisoryMailbox {
+                            address: adv1.as_ptr() as usize,
+                            count: unsafe { adv1.as_ptr().add(2) } as usize,
+                            flag: unsafe { adv1.as_ptr().add(3) } as usize,
+                            max_rows: 2,
+                        }),
+                    },
+                })
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while all_buffers[0][0].ready.load(Ordering::Acquire) != 1
+                || stats.prefetch_rows_loaded.load(Ordering::Relaxed) != 2
+            {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for step 1 warm");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Send unpublished job, then cancel it -> worker must release its frame with cancelled error.
+            sender
+                .send(Job {
+                    lane: 0,
+                    frame: 1,
+                    generation: 2,
+                    sequence: 2,
+                    requests: Requests::Device {
+                        address: ids2.as_ptr() as usize,
+                        flag: &flag2 as *const AtomicU64 as usize,
+                        sequence: 2,
+                        rows: 2,
+                        advisory: None,
+                    },
+                })
+                .unwrap();
+            stop.store(true, Ordering::Release);
+            drop(sender);
+            handle.join().unwrap();
+        });
+
+        assert_eq!(all_buffers[0][1].ready.load(Ordering::Acquire), 2);
+        assert!(
+            all_buffers[0][1]
+                .error
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|e| e.to_string().contains("cancelled"))
         );
-        cancelled.store(true, Ordering::Release);
-        assert_eq!(
-            next_reader_action(&mut held, &receiver, true, &cancelled),
-            ReaderAction::Gather
-        );
-        held = None;
-        // Disconnecting with nothing held exits cleanly.
-        drop(sender);
-        assert_eq!(
-            next_reader_action(&mut held, &receiver, true, &cancelled),
-            ReaderAction::Exit
-        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1313,8 +3819,8 @@ mod tests {
             .gather_into_output(&planes, &ids, &mut output)
             .unwrap();
         assert!(pending);
-        assert_eq!(stats.gathers.load(Ordering::Relaxed), 1);
-        let gather_ns_before_commit = stats.gather_ns.load(Ordering::Relaxed);
+        assert_eq!(stats.total_gathers(), 1);
+        let gather_ns_before_commit = stats.total_gather_ns();
         assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 0);
         let mut ref_output = vec![0x3cu8; ids.len() * 90];
         reference.gather(&planes, &ids, &mut ref_output).unwrap();
@@ -1330,9 +3836,9 @@ mod tests {
         assert_eq!(&output[350..360], &[0u8; 10]);
 
         reader.commit_misses();
-        assert_eq!(stats.gathers.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.total_gathers(), 1);
         assert_eq!(
-            stats.gather_ns.load(Ordering::Relaxed),
+            stats.total_gather_ns(),
             gather_ns_before_commit
         );
         assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 2);
@@ -1529,24 +4035,16 @@ mod tests {
                 .unwrap()
         );
         teardown_reader.truncate_cache_payload_for_test();
-        let teardown_ready = AtomicU32::new(0);
         let teardown_error = Mutex::new(None);
-        let teardown_frame = WorkerFrame {
-            data: staged.as_mut_ptr() as usize,
-            data_bytes: staged.len(),
-            ready: &teardown_ready,
-            error: &teardown_error,
-        };
         let teardown_stop = AtomicBool::new(true);
-        let mut pending_warm = vec![19i64, 23];
-        let mut warm_cursor = 0usize;
-        commit_gathered_misses(
+        let mut cleared = false;
+        commit_gathered_misses_to_error(
             &mut teardown_reader,
-            &teardown_frame,
+            &teardown_error,
             &teardown_stop,
-            &mut pending_warm,
-            &mut warm_cursor,
+            || cleared = true,
         );
+        assert!(!cleared);
         assert!(teardown_error.lock().unwrap().is_none());
         assert_eq!(teardown_stats.resident_rows.load(Ordering::Relaxed), 0);
         teardown_reader.commit_misses();
@@ -1554,9 +4052,9 @@ mod tests {
         drop(teardown_reader);
 
         // Worker panic path (`STAGING_FRAMES = 2`): frame 0 stages misses and signals ready = 1,
-        // then panics inside `commit_misses`. The worker must catch the panic, record the error,
-        // set `stop = true`, and release pipelined frame 1 (whose device flag is still 0) instead
-        // of unwinding and leaving frame 1 hung.
+        // then panics inside `commit_misses`. The production worker must catch the panic, record
+        // the error, set `stop = true`, and release pipelined frame 1 (whose device flag is still
+        // 0) instead of unwinding and leaving frame 1 hung.
         let worker_stats = Arc::new(Stats::default());
         let mut worker_reader = reader::Reader::from_files(
             std::slice::from_ref(&file),
@@ -1573,13 +4071,11 @@ mod tests {
 
         let mut frame0_bytes = vec![0xa5u8; 2 * 90];
         let mut frame1_bytes = vec![0x5au8; 2 * 90];
-        let frame0_ptr = frame0_bytes.as_mut_ptr() as usize;
-        let frame0_len = frame0_bytes.len();
-        let frame1_ptr = frame1_bytes.as_mut_ptr() as usize;
-        let frame1_len = frame1_bytes.len();
-        let ready = [AtomicU32::new(0), AtomicU32::new(0)];
-        let errors: [Mutex<Option<Error>>; STAGING_FRAMES] =
-            std::array::from_fn(|_| Mutex::new(None));
+        let all_buffers = vec![Arc::new([
+            TestStaging::new(&mut frame0_bytes),
+            TestStaging::new(&mut frame1_bytes),
+        ])];
+        let targets = HostTargets::new(1, false);
         let stop = AtomicBool::new(false);
 
         let frame0_ids = [3i64, 17];
@@ -1597,8 +4093,10 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
         sender
             .send(Job {
+                lane: 0,
                 frame: 0,
                 generation: 1,
+                sequence: 1,
                 requests: Requests::Device {
                     address: frame0_ids.as_ptr() as usize,
                     flag: &frame0_flag as *const AtomicU64 as usize,
@@ -1610,8 +4108,10 @@ mod tests {
             .unwrap();
         sender
             .send(Job {
+                lane: 0,
                 frame: 1,
                 generation: 2,
+                sequence: 2,
                 requests: Requests::Device {
                     address: frame1_ids.as_ptr() as usize,
                     flag: &frame1_flag as *const AtomicU64 as usize,
@@ -1625,41 +4125,43 @@ mod tests {
 
         thread::scope(|scope| {
             let stop_ref = &stop;
-            let frames = [
-                WorkerFrame {
-                    data: frame0_ptr,
-                    data_bytes: frame0_len,
-                    ready: &ready[0],
-                    error: &errors[0],
-                },
-                WorkerFrame {
-                    data: frame1_ptr,
-                    data_bytes: frame1_len,
-                    ready: &ready[1],
-                    error: &errors[1],
-                },
-            ];
+            let buffers_ref = &all_buffers;
+            let targets_ref = &targets;
             let handle = scope.spawn(move || {
-                run_reader_worker(&mut worker_reader, planes, 2, 2, frames, &receiver, stop_ref);
+                run_multi_lane_worker(
+                    &mut worker_reader,
+                    &planes,
+                    buffers_ref,
+                    targets_ref,
+                    1,
+                    2,
+                    8,
+                    4,
+                    90,
+                    stop_ref,
+                    &receiver,
+                );
             });
             handle.join().unwrap();
         });
 
         assert!(stop.load(Ordering::Acquire));
-        assert_eq!(ready[0].load(Ordering::Acquire), 1);
-        assert_eq!(ready[1].load(Ordering::Acquire), 2);
+        assert_eq!(all_buffers[0][0].ready.load(Ordering::Acquire), 1);
+        assert_eq!(all_buffers[0][1].ready.load(Ordering::Acquire), 2);
         assert_eq!(&frame0_bytes[..80], &bytes[3 * 80..4 * 80]);
         assert_eq!(&frame0_bytes[80..160], &bytes[17 * 80..18 * 80]);
         assert_eq!(frame1_bytes, vec![0u8; 2 * 90]);
         assert!(
-            errors[0]
+            all_buffers[0][0]
+                .error
                 .lock()
                 .unwrap()
                 .as_ref()
                 .is_some_and(|e| e.to_string().contains("panicked"))
         );
         assert!(
-            errors[1]
+            all_buffers[0][1]
+                .error
                 .lock()
                 .unwrap()
                 .as_ref()
@@ -1680,8 +4182,13 @@ mod tests {
         let stores: Vec<Arc<Stats>> = (1u64..=4)
             .map(|rank| {
                 let s = Arc::new(Stats::default());
-                s.gathers.store(rank * 10, Ordering::Relaxed);
-                s.gather_ns.store(rank * 100, Ordering::Relaxed);
+                s.gathers_ram.store(rank, Ordering::Relaxed);
+                s.gathers_cache.store(rank * 2, Ordering::Relaxed);
+                s.gathers_disk.store(rank * 3, Ordering::Relaxed);
+                s.gathers_mixed.store(rank * 4, Ordering::Relaxed);
+                s.gather_ram_ns.store(rank * 10, Ordering::Relaxed);
+                s.gather_cache_ns.store(rank * 30, Ordering::Relaxed);
+                s.gather_disk_ns.store(rank * 60, Ordering::Relaxed);
                 s.hits.store(rank * 3, Ordering::Relaxed);
                 s.misses.store(rank * 5, Ordering::Relaxed);
                 s.evictions.store(rank * 7, Ordering::Relaxed);
@@ -1732,7 +4239,14 @@ mod tests {
             ("flare_engram_prefetch_rows_loaded_total", "counter", 370),
             ("flare_engram_prefetch_errors_total", "counter", 20),
         ];
-        assert_eq!(aggregated.lines().count(), expected_metrics.len() * 3);
+        let expected_source_ns = [("ram", 100u64), ("cache", 300), ("disk", 600)];
+        let expected_outcomes = [("ram", 10u64), ("cache", 20), ("disk", 30), ("mixed", 40)];
+        assert_eq!(
+            aggregated.lines().count(),
+            expected_metrics.len() * 3
+                + (2 + expected_source_ns.len())
+                + (2 + expected_outcomes.len())
+        );
         let mut prev_pos = 0usize;
         for (metric, kind, expected) in expected_metrics {
             let type_line = format!("# TYPE {metric} {kind}\n");
@@ -1747,27 +4261,61 @@ mod tests {
             );
             prev_pos += val_line.len();
         }
+        let source_type = "# TYPE flare_engram_gather_source_nanoseconds_total counter\n";
+        let pos = aggregated[prev_pos..]
+            .find(source_type)
+            .unwrap_or_else(|| panic!("missing `{source_type}` in order:\n{aggregated}"));
+        prev_pos += pos + source_type.len();
+        for (source, expected) in expected_source_ns {
+            let val_line =
+                format!("flare_engram_gather_source_nanoseconds_total{{source=\"{source}\"}} {expected}\n");
+            assert!(
+                aggregated[prev_pos..].starts_with(&val_line),
+                "expected `{val_line}` in:\n{aggregated}"
+            );
+            prev_pos += val_line.len();
+        }
+        let outcome_type = "# TYPE flare_engram_gather_outcomes_total counter\n";
+        let pos = aggregated[prev_pos..]
+            .find(outcome_type)
+            .unwrap_or_else(|| panic!("missing `{outcome_type}` in order:\n{aggregated}"));
+        prev_pos += pos + outcome_type.len();
+        for (outcome, expected) in expected_outcomes {
+            let val_line =
+                format!("flare_engram_gather_outcomes_total{{outcome=\"{outcome}\"}} {expected}\n");
+            assert!(
+                aggregated[prev_pos..].starts_with(&val_line),
+                "expected `{val_line}` in:\n{aggregated}"
+            );
+            prev_pos += val_line.len();
+        }
 
         // Saturating addition avoids wrapping on extreme counter values.
         let a = Arc::new(Stats::default());
         let b = Arc::new(Stats::default());
         a.disk_bytes.store(u64::MAX - 5, Ordering::Relaxed);
         b.disk_bytes.store(100, Ordering::Relaxed);
+        a.gather_disk_ns.store(u64::MAX - 3, Ordering::Relaxed);
+        b.gather_disk_ns.store(50, Ordering::Relaxed);
+        a.gathers_mixed.store(u64::MAX - 1, Ordering::Relaxed);
+        b.gathers_mixed.store(9, Ordering::Relaxed);
         let mut sat = String::new();
         Stats::render_all(&[a, b], &mut sat);
         assert!(sat.contains(&format!("flare_engram_disk_bytes_total {}\n", u64::MAX)));
+        assert!(sat.contains(&format!(
+            "flare_engram_gather_source_nanoseconds_total{{source=\"disk\"}} {}\n",
+            u64::MAX
+        )));
+        assert!(sat.contains(&format!(
+            "flare_engram_gather_outcomes_total{{outcome=\"mixed\"}} {}\n",
+            u64::MAX
+        )));
     }
 
     #[test]
     fn four_rank_partitioned_workers_warm_advisory_mailboxes_and_aggregate_metrics() {
         use std::io::Write as _;
 
-        struct TempFile(std::path::PathBuf);
-        impl Drop for TempFile {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
 
         // Ensures worker threads wake and exit cleanly even if an assertion panics inside
         // `thread::scope` before the normal shutdown point.
@@ -1852,10 +4400,12 @@ mod tests {
         // disk read failure on rank 2 only and verifies fault isolation.
         let mut rank_frame0 = vec![vec![0xa5u8; 2 * ROW_BYTES]; RANKS];
         let mut rank_frame1 = vec![vec![0x5au8; 2 * ROW_BYTES]; RANKS];
-        let ready: [[AtomicU32; STAGING_FRAMES]; RANKS] =
-            std::array::from_fn(|_| [AtomicU32::new(0), AtomicU32::new(0)]);
-        let errors: [[Mutex<Option<Error>>; STAGING_FRAMES]; RANKS] =
-            std::array::from_fn(|_| std::array::from_fn(|_| Mutex::new(None)));
+        let rank_buffers: Vec<Vec<Arc<[TestStaging; STAGING_FRAMES]>>> = rank_frame0
+            .iter_mut()
+            .zip(rank_frame1.iter_mut())
+            .map(|(f0, f1)| vec![Arc::new([TestStaging::new(f0), TestStaging::new(f1)])])
+            .collect();
+        let targets: Vec<HostTargets> = (0..RANKS).map(|_| HostTargets::new(1, false)).collect();
         let stops: [AtomicBool; RANKS] = std::array::from_fn(|_| AtomicBool::new(false));
 
         let step1_ids: [[i64; 2]; RANKS] = [[1, 2], [5, 6], [9, 10], [13, 14]];
@@ -1866,15 +4416,6 @@ mod tests {
         let step3_flag_r2 = AtomicU64::new(3);
         let step1_advisory: [[i64; 4]; RANKS] =
             std::array::from_fn(|r| [step2_ids[r][0], step2_ids[r][1], 2, 1]);
-
-        let frame_ptrs: [(usize, usize, usize, usize); RANKS] = std::array::from_fn(|r| {
-            (
-                rank_frame0[r].as_mut_ptr() as usize,
-                rank_frame0[r].len(),
-                rank_frame1[r].as_mut_ptr() as usize,
-                rank_frame1[r].len(),
-            )
-        });
 
         let wait_until = |cond: &dyn Fn() -> bool, label: &str| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1902,26 +4443,23 @@ mod tests {
                 .enumerate()
             {
                 let stop_ref = &stops[rank];
-                let ready_ref = &ready[rank];
-                let err_ref = &errors[rank];
-                let (p0, l0, p1, l1) = frame_ptrs[rank];
+                let buffers_ref = &rank_buffers[rank];
+                let targets_ref = &targets[rank];
                 let rank_planes = planes.clone();
                 handles.push(scope.spawn(move || {
-                    let frames = [
-                        WorkerFrame {
-                            data: p0,
-                            data_bytes: l0,
-                            ready: &ready_ref[0],
-                            error: &err_ref[0],
-                        },
-                        WorkerFrame {
-                            data: p1,
-                            data_bytes: l1,
-                            ready: &ready_ref[1],
-                            error: &err_ref[1],
-                        },
-                    ];
-                    run_reader_worker(&mut reader, rank_planes, 4, 2, frames, &rx, stop_ref);
+                    run_multi_lane_worker(
+                        &mut reader,
+                        &rank_planes,
+                        buffers_ref,
+                        targets_ref,
+                        1,
+                        4,
+                        16,
+                        4,
+                        ROW_BYTES,
+                        stop_ref,
+                        &rx,
+                    );
                 }));
             }
             let sender_guard = SenderGuard {
@@ -1938,8 +4476,10 @@ mod tests {
                 };
                 sender
                     .send(Job {
+                        lane: 0,
                         frame: 0,
                         generation: 1,
+                        sequence: 1,
                         requests: Requests::Device {
                             address: step1_ids[rank].as_ptr() as usize,
                             flag: &step1_flags[rank] as *const AtomicU64 as usize,
@@ -1951,10 +4491,10 @@ mod tests {
                     .unwrap();
             }
 
-            for (rank, (rank_ready, stats)) in ready.iter().zip(&rank_stats).enumerate() {
+            for (rank, (buffers, stats)) in rank_buffers.iter().zip(&rank_stats).enumerate() {
                 wait_until(
                     &|| {
-                        rank_ready[0].load(Ordering::Acquire) == 1
+                        buffers[0][0].ready.load(Ordering::Acquire) == 1
                             && stats.prefetch_rows_loaded.load(Ordering::Relaxed) == 2
                     },
                     &format!("rank {rank} step 1 advisory warm"),
@@ -1966,8 +4506,10 @@ mod tests {
             for (rank, sender) in sender_guard.senders.iter().enumerate() {
                 sender
                     .send(Job {
+                        lane: 0,
                         frame: 1,
                         generation: 2,
+                        sequence: 2,
                         requests: Requests::Device {
                             address: step2_ids[rank].as_ptr() as usize,
                             flag: &step2_flags[rank] as *const AtomicU64 as usize,
@@ -1978,19 +4520,17 @@ mod tests {
                     })
                     .unwrap();
             }
-            for (rank, ((rank_ready, stats), rank_err)) in
-                ready.iter().zip(&rank_stats).zip(&errors).enumerate()
-            {
+            for (rank, (buffers, stats)) in rank_buffers.iter().zip(&rank_stats).enumerate() {
                 wait_until(
-                    &|| rank_ready[1].load(Ordering::Acquire) == 2,
+                    &|| buffers[0][1].ready.load(Ordering::Acquire) == 2,
                     &format!("rank {rank} step 2 cached gather"),
                 );
-                assert_eq!(stats.gathers.load(Ordering::Relaxed), 2);
+                assert_eq!(stats.total_gathers(), 2);
                 assert_eq!(stats.misses.load(Ordering::Relaxed), 2);
                 assert_eq!(stats.hits.load(Ordering::Relaxed), 2);
                 assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 4);
-                assert!(rank_err[0].lock().unwrap().is_none());
-                assert!(rank_err[1].lock().unwrap().is_none());
+                assert!(buffers[0][0].error.lock().unwrap().is_none());
+                assert!(buffers[0][1].error.lock().unwrap().is_none());
             }
 
             // Fault isolation: truncate rank 2's file after its cached rows are warm, then run
@@ -2011,8 +4551,10 @@ mod tests {
             };
             sender_guard.senders[2]
                 .send(Job {
+                    lane: 0,
                     frame: 0,
                     generation: 3,
+                    sequence: 3,
                     requests: Requests::Device {
                         address: step1_ids[2].as_ptr() as usize,
                         flag: &step3_flag_r2 as *const AtomicU64 as usize,
@@ -2024,13 +4566,13 @@ mod tests {
                 .unwrap();
             wait_until(
                 &|| {
-                    ready[2][0].load(Ordering::Acquire) == 3
+                    rank_buffers[2][0][0].ready.load(Ordering::Acquire) == 3
                         && rank_stats[2].prefetch_errors.load(Ordering::Relaxed) == 1
                 },
                 "rank 2 advisory error recording",
             );
             assert!(!stops[2].load(Ordering::Acquire));
-            assert!(errors[2][0].lock().unwrap().is_none());
+            assert!(rank_buffers[2][0][0].error.lock().unwrap().is_none());
 
             drop(sender_guard);
             for handle in handles {
@@ -2103,5 +4645,1741 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn warm_accumulator_aborts_for_newer_decode_but_preserves_consecutive_prefill() {
+        let mut warm = WarmAccumulator::new(3, 8);
+        let mk_mailbox = |buf: &[i64; 4]| AdvisoryMailbox {
+            address: buf.as_ptr() as usize,
+            count: unsafe { buf.as_ptr().add(2) } as usize,
+            flag: unsafe { buf.as_ptr().add(3) } as usize,
+            max_rows: 2,
+        };
+        let b0 = [10i64, 11, 2, 5];
+        let b1 = [20i64, 21, 2, 5];
+        let b2 = [30i64, 31, 2, 5];
+        warm.begin_gather(5);
+        warm.finish_gather(5, 0, Some((5, mk_mailbox(&b0))));
+        warm.finish_gather(5, 1, Some((5, mk_mailbox(&b1))));
+        warm.finish_gather(5, 2, Some((5, mk_mailbox(&b2))));
+        assert!(warm.has_warm_work());
+
+        let dummy_flag = AtomicU64::new(0);
+        let dummy_ids = [0i64; 4];
+        let mk_job = |sequence: u64, rows: usize| Job {
+            lane: 0,
+            frame: (sequence as usize) % STAGING_FRAMES,
+            generation: 1,
+            sequence,
+            requests: Requests::Device {
+                address: dummy_ids.as_ptr() as usize,
+                flag: &dummy_flag as *const AtomicU64 as usize,
+                sequence,
+                rows,
+                advisory: None,
+            },
+        };
+        let decode_max_rows = 128 * 8;
+        // Consecutive large prefill chunk preserves prefill warming.
+        assert!(!warm.should_abort_for_held(&[mk_job(6, 18_432 * 8)], decode_max_rows));
+        // Decode-sized job immediately aborts stale prefill warming.
+        assert!(warm.should_abort_for_held(&[mk_job(6, 32)], decode_max_rows));
+        // Max C=16 verify job also aborts stale prefill warming.
+        assert!(warm.should_abort_for_held(&[mk_job(6, 96 * 8)], decode_max_rows));
+        // Non-consecutive sequence aborts regardless of row count.
+        assert!(warm.should_abort_for_held(&[mk_job(7, 18_432 * 8)], decode_max_rows));
+    }
+
+    #[test]
+    fn wait_host_target_free_wakes_and_honors_cancel_and_retired() {
+        let free_word = AtomicU32::new(0);
+        let stop = AtomicBool::new(false);
+        let retired = AtomicBool::new(false);
+        let free_ptr = &free_word as *const AtomicU32 as usize;
+
+        // Already satisfied returns immediately.
+        free_word.store(5, Ordering::Release);
+        wait_host_target_free(free_ptr, 5, &stop, Some(&retired)).unwrap();
+
+        // Threaded wake via MWAITX / fallback path.
+        let wake_flag = Arc::new(AtomicU32::new(5));
+        let writer_flag = Arc::clone(&wake_flag);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_micros(50));
+            writer_flag.store(6, Ordering::Release);
+        });
+        wait_host_target_free(wake_flag.as_ptr() as usize, 6, &stop, Some(&retired)).unwrap();
+        handle.join().unwrap();
+
+        // Retired and stop cancel promptly.
+        retired.store(true, Ordering::Release);
+        assert!(wait_host_target_free(free_ptr, 99, &stop, Some(&retired)).is_err());
+        retired.store(false, Ordering::Release);
+        stop.store(true, Ordering::Release);
+        assert!(wait_host_target_free(free_ptr, 99, &stop, Some(&retired)).is_err());
+    }
+
+    #[test]
+    fn coalesced_multi_lane_disk_gather_batches_io_hits_and_direct_host() {
+        let rows_in_table = 64usize;
+        let w_row = 32usize;
+        let s_row = 8usize;
+        let row_bytes = w_row + s_row;
+        let w_bytes_total = rows_in_table * w_row;
+        let s_bytes_total = rows_in_table * s_row;
+
+        let mut file_data = vec![0u8; w_bytes_total + s_bytes_total];
+        for r in 0..rows_in_table {
+            for b in 0..w_row {
+                file_data[r * w_row + b] = ((r * 7 + b) & 0xff) as u8;
+            }
+            for b in 0..s_row {
+                file_data[w_bytes_total + r * s_row + b] = ((r * 13 + b + 3) & 0xff) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-batch-test-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        std::fs::write(&path, &file_data).unwrap();
+        let file = Arc::new(std::fs::File::open(&path).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, w_bytes_total, w_row),
+            Plane::single(0, w_bytes_total as u64, s_bytes_total, s_row),
+        );
+        let stats = Arc::new(Stats::default());
+        let mut reader = reader::Reader::from_files(
+            &[file.clone()],
+            &planes,
+            false,
+            1 << 20,
+            32,
+            stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        // 3 TP ranks with distinct + overlapping IDs + negative (-1) row.
+        let ids0 = [1i64, 5, -1, 10];
+        let ids1 = [5i64, 12, 20, 1];
+        let ids2 = [30i64, -1, 10, 40];
+        let lane_ids: [&[i64]; 3] = [&ids0, &ids1, &ids2];
+
+        let mut stg0 = vec![0xAAu8; ids0.len() * row_bytes];
+        let mut stg1 = vec![0xAAu8; ids1.len() * row_bytes];
+        let mut stg2 = vec![0xAAu8; ids2.len() * row_bytes];
+        let mut w_dst: [Vec<u8>; 3] = std::array::from_fn(|_| vec![0x55u8; 4 * w_row]);
+        let mut s_dst: [Vec<u8>; 3] = std::array::from_fn(|_| vec![0x55u8; 4 * s_row]);
+        let free_words: [AtomicU32; 3] = std::array::from_fn(|_| AtomicU32::new(1));
+        let retired: [AtomicBool; 3] = std::array::from_fn(|_| AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+
+        let t0 = [HostTargetPtrs {
+            weights: Some((w_dst[0].as_mut_ptr() as usize, w_dst[0].len())),
+            scales: Some((s_dst[0].as_mut_ptr() as usize, s_dst[0].len())),
+            free_word_ptr: &free_words[0] as *const AtomicU32 as usize,
+        }];
+        let t1 = [HostTargetPtrs {
+            weights: Some((w_dst[1].as_mut_ptr() as usize, w_dst[1].len())),
+            scales: Some((s_dst[1].as_mut_ptr() as usize, s_dst[1].len())),
+            free_word_ptr: &free_words[1] as *const AtomicU32 as usize,
+        }];
+        let t2 = [HostTargetPtrs {
+            weights: Some((w_dst[2].as_mut_ptr() as usize, w_dst[2].len())),
+            scales: Some((s_dst[2].as_mut_ptr() as usize, s_dst[2].len())),
+            free_word_ptr: &free_words[2] as *const AtomicU32 as usize,
+        }];
+        let r0 = [&retired[0]];
+        let r1 = [&retired[1]];
+        let r2 = [&retired[2]];
+        let mut direct_used = [false; 3];
+
+        // Pass 1: cold misses across all 3 ranks merged into 1 disk gather (7 unique IDs).
+        {
+            let mut stg: [&mut [u8]; 3] = [&mut stg0, &mut stg1, &mut stg2];
+            let pending = gather_and_deliver_batch_ptrs_checked(
+                &mut reader,
+                &planes,
+                &lane_ids,
+                &mut stg,
+                &[&t0, &t1, &t2],
+                &[&r0, &r1, &r2],
+                1,
+                &stop,
+                true,
+                &mut direct_used,
+            )
+            .unwrap();
+            assert!(pending);
+            assert_eq!(direct_used, [true, true, true]);
+        }
+        assert_eq!(stats.misses.load(Ordering::Relaxed), 7);
+        assert_eq!(stats.hits.load(Ordering::Relaxed), 0);
+        assert!(stg0.iter().all(|&b| b == 0xAA));
+        for (lane, ids) in lane_ids.iter().enumerate() {
+            for (row, &id) in ids.iter().enumerate() {
+                let got_w = &w_dst[lane][row * w_row..(row + 1) * w_row];
+                let got_s = &s_dst[lane][row * s_row..(row + 1) * s_row];
+                if id < 0 {
+                    assert!(got_w.iter().all(|&b| b == 0));
+                    assert!(got_s.iter().all(|&b| b == 0));
+                } else {
+                    let r = id as usize;
+                    assert_eq!(got_w, &file_data[r * w_row..(r + 1) * w_row]);
+                    assert_eq!(
+                        got_s,
+                        &file_data[w_bytes_total + r * s_row..w_bytes_total + (r + 1) * s_row]
+                    );
+                }
+            }
+        }
+        // Post-signal commit populates RowCache once for all 7 unique misses.
+        reader.commit_misses();
+        assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 7);
+
+        // Pass 2: 100% cache hits across all 3 ranks -> pending == false, zero new misses.
+        for buf in &mut w_dst {
+            buf.fill(0x77);
+        }
+        for buf in &mut s_dst {
+            buf.fill(0x77);
+        }
+        for fw in &free_words {
+            fw.store(2, Ordering::Release);
+        }
+        {
+            let mut stg: [&mut [u8]; 3] = [&mut stg0, &mut stg1, &mut stg2];
+            let pending = gather_and_deliver_batch_ptrs_checked(
+                &mut reader,
+                &planes,
+                &lane_ids,
+                &mut stg,
+                &[&t0, &t1, &t2],
+                &[&r0, &r1, &r2],
+                2,
+                &stop,
+                true,
+                &mut direct_used,
+            )
+            .unwrap();
+            assert!(!pending);
+        }
+        assert_eq!(stats.misses.load(Ordering::Relaxed), 7);
+        assert_eq!(stats.hits.load(Ordering::Relaxed), 7);
+        for (lane, ids) in lane_ids.iter().enumerate() {
+            for (row, &id) in ids.iter().enumerate() {
+                let got_w = &w_dst[lane][row * w_row..(row + 1) * w_row];
+                let got_s = &s_dst[lane][row * s_row..(row + 1) * s_row];
+                if id < 0 {
+                    assert!(got_w.iter().all(|&b| b == 0));
+                    assert!(got_s.iter().all(|&b| b == 0));
+                } else {
+                    let r = id as usize;
+                    assert_eq!(got_w, &file_data[r * w_row..(r + 1) * w_row]);
+                    assert_eq!(
+                        got_s,
+                        &file_data[w_bytes_total + r * s_row..w_bytes_total + (r + 1) * s_row]
+                    );
+                }
+            }
+        }
+
+        // Verify 4-rank (TP4) weights-only (1-plane, scales == None) coalesced batching too.
+        let planes_no_scales = Planes::single(Plane::single(0, 0, w_bytes_total, w_row));
+        let stats4 = Arc::new(Stats::default());
+        let mut reader4 = reader::Reader::from_files(
+            &[file],
+            &planes_no_scales,
+            false,
+            1 << 20,
+            32,
+            stats4.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        let ids3 = [12i64, 40, 2, -1];
+        let lane_ids4: [&[i64]; 4] = [&ids0, &ids1, &ids2, &ids3];
+        let mut stg4: [Vec<u8>; 4] = std::array::from_fn(|_| vec![0xBBu8; 4 * w_row]);
+        let mut w4: [Vec<u8>; 4] = std::array::from_fn(|_| vec![0x66u8; 4 * w_row]);
+        let fw4: [AtomicU32; 4] = std::array::from_fn(|_| AtomicU32::new(1));
+        let ret4: [AtomicBool; 4] = std::array::from_fn(|_| AtomicBool::new(false));
+        let tgts4: [[HostTargetPtrs; 1]; 4] = std::array::from_fn(|k| {
+            [HostTargetPtrs {
+                weights: Some((w4[k].as_mut_ptr() as usize, w4[k].len())),
+                scales: None,
+                free_word_ptr: &fw4[k] as *const AtomicU32 as usize,
+            }]
+        });
+        let rets4: [[&AtomicBool; 1]; 4] = std::array::from_fn(|k| [&ret4[k]]);
+        let tgt_slices: [&[HostTargetPtrs]; 4] = [&tgts4[0], &tgts4[1], &tgts4[2], &tgts4[3]];
+        let ret_slices: [&[&AtomicBool]; 4] = [&rets4[0], &rets4[1], &rets4[2], &rets4[3]];
+        let mut direct4 = [false; 4];
+        {
+            let mut stg_refs: Vec<&mut [u8]> = stg4.iter_mut().map(Vec::as_mut_slice).collect();
+            let pending = gather_and_deliver_batch_ptrs_checked(
+                &mut reader4,
+                &planes_no_scales,
+                &lane_ids4,
+                &mut stg_refs,
+                &tgt_slices,
+                &ret_slices,
+                1,
+                &stop,
+                true,
+                &mut direct4,
+            )
+            .unwrap();
+            assert!(pending);
+            assert_eq!(direct4, [true, true, true, true]);
+        }
+        assert_eq!(stats4.misses.load(Ordering::Relaxed), 8);
+        for (lane, ids) in lane_ids4.iter().enumerate() {
+            for (row, &id) in ids.iter().enumerate() {
+                let got_w = &w4[lane][row * w_row..(row + 1) * w_row];
+                if id < 0 {
+                    assert!(got_w.iter().all(|&b| b == 0));
+                } else {
+                    let r = id as usize;
+                    assert_eq!(got_w, &file_data[r * w_row..(r + 1) * w_row]);
+                }
+            }
+        }
+        reader4.commit_misses();
+        assert_eq!(stats4.resident_rows.load(Ordering::Relaxed), 8);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn production_multi_lane_worker_coalesces_falls_back_aborts_warm_and_handles_disk_scratch() {
+        let rows = 64usize;
+        let w_row = 32usize;
+        let s_row = 8usize;
+        let row_bytes = w_row + s_row;
+        let w_total = rows * w_row;
+        let s_total = rows * s_row;
+        let mut data = vec![0u8; w_total + s_total];
+        for r in 0..rows {
+            for b in 0..w_row {
+                data[r * w_row + b] = ((r * 11 + b + 1) & 0xff) as u8;
+            }
+            for b in 0..s_row {
+                data[w_total + r * s_row + b] = ((r * 5 + b + 2) & 0xff) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-prod-worker-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, w_total, w_row),
+            Plane::single(0, w_total as u64, s_total, s_row),
+        );
+
+        // 1. Cached 2-lane worker: coalesced batch when total_rows <= max_batch_rows (4),
+        //    single-lane fallback when total_rows > max_batch_rows (6 > 4), plus warm abort.
+        let stats = Arc::new(Stats::default());
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            4,
+            stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(reader.max_batch_rows(), 4);
+
+        let mut l0_f0 = vec![0u8; 3 * row_bytes];
+        let mut l0_f1 = vec![0u8; 3 * row_bytes];
+        let mut l1_f0 = vec![0u8; 3 * row_bytes];
+        let mut l1_f1 = vec![0u8; 3 * row_bytes];
+        let all_buffers = vec![
+            Arc::new([TestStaging::new(&mut l0_f0), TestStaging::new(&mut l0_f1)]),
+            Arc::new([TestStaging::new(&mut l1_f0), TestStaging::new(&mut l1_f1)]),
+        ];
+        let targets = HostTargets::new(2, true);
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES * 2);
+
+        // Coalesced batch: lane 0 asks [1, 2], lane 1 asks [2, 3] => 4 rows <= max_batch_rows(4),
+        // merged into 1 `gather_batch_into_lanes` call (`gathers == 1`, 3 unique misses).
+        // Start with flag == 0 so both jobs enqueue before becoming ready simultaneously.
+        let ids_l0_s1 = [1i64, 2];
+        let ids_l1_s1 = [2i64, 3];
+        let flag_s1 = AtomicU64::new(0);
+        let adv_l0 = [20i64, 21, 2, 1];
+        let adv_l1 = [22i64, 23, 2, 1];
+        // Single-lane fallback: lane 0 asks [4, 5, 6], lane 1 asks [7, 8, 9] => 6 > 4,
+        // so worker falls back to 2 single-lane gathers (gathers increases by 2 -> total 3).
+        let ids_l0_s2 = [4i64, 5, 6];
+        let ids_l1_s2 = [7i64, 8, 9];
+        let flag_l0_s2 = AtomicU64::new(2);
+        let flag_l1_s2 = AtomicU64::new(2);
+
+        thread::scope(|scope| {
+            let buffers_ref = &all_buffers;
+            let targets_ref = &targets;
+            let stop_ref = &stop;
+            let worker_planes = planes.clone();
+            let handle = scope.spawn(move || {
+                run_multi_lane_worker(
+                    &mut reader,
+                    &worker_planes,
+                    buffers_ref,
+                    targets_ref,
+                    2,
+                    4,
+                    4,
+                    4,
+                    row_bytes,
+                    stop_ref,
+                    &rx,
+                );
+            });
+            tx.send(Job {
+                lane: 0,
+                frame: 0,
+                generation: 1,
+                sequence: 1,
+                requests: Requests::Device {
+                    address: ids_l0_s1.as_ptr() as usize,
+                    flag: &flag_s1 as *const AtomicU64 as usize,
+                    sequence: 1,
+                    rows: 2,
+                    advisory: Some(AdvisoryMailbox {
+                        address: adv_l0.as_ptr() as usize,
+                        count: unsafe { adv_l0.as_ptr().add(2) } as usize,
+                        flag: unsafe { adv_l0.as_ptr().add(3) } as usize,
+                        max_rows: 2,
+                    }),
+                },
+            })
+            .unwrap();
+            tx.send(Job {
+                lane: 1,
+                frame: 0,
+                generation: 1,
+                sequence: 1,
+                requests: Requests::Device {
+                    address: ids_l1_s1.as_ptr() as usize,
+                    flag: &flag_s1 as *const AtomicU64 as usize,
+                    sequence: 1,
+                    rows: 2,
+                    advisory: Some(AdvisoryMailbox {
+                        address: adv_l1.as_ptr() as usize,
+                        count: unsafe { adv_l1.as_ptr().add(2) } as usize,
+                        flag: unsafe { adv_l1.as_ptr().add(3) } as usize,
+                        max_rows: 2,
+                    }),
+                },
+            })
+            .unwrap();
+            // Give the worker a brief moment to drain both jobs into `held`, then publish
+            // sequence 1 simultaneously so both lanes coalesce deterministically.
+            thread::sleep(Duration::from_millis(2));
+            flag_s1.store(1, Ordering::Release);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while all_buffers[0][0].ready.load(Ordering::Acquire) != 1
+                || all_buffers[1][0].ready.load(Ordering::Acquire) != 1
+                || stats.prefetch_rows_loaded.load(Ordering::Relaxed) != 4
+            {
+                assert!(std::time::Instant::now() < deadline, "timed out on coalesced seq 1");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Coalesced batch deduplicates shared row `2` across both lanes before commit:
+            // hits == 0 (would be 1 if run sequentially), misses == 3, gathers == 2 (1 per lane).
+            assert_eq!(stats.total_gathers(), 2);
+            assert_eq!(stats.hits.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.misses.load(Ordering::Relaxed), 3);
+
+            // Step 2: 3 + 3 = 6 > max_batch_rows(4) -> must fall back cleanly to single-lane gathers.
+            tx.send(Job {
+                lane: 0,
+                frame: 1,
+                generation: 2,
+                sequence: 2,
+                requests: Requests::Device {
+                    address: ids_l0_s2.as_ptr() as usize,
+                    flag: &flag_l0_s2 as *const AtomicU64 as usize,
+                    sequence: 2,
+                    rows: 3,
+                    advisory: None,
+                },
+            })
+            .unwrap();
+            tx.send(Job {
+                lane: 1,
+                frame: 1,
+                generation: 2,
+                sequence: 2,
+                requests: Requests::Device {
+                    address: ids_l1_s2.as_ptr() as usize,
+                    flag: &flag_l1_s2 as *const AtomicU64 as usize,
+                    sequence: 2,
+                    rows: 3,
+                    advisory: None,
+                },
+            })
+            .unwrap();
+            drop(tx);
+            handle.join().unwrap();
+        });
+
+        assert!(!stop.load(Ordering::Acquire));
+        assert_eq!(all_buffers[0][1].ready.load(Ordering::Acquire), 2);
+        assert_eq!(all_buffers[1][1].ready.load(Ordering::Acquire), 2);
+        assert_eq!(stats.total_gathers(), 4);
+        assert_eq!(&l0_f0[..w_row], &data[w_row..2 * w_row]);
+        assert_eq!(&l1_f0[w_row..2 * w_row], &data[3 * w_row..4 * w_row]);
+        assert_eq!(&l0_f1[..w_row], &data[4 * w_row..5 * w_row]);
+        assert_eq!(&l1_f1[2 * w_row..3 * w_row], &data[9 * w_row..10 * w_row]);
+
+        // 2. Uncached Data::Disk reader caps `max_batch_rows()` and reuses preallocated scratch
+        //    across repeated coalesced batches while rejecting oversized direct calls.
+        let disk_stats = Arc::new(Stats::default());
+        let mut disk_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            0,
+            4,
+            disk_stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        assert_eq!(disk_reader.max_batch_rows(), 4);
+        let mut w0 = vec![0u8; 2 * w_row];
+        let mut s0 = vec![0u8; 2 * s_row];
+        let mut w1 = vec![0u8; 2 * w_row];
+        let mut s1 = vec![0u8; 2 * s_row];
+        for seq in 1u64..=3 {
+            let mut outs = [
+                reader::LaneOutput {
+                    weights: &mut w0,
+                    scales: Some(&mut s0),
+                },
+                reader::LaneOutput {
+                    weights: &mut w1,
+                    scales: Some(&mut s1),
+                },
+            ];
+            assert!(
+                !disk_reader
+                    .gather_batch_into_lanes(&planes, &[&ids_l0_s1, &ids_l1_s1], &mut outs, seq)
+                    .unwrap()
+            );
+            assert_eq!(&w0[..w_row], &data[w_row..2 * w_row]);
+            assert_eq!(&w1[w_row..2 * w_row], &data[3 * w_row..4 * w_row]);
+        }
+        // Oversized batch (6 > max_batch_rows=4) must fail closed on Data::Disk.
+        let mut big_w0 = vec![0u8; 3 * w_row];
+        let mut big_s0 = vec![0u8; 3 * s_row];
+        let mut big_w1 = vec![0u8; 3 * w_row];
+        let mut big_s1 = vec![0u8; 3 * s_row];
+        let mut big_outs = [
+            reader::LaneOutput {
+                weights: &mut big_w0,
+                scales: Some(&mut big_s0),
+            },
+            reader::LaneOutput {
+                weights: &mut big_w1,
+                scales: Some(&mut big_s1),
+            },
+        ];
+        assert!(
+            disk_reader
+                .gather_batch_into_lanes(&planes, &[&ids_l0_s2, &ids_l1_s2], &mut big_outs, 4)
+                .is_err()
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn production_per_rank_worker_serves_ram_and_propagates_errors() {
+        let rows = 32usize;
+        let w_row = 32usize;
+        let data: Vec<u8> = (0..rows * w_row).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-per-rank-worker-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::single(Plane::single(0, 0, rows * w_row, w_row));
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            true,
+            0,
+            8,
+            Arc::default(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        let mut f0 = vec![0xAAu8; 2 * w_row];
+        let mut f1 = vec![0xBBu8; 2 * w_row];
+        let buffers = [TestStaging::new(&mut f0), TestStaging::new(&mut f1)];
+        let targets = HostTargets::new(2, true);
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<Job>(STAGING_FRAMES);
+
+        tx.send(Job {
+            lane: 1,
+            frame: 0,
+            generation: 1,
+            sequence: 1,
+            requests: Requests::Host(vec![3, 7]),
+        })
+        .unwrap();
+        // Out-of-bounds row triggers error, zeroes staging, signals frame, and sets stop.
+        tx.send(Job {
+            lane: 1,
+            frame: 1,
+            generation: 2,
+            sequence: 2,
+            requests: Requests::Host(vec![rows as i64, 0]),
+        })
+        .unwrap();
+        drop(tx);
+
+        run_per_rank_worker(
+            &mut reader,
+            &planes,
+            &buffers,
+            &targets,
+            w_row,
+            8,
+            &stop,
+            &rx,
+        );
+
+        assert_eq!(buffers[0].ready.load(Ordering::Acquire), 1);
+        assert!(buffers[0].error.lock().unwrap().is_none());
+        assert_eq!(&f0[..w_row], &data[3 * w_row..4 * w_row]);
+        assert_eq!(&f0[w_row..2 * w_row], &data[7 * w_row..8 * w_row]);
+
+        assert!(stop.load(Ordering::Acquire));
+        assert_eq!(buffers[1].ready.load(Ordering::Acquire), 2);
+        assert!(buffers[1].error.lock().unwrap().is_some());
+        assert_eq!(f1, vec![0u8; 2 * w_row]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn poison_layer_recovers_from_poisoned_mutex_and_sets_stop() {
+        let mut b0 = vec![0u8; 16];
+        let mut b1 = vec![0u8; 16];
+        let mut b2 = vec![0u8; 16];
+        let mut b3 = vec![0u8; 16];
+        let all_buffers = vec![
+            Arc::new([TestStaging::new(&mut b0), TestStaging::new(&mut b1)]),
+            Arc::new([TestStaging::new(&mut b2), TestStaging::new(&mut b3)]),
+        ];
+        // Intentionally poison lane 0 frame 0's error mutex before invoking `poison_layer`.
+        let lane0 = Arc::clone(&all_buffers[0]);
+        let _ = thread::spawn(move || {
+            let _guard = lane0[0].error.lock().unwrap();
+            panic!("intentional mutex poison");
+        })
+        .join();
+        assert!(all_buffers[0][0].error.lock().is_err());
+
+        let stop = AtomicBool::new(false);
+        poison_layer(&all_buffers, &stop, "advisory disk reader poisoned".into());
+        assert!(stop.load(Ordering::Acquire));
+        for lane in &all_buffers {
+            for frame in lane.iter() {
+                let err = frame.error.lock().unwrap_or_else(|p| p.into_inner());
+                assert!(
+                    err.as_ref()
+                        .is_some_and(|e| e.to_string().contains("advisory disk reader poisoned"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn poison_layer_root_cause_error_is_not_clobbered_by_queued_cancelled_job() {
+        let rows = 16usize;
+        let w_row = 32usize;
+        let data = vec![0x5Au8; rows * w_row];
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-poison-preserve-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::single(Plane::single(0, 0, rows * w_row, w_row));
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            true,
+            0,
+            8,
+            Arc::default(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        let mut b0 = vec![0xAAu8; 2 * w_row];
+        let mut b1 = vec![0xBBu8; 2 * w_row];
+        let mut b2 = vec![0xCCu8; 2 * w_row];
+        let mut b3 = vec![0xDDu8; 2 * w_row];
+        let all_buffers = vec![
+            Arc::new([TestStaging::new(&mut b0), TestStaging::new(&mut b1)]),
+            Arc::new([TestStaging::new(&mut b2), TestStaging::new(&mut b3)]),
+        ];
+        let targets = HostTargets::new(2, false);
+        let stop = AtomicBool::new(false);
+
+        // Simulate `poison_layer` latching a root-cause disk-reader error and setting `stop`.
+        poison_layer(&all_buffers, &stop, "disk reader poisoned: EIO".into());
+
+        // Drain queued jobs through `run_multi_lane_worker`: every job hits `stop == true`
+        // ("n-gram request cancelled"), must signal completion, and must preserve the root error.
+        let (tx, rx) = mpsc::sync_channel::<Job>(4);
+        tx.send(Job {
+            lane: 0,
+            frame: 0,
+            generation: 1,
+            sequence: 1,
+            requests: Requests::Host(vec![1, 2]),
+        })
+        .unwrap();
+        tx.send(Job {
+            lane: 1,
+            frame: 1,
+            generation: 2,
+            sequence: 2,
+            requests: Requests::Host(vec![3, 4]),
+        })
+        .unwrap();
+        drop(tx);
+        run_multi_lane_worker(
+            &mut reader,
+            &planes,
+            &all_buffers,
+            &targets,
+            2,
+            8,
+            8,
+            0,
+            w_row,
+            &stop,
+            &rx,
+        );
+        assert_eq!(all_buffers[0][0].ready.load(Ordering::Acquire), 1);
+        assert_eq!(all_buffers[1][1].ready.load(Ordering::Acquire), 2);
+        for (lane, frame) in [(0, 0), (1, 1)] {
+            let err = all_buffers[lane][frame]
+                .error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let msg = err.as_ref().expect("root error must remain set").to_string();
+            assert!(
+                msg.contains("disk reader poisoned: EIO"),
+                "root error was clobbered: {msg}"
+            );
+        }
+
+        // Same check through `run_per_rank_worker` (`serve`).
+        let (tx2, rx2) = mpsc::sync_channel::<Job>(2);
+        tx2.send(Job {
+            lane: 0,
+            frame: 1,
+            generation: 3,
+            sequence: 3,
+            requests: Requests::Host(vec![0, 1]),
+        })
+        .unwrap();
+        drop(tx2);
+        run_per_rank_worker(
+            &mut reader,
+            &planes,
+            all_buffers[0].as_ref(),
+            &targets,
+            w_row,
+            8,
+            &stop,
+            &rx2,
+        );
+        assert_eq!(all_buffers[0][1].ready.load(Ordering::Acquire), 3);
+        let msg = all_buffers[0][1]
+            .error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("root error must remain set")
+            .to_string();
+        assert!(
+            msg.contains("disk reader poisoned: EIO"),
+            "root error was clobbered in serve(): {msg}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loader_budget_caps_aggregate_concurrency_across_groups_and_tables() {
+        let rows = 64usize;
+        let w_row = 32usize;
+        let s_row = 8usize;
+        let w_total = rows * w_row;
+        let s_total = rows * s_row;
+        let data = vec![0x42u8; w_total + s_total];
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-loader-budget-{}-{:?}.bin",
+            std::process::id(),
+            thread::current().id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, w_total, w_row),
+            Plane::single(0, w_total as u64, s_total, s_row),
+        );
+        let mk_index = || Index {
+            tables: (0..2)
+                .map(|i| Table {
+                    layer: i as u32,
+                    planes: planes.clone(),
+                    partition: None,
+                    heads: 4,
+                    per_rank: true,
+                    weights: format!("w{i}"),
+                    scales: Some(format!("s{i}")),
+                    hashes: format!("h{i}"),
+                    event: format!("e{i}"),
+                    request: None,
+                    prefetch: Some((format!("p{i}"), 128)),
+                })
+                .collect(),
+        };
+        // Also verify `prefetch_queue_bytes` scales by ranks for `per_rank` tables.
+        assert_eq!(prefetch_queue_bytes(&mk_index(), 4).unwrap(), 2 * 128 * 4 * 8);
+
+        let budget = Arc::new(reader::LoaderBudget::new(4));
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let file = Arc::clone(&file);
+                let budget = Arc::clone(&budget);
+                let idx = mk_index();
+                handles.push(scope.spawn(move || {
+                    Shared::load_readers_with_progress_cancel(
+                        idx,
+                        &[file],
+                        16,
+                        Storage::Ram,
+                        0,
+                        false,
+                        1,
+                        2,
+                        false,
+                        ThpAdvice::Default,
+                        2,
+                        Some(&budget),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                }));
+            }
+            for h in handles {
+                let _ = h.join().unwrap();
+            }
+        });
+        assert!(budget.peak_active() >= 1 && budget.peak_active() <= 4);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gather_source_and_outcome_metrics_separate_ram_cache_disk_mixed_and_exclude_warm() {
+
+        let rows = 64usize;
+        let w_bytes = 80usize;
+        let s_bytes = 10usize;
+        let row_bytes = w_bytes + s_bytes;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-gather-breakdown-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let bytes: Vec<u8> = (0..rows * row_bytes)
+            .map(|i| ((i * 29 + 7) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let planes = Planes::two(
+            Plane::single(0, 0, rows * w_bytes, w_bytes),
+            Plane::single(0, (rows * w_bytes) as u64, rows * s_bytes, s_bytes),
+        );
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+
+        let assert_sums = |s: &Stats| {
+            let outcome_sum = s.gathers_ram.load(Ordering::Relaxed)
+                + s.gathers_cache.load(Ordering::Relaxed)
+                + s.gathers_disk.load(Ordering::Relaxed)
+                + s.gathers_mixed.load(Ordering::Relaxed);
+            assert_eq!(outcome_sum, s.total_gathers());
+            let ns_sum = s.gather_ram_ns.load(Ordering::Relaxed)
+                + s.gather_cache_ns.load(Ordering::Relaxed)
+                + s.gather_disk_ns.load(Ordering::Relaxed);
+            assert_eq!(ns_sum, s.total_gather_ns());
+        };
+
+        // 1. RAM-resident table: single-lane, direct split mapped-host, and coalesced multi-lane.
+        let ram_stats = Arc::new(Stats::default());
+        let mut ram_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            true,
+            0,
+            16,
+            ram_stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        let mut out = vec![0u8; 2 * row_bytes];
+        assert!(!ram_reader.gather_into_output(&planes, &[1, 2], &mut out).unwrap());
+        let mut split_w = vec![0u8; 2 * w_bytes];
+        let mut split_s = vec![0u8; 2 * s_bytes];
+        assert!(
+            !ram_reader
+                .gather_resident_split_with_sequence(
+                    &planes,
+                    &[3, 4],
+                    &mut split_w,
+                    Some(&mut split_s),
+                    1,
+                )
+                .unwrap()
+        );
+        let mut l0_w = vec![0u8; w_bytes];
+        let mut l0_s = vec![0u8; s_bytes];
+        let mut l1_w = vec![0u8; w_bytes];
+        let mut l1_s = vec![0u8; s_bytes];
+        let mut lanes = [
+            reader::LaneOutput {
+                weights: &mut l0_w,
+                scales: Some(&mut l0_s),
+            },
+            reader::LaneOutput {
+                weights: &mut l1_w,
+                scales: Some(&mut l1_s),
+            },
+        ];
+        assert!(
+            !ram_reader
+                .gather_batch_into_lanes(&planes, &[&[5], &[6]], &mut lanes, 2)
+                .unwrap()
+        );
+        assert_sums(&ram_stats);
+        assert_eq!(ram_stats.total_gathers(), 4);
+        assert_eq!(ram_stats.gathers_ram.load(Ordering::Relaxed), 4);
+        assert_eq!(ram_stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(ram_stats.gathers_disk.load(Ordering::Relaxed), 0);
+        assert_eq!(ram_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            ram_stats.gather_ram_ns.load(Ordering::Relaxed),
+            ram_stats.total_gather_ns()
+        );
+        assert_eq!(ram_stats.gather_cache_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(ram_stats.gather_disk_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(ram_stats.disk_reads.load(Ordering::Relaxed), 0);
+        drop(ram_reader);
+
+        // 2. Disk-backed table with row cache: pure miss, pure hit, mixed, warm exclusion,
+        //    and coalesced multi-lane mixed/hit batches.
+        let cached_stats = Arc::new(Stats::default());
+        let mut cached_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            1 << 20,
+            16,
+            cached_stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+
+        // 2a. Pure miss (zero cache hits, disk fetch).
+        assert!(
+            cached_reader
+                .gather_into_output(&planes, &[1, 2], &mut out)
+                .unwrap()
+        );
+        let gather_ns_pre_commit = cached_stats.total_gather_ns();
+        let cache_ns_pre_commit = cached_stats.gather_cache_ns.load(Ordering::Relaxed);
+        let disk_ns_pre_commit = cached_stats.gather_disk_ns.load(Ordering::Relaxed);
+        cached_reader.commit_misses();
+        // Deferred post-signal cache insertion must not add to pre-signal gather timings.
+        assert_eq!(cached_stats.total_gather_ns(), gather_ns_pre_commit);
+        assert_eq!(
+            cached_stats.gather_cache_ns.load(Ordering::Relaxed),
+            cache_ns_pre_commit
+        );
+        assert_eq!(
+            cached_stats.gather_disk_ns.load(Ordering::Relaxed),
+            disk_ns_pre_commit
+        );
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(cached_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert_eq!(cached_stats.gathers_ram.load(Ordering::Relaxed), 0);
+        assert!(cached_stats.gather_disk_ns.load(Ordering::Relaxed) > 0);
+        assert_eq!(cached_stats.gather_ram_ns.load(Ordering::Relaxed), 0);
+
+        // 2b. Pure row-cache hit (zero disk I/O).
+        let disk_ns_after_miss = cached_stats.gather_disk_ns.load(Ordering::Relaxed);
+        let reads_after_miss = cached_stats.disk_reads.load(Ordering::Relaxed);
+        assert!(
+            !cached_reader
+                .gather_into_output(&planes, &[1, 2], &mut out)
+                .unwrap()
+        );
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert_eq!(cached_stats.gather_disk_ns.load(Ordering::Relaxed), disk_ns_after_miss);
+        assert_eq!(cached_stats.disk_reads.load(Ordering::Relaxed), reads_after_miss);
+
+        // 2c. Mixed gather (row 1 hits cache, row 5 misses to disk).
+        assert!(
+            cached_reader
+                .gather_into_output(&planes, &[1, 5], &mut out)
+                .unwrap()
+        );
+        cached_reader.commit_misses();
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.gathers_mixed.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 1);
+        assert_eq!(cached_stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert!(cached_stats.gather_disk_ns.load(Ordering::Relaxed) > disk_ns_after_miss);
+        assert_eq!(cached_stats.gather_ram_ns.load(Ordering::Relaxed), 0);
+
+        // 2d. Advisory warm performs disk I/O (raising low-level disk_* counters) without
+        //     contaminating foreground gather timings or outcome counts.
+        let gathers_before_warm = cached_stats.total_gathers();
+        let gather_ns_before_warm = cached_stats.total_gather_ns();
+        let cache_ns_before_warm = cached_stats.gather_cache_ns.load(Ordering::Relaxed);
+        let disk_ns_before_warm = cached_stats.gather_disk_ns.load(Ordering::Relaxed);
+        let disk_reads_before_warm = cached_stats.disk_reads.load(Ordering::Relaxed);
+        let low_level_disk_ns_before_warm = cached_stats.disk_plan_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_submit_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_wait_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_complete_ns.load(Ordering::Relaxed);
+        assert_eq!(cached_reader.warm(&planes, &[9, 10, 11, 12]).unwrap(), 4);
+        assert!(cached_stats.disk_reads.load(Ordering::Relaxed) > disk_reads_before_warm);
+        let low_level_disk_ns_after_warm = cached_stats.disk_plan_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_submit_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_wait_ns.load(Ordering::Relaxed)
+            + cached_stats.disk_complete_ns.load(Ordering::Relaxed);
+        assert!(low_level_disk_ns_after_warm > low_level_disk_ns_before_warm);
+        assert_eq!(cached_stats.total_gathers(), gathers_before_warm);
+        assert_eq!(cached_stats.total_gather_ns(), gather_ns_before_warm);
+        assert_eq!(
+            cached_stats.gather_cache_ns.load(Ordering::Relaxed),
+            cache_ns_before_warm
+        );
+        assert_eq!(
+            cached_stats.gather_disk_ns.load(Ordering::Relaxed),
+            disk_ns_before_warm
+        );
+
+        // 2e. Coalesced multi-lane mixed batch (lane 0 hits warmed row 9, lane 1 misses row 15),
+        //     followed by coalesced all-hit batch.
+        let mut bl0_w = vec![0u8; w_bytes];
+        let mut bl0_s = vec![0u8; s_bytes];
+        let mut bl1_w = vec![0u8; w_bytes];
+        let mut bl1_s = vec![0u8; s_bytes];
+        {
+            let mut batch_lanes = [
+                reader::LaneOutput {
+                    weights: &mut bl0_w,
+                    scales: Some(&mut bl0_s),
+                },
+                reader::LaneOutput {
+                    weights: &mut bl1_w,
+                    scales: Some(&mut bl1_s),
+                },
+            ];
+            assert!(
+                cached_reader
+                    .gather_batch_into_lanes(&planes, &[&[9], &[15]], &mut batch_lanes, 3)
+                    .unwrap()
+            );
+        }
+        cached_reader.commit_misses();
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.total_gathers(), 5);
+        assert_eq!(cached_stats.gathers_mixed.load(Ordering::Relaxed), 3);
+        let disk_ns_after_batch_mixed = cached_stats.gather_disk_ns.load(Ordering::Relaxed);
+        assert!(disk_ns_after_batch_mixed > disk_ns_before_warm);
+        {
+            let mut batch_lanes = [
+                reader::LaneOutput {
+                    weights: &mut bl0_w,
+                    scales: Some(&mut bl0_s),
+                },
+                reader::LaneOutput {
+                    weights: &mut bl1_w,
+                    scales: Some(&mut bl1_s),
+                },
+            ];
+            assert!(
+                !cached_reader
+                    .gather_batch_into_lanes(&planes, &[&[9], &[15]], &mut batch_lanes, 4)
+                    .unwrap()
+            );
+        }
+        assert_sums(&cached_stats);
+        assert_eq!(cached_stats.total_gathers(), 7);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            cached_stats.gather_disk_ns.load(Ordering::Relaxed),
+            disk_ns_after_batch_mixed
+        );
+
+        // Pre-lookup validation failures on Data::Cached must not record bogus cache gathers.
+        let cache_ns_before_invalid = cached_stats.gather_cache_ns.load(Ordering::Relaxed);
+        let mut oversized = vec![0u8; 17 * row_bytes];
+        assert!(
+            cached_reader
+                .gather_into_output(&planes, &[0; 17], &mut oversized)
+                .is_err()
+        );
+        let mut bad_w0 = vec![0u8; 10 * w_bytes];
+        let mut bad_s0 = vec![0u8; 10 * s_bytes];
+        let mut bad_w1 = vec![0u8; 10 * w_bytes];
+        let mut bad_s1 = vec![0u8; 10 * s_bytes];
+        {
+            let mut bad_lanes = [
+                reader::LaneOutput {
+                    weights: &mut bad_w0,
+                    scales: Some(&mut bad_s0),
+                },
+                reader::LaneOutput {
+                    weights: &mut bad_w1,
+                    scales: Some(&mut bad_s1),
+                },
+            ];
+            assert!(
+                cached_reader
+                    .gather_batch_into_lanes(&planes, &[&[0; 10], &[1; 10]], &mut bad_lanes, 99)
+                    .is_err()
+            );
+        }
+        assert_eq!(cached_stats.total_gathers(), 7);
+        assert_eq!(cached_stats.gathers_cache.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            cached_stats.gather_cache_ns.load(Ordering::Relaxed),
+            cache_ns_before_invalid
+        );
+
+        #[cfg(feature = "server")]
+        {
+            let mut rendered = String::new();
+            cached_stats.render(&mut rendered);
+            assert!(rendered.contains(&format!(
+                "flare_engram_gather_source_nanoseconds_total{{source=\"ram\"}} {}\n",
+                cached_stats.gather_ram_ns.load(Ordering::Relaxed)
+            )));
+            assert!(rendered.contains(&format!(
+                "flare_engram_gather_source_nanoseconds_total{{source=\"cache\"}} {}\n",
+                cached_stats.gather_cache_ns.load(Ordering::Relaxed)
+            )));
+            assert!(rendered.contains(&format!(
+                "flare_engram_gather_source_nanoseconds_total{{source=\"disk\"}} {}\n",
+                cached_stats.gather_disk_ns.load(Ordering::Relaxed)
+            )));
+            assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"ram\"} 0\n"));
+            assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"cache\"} 3\n"));
+            assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"disk\"} 1\n"));
+            assert!(rendered.contains("flare_engram_gather_outcomes_total{outcome=\"mixed\"} 3\n"));
+        }
+        drop(cached_reader);
+
+        // 3. Uncached disk table: padding-only (no disk read), real disk fetch, coalesced
+        //    multi-lane disk and padding-only batches, and I/O error accounting.
+        let disk_stats = Arc::new(Stats::default());
+        let mut disk_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            0,
+            16,
+            disk_stats.clone(),
+            1,
+            false,
+        )
+        .unwrap();
+        let mut pad_out = vec![0xffu8; 2 * row_bytes];
+        assert!(
+            !disk_reader
+                .gather_into_output(&planes, &[-1, -1], &mut pad_out)
+                .unwrap()
+        );
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 1);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 0);
+        assert_eq!(disk_stats.gather_disk_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(disk_stats.disk_reads.load(Ordering::Relaxed), 0);
+
+        assert!(
+            !disk_reader
+                .gather_into_output(&planes, &[3, 7], &mut out)
+                .unwrap()
+        );
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 1);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert!(disk_stats.gather_disk_ns.load(Ordering::Relaxed) > 0);
+        assert!(disk_stats.disk_reads.load(Ordering::Relaxed) > 0);
+
+        {
+            let mut batch_lanes = [
+                reader::LaneOutput {
+                    weights: &mut bl0_w,
+                    scales: Some(&mut bl0_s),
+                },
+                reader::LaneOutput {
+                    weights: &mut bl1_w,
+                    scales: Some(&mut bl1_s),
+                },
+            ];
+            assert!(
+                !disk_reader
+                    .gather_batch_into_lanes(&planes, &[&[3], &[7]], &mut batch_lanes, 5)
+                    .unwrap()
+            );
+            assert!(
+                !disk_reader
+                    .gather_batch_into_lanes(&planes, &[&[-1], &[-1]], &mut batch_lanes, 6)
+                    .unwrap()
+            );
+        }
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 3);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 3);
+
+        // Truncate backing file to trigger a real disk I/O failure; accounting must stay balanced.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        assert!(disk_reader.gather_into_output(&planes, &[3, 7], &mut out).is_err());
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 4);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 3);
+        assert_eq!(disk_stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(disk_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+
+        // Coalesced multi-lane disk I/O failure must record gather count and disk phase time too.
+        let disk_ns_before_batch_err = disk_stats.gather_disk_ns.load(Ordering::Relaxed);
+        let mut err_w0 = vec![0u8; w_bytes];
+        let mut err_s0 = vec![0u8; s_bytes];
+        let mut err_w1 = vec![0u8; w_bytes];
+        let mut err_s1 = vec![0u8; s_bytes];
+        {
+            let mut batch_lanes = [
+                reader::LaneOutput {
+                    weights: &mut err_w0,
+                    scales: Some(&mut err_s0),
+                },
+                reader::LaneOutput {
+                    weights: &mut err_w1,
+                    scales: Some(&mut err_s1),
+                },
+            ];
+            assert!(
+                disk_reader
+                    .gather_batch_into_lanes(&planes, &[&[3], &[7]], &mut batch_lanes, 7)
+                    .is_err()
+            );
+        }
+        assert_sums(&disk_stats);
+        assert_eq!(disk_stats.gathers_disk.load(Ordering::Relaxed), 6);
+        assert_eq!(disk_stats.gathers_ram.load(Ordering::Relaxed), 3);
+        assert_eq!(disk_stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(disk_stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert!(disk_stats.gather_disk_ns.load(Ordering::Relaxed) >= disk_ns_before_batch_err);
+    }
+
+    #[test]
+    fn multi_worker_disk_gather_records_wall_time_independently_of_worker_fanout() {
+
+        // 4 workers => lane_depth = 128 / 4 = 32; 48 block-separated reads force multi-lane fanout.
+        const BLOCK_ROWS: usize = 64;
+        const ROW_BYTES: usize = 64; // 64 rows * 64 B = 4096 B per block
+        const BLOCKS: usize = 96;
+        const TOTAL_ROWS: usize = BLOCKS * BLOCK_ROWS;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-fanout-breakdown-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let data = vec![0x42u8; TOTAL_ROWS * ROW_BYTES];
+        std::fs::write(&path, &data).unwrap();
+        let planes = Planes::single(Plane::single(0, 0, TOTAL_ROWS * ROW_BYTES, ROW_BYTES));
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let stats = Arc::new(Stats::default());
+        let mut reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            0,
+            64,
+            stats.clone(),
+            4,
+            false,
+        )
+        .unwrap();
+        // Stride by 2 blocks (8 KiB) so reads cannot coalesce across gaps, yielding 48 distinct reads.
+        let ids: Vec<i64> = (0..48).map(|i| (i * 2 * BLOCK_ROWS) as i64).collect();
+        let mut out = vec![0u8; ids.len() * ROW_BYTES];
+        assert!(!reader.gather_into_output(&planes, &ids, &mut out).unwrap());
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 48);
+        assert_eq!(stats.total_gathers(), 1);
+        assert_eq!(stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.gathers_ram.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.gathers_cache.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.gathers_mixed.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            stats.gather_disk_ns.load(Ordering::Relaxed),
+            stats.total_gather_ns()
+        );
+        assert!(stats.gather_disk_ns.load(Ordering::Relaxed) > 0);
+        assert_eq!(stats.gather_ram_ns.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.gather_cache_ns.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn deferred_row_cache_loads_scales_before_materialization_and_serves_cached_gathers() {
+        let rows = 64usize;
+        let w_row = 64usize;
+        let s_row = 16usize;
+        let row_bytes = w_row + s_row;
+        let w_total = rows * w_row;
+        let s_total = rows * s_row;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-deferred-cache-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let mut data = vec![0u8; w_total + s_total];
+        for r in 0..rows {
+            for b in 0..w_row {
+                data[r * w_row + b] = ((r * 31 + b + 3) & 0xff) as u8;
+            }
+            for b in 0..s_row {
+                data[w_total + r * s_row + b] = ((r * 17 + b + 11) & 0xff) as u8;
+            }
+        }
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::two(
+            Plane::single(0, 0, w_total, w_row),
+            Plane::single(0, w_total as u64, s_total, s_row),
+        );
+        let mk_index = || Index {
+            tables: (0..2)
+                .map(|i| Table {
+                    layer: i as u32,
+                    planes: planes.clone(),
+                    partition: None,
+                    heads: 2,
+                    per_rank: false,
+                    weights: format!("w{i}"),
+                    scales: Some(format!("s{i}")),
+                    hashes: format!("h{i}"),
+                    event: format!("e{i}"),
+                    request: None,
+                    prefetch: None,
+                })
+                .collect(),
+        };
+        let cache_budget = 256 * 1024u64;
+        let immediate = Shared::load_readers_with_progress_cancel(
+            mk_index(),
+            std::slice::from_ref(&file),
+            8,
+            Storage::Disk,
+            cache_budget,
+            false,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let expected_capacity = immediate.stats.capacity_rows.load(Ordering::Relaxed);
+        let expected_cache_bytes = immediate.stats.cache_bytes.load(Ordering::Relaxed);
+        assert!(expected_capacity > 0);
+        assert!(expected_cache_bytes > 0);
+
+        let deferred = Shared::load_readers_with_progress_cancel(
+            mk_index(),
+            std::slice::from_ref(&file),
+            8,
+            Storage::Disk,
+            cache_budget,
+            true,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // Resident scales are loaded before cache sizing, while RowCache allocation is deferred.
+        let expected_resident_scales =
+            (2 * planes.scales.as_ref().unwrap().resident_bytes().unwrap()) as u64;
+        assert_eq!(
+            deferred.stats.resident_scale_bytes.load(Ordering::Relaxed),
+            expected_resident_scales
+        );
+        assert_eq!(
+            deferred.stats.resident_scale_bytes.load(Ordering::Relaxed),
+            immediate.stats.resident_scale_bytes.load(Ordering::Relaxed)
+        );
+        assert_eq!(deferred.stats.capacity_rows.load(Ordering::Relaxed), 0);
+        assert_eq!(deferred.stats.cache_bytes.load(Ordering::Relaxed), 0);
+
+        assert!(deferred.has_deferred_caches());
+        let deferred = deferred.materialize_deferred_caches().unwrap();
+        assert!(!deferred.has_deferred_caches());
+        assert_eq!(
+            deferred.stats.capacity_rows.load(Ordering::Relaxed),
+            expected_capacity
+        );
+        assert_eq!(
+            deferred.stats.cache_bytes.load(Ordering::Relaxed),
+            expected_cache_bytes
+        );
+        // Repeated materialization is a no-op.
+        let mut deferred = deferred.materialize_deferred_caches().unwrap();
+        assert_eq!(
+            deferred.stats.capacity_rows.load(Ordering::Relaxed),
+            expected_capacity
+        );
+        assert_eq!(
+            deferred.stats.cache_bytes.load(Ordering::Relaxed),
+            expected_cache_bytes
+        );
+
+        // Verify both materialized tables serve misses from disk and subsequent hits from cache.
+        let ids = [3i64, 19, 42, 3];
+        let mut expected = vec![0u8; ids.len() * row_bytes];
+        for (slot, &id) in ids.iter().enumerate() {
+            let row = id as usize;
+            expected[slot * w_row..(slot + 1) * w_row]
+                .copy_from_slice(&data[row * w_row..(row + 1) * w_row]);
+            expected[ids.len() * w_row + slot * s_row..ids.len() * w_row + (slot + 1) * s_row]
+                .copy_from_slice(&data[w_total + row * s_row..w_total + (row + 1) * s_row]);
+        }
+        for reader in &mut deferred.readers {
+            let mut out = vec![0u8; ids.len() * row_bytes];
+            assert!(reader.gather_into_output(&planes, &ids, &mut out).unwrap());
+            assert_eq!(out, expected);
+            reader.commit_misses();
+
+            out.fill(0);
+            assert!(!reader.gather_into_output(&planes, &ids, &mut out).unwrap());
+            assert_eq!(out, expected);
+        }
+        assert_eq!(deferred.stats.gathers_disk.load(Ordering::Relaxed), 2);
+        assert_eq!(deferred.stats.gathers_cache.load(Ordering::Relaxed), 2);
+        assert_eq!(deferred.stats.misses.load(Ordering::Relaxed), 6);
+        assert_eq!(deferred.stats.hits.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn into_cached_rejects_ram_already_cached_and_zero_budget_readers() {
+        let rows = 32usize;
+        let row_bytes = 64usize;
+        let total = rows * row_bytes;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-into-cached-errors-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        std::fs::write(&path, vec![0x5au8; total]).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes = Planes::single(Plane::single(0, 0, total, row_bytes));
+
+        let ram_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            true,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        assert!(ram_reader.into_cached(&planes, 64 * 1024, 8).is_err());
+
+        let cached_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            64 * 1024,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        assert!(cached_reader.into_cached(&planes, 64 * 1024, 8).is_err());
+
+        let disk_reader = reader::Reader::from_files(
+            std::slice::from_ref(&file),
+            &planes,
+            false,
+            0,
+            8,
+            Arc::new(Stats::default()),
+            1,
+            false,
+        )
+        .unwrap();
+        assert!(disk_reader.into_cached(&planes, 0, 8).is_err());
+    }
+
+    #[test]
+    fn hybrid_storage_promotes_earliest_layers_to_ram_and_caches_remaining_disk_tables() {
+        let small_rows = 64usize;
+        let large_rows = 4096usize;
+        let w_row = 64usize;
+        let s_row = 16usize;
+        let row_bytes = w_row + s_row;
+        let small_w = small_rows * w_row;
+        let small_s = small_rows * s_row;
+        let large_w = large_rows * w_row;
+        let large_s = large_rows * s_row;
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-hybrid-storage-{}.bin",
+            std::process::id()
+        ));
+        let _cleanup = TempFile(path.clone());
+        let mut data = vec![0u8; large_w + large_s];
+        for r in 0..large_rows {
+            for b in 0..w_row {
+                data[r * w_row + b] = ((r * 29 + b + 5) & 0xff) as u8;
+            }
+            for b in 0..s_row {
+                data[large_w + r * s_row + b] = ((r * 13 + b + 7) & 0xff) as u8;
+            }
+        }
+        std::fs::write(&path, &data).unwrap();
+        let file = Arc::new(crate::os::direct_file(&path, false).unwrap());
+        let planes_small = Planes::two(
+            Plane::single(0, 0, small_w, w_row),
+            Plane::single(0, large_w as u64, small_s, s_row),
+        );
+        let planes_large = Planes::two(
+            Plane::single(0, 0, large_w, w_row),
+            Plane::single(0, large_w as u64, large_s, s_row),
+        );
+        // Deliberately list layer 14 before layer 1 so ascending-layer promotion is exercised.
+        let index = Index {
+            tables: vec![
+                Table {
+                    layer: 14,
+                    planes: planes_large.clone(),
+                    partition: None,
+                    heads: 2,
+                    per_rank: false,
+                    weights: "w0".into(),
+                    scales: Some("s0".into()),
+                    hashes: "h0".into(),
+                    event: "e0".into(),
+                    request: None,
+                    prefetch: None,
+                },
+                Table {
+                    layer: 1,
+                    planes: planes_small.clone(),
+                    partition: None,
+                    heads: 2,
+                    per_rank: false,
+                    weights: "w1".into(),
+                    scales: Some("s1".into()),
+                    hashes: "h1".into(),
+                    event: "e1".into(),
+                    request: None,
+                    prefetch: None,
+                },
+            ],
+        };
+        let small_res = planes_small.weights.resident_bytes().unwrap() as u64;
+        // Budget fits layer 1 weights plus 128 KiB leftover row cache (smaller than layer 14's 256 KiB).
+        let budget = small_res + 128 * 1024;
+        let plans = plan_table_storage(&index.tables, 8, Storage::Hybrid, budget, true).unwrap();
+        assert!(!plans[0].resident, "later layer 14 should remain on disk");
+        assert!(plans[1].resident, "earlier layer 1 should promote to RAM");
+        assert_eq!(plans[0].cache_bytes, 128 * 1024);
+        assert_eq!(plans[1].cache_bytes, 0);
+
+        // Regression test: a nonzero post-promotion leftover smaller than CachedReader's minimum
+        // workspace + 1 four-row set must clamp to uncached disk (`cache_bytes == 0`) rather than
+        // failing startup inside `CachedReader::new` / `materialize_deferred_caches`.
+        let tiny_leftover = small_res + 1024;
+        let clamped_plans =
+            plan_table_storage(&index.tables, 8, Storage::Hybrid, tiny_leftover, true).unwrap();
+        assert!(clamped_plans[1].resident);
+        assert!(!clamped_plans[0].resident);
+        assert_eq!(clamped_plans[0].cache_bytes, 0);
+        let prepared_clamped = Shared::load_readers_with_progress_cancel(
+            index.clone(),
+            std::slice::from_ref(&file),
+            8,
+            Storage::Hybrid,
+            tiny_leftover,
+            true,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!prepared_clamped.has_deferred_caches());
+        let prepared_clamped = prepared_clamped.materialize_deferred_caches().unwrap();
+        assert!(!prepared_clamped.readers[0].has_row_cache());
+        assert!(!prepared_clamped.readers[1].has_row_cache());
+
+        // When no table promotes (`budget < small_res`), an intentionally tiny budget still fails
+        // explicitly rather than silently dropping the cache.
+        let tiny_unpromoted = Shared::load_readers_with_progress_cancel(
+            index.clone(),
+            std::slice::from_ref(&file),
+            8,
+            Storage::Hybrid,
+            1024,
+            false,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(tiny_unpromoted.is_err());
+
+        let prepared = Shared::load_readers_with_progress_cancel(
+            index,
+            std::slice::from_ref(&file),
+            8,
+            Storage::Hybrid,
+            budget,
+            true,
+            1,
+            2,
+            true,
+            ThpAdvice::Default,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(prepared.has_deferred_caches());
+        let mut prepared = prepared.materialize_deferred_caches().unwrap();
+        assert!(!prepared.has_deferred_caches());
+        // Promoted RAM table skips advisory prefetch; cached disk table retains row cache.
+        assert!(!prepared.readers[1].has_row_cache());
+        assert!(prepared.readers[0].has_row_cache());
+        let mut index_with_prefetch = (*prepared.index).clone();
+        index_with_prefetch.tables[0].prefetch = Some(("p0".into(), 64));
+        index_with_prefetch.tables[1].prefetch = Some(("p1".into(), 64));
+        assert_eq!(
+            prefetch_queue_bytes_filtered(&index_with_prefetch, 2, Some(&plans)).unwrap(),
+            64 * std::mem::size_of::<i64>() as u64,
+            "prefetch queue budget must exclude RAM-promoted tables"
+        );
+
+        let ids = [2i64, 17, 41, 2];
+        let mut expected = vec![0u8; ids.len() * row_bytes];
+        for (slot, &id) in ids.iter().enumerate() {
+            let row = id as usize;
+            expected[slot * w_row..(slot + 1) * w_row]
+                .copy_from_slice(&data[row * w_row..(row + 1) * w_row]);
+            expected[ids.len() * w_row + slot * s_row..ids.len() * w_row + (slot + 1) * s_row]
+                .copy_from_slice(&data[large_w + row * s_row..large_w + (row + 1) * s_row]);
+        }
+
+        // Layer 1 (index 1) is RAM-resident: zero misses, served from RAM.
+        let mut out_ram = vec![0u8; ids.len() * row_bytes];
+        assert!(
+            !prepared.readers[1]
+                .gather_into_output(&planes_small, &ids, &mut out_ram)
+                .unwrap()
+        );
+        assert_eq!(out_ram, expected);
+        assert_eq!(prepared.stats.gathers_ram.load(Ordering::Relaxed), 1);
+        assert_eq!(prepared.stats.gathers_disk.load(Ordering::Relaxed), 0);
+
+        // Layer 14 (index 0) is disk-backed with row cache: misses first, hits second.
+        let mut out_disk = vec![0u8; ids.len() * row_bytes];
+        assert!(
+            prepared.readers[0]
+                .gather_into_output(&planes_large, &ids, &mut out_disk)
+                .unwrap()
+        );
+        assert_eq!(out_disk, expected);
+        prepared.readers[0].commit_misses();
+        out_disk.fill(0);
+        assert!(
+            !prepared.readers[0]
+                .gather_into_output(&planes_large, &ids, &mut out_disk)
+                .unwrap()
+        );
+        assert_eq!(out_disk, expected);
+        assert_eq!(prepared.stats.gathers_disk.load(Ordering::Relaxed), 1);
+        assert_eq!(prepared.stats.gathers_cache.load(Ordering::Relaxed), 1);
     }
 }

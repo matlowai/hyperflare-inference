@@ -662,3 +662,79 @@ def test_single_file_carrier_overlay_works_under_remote_source_peer_rank(tmp_pat
         if client is not None:
             client.close()
         root.close()
+
+
+def test_create_memfd_uses_os_memfd_create_when_available():
+    from ignition.preparation import remote_weights
+
+    calls = []
+    def fake_memfd_create(name, flags):
+        calls.append((name, flags))
+        return 42
+
+    with (
+        mock.patch.object(remote_weights.os, "memfd_create", fake_memfd_create, create=True),
+        mock.patch.object(remote_weights.os, "MFD_CLOEXEC", 1, create=True),
+        mock.patch.object(remote_weights.ctypes, "CDLL", side_effect=AssertionError("unexpected libc fallback")),
+    ):
+        assert remote_weights._create_memfd("flare-checkpoint-read") == 42
+    assert calls == [("flare-checkpoint-read", 1)]
+
+
+def test_create_memfd_falls_back_to_libc_when_os_omits_memfd_create():
+    import errno
+    from ignition.preparation import remote_weights
+
+    with (
+        mock.patch.object(remote_weights.os, "memfd_create", None, create=True),
+        mock.patch.object(remote_weights.os, "MFD_CLOEXEC", None, create=True),
+    ):
+        fd = remote_weights._create_memfd("flare-checkpoint-read")
+        read_fd = None
+        direct_fd = None
+        try:
+            assert fd >= 0
+            assert not os.get_inheritable(fd)
+            payload = bytes(range(256)) * 16
+            os.ftruncate(fd, len(payload))
+            assert os.pwrite(fd, payload, 0) == len(payload)
+            read_fd = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_CLOEXEC)
+            assert os.pread(read_fd, len(payload), 0) == payload
+            direct_fd = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+            assert not os.get_inheritable(direct_fd)
+        finally:
+            if direct_fd is not None:
+                os.close(direct_fd)
+            if read_fd is not None:
+                os.close(read_fd)
+            os.close(fd)
+
+        with pytest.raises(OSError) as overlong:
+            remote_weights._create_memfd("a" * 300)
+        assert overlong.value.errno == errno.EINVAL
+
+        with mock.patch.object(remote_weights.ctypes, "CDLL", return_value=SimpleNamespace()):
+            with pytest.raises(OSError) as missing:
+                remote_weights._create_memfd("flare-checkpoint-read")
+            assert missing.value.errno == errno.ENOSYS
+
+
+def test_remote_weight_session_closes_super_when_memfd_creation_fails(tmp_path):
+    import errno
+    from ignition.preparation import remote_weights
+
+    closed = []
+    with connected(tmp_path) as (client, _, _), client.activate():
+        manifest = inspect_indexed_checkpoint(client.snapshot)
+        with (
+            mock.patch.object(remote_weights.DirectWeightSession, "__init__", return_value=None),
+            mock.patch.object(remote_weights.DirectWeightSession, "_close", lambda self: closed.append(True)),
+            mock.patch.object(
+                remote_weights,
+                "_create_memfd",
+                side_effect=OSError(errno.ENOSYS, "unavailable"),
+            ),
+        ):
+            with pytest.raises(OSError, match="unavailable"):
+                remote_weights.RemoteWeightSession(client, manifest, device=0)
+    assert closed == [True]

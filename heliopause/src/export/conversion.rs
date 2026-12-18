@@ -144,6 +144,7 @@ fn export_payload_combine(
             sources.iter().map(std::path::PathBuf::from).collect();
         let publisher = request.publisher()?;
         let destination = Path::new(&destination);
+        let progress = helios_core::startup::StartupProgress::stderr_rows();
         // Packed output is published to native staging then converted by the
         // shared keyless container writer; Python never touches the tree.
         let published = if form == "packed" {
@@ -153,27 +154,33 @@ fn export_payload_combine(
                 .prefix(".flare-packed-")
                 .tempdir_in(parent)?;
             let directory = staging.path().join("core");
-            let published = conversion::combine(&conversion::CombineRequest {
-                sources: &source_paths,
-                output: &directory,
-                publishers: &publishers,
-                accepted: &accepted,
-                target_accepted: &target_accepted,
-                target_publisher: None,
-                key: publisher.signing_key(),
-            })?;
-            conversion::pack(&published.directory, destination)?;
+            let published = conversion::combine_with(
+                &conversion::CombineRequest {
+                    sources: &source_paths,
+                    output: &directory,
+                    publishers: &publishers,
+                    accepted: &accepted,
+                    target_accepted: &target_accepted,
+                    target_publisher: None,
+                    key: publisher.signing_key(),
+                },
+                &progress,
+            )?;
+            conversion::pack_with(&published.directory, destination, None, &progress)?;
             published
         } else {
-            conversion::combine(&conversion::CombineRequest {
-                sources: &source_paths,
-                output: destination,
-                publishers: &publishers,
-                accepted: &accepted,
-                target_accepted: &target_accepted,
-                target_publisher: None,
-                key: publisher.signing_key(),
-            })?
+            conversion::combine_with(
+                &conversion::CombineRequest {
+                    sources: &source_paths,
+                    output: destination,
+                    publishers: &publishers,
+                    accepted: &accepted,
+                    target_accepted: &target_accepted,
+                    target_publisher: None,
+                    key: publisher.signing_key(),
+                },
+                &progress,
+            )?
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
             serde_json::json!({
@@ -263,7 +270,7 @@ fn export_payload_assemble(
 /// multi-deployment directory core, packing shared and shard atoms into
 /// bounded group companions without emitting derivations.
 #[pyfunction]
-#[pyo3(signature = (sources, destination, publisher, profiles, accepted, target_accepted, fail_on_divergence=false))]
+#[pyo3(signature = (sources, destination, publisher, profiles, accepted, target_accepted, fail_on_divergence=false, exclude_deployments=None))]
 fn export_payload_assemble_lcm(
     py: Python<'_>,
     sources: Vec<String>,
@@ -273,16 +280,18 @@ fn export_payload_assemble_lcm(
     accepted: String,
     target_accepted: String,
     fail_on_divergence: bool,
+    exclude_deployments: Option<Vec<(usize, String)>>,
 ) -> PyResult<String> {
     let request: PublisherRequest =
         serde_json::from_str(&publisher).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let publishers =
         payload_publishers(&profiles).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let exclusions = exclude_deployments.unwrap_or_default();
     py.detach(|| {
         let source_paths: Vec<std::path::PathBuf> =
             sources.iter().map(std::path::PathBuf::from).collect();
         let publisher = request.publisher()?;
-        let report = super::lcm_atoms::assemble_lcm_deployments(
+        let report = super::lcm_atoms::assemble_lcm_deployments_excluding(
             &super::lcm_atoms::LcmAssembleRequest {
                 sources: &source_paths,
                 output: Path::new(&destination),
@@ -292,6 +301,7 @@ fn export_payload_assemble_lcm(
                 key: publisher.signing_key(),
                 fail_on_divergence,
             },
+            &exclusions,
         )?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(serde_json::to_string(&report)?)
     })
@@ -517,7 +527,8 @@ fn export_payload_edit(
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-/// Re-sign one payload core under a fresh identity, recompressing executables.
+/// Re-sign one payload core under a fresh identity, authenticating executables
+/// without recompression.
 #[pyfunction]
 fn export_payload_promote(
     py: Python<'_>,
@@ -540,7 +551,8 @@ fn export_payload_promote(
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
     py.detach(|| {
         let publisher = request.publisher()?;
-        let published = helios_core::core::conversion::promote(
+        let progress = helios_core::startup::StartupProgress::stderr_rows();
+        let published = helios_core::core::conversion::promote_with(
             Path::new(&source),
             Path::new(&destination),
             &publishers,
@@ -548,6 +560,7 @@ fn export_payload_promote(
             &target_accepted,
             target_publisher.as_ref(),
             publisher.signing_key(),
+            &progress,
         )?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
             serde_json::json!({
@@ -646,10 +659,7 @@ fn convert_cache_at(
     // through commit, so same-minute conversions receive numeric suffixes rather
     // than racing a caller-chosen entry string.
     let staging = root.stage_named(&model, &candidate)?;
-    let mut plan = root.plan_acquisition(
-        core_source,
-        &helios_core::core::derivation::Limits::default(),
-    )?;
+    let mut plan = root.plan_acquisition(core_source)?;
     if adopt_source {
         plan = plan.adopt_companions();
     }

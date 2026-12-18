@@ -83,6 +83,25 @@ pub(super) fn serving_contract(
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
     validate_core_parameter_declarations(contract)?;
+    if let Some(bounds) = contract.iteration_bounds.as_ref() {
+        let parsed = crate::model::contract::IterationBounds {
+            default_steps: bounds.default_steps,
+            min_steps: bounds.min_steps,
+            max_steps: bounds.max_steps,
+        };
+        parsed
+            .validate()
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    for graph in &contract.graphs {
+        for output in &graph.outputs {
+            if output.buffer.is_empty() {
+                return Err(invalid("graph output binding requires a nonempty buffer name"));
+            }
+            crate::model::contract::OutputKind::try_from(output.kind)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+    }
     let mut value = serde_json::to_value(value).map_err(|e| invalid(e.to_string()))?;
     value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     Ok(value)
@@ -148,11 +167,24 @@ fn sampling_ranges(value: wire::SamplingRanges) -> Result<crate::model::Sampling
     })
 }
 
+#[cfg(test)]
 pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_json::Value> {
-    wire::PromptEncoder::try_from(value.prompt_encoder)
+    frontend_settings_for(value, false)
+}
+
+pub(super) fn frontend_settings_for(
+    value: wire::FrontendSettings,
+    diffusion: bool,
+) -> Result<serde_json::Value> {
+    let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
         .map_err(|_| invalid("unsupported prompt encoder"))?;
+    if !diffusion && encoder == wire::PromptEncoder::PromptRawText {
+        return Err(invalid(
+            "raw text prompt encoding is only supported for diffusion models",
+        ));
+    }
     let tokens = required(value.tokenizer, "tokenizer settings")?;
-    if value.eos_token_ids.is_empty()
+    if (!diffusion && value.eos_token_ids.is_empty())
         || value.eos_token_ids.len() > 8
         || value
             .eos_token_ids
@@ -161,9 +193,11 @@ pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_j
             .len()
             != value.eos_token_ids.len()
     {
-        return Err(invalid(
-            "EOS token IDs must be one through eight distinct values",
-        ));
+        return Err(invalid(if diffusion {
+            "EOS token IDs must be at most eight distinct values"
+        } else {
+            "EOS token IDs must be one through eight distinct values"
+        }));
     }
     let tokenizer = serde_json::json!({
         "bos_token": tokens.bos_token, "eos_token": tokens.eos_token, "unk_token": tokens.unk_token,
@@ -189,6 +223,20 @@ pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_j
                     "patch_size": config.patch_size, "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
                     "image_mean": config.image_mean, "image_std": config.image_std,
                     "image_token": config.image_token, "start_token": config.start_token, "end_token": config.end_token,
+                }}),
+                Profile::AreaBudget(config) => serde_json::json!({"area_budget": {
+                    "patch_size": config.patch_size, "pooling_kernel_size": config.pooling_kernel_size,
+                    "max_soft_tokens": config.max_soft_tokens,
+                }}),
+                Profile::MaxSidePatchMerge(config) => serde_json::json!({"max_side_patch_merge": {
+                    "patch_size": config.patch_size,
+                    "spatial_merge_size": config.spatial_merge_size,
+                    "max_image_size": config.max_image_size,
+                    "image_mean": config.image_mean,
+                    "image_std": config.image_std,
+                    "image_token": config.image_token,
+                    "image_break_token": config.image_break_token,
+                    "image_end_token": config.image_end_token,
                 }}),
                 Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
                     "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
@@ -288,6 +336,18 @@ pub(super) fn node(value: wire::Node) -> Result<Node> {
         },
         Operation::Empty(_) => Node::Empty,
         Operation::EventWait(value) => Node::EventWait { event: value.event },
+        Operation::BatchMemOp(value) => Node::BatchMemOp {
+            ops: convert(value.ops, |entry| {
+                let address = entry.address.map(reference).transpose()?;
+                super::format::validate_batch_mem_op_entry(
+                    entry.operation,
+                    address,
+                    entry.value,
+                    entry.flags,
+                )
+            })?,
+            flags: value.flags,
+        },
     })
 }
 
@@ -301,6 +361,91 @@ fn normalize_execution(execution: &mut Option<wire::Execution>) -> Result<()> {
                     .ok_or_else(|| invalid("rectangular speculative capacity overflow"))?;
             }
         }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_grammar_delivery(core: &Core, execution: &wire::Execution) -> Result<()> {
+    let Some(gd) = execution.grammar_delivery.as_ref() else {
+        if execution.graphs.iter().any(|graph| graph.grammar_delivery) {
+            return Err(invalid(
+                "graph declares grammar_delivery without Execution.grammar_delivery",
+            ));
+        }
+        return Ok(());
+    };
+    let req_cap = size(execution.max_active)?
+        .checked_next_power_of_two()
+        .ok_or_else(|| invalid("execution max_active overflow"))?;
+    let completion_cap =
+        crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
+    let desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: gd.mailbox_buffer.clone(),
+        row_mask_index_buffer: gd.row_mask_index_buffer.clone(),
+        masks_buffer: gd.masks_buffer.clone(),
+        ready_event: gd.ready_event.clone(),
+        max_packed_rows: gd.max_packed_rows as usize,
+        mask_words: gd.mask_words as usize,
+        commit_token_capacity: gd.commit_token_capacity as usize,
+        readiness_interval: gd.readiness_interval.map(|v| v as usize),
+    };
+    desc.validate(req_cap, completion_cap)
+        .map_err(|error| invalid(error.to_string()))?;
+    if !core.events.contains(&gd.ready_event) {
+        return Err(invalid(
+            "grammar delivery ready_event must be declared in core events",
+        ));
+    }
+    let mailbox_buf = execution
+        .buffers
+        .iter()
+        .find(|b| b.name == gd.mailbox_buffer)
+        .ok_or_else(|| invalid("grammar delivery mailbox_buffer is not registered"))?;
+    let mailbox_ref = mailbox_buf
+        .reference
+        .as_ref()
+        .ok_or_else(|| invalid("grammar delivery mailbox_buffer lacks allocation reference"))?;
+    let mailbox_alloc = core
+        .allocations
+        .iter()
+        .find(|a| a.name == mailbox_ref.allocation && matches!(a.memory, Memory::MappedHost))
+        .ok_or_else(|| {
+            invalid("grammar delivery mailbox_buffer must reside in a mapped host allocation")
+        })?;
+    let mailbox_required =
+        crate::grammar_delivery::mailbox_bytes(req_cap, desc.commit_token_capacity)
+            .ok_or_else(|| invalid("grammar delivery mailbox size overflow"))?;
+    if mailbox_buf.dtype != "int64"
+        || size(mailbox_buf.nbytes)? < mailbox_required
+        || size(mailbox_ref.offset)?
+            .checked_add(size(mailbox_buf.nbytes)?)
+            .is_none_or(|end| end > mailbox_alloc.nbytes)
+    {
+        return Err(invalid(
+            "grammar delivery mailbox_buffer must be int64 in mapped host storage covering request capacity",
+        ));
+    }
+    let rmi_buf = execution
+        .buffers
+        .iter()
+        .find(|b| b.name == gd.row_mask_index_buffer)
+        .ok_or_else(|| invalid("grammar delivery row_mask_index_buffer is not registered"))?;
+    if rmi_buf.dtype != "int32" || rmi_buf.shape != [gd.max_packed_rows as u64] {
+        return Err(invalid(
+            "grammar delivery row_mask_index_buffer must be int32[max_packed_rows]",
+        ));
+    }
+    let masks_buf = execution
+        .buffers
+        .iter()
+        .find(|b| b.name == gd.masks_buffer)
+        .ok_or_else(|| invalid("grammar delivery masks_buffer is not registered"))?;
+    if masks_buf.dtype != "int32"
+        || masks_buf.shape != [gd.max_packed_rows as u64, gd.mask_words as u64]
+    {
+        return Err(invalid(
+            "grammar delivery masks_buffer must be int32[max_packed_rows, mask_words]",
+        ));
     }
     Ok(())
 }
@@ -971,6 +1116,55 @@ mod tests {
     }
 
     #[test]
+    fn serialized_area_budget_profile_selects_only_image_preparation() {
+        // Field 11 adds the area-budget profile without changing any preceding profile tag.
+        let encoded = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            image: Some(wire::ImageSettings {
+                profile: Some(wire::image_settings::Profile::AreaBudget(
+                    wire::AreaBudgetImageSettings {
+                        patch_size: 16,
+                        pooling_kernel_size: 3,
+                        max_soft_tokens: 280,
+                    },
+                )),
+            }),
+            eos_token_ids: vec![1],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let decoded = wire::FrontendSettings::decode(encoded.as_slice()).unwrap();
+        let json = frontend_settings(decoded).unwrap();
+        assert_eq!(
+            json["image"],
+            serde_json::json!({"area_budget": {
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "max_soft_tokens": 280,
+            }})
+        );
+        assert_eq!(json["prompt_encoder"], 0);
+        #[cfg(feature = "server")]
+        {
+            let frontend: crate::frontend::FrontendSettings = serde_json::from_value(json).unwrap();
+            let settings = frontend.image.unwrap();
+            assert_eq!(
+                settings.preparation_kind(),
+                crate::model::contract::ImagePreparationKind::AreaBudget
+            );
+            let processor = crate::frontend::images::ImageProcessor::load(
+                settings,
+                crate::frontend::images::ImageLimits {
+                    patches_per_feature: 9,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(processor.geometry(672, 672).unwrap().tokens, 256);
+        }
+    }
+
+    #[test]
     fn prompt_encoder_round_trip_preserves_explicit_image_token_and_rejects_unknown_encoder() {
         for encoder in [1, 2, 3] {
             let value = wire::FrontendSettings {
@@ -1237,6 +1431,156 @@ mod tests {
         }
     }
 
+    #[test]
+    fn grammar_delivery_protobuf_roundtrips_and_validates_memory_and_graph_contract() {
+        use super::super::format::{Allocation, Context, Core, Memory};
+        let gd = wire::GrammarDelivery {
+            mailbox_buffer: "grammar_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 16,
+            mask_words: 8,
+            commit_token_capacity: 8,
+            readiness_interval: Some(0),
+        };
+        let exec = wire::Execution {
+            abi_version: 6,
+            max_active: 4,
+            grammar_delivery: Some(gd.clone()),
+            graphs: vec![wire::ExecutionGraph {
+                name: "spec".into(),
+                kind: "speculative".into(),
+                grammar_delivery: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let restored = wire::Execution::decode(exec.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored.grammar_delivery, Some(gd));
+        assert!(restored.graphs[0].grammar_delivery);
+
+        let mb_bytes = crate::grammar_delivery::mailbox_bytes(4, 8).unwrap();
+        let make = |mailbox_memory: Memory, with_gd: bool, graph_gd: bool| -> (Core, wire::Execution) {
+            let execution = wire::Execution {
+                abi_version: 6,
+                completion_token_capacity: 8,
+                max_active: 4,
+                input_frame_bytes: 16,
+                buffers: vec![
+                    wire::Buffer {
+                        name: "grammar_mailbox".into(),
+                        reference: Some(wire::Reference {
+                            allocation: "mb_alloc".into(),
+                            offset: 0,
+                        }),
+                        nbytes: mb_bytes as u64,
+                        dtype: "int64".into(),
+                        shape: vec![(mb_bytes / 8) as u64],
+                        strides: vec![1],
+                    },
+                    wire::Buffer {
+                        name: "grammar_row_mask_index".into(),
+                        reference: Some(wire::Reference {
+                            allocation: "dev_alloc".into(),
+                            offset: 0,
+                        }),
+                        nbytes: 16 * 4,
+                        dtype: "int32".into(),
+                        shape: vec![16],
+                        strides: vec![1],
+                    },
+                    wire::Buffer {
+                        name: "grammar_masks".into(),
+                        reference: Some(wire::Reference {
+                            allocation: "dev_alloc".into(),
+                            offset: 128,
+                        }),
+                        nbytes: 16 * 8 * 4,
+                        dtype: "int32".into(),
+                        shape: vec![16, 8],
+                        strides: vec![8, 1],
+                    },
+                ],
+                graphs: vec![wire::ExecutionGraph {
+                    name: "spec".into(),
+                    kind: "speculative".into(),
+                    sampling_mode: "general".into(),
+                    batch_capacity: 2,
+                    token_capacity: 8,
+                    packed_token_capacity: 16,
+                    draft_tokens: Some(7),
+                    verify_tokens: Some(8),
+                    draft_source: 1,
+                    grammar_delivery: graph_gd,
+                    ..Default::default()
+                }],
+                grammar_delivery: with_gd.then(|| wire::GrammarDelivery {
+                    mailbox_buffer: "grammar_mailbox".into(),
+                    row_mask_index_buffer: "grammar_row_mask_index".into(),
+                    masks_buffer: "grammar_masks".into(),
+                    ready_event: "grammar_ready".into(),
+                    max_packed_rows: 16,
+                    mask_words: 8,
+                    commit_token_capacity: 8,
+                    readiness_interval: None,
+                }),
+                ..Default::default()
+            };
+            let core = Core {
+                resources: std::collections::HashMap::new(),
+                architecture: [12, 0],
+                allocations: vec![
+                    Allocation {
+                        name: "mb_alloc".into(),
+                        nbytes: mb_bytes,
+                        alignment: 64,
+                        file: None,
+                        data_spans: vec![],
+                        sources: vec![],
+                        relocations: vec![],
+                        address: None,
+                        memory: mailbox_memory,
+                        sizing: None,
+                    },
+                    Allocation {
+                        name: "dev_alloc".into(),
+                        nbytes: 4096,
+                        alignment: 64,
+                        file: None,
+                        data_spans: vec![],
+                        sources: vec![],
+                        relocations: vec![],
+                        address: None,
+                        memory: Memory::Device,
+                        sizing: None,
+                    },
+                ],
+                modules: vec![],
+                functions: vec![],
+                graphs: vec![],
+                reservations: vec![],
+                execution: Some(execution.clone()),
+                context: Context {
+                    limits: vec![],
+                    cache: 0,
+                    flags: 0,
+                },
+                events: vec!["grammar_ready".into()],
+                external_extents: vec![],
+                strided_initializers: vec![],
+            };
+            (core, execution)
+        };
+
+        let (c_ok, e_ok) = make(Memory::MappedHost, true, true);
+        assert!(validate_grammar_delivery(&c_ok, &e_ok).is_ok());
+        let (c_dev, e_dev) = make(Memory::Device, true, true);
+        assert!(validate_grammar_delivery(&c_dev, &e_dev).is_err());
+        let (c_missing, e_missing) = make(Memory::MappedHost, false, true);
+        assert!(validate_grammar_delivery(&c_missing, &e_missing).is_err());
+    }
+
     #[cfg(feature = "server")]
     #[test]
     fn serialized_tag_parsers_keep_existing_ids_defaults_and_serving_behavior() {
@@ -1340,6 +1684,37 @@ mod tests {
         .unwrap();
         assert_eq!(tagged.open, "<ctrl3>");
         assert_eq!(tagged.close, "<ctrl4>");
+        assert!(tagged.args_marker.is_empty());
+        assert!(tagged.call_id_marker.is_empty());
+
+        // Existing JSON contracts without args_marker/call_id_marker still deserialize into wire::ToolParser.
+        let legacy_json: wire::ToolParser = serde_json::from_value(serde_json::json!({
+            "kind": 1,
+            "wrapping_newlines": 0,
+            "tag_separator": ""
+        }))
+        .unwrap();
+        assert_eq!(legacy_json.kind, 1);
+        assert!(legacy_json.open.is_empty() && legacy_json.args_marker.is_empty() && legacy_json.call_id_marker.is_empty());
+
+        // DelimitedArgsJson JSON round-trips through wire::ToolParser and protobuf wire encoding.
+        let delimited_json: wire::ToolParser = serde_json::from_value(serde_json::json!({
+            "kind": 10,
+            "wrapping_newlines": 0,
+            "tag_separator": "",
+            "open": "[TOOL_CALLS]",
+            "args_marker": "[ARGS]",
+            "call_id_marker": "[CALL_ID]"
+        }))
+        .unwrap();
+        let encoded = delimited_json.encode_to_vec();
+        let decoded = wire::ToolParser::decode(encoded.as_slice()).unwrap();
+        assert_eq!(ToolParserKind::try_from(decoded.kind).unwrap(), ToolParserKind::DelimitedArgsJson);
+        assert_eq!(decoded.open, "[TOOL_CALLS]");
+        assert!(decoded.close.is_empty());
+        assert_eq!(decoded.args_marker, "[ARGS]");
+        assert_eq!(decoded.call_id_marker, "[CALL_ID]");
+
         assert!(ToolParserKind::try_from(wire::ToolParser::decode(&[][..]).unwrap().kind).is_err());
         let syntax: FrontendContract = serde_json::from_value(
             serde_json::to_value(wire::FrontendContract {
@@ -2320,5 +2695,196 @@ mod payload_tests {
         ))
         .unwrap();
         assert!(core.validate_node(&invalid_clamp).is_err());
+    }
+
+    #[test]
+    fn diffusion_frontend_and_optional_sampling_preserve_text_core_strictness() {
+        let raw_frontend = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            eos_token_ids: vec![],
+            prompt_encoder: wire::PromptEncoder::PromptRawText as i32,
+            ..Default::default()
+        };
+        // Text cores still reject PromptRawText and empty eos_token_ids.
+        assert!(frontend_settings(raw_frontend.clone()).is_err());
+        assert!(frontend_settings_for(
+            wire::FrontendSettings {
+                tokenizer: Some(wire::TokenizerSettings::default()),
+                eos_token_ids: vec![],
+                prompt_encoder: wire::PromptEncoder::PromptJinja as i32,
+                ..Default::default()
+            },
+            false,
+        ).is_err());
+        // Diffusion cores accept PromptRawText and empty eos_token_ids.
+        let decoded = frontend_settings_for(raw_frontend, true).unwrap();
+        assert_eq!(decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
+        assert_eq!(decoded["eos_token_ids"], serde_json::json!([]));
+
+        // Schema deployment validation allows absent sampling_defaults only for diffusion-only deployments.
+        let core_body = payload::CoreBody {
+            sampling_defaults: None,
+            ..Default::default()
+        };
+        let rank_commitment = payload::RankCommitment {
+            rank: 0,
+            body_digest: vec![0x11; 32],
+        };
+        let text_dep = payload::DeploymentBody {
+            deployment_id: "dep-sm120".into(),
+            architecture: vec![12, 0],
+            ranks: vec![rank_commitment],
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(crate::core::schema::validate_deployment(&core_body, &text_dep, &mut catalog).is_err());
+
+        // Stray iteration_bounds without diffusion graphs still classifies as Text and requires sampling_defaults.
+        let mut stray_bounds_dep = text_dep.clone();
+        stray_bounds_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .iteration_bounds = Some(wire::IterationBounds {
+            default_steps: 20,
+            min_steps: 4,
+            max_steps: 50,
+        });
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&stray_bounds_dep),
+            crate::core::schema::ContractMode::Text
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(
+            crate::core::schema::validate_deployment(&core_body, &stray_bounds_dep, &mut catalog)
+                .is_err()
+        );
+
+        let mut diffusion_dep = stray_bounds_dep.clone();
+        diffusion_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs = vec![wire::GraphContract {
+            graph: "encode_b1".into(),
+            kind: wire::GraphOperation::DiffusionEncode as i32,
+            ..Default::default()
+        }];
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&diffusion_dep),
+            crate::core::schema::ContractMode::DiffusionOnly
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        crate::core::schema::validate_deployment(&core_body, &diffusion_dep, &mut catalog).unwrap();
+
+        // Omni deployments (both diffusion and text graphs) still require sampling_defaults.
+        let mut omni_dep = diffusion_dep;
+        omni_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs
+            .push(wire::GraphContract {
+                graph: "decode_b1".into(),
+                kind: wire::GraphOperation::Decode as i32,
+                ..Default::default()
+            });
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&omni_dep),
+            crate::core::schema::ContractMode::Omni
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(crate::core::schema::validate_deployment(&core_body, &omni_dep, &mut catalog).is_err());
+    }
+
+    #[test]
+    fn diffusion_vision_value_sources_round_trip_through_protobuf() {
+        use prost::Message as _;
+
+        let graph = wire::GraphContract {
+            graph: "encode_b1".into(),
+            kind: wire::GraphOperation::DiffusionEncode as i32,
+            inputs: vec![
+                wire::ValueBinding {
+                    buffer: "prefill_positions".into(),
+                    source: wire::ValueSource::PromptPosition as i32,
+                    indexing: wire::InputIndexing::PackedToken as i32,
+                    ..Default::default()
+                },
+                wire::ValueBinding {
+                    buffer: "vision_token_indices".into(),
+                    source: wire::ValueSource::ImageFeatureIndex as i32,
+                    indexing: wire::InputIndexing::PackedToken as i32,
+                    padding: -1,
+                    ..Default::default()
+                },
+                wire::ValueBinding {
+                    buffer: "vision_feature_slot".into(),
+                    source: wire::ValueSource::ImageFeatureSlot as i32,
+                    indexing: wire::InputIndexing::Scalar as i32,
+                    padding: -1,
+                    ..Default::default()
+                },
+            ],
+            state_rows_per_request: 1,
+            ..Default::default()
+        };
+        let restored = wire::GraphContract::decode(graph.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored, graph);
+        assert_eq!(restored.inputs[0].source, 10);
+        assert_eq!(restored.inputs[1].source, 11);
+        assert_eq!(restored.inputs[2].source, 38);
+        assert_eq!(wire::ValueSource::DiffusionStepIndex as i32, 44);
+        assert_eq!(wire::ValueSource::DiffusionStepCount as i32, 45);
+        assert_eq!(wire::ValueSource::ImageWidth as i32, 46);
+        assert_eq!(wire::ValueSource::ImageHeight as i32, 47);
+        assert_eq!(wire::ValueSource::VideoFrames as i32, 48);
+        assert_eq!(wire::ValueSource::LanguageIndex as i32, 49);
+        assert_eq!(wire::ValueSource::AudioTensor as i32, 50);
+        assert_eq!(wire::ValueSource::AudioFeatureSlot as i32, 51);
+        assert_eq!(wire::ValueSource::AudioLength as i32, 52);
+        assert_eq!(wire::GraphOperation::AudioEncode as i32, 18);
+        assert_eq!(crate::model::contract::ValueSource::DiffusionStepIndex as i32, 44);
+        assert_eq!(crate::model::contract::ValueSource::DiffusionStepCount as i32, 45);
+        assert_eq!(crate::model::contract::ValueSource::ImageWidth as i32, 46);
+        assert_eq!(crate::model::contract::ValueSource::ImageHeight as i32, 47);
+        assert_eq!(crate::model::contract::ValueSource::VideoFrames as i32, 48);
+        assert_eq!(crate::model::contract::ValueSource::LanguageIndex as i32, 49);
+        assert_eq!(crate::model::contract::ValueSource::AudioTensor as i32, 50);
+        assert_eq!(crate::model::contract::ValueSource::AudioFeatureSlot as i32, 51);
+        assert_eq!(crate::model::contract::ValueSource::AudioLength as i32, 52);
+        assert_eq!(crate::model::contract::GraphOperation::AudioEncode as i32, 18);
+        assert_eq!(wire::OutputKind::VideoNv12U8 as i32, 9);
+        assert_eq!(crate::model::contract::OutputKind::VideoNv12U8 as i32, 9);
+        let contract: crate::model::contract::GraphContract =
+            serde_json::from_value(serde_json::to_value(restored).unwrap()).unwrap();
+        assert_eq!(
+            contract.inputs[0].source,
+            crate::model::contract::ValueSource::PromptPosition
+        );
+        assert_eq!(
+            contract.inputs[1].source,
+            crate::model::contract::ValueSource::ImageFeatureIndex
+        );
+        assert_eq!(
+            contract.inputs[2].source,
+            crate::model::contract::ValueSource::ImageFeatureSlot
+        );
     }
 }

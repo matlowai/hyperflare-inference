@@ -449,6 +449,60 @@ fn checkpoint_hints_are_dropped_by_operations_that_return_part_of_a_string() {
         let expression = format!("messages[0].content.{expression}").replace(".[", "[");
         assert_eq!(hints("a", &expression), 0, "{expression}");
     }
+    for expression in ["messages[0].content|first", "messages[0].content|last"] {
+        assert_eq!(hints("a", expression), 0, "{expression}");
+    }
+}
+
+#[test]
+fn block_hints_survive_mapping_get_and_sequence_first_last_before_string_ops() {
+    let context = json!({
+        "messages": [{
+            "content": [
+                {"type": "text", "text": "  history  "},
+                {"type": "text", "text": "tail"}
+            ]
+        }]
+    });
+    for (source, expected_text, expected_marks) in [
+        // Gemma-4 accumulation pattern: dict.get('text') | default('') concatenated onto a namespace string.
+        (
+            "{% set ns = namespace(s='') %}{% for part in messages[0].content %}{% set ns.s = ns.s + (part.get('text') | default('')) %}{% endfor %}{{ ns.s }}",
+            "  history  tail",
+            vec![Mark::Hint("  history  ".len())],
+        ),
+        (
+            "{{ (messages[0].content[0].get('text', '') | trim) ~ messages[0].content[1].get('text', '') }}",
+            "historytail",
+            vec![Mark::Hint("history".len())],
+        ),
+        (
+            "{{ messages[0].content[0].get('text', '') | replace('his', 'HIS') }}{{ messages[0].content[1].get('text', '') }}",
+            "  HIStory  tail",
+            vec![Mark::Hint("  HIStory  ".len())],
+        ),
+        (
+            "{{ messages[0].content[0].get('missing', 'fallback') ~ messages[0].content[1].get('text', '') }}",
+            "fallbacktail",
+            vec![],
+        ),
+    ] {
+        let rendered = CompiledTemplate::compile(source)
+            .unwrap()
+            .render(context.as_object().unwrap(), &[(0, 1)])
+            .unwrap();
+        assert_eq!(rendered.text, expected_text, "{source}");
+        assert_eq!(rendered.marks, expected_marks, "{source}");
+    }
+    let string_parts = json!({"messages": [{"content": "  history  "}]});
+    let from_values = CompiledTemplate::compile(
+        "{{ (messages[0].values() | first | trim) ~ '!' }}",
+    )
+    .unwrap()
+    .render(string_parts.as_object().unwrap(), &[(0, 1)])
+    .unwrap();
+    assert_eq!(from_values.text, "history!");
+    assert_eq!(from_values.marks, vec![Mark::Hint("history".len())]);
 }
 
 #[test]
@@ -840,4 +894,70 @@ fn prepared_context(marker: &str, serialized: bool) -> Json {
         {"role":"user","content":[{"type":"text","text":marker}]}],
         "tools":tools,"documents":[{"title":marker,"text":marker}],
         "bos_token":"<s>","eos_token":"</s>","add_generation_prompt":true,"preserve_thinking":true})
+}
+
+#[test]
+fn string_format_supports_positional_keyword_escapes_and_provenance() {
+    let context = json!({"tag": ":opensource", "user": "alice", "n": 42});
+    for (source, expected) in [
+        ("{{ '<think{}>'.format(tag) }}", "<think:opensource>"),
+        ("{{ '{1}-{0}'.format('a', 'b') }}", "b-a"),
+        ("{{ '{name}:{count}'.format(name=user, count=n) }}", "alice:42"),
+        ("{{ '{{literal}} {}'.format(tag) }}", "{literal} :opensource"),
+        ("{{ '{} {}'.format('x', 'y') }}", "x y"),
+    ] {
+        let compiled = CompiledTemplate::compile(source).unwrap();
+        let rendered = compiled.render(context.as_object().unwrap(), &[]).unwrap();
+        assert_eq!(rendered.text, expected, "{source}");
+    }
+    for bad in [
+        "{{ '{} {}'.format('only_one') }}",
+        "{{ '{0} {}'.format('a', 'b') }}",
+        "{{ '{} {0}'.format('a', 'b') }}",
+        "{{ '{missing}'.format(x=1) }}",
+        "{{ '{unclosed'.format(1) }}",
+        "{{ 'stray}'.format() }}",
+        "{{ '{:d}'.format(1) }}",
+        "{{ '{!r}'.format('x') }}",
+        "{{ '{+0}'.format('x') }}",
+        "{{ '{a.b}'.format(a={'b': 1}) }}",
+        "{{ '{0[0]}'.format(['x']) }}",
+    ] {
+        let compiled = CompiledTemplate::compile(bad).unwrap();
+        assert!(compiled.render(context.as_object().unwrap(), &[]).is_err(), "{bad}");
+    }
+    // Template literal parts remain non-ordinary while request-supplied arguments stay ordinary.
+    let compiled = CompiledTemplate::compile(
+        "{%- set HYTK = ':opensource' -%}{{ '<think{}>'.format(HYTK) }}{{ '[{}]'.format(user) }}",
+    )
+    .unwrap();
+    let rendered = compiled.render(context.as_object().unwrap(), &[]).unwrap();
+    assert_eq!(rendered.text, "<think:opensource>[alice]");
+    let think_end = "<think:opensource>".len();
+    assert!(!crate::frontend::overlaps_ordinary(&rendered.ordinary, 0, think_end));
+    let alice_start = rendered.text.find("alice").unwrap();
+    assert!(crate::frontend::within_ordinary(&rendered.ordinary, alice_start, alice_start + 5));
+    assert!(!crate::frontend::overlaps_ordinary(&rendered.ordinary, think_end, think_end + 1));
+
+    // Receiver formatting drops receiver checkpoint hints (matching split/strip), while whole
+    // substituted message arguments keep their checkpoint hints (matching concatenation).
+    let hinted_ctx = json!({"messages":[{"content":"a{}b"}]});
+    let receiver_formatted = CompiledTemplate::compile("{{ messages[0].content.format('x') }}")
+        .unwrap()
+        .render(hinted_ctx.as_object().unwrap(), &[(0, 1)])
+        .unwrap();
+    assert_eq!(receiver_formatted.text, "axb");
+    assert_eq!(
+        receiver_formatted.marks.iter().filter(|m| matches!(m, Mark::Hint(_))).count(),
+        0
+    );
+    let arg_formatted = CompiledTemplate::compile("{{ '<u:{}>'.format(messages[0].content) }}")
+        .unwrap()
+        .render(hinted_ctx.as_object().unwrap(), &[(0, 1)])
+        .unwrap();
+    assert_eq!(arg_formatted.text, "<u:a{}b>");
+    assert_eq!(
+        arg_formatted.marks.iter().filter(|m| matches!(m, Mark::Hint(_))).count(),
+        1
+    );
 }

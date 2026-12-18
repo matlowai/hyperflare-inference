@@ -417,6 +417,9 @@ impl Container {
     pub fn format(&self) -> &str {
         &self.format
     }
+    pub(crate) fn data_start(&self) -> u64 {
+        self.data_start
+    }
     pub fn data_len(&self) -> u64 {
         self.data_len
     }
@@ -684,6 +687,17 @@ pub(crate) fn companion_prefix(nbytes: u64) -> Result<Vec<u8>> {
     Ok(prefix)
 }
 
+/// Read-only inode state captured by an in-process full payload SHA-256 verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreverifiedInode {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: i64,
+    pub(crate) ctime_sec: i64,
+    pub(crate) ctime_nsec: i64,
+}
+
 /// Hard-link the file under `payload` to `to` when that file is exactly the
 /// deterministic companion wrapper of the payload, then verify the linked file
 /// against `id`. Returns false, creating no file, when the file is not that
@@ -692,6 +706,22 @@ pub(crate) fn companion_prefix(nbytes: u64) -> Result<Vec<u8>> {
 /// is removed and the error returned; `label` names the payload in errors.
 #[cfg(target_os = "linux")]
 pub(crate) fn link_companion(payload: &Slice, id: PayloadId, to: &Path, label: &str) -> Result<bool> {
+    link_companion_verified(payload, id, to, label, None)
+}
+
+/// Hard-link `payload` to `to` like [`link_companion`]. When `preverified` matches the
+/// read-only single-link staged inode before `linkat` (including `ctime`, which cannot be forged
+/// across `chmod`/writes without privilege) and the read-only 2-link inode after `linkat` (same
+/// `(dev, ino, mtime, mtime_nsec)`, canonical header, and length), the redundant second full
+/// SHA-256 pass is skipped; any deviation falls back to hashing.
+#[cfg(target_os = "linux")]
+pub(crate) fn link_companion_verified(
+    payload: &Slice,
+    id: PayloadId,
+    to: &Path,
+    label: &str,
+    preverified: Option<PreverifiedInode>,
+) -> Result<bool> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::io::AsRawFd;
@@ -764,23 +794,215 @@ pub(crate) fn link_companion(payload: &Slice, id: PayloadId, to: &Path, label: &
         if header != prefix || linked_metadata.len() != wrapper_len {
             return Err(invalid("linked companion is not the payload wrapper"));
         }
-        let slice = Slice::new(Arc::new(linked), prefix.len() as u64, nbytes)?;
-        if slice.digest()? != id {
-            return Err(invalid(format!(
-                "payload {label} bytes do not match the assigned identity"
-            )));
+        let skip_rehash = preverified.is_some_and(|expected| {
+            metadata.nlink() == 1
+                && (metadata.mode() & 0o222) == 0
+                && metadata.dev() == expected.dev
+                && metadata.ino() == expected.ino
+                && metadata.mtime() == expected.mtime_sec
+                && metadata.mtime_nsec() == expected.mtime_nsec
+                && metadata.ctime() == expected.ctime_sec
+                && metadata.ctime_nsec() == expected.ctime_nsec
+                && linked_metadata.nlink() == 2
+                && (linked_metadata.mode() & 0o222) == 0
+                && linked_metadata.dev() == expected.dev
+                && linked_metadata.ino() == expected.ino
+                && linked_metadata.mtime() == expected.mtime_sec
+                && linked_metadata.mtime_nsec() == expected.mtime_nsec
+        });
+        if !skip_rehash {
+            let slice = Slice::new(Arc::new(linked), prefix.len() as u64, nbytes)?;
+            if slice.digest()? != id {
+                return Err(invalid(format!(
+                    "payload {label} bytes do not match the assigned identity"
+                )));
+            }
         }
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(to);
+        let _ = super::cache::remove_file(to);
     }
     result.map(|()| true)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn link_companion(_payload: &Slice, _id: PayloadId, _to: &Path, _label: &str) -> Result<bool> {
+pub(crate) fn link_companion(
+    _payload: &Slice,
+    _id: PayloadId,
+    _to: &Path,
+    _label: &str,
+) -> Result<bool> {
     Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn link_companion_verified(
+    _payload: &Slice,
+    _id: PayloadId,
+    _to: &Path,
+    _label: &str,
+    _preverified: Option<PreverifiedInode>,
+) -> Result<bool> {
+    Ok(false)
+}
+
+pub(crate) fn verify_companion(
+    slice: &Slice,
+    id: PayloadId,
+    label: &str,
+    progress: Option<&crate::core::progress::AcquisitionProgress>,
+) -> Result<()> {
+    if slice.digest_with(progress)? != id {
+        return Err(invalid(format!(
+            "payload {label} bytes do not match the assigned identity {id} (payload digest mismatch)"
+        )));
+    }
+    Ok(())
+}
+
+/// Hardlink the pinned payload and validate its file identity and wrapper.
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn link_companion_wrapper(payload: &Slice, to: &Path) -> Result<Option<Slice>> {
+    link_companion_wrapper_with(payload, to, link_open_file)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn link_companion_wrapper_with(
+    payload: &Slice,
+    to: &Path,
+    link: impl FnOnce(&File, &Path) -> io::Result<()>,
+) -> Result<Option<Slice>> {
+    let length = payload.len();
+    let prefix = companion_prefix(length)?;
+    let source = payload.file();
+    let metadata = source
+        .metadata()
+        .map_err(|e| io("inspect payload source", e))?;
+    let wrapper_len = prefix.len() as u64 + length;
+    if payload.offset() != prefix.len() as u64
+        || !metadata.is_file()
+        || metadata.len() != wrapper_len
+    {
+        return Ok(None);
+    }
+    let Some(identity) = file_identity(source) else {
+        return Ok(None);
+    };
+    let mut header = vec![0u8; prefix.len()];
+    FileReadAt::read_exact_at(&**source, &mut header, 0)
+        .map_err(|e| io("read payload wrapper", e))?;
+    if header != prefix {
+        return Ok(None);
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io("create payload directory", e))?;
+    }
+    match link(source, to) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(io("link companion", error));
+        }
+        Err(_) => return Ok(None),
+    }
+    let result = (|| -> Result<Option<Slice>> {
+        let linked = File::open(to).map_err(|e| io("open linked companion", e))?;
+        if file_identity(&linked) != Some(identity) {
+            // Windows opens the link by name. If that name was replaced after
+            // resolving it, the original source handle is still safe to copy.
+            #[cfg(windows)]
+            return Ok(None);
+            #[cfg(not(windows))]
+            return Err(invalid("linked companion is not the payload source file"));
+        }
+        FileReadAt::read_exact_at(&linked, &mut header, 0)
+            .map_err(|e| io("read linked companion", e))?;
+        if header != prefix
+            || linked
+                .metadata()
+                .map_err(|e| io("inspect linked companion", e))?
+                .len()
+                != wrapper_len
+        {
+            return Err(invalid("linked companion is not the payload wrapper"));
+        }
+        Slice::new(Arc::new(linked), prefix.len() as u64, length).map(Some)
+    })();
+    match result {
+        Ok(None) => {
+            super::cache::remove_file(to).map_err(|e| io("unlink stale companion", e))?;
+            Ok(None)
+        }
+        Err(error) => {
+            let _ = super::cache::remove_file(to);
+            Err(error)
+        }
+        linked => linked,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn link_open_file(source: &File, destination: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let source = CString::new(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: Both arguments are live NUL-terminated paths.
+    let status = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::AT_SYMLINK_FOLLOW,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn link_open_file(source: &File, destination: &Path) -> io::Result<()> {
+    // Windows takes a path for the link. The caller checks the new link against
+    // the still-open source handle before verifying or sealing the inode.
+    let source = opened_path(source).map_err(|error| io::Error::other(error.to_string()))?;
+    fs::hard_link(source, destination)
+}
+
+#[cfg(unix)]
+pub(crate) fn file_identity(file: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+pub(crate) fn file_identity(file: &File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The handle is live and information is a writable output buffer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut information) } == 0 {
+        return None;
+    }
+    let index =
+        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+    Some((u64::from(information.dwVolumeSerialNumber), index))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn file_identity(_file: &File) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub(crate) fn link_companion_wrapper(_payload: &Slice, _to: &Path) -> Result<Option<Slice>> {
+    Ok(None)
 }
 
 fn write_source<W: Write>(
@@ -1327,6 +1549,42 @@ pub fn write_payload_companion_with(
     Ok(())
 }
 
+/// Write one payload slice as a canonical companion at `relative`, computing
+/// the SHA-256 digest of the payload bytes in the same streaming pass.
+pub fn write_payload_companion_and_digest(
+    root: &Path,
+    relative: &str,
+    payload: &Slice,
+) -> Result<PayloadId> {
+    validate_relative_path(relative)?;
+    let (_, mut file) = create_relative(root, relative)?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    {
+        let mut reader = |offset: u64, buffer: &mut [u8]| -> Result<()> {
+            payload.read_at(offset, buffer)?;
+            hasher.update(buffer);
+            Ok(())
+        };
+        let mut writer = Writer::new(&mut file, PAYLOAD_FORMAT)?;
+        writer.add(
+            COMPANION_TENSOR,
+            payload.len(),
+            Source::Reader(Box::new(&mut reader)),
+        )?;
+        writer.finish()?;
+    }
+    file.sync_all()
+        .map_err(|e| io("sync core companion", e))?;
+    #[cfg(not(windows))]
+    crate::os::release_page_cache(&file);
+    let digest = hasher.finish();
+    let raw: [u8; 32] = digest
+        .as_ref()
+        .try_into()
+        .map_err(|_| invalid("sha256 digest length"))?;
+    Ok(PayloadId::from_bytes(raw))
+}
+
 /// Write one payload slice as a canonical companion at `relative`.
 pub fn write_payload_companion(root: &Path, relative: &str, payload: &Slice) -> Result<()> {
     write_payload_companion_with(root, relative, payload, &mut |_| {})
@@ -1485,6 +1743,34 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn companion_link_refuses_another_inode_with_identical_bytes() {
+        let root = Scratch::new("replacement-link");
+        let original = root.join("original");
+        let replacement = root.join("replacement");
+        let staged = root.join("staged");
+        let bytes = b"payload";
+        let mut wrapper = companion_prefix(bytes.len() as u64).unwrap();
+        wrapper.extend_from_slice(bytes);
+        fs::write(&original, &wrapper).unwrap();
+        fs::write(&replacement, &wrapper).unwrap();
+        let slice = Container::open(&original)
+            .unwrap()
+            .tensor(COMPANION_TENSOR)
+            .unwrap();
+        let result = link_companion_wrapper_with(&slice, &staged, |_, destination| {
+            fs::hard_link(&replacement, destination)
+        });
+        #[cfg(windows)]
+        assert!(result.unwrap().is_none());
+        #[cfg(not(windows))]
+        assert!(result.is_err());
+        assert!(!staged.exists());
+        assert_eq!(slice.digest().unwrap(), PayloadId::of(bytes));
+    }
+
     struct Scratch(PathBuf);
     impl Scratch {
         fn new(tag: &str) -> Self {

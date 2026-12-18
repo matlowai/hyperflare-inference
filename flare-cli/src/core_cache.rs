@@ -4,21 +4,105 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Shared native cache of executables and rank core files, under `~/.cache/flare`.
+//! Local transfer staging and executable cache helpers for Orbit and peer rank transfers.
 //!
-//! Executables live in `bin/` under their SHA-256 names and run only from there. Core files
-//! live in `cores/<directory>/<filename>`: one directory per core and rank, holding each
-//! file at its logical length with only the transferred byte ranges written, so a rank's copy is
-//! a sparse file. Content-addressed payloads arrive whole and are hardlinked from `blobs/`,
-//! so core directories share their immutable bytes. Entries are pinned by transferring
-//! sessions and running groups; core eviction preserves the reusable blob store.
+//! Executables live in `bin/` under their SHA-256 names and run only from there. Temporary Orbit
+//! core transfers stage under `<cache>/staging/orbit/cores/<directory>/<filename>` before
+//! publication into `helios::core::cache::Root` (`models/` and `blobs/`), which owns persistent
+//! core storage and peer serving reuse. Entries are pinned by active transfers and running groups;
+//! eviction preserves managed Helios cache directories and reaps orphaned `.partial` files.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+static PARTIAL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+
+fn process_nonce() -> u64 {
+    *PROCESS_NONCE.get_or_init(|| {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u128(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        hasher.finish()
+    })
+}
+
+fn partial_target_name(name: &str) -> Option<&str> {
+    let body = name.strip_prefix('.')?.strip_suffix(".partial")?;
+    if body.is_empty() {
+        return None;
+    }
+    // New format: `.{target}.{pid}.{16-hex-nonce}.{seq}.partial`
+    if let Some((prefix_seq, seq)) = body.rsplit_once('.')
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && let Some((prefix_nonce, nonce)) = prefix_seq.rsplit_once('.')
+        && nonce.len() == 16
+        && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some((target, pid)) = prefix_nonce.rsplit_once('.')
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && component_valid(target)
+    {
+        return Some(target);
+    }
+    // Previous format: `.{target}.{pid}.{seq}.partial`
+    if let Some((prefix_seq, seq)) = body.rsplit_once('.')
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && let Some((target, pid)) = prefix_seq.rsplit_once('.')
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && component_valid(target)
+    {
+        return Some(target);
+    }
+    // Legacy format: `.{target}.partial`
+    component_valid(body).then_some(body)
+}
+
+fn reap_stale_binary_partials(directory: &Path, target_name: &str) {
+    let current_prefix = format!(
+        ".{target_name}.{}.{:016x}.",
+        std::process::id(),
+        process_nonce()
+    );
+    let target_prefix = format!(".{target_name}.");
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(&target_prefix) || !name.ends_with(".partial") {
+            continue;
+        }
+        if name.starts_with(&current_prefix) {
+            continue;
+        }
+        if partial_target_name(name) == Some(target_name)
+            && fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
 
 use sha2::{Digest, Sha256};
 
@@ -164,7 +248,7 @@ fn component_valid(part: &str) -> bool {
         && !part.contains("..")
         && part
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
 }
 
 /// A cache entry path: `bin/NAME` or `cores/DIRECTORY/FILENAME`, with no traversal.
@@ -246,7 +330,20 @@ pub fn evict(directory: &Path, pins: &Pins) -> Result<Vec<PathBuf>, Failure> {
         let hidden = name.is_none_or(|name| name.starts_with('.'));
         let managed = name
             .is_some_and(|name| flare_helios::core::cache::ROOT_DIRECTORIES.contains(&name));
-        if !hidden && !managed && !pins.contains_key(&path) {
+        if hidden {
+            if let Some(target) = name.and_then(partial_target_name) {
+                let target_path = directory.join(target);
+                if !pins.contains_key(&target_path)
+                    && fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file())
+                    && let Some(_lease) = Lease::evict(&target_path)?
+                {
+                    fs::remove_file(&path)?;
+                    removed.push(path);
+                }
+            }
+            continue;
+        }
+        if !managed && !pins.contains_key(&path) {
             let Some(_lease) = Lease::evict(&path)? else {
                 continue;
             };
@@ -281,6 +378,25 @@ pub fn have(cache: &Path, kind: &str, name: &str, size: u64) -> Result<Option<Pa
     Ok(fs::symlink_metadata(&path)
         .is_ok_and(|m| m.is_file() && m.len() == size)
         .then_some(path))
+}
+
+/// True when `name` is a content-addressed (digest-named) core payload whose partial transfers
+/// require a protocol-7 agent advertising `Hello.sparse_transfer`.
+pub(crate) fn is_content_addressed_name(name: &str) -> bool {
+    blob_name(name).is_some()
+}
+
+/// True when the ranges cover every byte in `0..size`, including adjacent full-coverage ranges.
+pub(crate) fn is_whole_file(size: u64, ranges: &[(u64, u64)]) -> bool {
+    let mut end = 0;
+    for &(offset, count) in ranges {
+        if offset != end {
+            return false;
+        }
+        let Some(next) = offset.checked_add(count) else { return false };
+        end = next;
+    }
+    end == size
 }
 
 fn blob_name(name: &str) -> Option<&str> {
@@ -329,7 +445,9 @@ pub fn range_bytes(ranges: &[(u64, u64)]) -> u64 {
 }
 
 /// Store `ranges` of an entry of `size` bytes, read in order from `source`, as `kind`/`name`.
-/// Bytes outside the ranges stay holes. An executable must hash to its name.
+/// Bytes outside the ranges stay holes. An executable must hash to its name. Callers storing
+/// `"binary"` entries must hold [`Lease::write`] on the target unit because publication reaps
+/// stale other-process `.partial` files for that target.
 pub fn store(
     cache: &Path,
     kind: &str,
@@ -338,8 +456,25 @@ pub fn store(
     ranges: &[(u64, u64)],
     source: &mut dyn Read,
 ) -> Result<PathBuf, Failure> {
-    store_entry(cache, kind, name, size, ranges, |partial| {
-        store_partial(partial, kind, name, size, ranges, source)
+    store_entry(cache, kind, name, size, ranges, false, |partial| {
+        store_partial(partial, kind, name, size, ranges, false, source)
+    })
+}
+
+/// Store `ranges` of a core file. When `allow_sparse` is `true` (packed primary or sliced
+/// multi-tensor external container) and `ranges` is partial, skip whole-file content-blob digest
+/// enforcement and do not link the sparse file into `blobs/`; whole transfers and non-sparse
+/// companion blobs still enforce whole-transfer and SHA-256 digest validation.
+pub fn store_core(
+    cache: &Path,
+    name: &str,
+    size: u64,
+    ranges: &[(u64, u64)],
+    allow_sparse: bool,
+    source: &mut dyn Read,
+) -> Result<PathBuf, Failure> {
+    store_entry(cache, "core", name, size, ranges, allow_sparse, |partial| {
+        store_partial(partial, "core", name, size, ranges, allow_sparse, source)
     })
 }
 
@@ -369,92 +504,129 @@ fn split_ranges(ranges: &[(u64, u64)], streams: usize) -> Vec<Vec<(u64, u64)>> {
     parts
 }
 
-/// Fetch disjoint ranges on independent connections, then publish the complete cache entry.
-/// Each worker holds at most 1 MiB of file data; all workers drain before cleanup or publication.
-pub fn store_parallel<R: Read>(
-    cache: &Path,
+/// Write disjoint `ranges` of a file of `size` bytes directly to `output_path` across
+/// `streams` concurrent workers, syncing and releasing page cache on completion.
+///
+/// Each worker buffers at most 1 MiB and all workers drain before returning on error. When
+/// `expected_file_blob` is `Some("<64-hex>.safetensors")`, hashes the complete assembled file
+/// against the digest and seals it read-only (`0o444`) before returning.
+pub(crate) fn write_ranges_parallel<R: Read>(
+    output_path: &Path,
     name: &str,
     size: u64,
     ranges: &[(u64, u64)],
+    expected_file_blob: Option<&str>,
     streams: usize,
     source: impl Fn(usize, &[(u64, u64)]) -> Result<R, Failure> + Sync,
-) -> Result<PathBuf, Failure> {
+) -> Result<(), Failure> {
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     if !(1..=64).contains(&streams) {
         return Err("transfer streams must be in 1..=64".into());
     }
-    store_entry(cache, "core", name, size, ranges, |partial| {
-        let output = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(partial)?;
-        output.set_len(size)?;
-        let parts = split_ranges(ranges, streams);
-        let failed = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let workers = parts
-                .iter()
-                .enumerate()
-                .map(|(index, part)| {
-                    let source = &source;
-                    let output = &output;
-                    let failed = &failed;
-                    scope.spawn(move || {
-                        let result = (|| -> Result<(), Failure> {
-                            let mut reader = source(index, part)?;
-                            let mut buffer = vec![0; 1 << 20];
-                            for &(mut offset, mut count) in part {
-                                while count > 0 {
-                                    if failed.load(Ordering::Relaxed) {
-                                        return Ok(()); // Another worker's error prevents publication.
-                                    }
-                                    let take = count.min(buffer.len() as u64) as usize;
-                                    reader.read_exact(&mut buffer[..take])?;
-                                    output.write_all_at(&buffer[..take], offset)?;
-                                    offset += take as u64;
-                                    count -= take as u64;
+    validate_ranges(size, ranges)?;
+    let output = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(output_path)?;
+    output.set_len(size)?;
+    let parts = split_ranges(ranges, streams);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let workers = parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                let source = &source;
+                let output = &output;
+                let failed = &failed;
+                scope.spawn(move || {
+                    let result = (|| -> Result<(), Failure> {
+                        let mut reader = source(index, part)?;
+                        let mut buffer = vec![0; 1 << 20];
+                        for &(mut offset, mut count) in part {
+                            while count > 0 {
+                                if failed.load(Ordering::Relaxed) {
+                                    return Ok(()); // Another worker's error prevents publication.
                                 }
+                                let take = count.min(buffer.len() as u64) as usize;
+                                reader.read_exact(&mut buffer[..take])?;
+                                output.write_all_at(&buffer[..take], offset)?;
+                                offset += take as u64;
+                                count -= take as u64;
                             }
-                            Ok(())
-                        })();
-                        if result.is_err() {
-                            failed.store(true, Ordering::Relaxed);
                         }
-                        result
-                    })
+                        Ok(())
+                    })();
+                    if result.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    result
                 })
-                .collect::<Vec<_>>();
-            let mut result = Ok(());
-            for worker in workers {
-                let joined = worker
-                    .join()
-                    .unwrap_or_else(|_| Err("transfer worker panicked".into()));
-                if joined.is_err() {
-                    failed.store(true, Ordering::Relaxed);
-                    result = joined;
-                }
+            })
+            .collect::<Vec<_>>();
+        let mut result = Ok(());
+        for worker in workers {
+            let joined = worker
+                .join()
+                .unwrap_or_else(|_| Err("transfer worker panicked".into()));
+            if joined.is_err() {
+                failed.store(true, Ordering::Relaxed);
+                result = joined;
             }
-            result
-        })?;
-        output.sync_all()?;
-        if let Some(blob) = blob_name(name) {
-            // Parallel writes cannot update one ordered digest. Hash the assembled file before
-            // it can enter the shared immutable blob store, including on a cache collision.
-            let mut digest = Sha256::new();
-            std::io::copy(&mut &output, &mut digest)?;
-            if format!("{}.safetensors", hex(&digest.finalize())) != blob {
-                flare_helios::release_page_cache(&output);
-                return Err(format!("{name}: payload digest mismatch").into());
-            }
-            output.set_permissions(fs::Permissions::from_mode(0o444))?;
         }
-        flare_helios::release_page_cache(&output);
-        Ok(())
+        result
+    })?;
+    output.sync_all()?;
+    if let Some(blob) = expected_file_blob {
+        // Parallel writes cannot update one ordered digest. Hash the assembled file before
+        // it can enter the shared immutable blob store, including on a cache collision.
+        let mut digest = Sha256::new();
+        std::io::copy(&mut &output, &mut digest)?;
+        if format!("{}.safetensors", hex(&digest.finalize())) != blob {
+            flare_helios::release_page_cache(&output);
+            return Err(format!("{name}: payload digest mismatch").into());
+        }
+        output.set_permissions(fs::Permissions::from_mode(0o444))?;
+    }
+    flare_helios::release_page_cache(&output);
+    Ok(())
+}
+
+/// Fetch disjoint ranges on independent connections, then publish the cache entry.
+/// Each worker holds at most 1 MiB of file data; all workers drain before cleanup or publication.
+/// Parallel variant of [`store_core`] that distinguishes sparse containers (`allow_sparse = true`)
+/// from whole content-addressed companion blobs.
+pub fn store_core_parallel<R: Read>(
+    cache: &Path,
+    name: &str,
+    size: u64,
+    ranges: &[(u64, u64)],
+    allow_sparse: bool,
+    streams: usize,
+    source: impl Fn(usize, &[(u64, u64)]) -> Result<R, Failure> + Sync,
+) -> Result<PathBuf, Failure> {
+    if !(1..=64).contains(&streams) {
+        return Err("transfer streams must be in 1..=64".into());
+    }
+    let content_blob = (!allow_sparse || is_whole_file(size, ranges))
+        .then(|| blob_name(name))
+        .flatten();
+    store_entry(cache, "core", name, size, ranges, allow_sparse, |partial| {
+        write_ranges_parallel(partial, name, size, ranges, content_blob, streams, source)
     })
+}
+
+fn unique_partial_path(path: &Path) -> PathBuf {
+    let seq = PARTIAL_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
+    path.with_file_name(format!(
+        ".{}.{}.{:016x}.{seq}.partial",
+        path.file_name().unwrap().to_string_lossy(),
+        std::process::id(),
+        process_nonce()
+    ))
 }
 
 fn store_entry(
@@ -463,58 +635,73 @@ fn store_entry(
     name: &str,
     size: u64,
     ranges: &[(u64, u64)],
+    allow_sparse: bool,
     write: impl FnOnce(&Path) -> Result<(), Failure>,
 ) -> Result<PathBuf, Failure> {
     let kind = if kind == "package" { "core" } else { kind };
     let path = entry(cache, kind_directory(kind)?, name)?;
     validate_ranges(size, ranges)?;
-    if kind == "core" && blob_name(name).is_some() && ranges != [(0, size)] {
-        return Err("content-addressed payloads must be transferred whole".into());
+    let mut content_blob = (kind == "core").then(|| blob_name(name)).flatten();
+    if content_blob.is_some() && !is_whole_file(size, ranges) {
+        if !allow_sparse {
+            return Err("content-addressed payloads must be transferred whole".into());
+        }
+        content_blob = None;
     }
     if kind == "binary" && ranges != [(0, size)] {
         return Err("only cores arrive as byte ranges".into());
     }
     fs::create_dir_all(path.parent().unwrap())?;
-    let partial = path.with_file_name(format!(
-        ".{}.partial",
-        path.file_name().unwrap().to_string_lossy()
-    ));
-    let result = write(&partial);
-    if result.is_err() {
-        let _ = fs::remove_file(&partial);
-        return result.map(|_| path);
-    }
-    if let Some(blob) = (kind == "core").then(|| blob_name(name)).flatten() {
-        let directory = cache.join("blobs");
-        fs::create_dir_all(&directory)?;
-        let stored = directory.join(blob);
-        match fs::hard_link(&partial, &stored) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut source = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&stored)?;
-                let metadata = source.metadata()?;
-                if !metadata.is_file() || metadata.len() != size {
-                    return Err("invalid cached payload blob".into());
+    let partial = unique_partial_path(&path);
+    let publish = (|| -> Result<(), Failure> {
+        write(&partial)?;
+        if let Some(blob) = content_blob {
+            let directory = cache.join("blobs");
+            fs::create_dir_all(&directory)?;
+            let stored = directory.join(blob);
+            match fs::hard_link(&partial, &stored) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut source = fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(&stored)?;
+                    let metadata = source.metadata()?;
+                    if !metadata.is_file() || metadata.len() != size {
+                        return Err("invalid cached payload blob".into());
+                    }
+                    let mut digest = Sha256::new();
+                    let copied = std::io::copy(&mut source, &mut digest);
+                    flare_helios::release_page_cache(&source);
+                    copied?;
+                    if format!("{}.safetensors", hex(&digest.finalize())) != blob {
+                        return Err("cached payload digest mismatch".into());
+                    }
                 }
-                let mut digest = Sha256::new();
-                let copied = std::io::copy(&mut source, &mut digest);
-                flare_helios::release_page_cache(&source);
-                copied?;
-                if format!("{}.safetensors", hex(&digest.finalize())) != blob {
-                    return Err("cached payload digest mismatch".into());
-                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
+            fs::remove_file(&partial)?;
+            fs::hard_link(stored, &partial)?;
         }
-        fs::remove_file(&partial)?;
-        fs::hard_link(stored, &partial)?;
+        fs::rename(&partial, &path)?;
+        // POSIX `rename` is a no-op when both paths hardlink the same inode (for example when
+        // concurrent writers publish the same deduplicated blob). Remove any leftover temp link.
+        if partial != path && fs::symlink_metadata(&partial).is_ok() {
+            let _ = fs::remove_file(&partial);
+        }
+        if kind == "binary"
+            && let (Some(parent), Some(target_name)) =
+                (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        {
+            reap_stale_binary_partials(parent, target_name);
+        }
+        Ok(())
+    })();
+    if publish.is_err() {
+        let _ = fs::remove_file(&partial);
     }
-    fs::rename(&partial, &path)?;
-    Ok(path)
+    publish.map(|()| path)
 }
 
 fn store_partial(
@@ -523,8 +710,13 @@ fn store_partial(
     name: &str,
     size: u64,
     ranges: &[(u64, u64)],
+    allow_sparse: bool,
     source: &mut dyn Read,
 ) -> Result<(), Failure> {
+    let content_blob = (matches!(kind, "core" | "package")
+        && (!allow_sparse || is_whole_file(size, ranges)))
+    .then(|| blob_name(name))
+    .flatten();
     let mut output = File::create(partial)?;
     output.set_len(size)?;
     let mut digest = Sha256::new();
@@ -538,7 +730,7 @@ fn store_partial(
             if count == 0 {
                 return Err(format!("{name}: transfer ended {remaining} bytes early").into());
             }
-            if kind == "binary" || blob_name(name).is_some() {
+            if kind == "binary" || content_blob.is_some() {
                 digest.update(&block[..count]);
             }
             output.write_all(&block[..count])?;
@@ -552,7 +744,7 @@ fn store_partial(
             return Err(format!("{name}: received bytes hash to {found}").into());
         }
         fs::set_permissions(partial, fs::Permissions::from_mode(0o700))?;
-    } else if let Some(blob) = blob_name(name) {
+    } else if let Some(blob) = content_blob {
         let found = format!("{}.safetensors", hex(&digest.finalize()));
         if found != blob {
             return Err(format!("{name}: payload digest mismatch").into());
@@ -744,11 +936,12 @@ mod tests {
         let ranges = [(7, 101), (3_000_000, 5_999_999)];
         for streams in [1, 4, 8, 16, 32, 64] {
             let ready = Barrier::new(streams);
-            let path = store_parallel(
+            let path = store_core_parallel(
                 temp.path(),
                 &format!("rank{streams}/m.safetensors"),
                 bytes.len() as u64,
                 &ranges,
+                false,
                 streams,
                 |_, part| {
                     ready.wait(); // Every requested stream must be live concurrently.
@@ -777,11 +970,12 @@ mod tests {
         // at huge-page granularity, making that path an invalid st_blocks probe.
         let sparse_size = 1u64 << 30;
         let sparse_ranges = [(0u64, 4096u64), (sparse_size - 4096, 4096)];
-        let sparse_path = store_parallel(
+        let sparse_path = store_core_parallel(
             temp.path(),
             "sparse/m.safetensors",
             sparse_size,
             &sparse_ranges,
+            false,
             1,
             |_, part| {
                 Ok(std::io::Cursor::new(vec![
@@ -815,11 +1009,12 @@ mod tests {
         assert!(split_ranges(&[], 8).is_empty());
         for streams in [0, 65] {
             assert!(
-                store_parallel(
+                store_core_parallel(
                     temp.path(),
                     "bad/m.safetensors",
                     1,
                     &[(0, 1)],
+                    false,
                     streams,
                     |_, _| Ok(std::io::empty())
                 )
@@ -855,11 +1050,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let active = AtomicUsize::new(0);
         let ready = Barrier::new(8);
-        let error = store_parallel(
+        let error = store_core_parallel(
             temp.path(),
             "rank/m.safetensors",
             8 << 20,
             &[(0, 8 << 20)],
+            false,
             8,
             |index, _| {
                 active.fetch_add(1, Ordering::SeqCst);
@@ -890,8 +1086,14 @@ mod tests {
         let name = format!("rank/{blob}");
         let size = bytes.len() as u64;
         for corrupt in [true, false] {
-            let result =
-                store_parallel(temp.path(), &name, size, &[(0, size)], 8, |index, part| {
+            let result = store_core_parallel(
+                temp.path(),
+                &name,
+                size,
+                &[(0, size)],
+                false,
+                8,
+                |index, part| {
                     let mut data = part
                         .iter()
                         .flat_map(|&(offset, count)| {
@@ -904,7 +1106,8 @@ mod tests {
                         data[0] ^= 1;
                     }
                     Ok(std::io::Cursor::new(data))
-                });
+                },
+            );
             if corrupt {
                 assert!(
                     result
@@ -921,11 +1124,114 @@ mod tests {
             }
         }
         assert!(
-            store_parallel(temp.path(), &name, size, &[(0, 2)], 8, |_, _| Ok(
+            store_core_parallel(temp.path(), &name, size, &[(0, 2)], false, 8, |_, _| Ok(
                 std::io::empty()
             ))
             .is_err()
         );
+        // Legacy "package" alias through `store()` must also enforce blob digest validation.
+        let pkg_temp = tempfile::tempdir().unwrap();
+        let mut corrupt = bytes.to_vec();
+        corrupt[0] ^= 1;
+        let pkg_err = store(
+            pkg_temp.path(),
+            "package",
+            &name,
+            size,
+            &[(0, size)],
+            &mut std::io::Cursor::new(corrupt),
+        )
+        .unwrap_err();
+        assert!(
+            pkg_err.to_string().contains("payload digest mismatch"),
+            "expected digest mismatch for corrupt package blob, got: {pkg_err}"
+        );
+        assert!(!pkg_temp.path().join("blobs").join(&blob).exists());
+    }
+
+    #[test]
+    fn digest_named_ranges_distinguish_full_coverage_from_sparse_transfer() {
+        use std::os::unix::fs::MetadataExt;
+
+        let bytes = b"0123456789abcdef";
+        let size = bytes.len() as u64;
+        let blob = format!("{}.safetensors", super::hex(&Sha256::digest(bytes)));
+        let name = format!("rank/{blob}");
+        let full = [(0, size / 2), (size / 2, size - size / 2)];
+
+        // Adjacent ranges covering 0..size are whole transfers on both storage paths, even when
+        // the caller also permits sparse containers.
+        for parallel in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = if parallel {
+                store_core_parallel(temp.path(), &name, size, &full, true, 2, |_, part| {
+                    let data = part
+                        .iter()
+                        .flat_map(|&(offset, count)| {
+                            bytes[offset as usize..(offset + count) as usize]
+                                .iter()
+                                .copied()
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(std::io::Cursor::new(data))
+                })
+                .unwrap()
+            } else {
+                store_core(temp.path(), &name, size, &full, true, &mut &bytes[..]).unwrap()
+            };
+            let stored_blob = temp.path().join("blobs").join(&blob);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(stored_blob.is_file());
+            assert_eq!(
+                fs::metadata(&path).unwrap().ino(),
+                fs::metadata(stored_blob).unwrap().ino()
+            );
+        }
+
+        // Full coverage still authenticates the assembled bytes rather than bypassing the digest.
+        let corrupt_temp = tempfile::tempdir().unwrap();
+        let mut corrupt = bytes.to_vec();
+        corrupt[0] ^= 1;
+        let err = store_core(
+            corrupt_temp.path(),
+            &name,
+            size,
+            &full,
+            true,
+            &mut &corrupt[..],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("payload digest mismatch"));
+        assert!(!corrupt_temp.path().join("blobs").join(&blob).exists());
+
+        // A genuine hole remains sparse only when explicitly supported; otherwise it is rejected
+        // before a content-addressed partial file can be published.
+        let sparse_temp = tempfile::tempdir().unwrap();
+        let sparse_path = store_core(
+            sparse_temp.path(),
+            &name,
+            size,
+            &[(0, 4)],
+            true,
+            &mut &bytes[..4],
+        )
+        .unwrap();
+        assert_eq!(&fs::read(&sparse_path).unwrap()[..4], &bytes[..4]);
+        assert!(fs::read(&sparse_path).unwrap()[4..].iter().all(|&b| b == 0));
+        assert!(!sparse_temp.path().join("blobs").join(&blob).exists());
+
+        let unsupported_temp = tempfile::tempdir().unwrap();
+        let err = store_core(
+            unsupported_temp.path(),
+            &name,
+            size,
+            &[(0, 4)],
+            false,
+            &mut &bytes[..4],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must be transferred whole"));
+        assert!(!unsupported_temp.path().join("cores").join(&name).exists());
     }
 
     #[test]
@@ -1353,508 +1659,6 @@ mod tests {
     }
 
     #[test]
-    fn source_complete_cores_materialize_selected_targets_before_ready() {
-        use flare_helios::core::{
-            PayloadId, cache as core_cache, container, conversion, derivation, export, protection,
-            reader, schema::wire,
-        };
-        use flare_helios::runtime_core::Publisher;
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-
-        let scratch = std::env::temp_dir().join(format!("flare-derived-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&scratch);
-        let source = scratch.join("source");
-        fs::create_dir_all(&source).unwrap();
-
-        let weights = b"derivable weight payload bytes".to_vec();
-        let target = weights[..weights.len() - 6].to_vec();
-        let weight_id = PayloadId::of(&weights);
-        let target_id = PayloadId::of(&target);
-        let weight_path = scratch.join("weights.bin");
-        fs::write(&weight_path, &weights).unwrap();
-        let target_path = scratch.join("target.bin");
-        fs::write(&target_path, &target).unwrap();
-
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Test".into(),
-            namespace: "test".into(),
-            public_key,
-            development: false,
-        };
-        let runtime = flare_helios::runtime_core::wire::ServingContract {
-            model_id: "derived".into(),
-            identity: "derived-sm120".into(),
-            max_sequence_tokens: 8,
-            prefill_chunk_size: 1,
-            pages: 1,
-            state_rows: 1,
-            page_tokens: 1,
-            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
-                vocabulary: 8,
-                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
-                    graph: "decode".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let initializers = [(weight_id, weights.len()), (target_id, target.len())]
-            .iter()
-            .enumerate()
-            .map(|(index, (id, nbytes))| wire::Initializer {
-                allocation: format!("device-{index}"),
-                destination_offset: 0,
-                source: Some(wire::PayloadUse {
-                    slice: Some(wire::PayloadSlice {
-                        payload_id: id.as_bytes().to_vec(),
-                        offset: 0,
-                        nbytes: *nbytes as u64,
-                    }),
-                    role: wire::PayloadRole::Weights as i32,
-                }),
-            })
-            .collect();
-        let rank = wire::RankBody {
-            rank: 0,
-            deployment_id: "sm120-tp1".into(),
-            context: Some(Default::default()),
-            allocations: vec![
-                wire::Allocation {
-                    name: "device-0".into(),
-                    nbytes: weights.len() as u64,
-                    alignment: 4096,
-                    ..Default::default()
-                },
-                wire::Allocation {
-                    name: "device-1".into(),
-                    nbytes: target.len() as u64,
-                    alignment: 4096,
-                    ..Default::default()
-                },
-            ],
-            initializers,
-            graphs: vec![wire::Graph {
-                name: "decode".into(),
-                resource: 0,
-                node_count: 1,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let graph = scratch.join("graph.bin");
-        fs::write(&graph, b"graph-bytes").unwrap();
-        let request = export::PublishRequest {
-            core: wire::CoreBody {
-                model_identity: "derived".into(),
-                hardware_identity: "sm120".into(),
-                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
-                sampling_defaults: Some(
-                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
-                ),
-                publisher: Some(wire::PublisherMetadata {
-                    namespace: "test".into(),
-                    official_source: "https://huggingface.co/test/derived".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            payloads: vec![],
-            deployments: vec![export::PublishDeployment {
-                payloads: vec![],
-                body: wire::DeploymentBody {
-                    deployment_id: "sm120-tp1".into(),
-                    architecture: vec![12, 0],
-                    tensor_parallel: 1,
-                    contract: Some(runtime),
-                    ..Default::default()
-                },
-                ranks: vec![export::PublishRank {
-                    body: rank,
-                    payloads: vec![
-                        export::PublishPayload {
-                            role: wire::PayloadRole::Weights,
-                            relative: "weights/layer-000.safetensors".into(),
-                            tensor: Some(container::COMPANION_TENSOR.into()),
-                            source: flare_helios::core::container::Slice::new(
-                                std::sync::Arc::new(std::fs::File::open(&weight_path).unwrap()),
-                                0,
-                                (weights.len() as u64) as u64,
-                            )
-                            .unwrap()
-                            .into(),
-                            id: weight_id,
-                        },
-                        export::PublishPayload {
-                            role: wire::PayloadRole::Weights,
-                            relative: "weights/state.safetensors".into(),
-                            tensor: Some(container::COMPANION_TENSOR.into()),
-                            source: flare_helios::core::container::Slice::new(
-                                std::sync::Arc::new(std::fs::File::open(&target_path).unwrap()),
-                                0,
-                                (target.len() as u64) as u64,
-                            )
-                            .unwrap()
-                            .into(),
-                            id: target_id,
-                        },
-                    ],
-                    resources: vec![export::PublishResource {
-                        kind: wire::ExecutableKind::Graph,
-                        path: graph,
-                        nbytes: (11) as u64,
-                    }],
-                }],
-            }],
-            core_id: [11u8; 32],
-            public_key,
-            accepted: "test".into(),
-            no_weights: false,
-        };
-        export::publish(&request, &key, export::Destination::Directory(&source)).unwrap();
-
-        // The production combiner path proves the recipe against captured bytes and
-        // then removes the target's location and companion.
-        let recipe = derivation::Derivation {
-            target: target_id,
-            length: target.len() as u64,
-            operations: vec![derivation::Operation::Copy(derivation::Copy {
-                source: weight_id,
-                source_offset: 0,
-                destination_offset: 0,
-                contiguous: target.len() as u64,
-                outer: vec![],
-            })],
-        };
-        let limits = derivation::Limits::default();
-        let wrong = derivation::Derivation {
-            operations: vec![derivation::Operation::Copy(derivation::Copy {
-                source: weight_id,
-                source_offset: 1,
-                destination_offset: 0,
-                contiguous: target.len() as u64,
-                outer: vec![],
-            })],
-            ..recipe.clone()
-        };
-        assert!(
-            conversion::emit_derivations(&source, std::slice::from_ref(&wrong), &limits).is_err()
-        );
-        assert_eq!(
-            conversion::emit_derivations(&source, std::slice::from_ref(&recipe), &limits).unwrap(),
-            1
-        );
-        assert!(!source.join("weights/state.safetensors").exists());
-
-        let root = scratch.join("cache");
-        let metadata = reader::Metadata::open(&source).unwrap();
-        let verified = protection::verify(
-            &metadata.envelope,
-            &[publisher],
-            protection::Selection::Deployment {
-                deployment: 0,
-                rank: None,
-            },
-        )
-        .unwrap();
-        let entry = install_selected(verified, metadata, &root, "derived", "tp1").unwrap();
-        assert!(
-            entry
-                .directory()
-                .join("weights/tuned/sm120-tp1/derived-000.safetensors")
-                .is_file()
-        );
-        assert_eq!(
-            entry
-                .payload("weights/tuned/sm120-tp1/derived-000.safetensors")
-                .unwrap()
-                .len(),
-            target.len() as u64
-        );
-        let store = core_cache::Root::open(&root).unwrap();
-        assert!(store.payload(target_id).unwrap().is_some());
-        drop(entry);
-        assert_eq!(store.entry("derived", "tp1").unwrap().id(), "tp1");
-        let _ = fs::remove_dir_all(&scratch);
-    }
-
-    #[test]
-    fn union_acquisition_uses_recipes_from_both_selected_deployments() {
-        use flare_helios::core::{
-            PayloadId, cache as core_cache, container, conversion, derivation, export, protection,
-            reader, schema::wire,
-        };
-        use flare_helios::runtime_core::Publisher;
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-
-        let scratch = std::env::temp_dir().join(format!("flare-union-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&scratch);
-        let source = scratch.join("source");
-        fs::create_dir_all(&source).unwrap();
-
-        let w1 = b"first deployment source bytes".to_vec();
-        let w2 = b"second deployment source bytes".to_vec();
-        let t1 = w2[..w2.len() - 4].to_vec();
-        let t2 = w2[1..w2.len() - 3].to_vec();
-        let (w1_id, w2_id) = (PayloadId::of(&w1), PayloadId::of(&w2));
-        let (t1_id, t2_id) = (PayloadId::of(&t1), PayloadId::of(&t2));
-        assert_ne!(t1_id, t2_id);
-        let files = [
-            ("w1", &w1, w1_id),
-            ("w2", &w2, w2_id),
-            ("t1", &t1, t1_id),
-            ("t2", &t2, t2_id),
-        ];
-        let mut paths = Vec::new();
-        for (name, bytes, _) in &files {
-            let path = scratch.join(format!("{name}.bin"));
-            fs::write(&path, bytes).unwrap();
-            paths.push(path);
-        }
-
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
-        let publisher = Publisher {
-            name: "Test".into(),
-            namespace: "test".into(),
-            public_key,
-            development: false,
-        };
-        let runtime = |id: &str| flare_helios::runtime_core::wire::ServingContract {
-            model_id: "union".into(),
-            identity: format!("union-{id}"),
-            max_sequence_tokens: 8,
-            prefill_chunk_size: 1,
-            pages: 1,
-            state_rows: 1,
-            page_tokens: 1,
-            model_contract: Some(flare_helios::runtime_core::wire::ModelContract {
-                vocabulary: 8,
-                graphs: vec![flare_helios::runtime_core::wire::GraphContract {
-                    graph: "decode".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let rank_body =
-            |deployment: &str, rank: u32, pair: (PayloadId, u64), extra: (PayloadId, u64)| {
-                let mut initializers = Vec::new();
-                for (index, (id, nbytes)) in [pair, extra].iter().enumerate() {
-                    initializers.push(wire::Initializer {
-                        allocation: format!("device-{index}"),
-                        destination_offset: 0,
-                        source: Some(wire::PayloadUse {
-                            slice: Some(wire::PayloadSlice {
-                                payload_id: id.as_bytes().to_vec(),
-                                offset: 0,
-                                nbytes: *nbytes,
-                            }),
-                            role: wire::PayloadRole::Weights as i32,
-                        }),
-                    });
-                }
-                wire::RankBody {
-                    rank,
-                    deployment_id: deployment.into(),
-                    context: Some(Default::default()),
-                    allocations: (0..2)
-                        .map(|index| wire::Allocation {
-                            name: format!("device-{index}"),
-                            nbytes: if index == 0 { pair.1 } else { extra.1 },
-                            alignment: 4096,
-                            ..Default::default()
-                        })
-                        .collect(),
-                    initializers,
-                    graphs: vec![wire::Graph {
-                        name: "decode".into(),
-                        resource: 0,
-                        node_count: 1,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }
-            };
-        let graph1 = scratch.join("graph1.bin");
-        fs::write(&graph1, b"graph-one!!").unwrap();
-        let graph2 = scratch.join("graph2.bin");
-        fs::write(&graph2, b"graph-two!!").unwrap();
-        let payload =
-            |relative: &str, path: &Path, nbytes: usize, id: PayloadId| export::PublishPayload {
-                role: wire::PayloadRole::Weights,
-                relative: relative.into(),
-                tensor: Some(container::COMPANION_TENSOR.into()),
-                source: flare_helios::core::container::Slice::new(
-                    std::sync::Arc::new(std::fs::File::open(path).unwrap()),
-                    0,
-                    nbytes as u64,
-                )
-                .unwrap()
-                .into(),
-                id,
-            };
-        let request = export::PublishRequest {
-            core: wire::CoreBody {
-                model_identity: "union".into(),
-                hardware_identity: "sm120".into(),
-                frontend: Some(flare_helios::runtime_core::wire::FrontendSettings::default()),
-                sampling_defaults: Some(
-                    flare_helios::runtime_core::wire::DefaultSamplingParameters::default(),
-                ),
-                publisher: Some(wire::PublisherMetadata {
-                    namespace: "test".into(),
-                    official_source: "https://huggingface.co/test/union".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            payloads: vec![],
-            deployments: vec![
-                export::PublishDeployment {
-                    payloads: vec![],
-                    body: wire::DeploymentBody {
-                        deployment_id: "sm120-tp1".into(),
-                        architecture: vec![12, 0],
-                        tensor_parallel: 1,
-                        contract: Some(runtime("tp1")),
-                        ..Default::default()
-                    },
-                    ranks: vec![export::PublishRank {
-                        body: rank_body(
-                            "sm120-tp1",
-                            0,
-                            (w1_id, w1.len() as u64),
-                            (t1_id, t1.len() as u64),
-                        ),
-                        payloads: vec![
-                            payload("weights/tp1/w1.safetensors", &paths[0], w1.len(), w1_id),
-                            payload("weights/tp1/t1.safetensors", &paths[2], t1.len(), t1_id),
-                        ],
-                        resources: vec![export::PublishResource {
-                            kind: wire::ExecutableKind::Graph,
-                            path: graph1,
-                            nbytes: (11) as u64,
-                        }],
-                    }],
-                },
-                export::PublishDeployment {
-                    payloads: vec![],
-                    body: wire::DeploymentBody {
-                        deployment_id: "sm120-tp2".into(),
-                        architecture: vec![12, 0],
-                        tensor_parallel: 2,
-                        contract: Some(runtime("tp2")),
-                        ..Default::default()
-                    },
-                    ranks: vec![
-                        export::PublishRank {
-                            body: rank_body(
-                                "sm120-tp2",
-                                0,
-                                (w2_id, w2.len() as u64),
-                                (t2_id, t2.len() as u64),
-                            ),
-                            payloads: vec![
-                                payload("weights/tp2/w2.safetensors", &paths[1], w2.len(), w2_id),
-                                payload("weights/tp2/t2.safetensors", &paths[3], t2.len(), t2_id),
-                            ],
-                            resources: vec![export::PublishResource {
-                                kind: wire::ExecutableKind::Graph,
-                                path: graph2.clone(),
-                                nbytes: 11,
-                            }],
-                        },
-                        export::PublishRank {
-                            body: rank_body(
-                                "sm120-tp2",
-                                1,
-                                (w2_id, w2.len() as u64),
-                                (t2_id, t2.len() as u64),
-                            ),
-                            payloads: vec![],
-                            resources: vec![export::PublishResource {
-                                kind: wire::ExecutableKind::Graph,
-                                path: graph2,
-                                nbytes: (11) as u64,
-                            }],
-                        },
-                    ],
-                },
-            ],
-            core_id: [13u8; 32],
-            public_key,
-            accepted: "test".into(),
-            no_weights: false,
-        };
-        export::publish(&request, &key, export::Destination::Directory(&source)).unwrap();
-
-        let limits = derivation::Limits::default();
-        let recipe = |target: PayloadId, source: PayloadId, length: u64| derivation::Derivation {
-            target,
-            length,
-            operations: vec![derivation::Operation::Copy(derivation::Copy {
-                source,
-                source_offset: 0,
-                destination_offset: 0,
-                contiguous: length,
-                outer: vec![],
-            })],
-        };
-        // The TP1 target is derived from the TP2 source, so its recipe needs
-        // authority from both selected deployments.
-        let mut second = recipe(t2_id, w2_id, t2.len() as u64);
-        if let derivation::Operation::Copy(copy) = &mut second.operations[0] {
-            copy.source_offset = 1;
-        }
-        let recipes = vec![recipe(t1_id, w2_id, t1.len() as u64), second];
-        assert_eq!(
-            conversion::emit_derivations(&source, &recipes, &limits).unwrap(),
-            2
-        );
-
-        let root = scratch.join("cache");
-        let metadata = reader::Metadata::open(&source).unwrap();
-        let sizes = crate::core_cache::requested_tensor_parallel(&[1], 1).unwrap();
-        assert!(
-            crate::core_cache::select_deployments(&metadata, &[publisher.clone()], &sizes).is_err()
-        );
-        let _selections = crate::core_cache::select_deployments(
-            &metadata,
-            &[publisher.clone()],
-            &[1, 2].iter().copied().collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let store = core_cache::Root::open(&root).unwrap();
-        // The real union installs both selected deployments and both targets.
-        let metadata = reader::Metadata::open(&source).unwrap();
-        let all = crate::core_cache::requested_tensor_parallel(&[1, 2], 2).unwrap();
-        let selections =
-            crate::core_cache::select_deployments(&metadata, &[publisher.clone()], &all).unwrap();
-        let verified =
-            protection::verify(&metadata.envelope, &[publisher.clone()], selections[0]).unwrap();
-        let union = core_cache::CoreSource::new(metadata, verified)
-            .unwrap()
-            .union(&[publisher], &selections)
-            .unwrap();
-        let entry = store.install_core(union, "union", "tp1+tp2").unwrap();
-        let directory = entry.directory();
-        assert!(directory.join("weights/tp1/w1.safetensors").is_file());
-        assert!(directory.join("weights/tp2/w2.safetensors").is_file());
-        assert!(
-            std::fs::read_dir(directory.join("weights/tuned/sm120-tp1"))
-                .map(|mut dir| dir.next().is_some())
-                .unwrap_or(false)
-        );
-        let _ = fs::remove_dir_all(&scratch);
-    }
-
-    #[test]
     fn model_keys_are_injective_and_keep_distinct_repositories_apart() {
         use flare_helios::core::cache::model_key;
         assert_eq!(model_key("org/model").unwrap(), "org_2Fmodel");
@@ -1936,6 +1740,7 @@ mod entry_path_tests {
             Path::new("/cache/cores/export-1").to_path_buf()
         );
         assert!(entry(cache, "cores", "export-1/model.safetensors").is_ok());
+        assert!(entry(cache, "cores", "export-1/gb10-tp1+tp2-202612091708").is_ok());
         assert!(entry(cache, "cores", "underlying-payload/..").is_err());
         assert!(entry(cache, "cores", "../escape/file").is_err());
         assert!(entry(cache, "bin", "nested/tool").is_err());
@@ -1965,5 +1770,121 @@ mod entry_path_tests {
                 "managed directory {managed} must survive evict"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_stores_use_unique_partials_and_clean_up_on_corrupt_blob_collision() {
+        let temp = tempfile::tempdir().unwrap();
+        let bytes = b"concurrent unique partial payload bytes";
+        let blob = format!("{}.safetensors", super::hex(&Sha256::digest(bytes)));
+        let name = format!("rank/{blob}");
+        let size = bytes.len() as u64;
+
+        // Concurrent writers targeting the exact same path must not clobber each other's partial.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let cache = temp.path();
+                let name = &name;
+                let barrier = std::sync::Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    store_core(cache, name, size, &[(0, size)], false, &mut &bytes[..]).unwrap()
+                }));
+            }
+            for handle in handles {
+                let path = handle.join().unwrap();
+                assert_eq!(fs::read(path).unwrap(), bytes);
+            }
+        });
+        let leftovers: Vec<_> = fs::read_dir(temp.path().join("cores/rank"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover partial files: {leftovers:?}");
+
+        // A corrupt existing blob collision must fail closed AND clean up its unique partial file.
+        let corrupt_cache = tempfile::tempdir().unwrap();
+        fs::create_dir_all(corrupt_cache.path().join("blobs")).unwrap();
+        let mut bad = bytes.to_vec();
+        bad[0] ^= 0xff;
+        fs::write(corrupt_cache.path().join("blobs").join(&blob), &bad).unwrap();
+        let err = store_core(
+            corrupt_cache.path(),
+            &name,
+            size,
+            &[(0, size)],
+            false,
+            &mut &bytes[..],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cached payload digest mismatch"), "{err}");
+        let leaked: Vec<_> = fs::read_dir(corrupt_cache.path().join("cores/rank"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "corrupt blob collision must not leak partial files: {leaked:?}"
+        );
+    }
+
+    #[test]
+    fn bin_stale_partials_are_reaped_on_evict_and_retry_while_active_leases_survive() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+
+        // 1. Unleased stale partial from a crashed transfer must be reaped by evict().
+        let stale_old = bin.join(".flare-deadbeef0001.1.0123456789abcdef.0.partial");
+        fs::write(&stale_old, b"orphan").unwrap();
+
+        // 2. Partial whose target currently holds an active write lease must survive evict().
+        let busy_target = bin.join("flare-active000002");
+        let busy_lease = Lease::write(&busy_target).unwrap();
+        let busy_partial = bin.join(".flare-active000002.1.fedcba9876543210.0.partial");
+        fs::write(&busy_partial, b"in-flight").unwrap();
+
+        let pins: Pins = Arc::new(Mutex::new(HashMap::new()));
+        let removed = evict(&bin, &pins).unwrap();
+        assert!(removed.contains(&stale_old), "removed={removed:?}");
+        assert!(!stale_old.exists());
+        assert!(
+            busy_partial.exists(),
+            "active leased binary partial must not be evicted"
+        );
+        drop(busy_lease);
+
+        // Once the lease drops, evict() reaps the orphaned partial cleanly.
+        let removed_after = evict(&bin, &pins).unwrap();
+        assert!(removed_after.contains(&busy_partial));
+        assert!(!busy_partial.exists());
+
+        // 3. Re-storing the same binary after a PID-1 container crash reaps stale partials from
+        // the prior process nonce immediately upon publication.
+        let binary_bytes = b"#!/bin/sh
+echo flare-binary
+";
+        let bin_name = binary_name(binary_bytes);
+        let crashed_same_target = bin.join(format!(".{bin_name}.1.aaaaaaaaaaaaaaaa.0.partial"));
+        fs::write(&crashed_same_target, b"half-written").unwrap();
+        let _retry_lease = Lease::write(&bin.join(&bin_name)).unwrap();
+        let stored = store(
+            temp.path(),
+            "binary",
+            &bin_name,
+            binary_bytes.len() as u64,
+            &[(0, binary_bytes.len() as u64)],
+            &mut &binary_bytes[..],
+        )
+        .unwrap();
+        assert_eq!(fs::read(&stored).unwrap(), binary_bytes);
+        assert!(
+            !crashed_same_target.exists(),
+            "stale binary partial from crashed prior process must be reaped on retry"
+        );
     }
 }

@@ -22,7 +22,7 @@ ForwardOutput = namedtuple("ForwardOutput", ("hidden", "auxiliary"))
 @torch.no_grad()
 def test_compiled_gather_reads_only_backed_state_rows():
     import ctypes as C
-    from b12x.sequence._shared.disk_table import _tensor_from_pointer
+    from ignition.preparation.persistent import tensor_from_pointer
     from ignition.components.state import gather_rows
     from ignition.preparation.core_storage import DeviceRegion
     from ignition.preparation.runtime_core import _Cuda
@@ -36,7 +36,7 @@ def test_compiled_gather_reads_only_backed_state_rows():
               C.c_size_t(row_bytes), C.c_uint64(0), C.c_uint64(0))
     region = DeviceRegion(cuda, address.value, backed * row_bytes, torch.cuda.current_device())
     try:
-        storage = _tensor_from_pointer(address.value, shape=(rows, row_bytes), dtype=torch.uint8,
+        storage = tensor_from_pointer(address.value, shape=(rows, row_bytes), dtype=torch.uint8,
             device=torch.device("cuda", torch.cuda.current_device()), nbytes=rows * row_bytes)
         selection = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
         result = torch.empty((2, 64), dtype=torch.float32, device="cuda")

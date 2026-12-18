@@ -169,7 +169,7 @@ fn deferred_heirs_are_not_announced_and_offered_descendants_skip_them() {
     assert_eq!(offered[1].parent(), Some(h.key_at(64).unwrap()));
     assert_eq!(tail(&offered[1]), &[PageId(1), PageId(2), PageId(3)]);
     s.evict(EvictionTarget {
-        pages: 1,
+        pages: 0,
         snapshots: 1,
     });
     assert!(s.cache.checkpoint(a).is_err());
@@ -515,7 +515,7 @@ fn a_key_republished_under_a_new_checkpoint_id_can_be_pinned() {
     let old = publish(&mut s, &h, None, 64, &[0], 0);
     let key = s.cache.checkpoint(old).unwrap().prefix();
     s.evict(EvictionTarget {
-        pages: 1,
+        pages: 0,
         snapshots: 1,
     });
     let update = s.cache.advance_completed(Fence(0)).unwrap();

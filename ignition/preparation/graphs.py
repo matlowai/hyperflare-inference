@@ -7,15 +7,30 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import Lock
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from ignition.planning import SUPPORTED_ARCHITECTURES, SUPPORTED_CAPABILITIES
+from ignition.planning import ENGINE_CAPABILITIES
 
 if TYPE_CHECKING:
     import torch
     from .runtime_core import RecordedExportGraph
+
+
+_CAPTURE_CAPABILITIES = ContextVar("capture_capabilities", default=ENGINE_CAPABILITIES)
+
+
+@contextmanager
+def capture_capabilities(capabilities):
+    """Retain the recipe's device constraint on bundles created by this rank."""
+    token = _CAPTURE_CAPABILITIES.set(ENGINE_CAPABILITIES if capabilities is None else capabilities)
+    try:
+        yield
+    finally:
+        _CAPTURE_CAPABILITIES.reset(token)
 
 
 def _named_copy(values: Mapping[str, Any], kind: str) -> MappingProxyType:
@@ -58,6 +73,7 @@ class PreparedGraphBundle:
         if isinstance(device, bool) or not isinstance(device, int) or device < 0:
             raise ValueError("device must be a nonnegative process-local CUDA ordinal")
         self._device = device
+        self._capabilities = _CAPTURE_CAPABILITIES.get()
         self._graphs = _named_copy(graphs, "graph")
         if not self._graphs:
             raise ValueError("at least one captured graph is required")
@@ -122,16 +138,19 @@ class PreparedGraphBundle:
             self, context, self._device, handles, spans, queue_capacity=queue_capacity,
         )
 
+    def _validate_device(self, capability):
+        if capability not in self._capabilities or capability not in ENGINE_CAPABILITIES:
+            allowed = ", ".join(f"SM{a}{b}" for a, b in self._capabilities if (a, b) in ENGINE_CAPABILITIES)
+            raise ValueError(f"CUDA device {self._device} is SM{capability[0]}{capability[1]};"
+                             f" supported architectures: {allowed}")
+
     def _validate_resources(self, *, export_graphs=False) -> tuple[int, list[int], list[tuple[int, int]]]:
         import torch
         import flare_heliopause
         from .runtime_core import RecordedExportGraph
 
         with torch.cuda.device(self._device):
-            capability = torch.cuda.get_device_capability(self._device)
-            if capability not in SUPPORTED_CAPABILITIES:
-                raise ValueError(f"CUDA device {self._device} is SM{capability[0]}{capability[1]};"
-                                 f" {SUPPORTED_ARCHITECTURES} is required")
+            self._validate_device(torch.cuda.get_device_capability(self._device))
             handles = []
             identities = []
             for name, graph in self._graphs.items():

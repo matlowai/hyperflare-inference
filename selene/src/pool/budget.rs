@@ -4,6 +4,7 @@
  */
 
 use super::PlannedRegion;
+use std::io::{Error, ErrorKind, Result};
 
 /// Remaining startup supply, after local tiers, runtime headroom and minimum caches.
 pub struct Budget {
@@ -39,17 +40,18 @@ impl Budget {
             .collect()
     }
 
-    pub(super) fn approve(&self, plan: &[PlannedRegion]) -> std::result::Result<(), String> {
-        let (host, device) = Self::costs(plan.iter().map(|region| region.bytes))?;
+    pub(super) fn approve(&self, plan: &[PlannedRegion]) -> Result<()> {
+        let (host, device) = Self::costs(plan.iter().map(|region| region.bytes))
+            .map_err(|message| Error::new(ErrorKind::InvalidData, message))?;
         let available_host = self
             .host
             .as_ref()
-            .map_err(|error| format!("cannot budget pool host memory: {error}"))?;
+            .map_err(|error| Error::other(format!("cannot budget pool host memory: {error}")))?;
         if host > *available_host {
-            return Err(format!(
+            return Err(Error::new(ErrorKind::OutOfMemory, format!(
                 "needs {host} host bytes and {device} device bytes per GPU; host budget has {} bytes left",
                 available_host
-            ));
+            )));
         }
         for (rank, ((available, _), required)) in self
             .devices
@@ -58,9 +60,9 @@ impl Budget {
             .enumerate()
         {
             if required > *available {
-                return Err(format!(
+                return Err(Error::new(ErrorKind::OutOfMemory, format!(
                     "needs {host} host bytes and {device} device bytes per GPU; GPU {rank} needs {required} bytes including shared host memory, but its budget has {available} bytes left"
-                ));
+                )));
             }
         }
         Ok(())

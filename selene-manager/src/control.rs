@@ -55,11 +55,12 @@ struct UnixConnection {
 impl UnixConnection {
     fn new(stream: UnixStream, pidfd_warning_logged: &mut bool) -> Self {
         let uds = stream.connect_info();
-        let pidfd = if let Some(cred) = uds.peer_cred.filter(|cred| cred.pid() == Some(0)) {
+        let pidfd = if let Some(cred) = uds.peer_cred {
             match peer_pidfd(&stream) {
                 Ok(fd) => Some(Arc::new(fd)),
                 Err(error) => {
-                    if !*pidfd_warning_logged
+                    if cred.pid() == Some(0)
+                        && !*pidfd_warning_logged
                         && cred.uid() == unsafe { libc::geteuid() }
                         && cred.gid() == unsafe { libc::getegid() }
                     {
@@ -711,16 +712,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unix_connect_info_leaves_visible_pid_unwatched() {
+    async fn unix_connect_info_watches_visible_pid_when_supported() {
         let path =
             std::env::temp_dir().join(format!("selene-peer-pidfd-{}.sock", std::process::id()));
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let client = UnixStream::connect(&path).await.unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         fs::remove_file(path).unwrap();
-        match peer_pidfd(&stream) {
+        let pidfd_supported = match peer_pidfd(&stream) {
             Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {
-                eprintln!("SO_PEERPIDFD unavailable; checking the visible-pid path");
+                eprintln!("SO_PEERPIDFD unavailable; checking the visible-pid fallback");
+                false
             }
             result => {
                 let pidfd = result.unwrap();
@@ -728,8 +730,9 @@ mod tests {
                     unsafe { libc::fcntl(pidfd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
                     0
                 );
+                true
             }
-        }
+        };
         let mut warning_logged = false;
         let connection = UnixConnection::new(stream, &mut warning_logged);
         let info = connection.connect_info();
@@ -738,7 +741,7 @@ mod tests {
             Some(std::process::id() as i32)
         );
         assert!(info.uds.peer_addr.is_some());
-        assert!(info.pidfd.is_none());
+        assert_eq!(info.pidfd.is_some(), pidfd_supported);
         assert!(!warning_logged);
         drop(client);
     }

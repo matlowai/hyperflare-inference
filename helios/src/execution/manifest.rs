@@ -79,6 +79,10 @@ pub enum GraphKind {
     Mixed,
     Resume,
     Vision,
+    DiffusionEncode,
+    DiffusionDenoise,
+    DiffusionDecode,
+    AudioEncode,
 }
 
 impl GraphKind {
@@ -86,8 +90,25 @@ impl GraphKind {
         matches!(self, Self::Prefill | Self::TerminalPrefill | Self::ScoredPrefill)
     }
 
+    pub fn is_diffusion(self) -> bool {
+        matches!(
+            self,
+            Self::DiffusionEncode | Self::DiffusionDenoise | Self::DiffusionDecode
+        )
+    }
+
     pub fn pipelines(self) -> bool {
-        matches!(self, Self::Decode | Self::Speculative | Self::Prefill)
+        matches!(
+            self,
+            Self::Decode | Self::Speculative | Self::Prefill | Self::DiffusionDenoise
+        )
+    }
+
+    /// True for state-lifecycle micro-graphs (`Init`, `Restore`, `Resume`, `Snapshot`)
+    /// that require completion feedback (`blocks_following = true`) but may chain behind
+    /// a single non-blocking text pipelining frame when operating on disjoint request slots.
+    pub fn chains_on_disjoint_slots(self) -> bool {
+        matches!(self, Self::Init | Self::Restore | Self::Resume | Self::Snapshot)
     }
 
     pub fn samples(self) -> bool {
@@ -142,6 +163,10 @@ impl TryFrom<&str> for GraphKind {
             "mixed" => Ok(Self::Mixed),
             "resume" => Ok(Self::Resume),
             "vision" => Ok(Self::Vision),
+            "diffusion_encode" => Ok(Self::DiffusionEncode),
+            "diffusion_denoise" => Ok(Self::DiffusionDenoise),
+            "diffusion_decode" => Ok(Self::DiffusionDecode),
+            "audio_encode" => Ok(Self::AudioEncode),
             _ => Err(Error::execution(
                 ExecutionError::Manifest,
                 format!("unsupported graph kind {value:?}"),
@@ -171,6 +196,35 @@ pub struct InputBinding {
     pub buffer_name: String,
     pub host_offset: usize,
     pub nbytes: usize,
+}
+
+/// Device-to-host readback binding for one registered output buffer on a graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputReadback {
+    pub buffer_name: String,
+    pub rank_zero_only: bool,
+}
+
+/// Device-resident NV12 video output encoded directly on rank 0 via NVENC instead of
+/// copying uncompressed frames through pinned host `output_readback` storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoOutputBinding {
+    pub graph_index: usize,
+    pub buffer_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    pub fps: u32,
+}
+
+/// Compute checked byte extent for an output buffer covering `batch_capacity` items.
+pub(crate) fn checked_output_readback_bytes(
+    per_item_bytes: usize,
+    batch_capacity: usize,
+) -> Option<usize> {
+    per_item_bytes
+        .checked_mul(batch_capacity)
+        .filter(|&bytes| bytes > 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,9 +263,41 @@ pub struct GraphDescriptor {
     pub estimated_duration_ns: u64,
     pub input_bindings: Vec<InputBinding>,
     pub tuned_bindings: Vec<TunedBinding>,
+    /// Registered device buffers read back to the host after this graph completes.
+    pub output_bindings: Vec<OutputReadback>,
+    /// True when this graph publishes grammar proposals and awaits `ExecutionManifest.grammar_delivery`.
+    pub grammar_delivery: bool,
 }
 
 impl GraphDescriptor {
+    /// Whether this graph may overlap with adjacent frames in the two-slot transport queue.
+    /// Any graph declaring `output_bindings` drains before and after execution so
+    /// single-buffered device output storage cannot be overwritten before readback completes.
+    pub fn can_pipeline(&self) -> bool {
+        self.kind.pipelines() && self.output_bindings.is_empty()
+    }
+
+    /// Output readbacks copied on every rank. Non-zero ranks skip the others.
+    pub fn all_rank_output_bindings(&self) -> impl Iterator<Item = &OutputReadback> {
+        self.output_bindings
+            .iter()
+            .filter(|binding| !binding.rank_zero_only)
+    }
+
+    /// Maximum logit rows masked or sampled by one launch of this graph.
+    pub fn sampling_rows(&self) -> usize {
+        match self.kind {
+            GraphKind::Speculative => self.packed_tokens(),
+            GraphKind::Mixed => self.batch_capacity.saturating_mul(self.token_capacity),
+            GraphKind::Prefill
+            | GraphKind::TerminalPrefill
+            | GraphKind::ScoredPrefill
+            | GraphKind::Decode
+            | GraphKind::Resume => self.batch_capacity,
+            _ => 0,
+        }
+    }
+
     pub fn packed_tokens(&self) -> usize {
         if self.packed_token_capacity != 0 {
             return self.packed_token_capacity;
@@ -228,14 +314,92 @@ impl GraphDescriptor {
     }
 }
 
-/// A check every completed frame passes before its results are published: a transport for
-/// collectives between hosts that failed leaves the frame's results untrustworthy.
-#[derive(Clone)]
-pub struct CollectiveHealth(pub std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>);
+/// Runtime interface for a rank's cross-host collective transport.
+pub trait CollectiveTransport: Send + Sync {
+    /// Fast, data-race-free check safe while a GPU frame is still running
+    /// (checks CPU proxy failure state without reading GPU-written control words).
+    fn check_running(&self) -> crate::Result<()>;
+    /// Full post-frame check after the frame transfer event completes.
+    fn health(&self) -> crate::Result<()>;
+    /// True when a legacy 32-bit sequence transport has reached its between-frame rollover
+    /// threshold.
+    fn needs_rollover(&self) -> bool {
+        false
+    }
+    /// Device address and byte length of the collective counters buffer zeroed during rollover.
+    fn counters_region(&self) -> Option<(u64, usize)> {
+        None
+    }
+    /// Stop the proxy worker and drain all in-flight RDMA writes and relay mailboxes.
+    fn pause_and_drain(&self) -> crate::Result<()> {
+        Ok(())
+    }
+    /// Zero host control and flag regions, reset sequence tracking, and restart the proxy worker.
+    fn reset_and_resume(&self) -> crate::Result<()> {
+        Ok(())
+    }
+}
 
-impl std::fmt::Debug for CollectiveHealth {
+/// Shared handle to a rank's cross-host collective transport.
+#[derive(Clone)]
+pub struct CollectiveHandle(pub std::sync::Arc<dyn CollectiveTransport>);
+
+impl CollectiveHandle {
+    pub fn new(transport: std::sync::Arc<dyn CollectiveTransport>) -> Self {
+        Self(transport)
+    }
+}
+
+impl std::ops::Deref for CollectiveHandle {
+    type Target = dyn CollectiveTransport;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for CollectiveHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CollectiveHealth")
+        f.write_str("CollectiveHandle")
+    }
+}
+
+/// Per-rank health check for prepared `AsyncTransfer` channels: any latched fatal transfer fault
+/// or unexpected channel stop invalidates startup tuning, graph submission, and frame completions.
+#[derive(Clone)]
+pub struct AsyncTransferHealth {
+    check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
+}
+
+impl AsyncTransferHealth {
+    /// Construct a health check whose closure receives `allow_paused`: `false` during awake
+    /// serving (requiring `Running`), `true` during sleep or sleep/wake transitions (allowing
+    /// `Idle` / `Draining` while still failing on fatal faults, `Stopped`, or `FailedDrain`).
+    pub fn with_pause_mode(
+        check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
+    ) -> Self {
+        Self { check }
+    }
+
+    /// Construct a health check that runs the same predicate in awake and paused modes.
+    pub fn new(check: std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>) -> Self {
+        Self {
+            check: std::sync::Arc::new(move |_allow_paused| check()),
+        }
+    }
+
+    pub fn check(&self) -> crate::Result<()> {
+        (self.check)(false)
+    }
+
+    pub fn check_allowing_paused(&self) -> crate::Result<()> {
+        (self.check)(true)
+    }
+}
+
+impl std::fmt::Debug for AsyncTransferHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AsyncTransferHealth")
     }
 }
 
@@ -427,8 +591,13 @@ impl PersistentWorkerDescriptor {
 #[derive(Clone, Debug)]
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
+    /// Optional asynchronous mid-graph grammar delivery binding for this rank.
+    pub grammar_delivery: Option<crate::grammar_delivery::Binding>,
     /// Present when this rank's graphs launch collectives over a transport between hosts.
-    pub collectives: Option<CollectiveHealth>,
+    pub collectives: Option<CollectiveHandle>,
+    /// Present when this rank owns `AsyncTransfer` channels whose fatal faults invalidate
+    /// startup tuning, graph submission, and frame completions.
+    pub async_transfers: Option<AsyncTransferHealth>,
     /// This rank's prefix checkpoint storage, present after cache allocation.
     pub cache: Option<flare_selene::CacheGeometry>,
     /// Host prefix store resources shared by every rank, present when configured.
@@ -439,6 +608,10 @@ pub struct ExecutionManifest {
     pub device: i32,
     pub max_active: usize,
     pub input_frame_bytes: usize,
+    /// Number of asynchronous transfer channels declared by this rank's execution contract.
+    pub async_transfer_channels: usize,
+    /// Signed rank module owned by the CUDA context for the executor's lifetime.
+    pub queued_upload_module: Option<usize>,
     pub buffers: Vec<BufferDescriptor>,
     pub graphs: Vec<GraphDescriptor>,
     /// True for each graph index whose reconstructed CUDA graph contains at least
@@ -448,6 +621,11 @@ pub struct ExecutionManifest {
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
+    /// Device-resident `VIDEO_NV12_U8` outputs encoded directly on rank 0 via NVENC.
+    pub video_outputs: Vec<VideoOutputBinding>,
+    /// Non-diffusion graph indices whose `output_bindings` include an `AUDIO_PCM_F32`
+    /// buffer and therefore encode per-step `output_samples` in `CompletionRecord` word 7.
+    pub audio_output_graphs: Vec<usize>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
@@ -472,6 +650,222 @@ pub(crate) fn valid_packed_prefill_geometry(
 }
 
 impl ExecutionManifest {
+    /// Whether `(graph_index, buffer_name)` is a device-resident NVENC video output
+    /// that bypasses pinned-host `output_readback` staging.
+    pub fn is_video_output(&self, graph_index: usize, buffer_name: &str) -> bool {
+        self.video_outputs
+            .iter()
+            .any(|v| v.graph_index == graph_index && v.buffer_name == buffer_name)
+    }
+
+    /// Whether `graph_index` is a non-diffusion graph declaring a standalone `AUDIO_PCM_F32`
+    /// output (not co-emitted with `VIDEO_NV12_U8`) whose `CompletionRecord` word 7 carries
+    /// `output_samples`.
+    pub fn allows_audio_output_samples(&self, graph_index: usize) -> bool {
+        self.audio_output_graphs.contains(&graph_index)
+    }
+
+    /// Populate `audio_output_graphs` from non-diffusion graphs declaring a standalone
+    /// `AUDIO_PCM_F32` output in `contract` (excluding co-emitted `VIDEO_NV12_U8` graphs)
+    /// that is present in execution `output_bindings`.
+    pub fn bind_audio_outputs(&mut self, contract: &crate::model::PreparedContract) {
+        self.audio_output_graphs = self
+            .graphs
+            .iter()
+            .enumerate()
+            .filter_map(|(graph_index, descriptor)| {
+                if descriptor.kind.is_diffusion() || descriptor.output_bindings.is_empty() {
+                    return None;
+                }
+                let semantics = contract.graph(&descriptor.name).ok()?;
+                let audio = semantics.standalone_ar_audio_output()?;
+                descriptor
+                    .output_bindings
+                    .iter()
+                    .any(|binding| binding.buffer_name == audio.buffer)
+                    .then_some(graph_index)
+            })
+            .collect();
+    }
+
+    /// Populate `video_outputs` from `VIDEO_NV12_U8` output ports declared in `contract`.
+    pub fn bind_video_outputs(&mut self, contract: &crate::model::PreparedContract) -> Result<()> {
+        let mut video_outputs = Vec::new();
+        for (graph_index, descriptor) in self.graphs.iter().enumerate() {
+            let Ok(semantics) = contract.graph(&descriptor.name) else {
+                continue;
+            };
+            for output in &semantics.outputs {
+                if output.kind != crate::model::contract::OutputKind::VideoNv12U8 {
+                    continue;
+                }
+                let readback = descriptor
+                    .output_bindings
+                    .iter()
+                    .find(|binding| binding.buffer_name == output.buffer)
+                    .ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::Manifest,
+                            format!(
+                                "VIDEO_NV12_U8 output {:?} in graph {} is missing from execution output_bindings",
+                                output.buffer, descriptor.name
+                            ),
+                        )
+                    })?;
+                if !readback.rank_zero_only {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "VIDEO_NV12_U8 output {:?} in graph {} must declare rank_zero_only = true",
+                            output.buffer, descriptor.name
+                        ),
+                    ));
+                }
+                if descriptor.batch_capacity != 1 {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "VIDEO_NV12_U8 output {:?} in graph {} requires batch_capacity == 1, got {}",
+                            output.buffer, descriptor.name, descriptor.batch_capacity
+                        ),
+                    ));
+                }
+                let buffer = self.buffer(&output.buffer)?;
+                output.kind.validate_buffer_layout(
+                    descriptor.batch_capacity,
+                    buffer.dtype,
+                    &buffer.shape,
+                    buffer.nbytes,
+                    output.rate_hz,
+                )?;
+                let (width, height, frames) = output
+                    .kind
+                    .video_nv12_dimensions(&buffer.shape)
+                    .ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::Manifest,
+                            "VIDEO_NV12_U8 output buffer has invalid NV12 geometry",
+                        )
+                    })?;
+                video_outputs.push(VideoOutputBinding {
+                    graph_index,
+                    buffer_name: output.buffer.clone(),
+                    width,
+                    height,
+                    frames,
+                    fps: output.rate_hz,
+                });
+            }
+        }
+        self.video_outputs = video_outputs;
+        Ok(())
+    }
+
+    /// Verify that every `AsyncTransfer` channel owned by this rank remains healthy and running.
+    pub fn check_async_transfers(&self) -> Result<()> {
+        if let Some(health) = &self.async_transfers {
+            health.check()?;
+        }
+        Ok(())
+    }
+
+    fn validate_grammar_delivery(&self) -> Result<()> {
+        let Some(binding) = &self.grammar_delivery else {
+            if self.graphs.iter().any(|graph| graph.grammar_delivery) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "graph declares grammar_delivery without ExecutionManifest.grammar_delivery",
+                ));
+            }
+            return Ok(());
+        };
+        let desc = binding.controller.descriptor();
+        desc.validate(self.request_capacity(), self.completion_token_capacity)?;
+        if binding.event == 0 {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar delivery binding requires a live CUDA readiness event handle",
+            ));
+        }
+        let mailbox = self.buffer(&desc.mailbox_buffer)?;
+        let required_mailbox = crate::grammar_delivery::mailbox_bytes(
+            self.request_capacity(),
+            desc.commit_token_capacity,
+        )
+        .ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Manifest,
+                "grammar proposal mailbox size overflow",
+            )
+        })?;
+        if mailbox.dtype != Dtype::Int64 || mailbox.nbytes < required_mailbox {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar proposal mailbox buffer must be int64 covering request capacity",
+            ));
+        }
+        let rmi = self.buffer(&desc.row_mask_index_buffer)?;
+        if rmi.dtype != Dtype::Int32
+            || rmi.shape != [desc.max_packed_rows]
+            || rmi.nbytes < desc.row_mask_index_bytes().unwrap()
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar row_mask_index buffer must be int32[max_packed_rows]",
+            ));
+        }
+        let masks = self.buffer(&desc.masks_buffer)?;
+        if masks.dtype != Dtype::Int32
+            || masks.shape != [desc.max_packed_rows, desc.mask_words]
+            || masks.nbytes < desc.masks_bytes().unwrap()
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar masks buffer must be int32[max_packed_rows, mask_words]",
+            ));
+        }
+        if let Some(interval) = desc.readiness_interval {
+            let readiness = self.buffer("readiness_timestamps")?;
+            let total_intervals = readiness.shape[1] / 3;
+            if interval >= total_intervals {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "grammar delivery readiness_interval exceeds readiness_timestamps width",
+                ));
+            }
+            if let Some(engram) = &self.engram
+                && (interval != engram.events.len() || total_intervals != engram.events.len() + 1)
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "grammar delivery readiness_interval must follow all engram readiness intervals without overlap",
+                ));
+            }
+        }
+        for graph in &self.graphs {
+            if graph.grammar_delivery {
+                if !graph.kind.is_text_forward() {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "only text-forward graphs may declare grammar_delivery",
+                    ));
+                }
+                if graph.sampling_rows() > desc.max_packed_rows {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "graph {:?} sampling rows ({}) exceed grammar delivery max_packed_rows ({})",
+                            graph.name,
+                            graph.sampling_rows(),
+                            desc.max_packed_rows
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_persistent_workers(&self) -> Result<()> {
         if self.persistent_workers.len() > 1 {
             return Err(Error::execution(
@@ -555,6 +949,16 @@ impl ExecutionManifest {
     fn validate_tuning(&self) -> Result<()> {
         let host_inputs: HashSet<_> = self.graphs.iter().flat_map(|graph|
             graph.input_bindings.iter().map(|binding| binding.buffer_name.as_str())).collect();
+        let graph_outputs: HashSet<_> = self
+            .graphs
+            .iter()
+            .flat_map(|graph| {
+                graph
+                    .output_bindings
+                    .iter()
+                    .map(|binding| binding.buffer_name.as_str())
+            })
+            .collect();
         let mut names: HashSet<&str> = self.graphs.iter().map(|graph| graph.name.as_str()).collect();
         let mut producers = HashMap::new();
         let mut statuses = HashSet::new();
@@ -575,7 +979,10 @@ impl ExecutionManifest {
             }
         }
         for name in producers.keys().chain(statuses.iter()) {
-            if host_inputs.contains(name) || matches!(*name, "completion_records" | "completion_logprobs" | "prompt_logprobs" | "proposal_confidence" | "completion_speculative_survival" | "readiness_timestamps") {
+            if host_inputs.contains(name)
+                || graph_outputs.contains(name)
+                || matches!(*name, "completion_records" | "completion_logprobs" | "prompt_logprobs" | "proposal_confidence" | "completion_speculative_survival" | "readiness_timestamps")
+            {
                 return Err("tuning storage cannot overlap request transport storage".into());
             }
         }
@@ -728,6 +1135,144 @@ impl ExecutionManifest {
             })
     }
 
+    /// Maximum total pinned-host readback bytes across any graph for outputs this rank
+    /// copies to host memory. Device-resident NVENC `video_outputs` bypass host readback.
+    pub fn max_output_readback_bytes(&self, rank_zero: bool) -> Result<usize> {
+        let mut max_bytes = 0usize;
+        for (graph_index, graph) in self.graphs.iter().enumerate() {
+            let mut graph_bytes = 0usize;
+            for binding in &graph.output_bindings {
+                if !rank_zero && binding.rank_zero_only {
+                    continue;
+                }
+                let buffer = self.buffer(&binding.buffer_name)?;
+                if graph.batch_capacity == 0
+                    || buffer.nbytes == 0
+                    || !buffer.nbytes.is_multiple_of(graph.batch_capacity)
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "output binding {:?} in {} requires positive byte extent divisible by batch_capacity",
+                            binding.buffer_name, graph.name
+                        ),
+                    ));
+                }
+                if self.is_video_output(graph_index, &binding.buffer_name) {
+                    continue;
+                }
+                graph_bytes = graph_bytes.checked_add(buffer.nbytes).ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        format!("output readback byte size overflow in {}", graph.name),
+                    )
+                })?;
+            }
+            max_bytes = max_bytes.max(graph_bytes);
+        }
+        Ok(max_bytes)
+    }
+
+    fn validate_video_outputs(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for video in &self.video_outputs {
+            let graph = self.graphs.get(video.graph_index).ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Manifest,
+                    format!("video output references unknown graph index {}", video.graph_index),
+                )
+            })?;
+            if !seen.insert((video.graph_index, video.buffer_name.as_str())) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "duplicate video output {:?} on graph {}",
+                        video.buffer_name, graph.name
+                    ),
+                ));
+            }
+            let readback = graph
+                .output_bindings
+                .iter()
+                .find(|binding| binding.buffer_name == video.buffer_name)
+                .ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "video output {:?} in graph {} is missing from output_bindings",
+                            video.buffer_name, graph.name
+                        ),
+                    )
+                })?;
+            if !readback.rank_zero_only {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "video output {:?} in graph {} must declare rank_zero_only = true",
+                        video.buffer_name, graph.name
+                    ),
+                ));
+            }
+            if graph.batch_capacity != 1 {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "video output {:?} in graph {} requires batch_capacity == 1, got {}",
+                        video.buffer_name, graph.name, graph.batch_capacity
+                    ),
+                ));
+            }
+            let buffer = self.buffer(&video.buffer_name)?;
+            crate::model::contract::OutputKind::VideoNv12U8.validate_buffer_layout(
+                graph.batch_capacity,
+                buffer.dtype,
+                &buffer.shape,
+                buffer.nbytes,
+                video.fps,
+            )?;
+            let expected = crate::model::contract::OutputKind::VideoNv12U8
+                .video_nv12_dimensions(&buffer.shape);
+            if expected != Some((video.width, video.height, video.frames)) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "video output {:?} dimensions do not match buffer shape {:?}",
+                        video.buffer_name, buffer.shape
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_audio_output_graphs(&self) -> Result<()> {
+        let mut seen = HashSet::new();
+        for &graph_index in &self.audio_output_graphs {
+            let graph = self.graphs.get(graph_index).ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::Manifest,
+                    format!("audio output references unknown graph index {graph_index}"),
+                )
+            })?;
+            if !seen.insert(graph_index) {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!("duplicate audio output graph {}", graph.name),
+                ));
+            }
+            if graph.kind.is_diffusion() || graph.output_bindings.is_empty() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "audio output graph {} must be non-diffusion with at least one output binding",
+                        graph.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize
             || self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
@@ -864,6 +1409,7 @@ impl ExecutionManifest {
             }
         }
         self.validate_tuning()?;
+        self.validate_grammar_delivery()?;
         if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
             return Err(Error::execution(
                 ExecutionError::Manifest,
@@ -872,7 +1418,70 @@ impl ExecutionManifest {
         }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();
+        let all_outputs: HashSet<&str> = self
+            .graphs
+            .iter()
+            .flat_map(|graph| {
+                graph
+                    .output_bindings
+                    .iter()
+                    .map(|binding| binding.buffer_name.as_str())
+            })
+            .collect();
         for graph in &self.graphs {
+            if graph.kind == GraphKind::DiffusionDecode && graph.output_bindings.is_empty() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "diffusion decode graph {} requires at least one output binding",
+                        graph.name
+                    ),
+                ));
+            }
+            let mut graph_outputs = HashSet::new();
+            for binding in &graph.output_bindings {
+                if binding.buffer_name.is_empty()
+                    || !graph_outputs.insert(binding.buffer_name.as_str())
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!("empty or duplicate output binding in {}", graph.name),
+                    ));
+                }
+                if matches!(
+                    binding.buffer_name.as_str(),
+                    "frame_index"
+                        | "submission_sequence"
+                        | "completion_records"
+                        | "completion_logprobs"
+                        | "prompt_logprobs"
+                        | "proposal_confidence"
+                        | "completion_speculative_survival"
+                        | "readiness_timestamps"
+                ) {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "output binding cannot alias reserved buffer {:?}",
+                            binding.buffer_name
+                        ),
+                    ));
+                }
+                let out_buf = self.buffer(&binding.buffer_name)?;
+                if graph.batch_capacity == 0
+                    || out_buf.nbytes == 0
+                    || out_buf.shape.first() != Some(&graph.batch_capacity)
+                    || !out_buf.nbytes.is_multiple_of(graph.batch_capacity)
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "output binding {:?} in {} must match leading batch_capacity {} with positive evenly divisible byte extent",
+                            binding.buffer_name, graph.name, graph.batch_capacity
+                        ),
+                    ));
+                }
+            }
             if graph.kind == GraphKind::Speculative {
                 if graph.packed_token_capacity < graph.batch_capacity
                     || graph.packed_token_capacity
@@ -954,6 +1563,14 @@ impl ExecutionManifest {
                                 && graph.token_capacity.is_multiple_of(64)))
                 }
                 GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                GraphKind::AudioEncode => graph.batch_capacity == 1 && graph.token_capacity == 1,
+                GraphKind::DiffusionEncode
+                | GraphKind::DiffusionDenoise
+                | GraphKind::DiffusionDecode => {
+                    (1..=self.request_capacity()).contains(&graph.batch_capacity)
+                        && graph.token_capacity > 0
+                        && graph.batch_capacity.checked_mul(graph.token_capacity).is_some()
+                }
                 _ => {
                     (1..=self.request_capacity()).contains(&graph.batch_capacity)
                         && graph.token_capacity == 1
@@ -968,6 +1585,7 @@ impl ExecutionManifest {
             let mut bound = HashSet::new();
             for binding in &graph.input_bindings {
                 if !bound.insert(binding.buffer_name.as_str())
+                    || all_outputs.contains(binding.buffer_name.as_str())
                     || ["completion_records", "completion_logprobs", "prompt_logprobs", "readiness_timestamps",
                         "completion_speculative_survival"].contains(&binding.buffer_name.as_str())
                 {
@@ -1044,6 +1662,14 @@ impl ExecutionManifest {
             return Err(Error::execution(
                 ExecutionError::Manifest,
                 "different input buffers overlap in host frame",
+            ));
+        }
+        self.validate_video_outputs()?;
+        self.validate_audio_output_graphs()?;
+        if self.max_output_readback_bytes(true)? > isize::MAX as usize {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "output readback extent exceeds addressable memory",
             ));
         }
         Ok(())

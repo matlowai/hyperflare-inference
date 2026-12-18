@@ -125,6 +125,10 @@ jobs:
             echo "::error::flare must not hard-link libibverbs.so in DT_NEEDED."
             exit 1
           fi
+          if readelf -d check/flare/flare | grep -F "libstdc++.so"; then
+            echo "::error::flare must not link libstdc++.so in DT_NEEDED."
+            exit 1
+          fi
           python3 - <<'PY'
           import re, subprocess, sys
           out = subprocess.check_output(["readelf", "--version-info", "check/flare/flare"], text=True)

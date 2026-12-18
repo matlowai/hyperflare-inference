@@ -17,8 +17,9 @@ from difflib import get_close_matches
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import stat
 
-from ignition.declaration import Checkpoint, CheckpointOverlay, Recipe, validate_relative_path
+from ignition.declaration import Checkpoint, CheckpointOverlay, Recipe
 from ignition.errors import FetchError, UsageError
 
 _ACTIVE_RECIPES: contextvars.ContextVar[tuple[Recipe, ...]] = contextvars.ContextVar(
@@ -27,6 +28,8 @@ _ACTIVE_RECIPES: contextvars.ContextVar[tuple[Recipe, ...]] = contextvars.Contex
 _ACTIVE_PROG: contextvars.ContextVar[str] = contextvars.ContextVar(
     "flare_active_prog", default="ignition"
 )
+
+_DIFFUSERS_WEIGHT_STEMS = ("model", "diffusion_pytorch_model")
 
 
 def current_recipes() -> tuple[Recipe, ...]:
@@ -113,28 +116,29 @@ def _snapshot_cached(snapshot: Path, overlay: CheckpointOverlay | None = None) -
 
             inspect_indexed_checkpoint(snapshot)
             return True
-        index_path = snapshot / "model.safetensors.index.json"
-        if not index_path.exists() and (snapshot / "model.safetensors").is_file():
-            return (snapshot / "model.safetensors").stat().st_size > 0
-        if not index_path.exists() and any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf")):
+        if _is_diffusers_snapshot(snapshot):
+            _diffusers_stored_bytes(snapshot, str(snapshot), require_complete=True)
             return True
+        from ignition.preparation.checkpoint import (
+            parse_safetensors_index,
+            safetensors_index_path,
+            safetensors_single_path,
+        )
+
+        index_path = safetensors_index_path(snapshot)
+        if index_path is None:
+            single_path = safetensors_single_path(snapshot)
+            if single_path is not None:
+                return single_path.stat().st_size > 0
+            return any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf"))
         index = json.loads(index_path.read_text())
-        weight_map = index["weight_map"]
-        if not isinstance(weight_map, dict) or not weight_map:
-            return False
-        seen_shards: set[str] = set()
-        for shard in weight_map.values():
-            if not isinstance(shard, str):
-                return False
-            seen_shards.add(shard)
-        for shard in seen_shards:
-            validate_relative_path(shard, "indexed shard")
-            if not shard.endswith(".safetensors"):
-                return False
-            if not (snapshot / shard).is_file():
+        _, shard_names = parse_safetensors_index(index, str(snapshot), require_shards=True)
+        for shard in shard_names:
+            size = _local_shard_size(snapshot / shard)
+            if size is None or size <= 0:
                 return False
         return True
-    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, UsageError):
         return False
 
 
@@ -189,6 +193,14 @@ class ResolvedModel:
         - When `complete` is False (the default for remote Hub checkpoints before
           download), validates any present overlay manifest and carrier index
           metadata without failing on not-yet-downloaded shards or sidecars.
+
+        MXFP4-CSF containers take precedence over native Diffusers `model_index.json`
+        snapshots. For native Diffusers snapshots (no root `config.json`, valid root
+        `model_index.json`), `complete` follows the same default (`True` for local
+        directories, `False` for pre-download Hub checks): `complete=False` validates
+        `model_index.json` plus any locally present component indexes and non-empty
+        shards, while `complete=True` requires every declared component and weight
+        shard to be present and non-empty.
         """
         snapshot = self.snapshot(hub_cache)
         overlay = self.checkpoint.overlay
@@ -205,22 +217,38 @@ class ResolvedModel:
             return
         try:
             container = _csf_container(snapshot)
-            if container is not None:
-                _csf_stored_bytes(container, snapshot)
-                return
-            index_path = snapshot / "model.safetensors.index.json"
-            if not index_path.exists() and (snapshot / "model.safetensors").is_file():
-                if (snapshot / "model.safetensors").stat().st_size <= 0:
-                    raise UsageError(f"{snapshot} has an invalid safetensors file size")
+        except (OSError, ValueError) as error:
+            raise UsageError(f"{snapshot} has an unreadable checkpoint manifest: {error}") from error
+        if container is not None:
+            _csf_stored_bytes(container, snapshot)
+            return
+        if _is_diffusers_snapshot(snapshot):
+            require_complete = self.directory is not None if complete is None else complete
+            _verify_diffusers_snapshot(snapshot, str(snapshot), require_complete=require_complete)
+            return
+        from ignition.preparation.checkpoint import (
+            parse_safetensors_index,
+            safetensors_index_path,
+            safetensors_single_path,
+        )
+
+        try:
+            index_path = safetensors_index_path(snapshot)
+            if index_path is None:
+                single_path = safetensors_single_path(snapshot)
+                if single_path is not None:
+                    if single_path.stat().st_size <= 0:
+                        raise UsageError(f"{snapshot} has an invalid safetensors file size")
                 return
             index = json.loads(index_path.read_text())
         except FileNotFoundError:
             return
         except (OSError, ValueError) as error:
             raise UsageError(f"{snapshot} has an unreadable safetensors index: {error}") from error
-        stored = index.get("metadata", {}).get("total_size") if isinstance(index, dict) else None
-        if type(stored) is not int or stored <= 0:
-            raise UsageError(f"{snapshot} has an invalid safetensors total_size: {stored!r}")
+        try:
+            parse_safetensors_index(index, str(snapshot))
+        except ValueError as error:
+            raise UsageError(str(error)) from error
 
     def cached(self, hub_cache: Path) -> bool:
         """Report whether every required checkpoint file (and overlay payload, when set) is cached."""
@@ -267,13 +295,46 @@ def _detect_overlays(directory: Path, recipes: Sequence[Recipe]) -> dict[Checkpo
     return matched
 
 
-def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
-                overlays: tuple[CheckpointOverlay, ...] = ()) -> tuple[Recipe, Checkpoint]:
-    """Return the first declared checkpoint matching `config_path`'s architecture and overlay packaging."""
+def _read_model_index_architectures(model_index_path: Path) -> list[str]:
+    metadata = json.loads(model_index_path.read_text())
+    if not isinstance(metadata, dict):
+        raise ValueError("model_index.json must contain a JSON object")
+    class_name = metadata["_class_name"]
+    if not isinstance(class_name, str) or not class_name.strip():
+        raise ValueError("model_index.json requires a nonempty _class_name string")
+    return [class_name]
+
+
+def _checkpoint_architectures(metadata_path: Path, *, allow_model_index: bool = True) -> object:
+    if metadata_path.name == "model_index.json":
+        if not allow_model_index:
+            raise FileNotFoundError(metadata_path)
+        return _read_model_index_architectures(metadata_path)
     try:
-        architectures = json.loads(config_path.read_text())["architectures"]
+        return json.loads(metadata_path.read_text())["architectures"]
+    except FileNotFoundError:
+        if not allow_model_index:
+            raise
+    return _read_model_index_architectures(metadata_path.with_name("model_index.json"))
+
+
+def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
+                overlays: tuple[CheckpointOverlay, ...] = (), *,
+                allow_model_index: bool = True) -> tuple[Recipe, Checkpoint]:
+    """Return the first declared checkpoint matching checkpoint metadata and overlay packaging."""
+    metadata_name = "config.json"
+    if config_path.name == "model_index.json" and allow_model_index:
+        metadata_name = "model_index.json"
+    elif (
+        allow_model_index
+        and not config_path.exists()
+        and config_path.with_name("model_index.json").exists()
+    ):
+        metadata_name = "model_index.json"
+    try:
+        architectures = _checkpoint_architectures(config_path, allow_model_index=allow_model_index)
     except (OSError, ValueError, KeyError, TypeError) as error:
-        raise _unsupported(f"{source} has no readable config.json architecture", recipes) from error
+        raise _unsupported(f"{source} has no readable {metadata_name} architecture", recipes) from error
     for recipe in recipes:
         for checkpoint in recipe.checkpoints:
             if not (isinstance(architectures, list) and checkpoint.architecture in architectures):
@@ -291,14 +352,336 @@ def _supporting(config_path: Path, source: str, recipes: Sequence[Recipe],
     raise _unsupported(f"no recipe supports architecture {architectures!r}{packaging} in {source}", recipes)
 
 
-def _stored_bytes(index_path: Path, source: str) -> int:
+def _local_shard_size(path: Path) -> int | None:
+    """Return the byte size of `path` when it resolves to a regular file, else None."""
     try:
-        stored = json.loads(index_path.read_text())["metadata"]["total_size"]
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise UsageError(f"{source} has no readable model.safetensors.index.json total_size") from error
-    if type(stored) is not int or stored <= 0:
-        raise UsageError(f"{source} has an invalid safetensors total_size: {stored!r}")
-    return stored
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
+
+
+def _hub_shard_sizes(
+    repository: str,
+    revision: str | None,
+    repo_paths: Sequence[str],
+) -> dict[str, int]:
+    """Query remote Hub file sizes for `repo_paths` without downloading tensor payloads."""
+    from huggingface_hub import get_paths_info
+    from huggingface_hub.errors import RepositoryNotFoundError, RevisionNotFoundError
+    from huggingface_hub.hf_api import RepoFolder
+
+    sizes: dict[str, int] = {}
+    batch_size = 500
+    try:
+        for start in range(0, len(repo_paths), batch_size):
+            batch = list(repo_paths[start:start + batch_size])
+            for entry in get_paths_info(repository, batch, revision=revision):
+                if isinstance(entry, RepoFolder):
+                    continue
+                lfs = getattr(entry, "lfs", None)
+                size = getattr(lfs, "size", None) if lfs is not None else getattr(entry, "size", None)
+                if type(size) is int:
+                    sizes[entry.path] = size
+    except (RepositoryNotFoundError, RevisionNotFoundError) as error:
+        raise UsageError(
+            f"{repository}{'@' + revision if revision else ''} is unavailable on Hugging Face:"
+            f" {type(error).__name__}"
+        ) from error
+    except Exception as error:  # noqa: BLE001 - Network and authorization failures share one exit code.
+        raise FetchError(f"cannot read {repository} from Hugging Face: {error}") from error
+    return sizes
+
+
+def _resolve_remote_shard_sizes(
+    hub_repository: str,
+    hub_revision: str | None,
+    source: str,
+    pending_shards: Sequence[tuple[str, str]],
+) -> int:
+    repo_paths = [repo_path for _, repo_path in pending_shards]
+    remote_sizes = _hub_shard_sizes(hub_repository, hub_revision, repo_paths)
+    total = 0
+    for shard, repo_path in pending_shards:
+        size = remote_sizes.get(repo_path)
+        if size is None:
+            raise UsageError(f"{source} lacks shard {shard} referenced by its safetensors index")
+        if size <= 0:
+            raise UsageError(f"{source} has an empty safetensors shard: {shard}")
+        total += size
+    return total
+
+
+def _stored_bytes(
+    index_path: Path,
+    source: str,
+    *,
+    hub_repository: str | None = None,
+    hub_revision: str | None = None,
+    hub_prefix: str = "",
+    require_complete: bool = False,
+    pending_remote: list[tuple[str, str]] | None = None,
+) -> int:
+    from ignition.preparation.checkpoint import parse_safetensors_index
+
+    try:
+        index = json.loads(index_path.read_text())
+    except (OSError, ValueError) as error:
+        raise UsageError(f"{source} has no readable {index_path.name}") from error
+    try:
+        declared, shard_names = parse_safetensors_index(index, source, require_shards=require_complete)
+    except ValueError as error:
+        raise UsageError(str(error)) from error
+    if declared is not None and not require_complete:
+        return declared
+    total = 0
+    missing_shards: list[str] = []
+    for shard in shard_names:
+        size = _local_shard_size(index_path.parent / shard)
+        if size is None:
+            missing_shards.append(shard)
+            continue
+        if size <= 0:
+            raise UsageError(f"{source} has an empty safetensors shard: {shard}")
+        total += size
+    if not missing_shards:
+        return total
+    if hub_repository is None:
+        raise UsageError(f"{source} lacks shard {missing_shards[0]} referenced by its safetensors index")
+    pending_pairs = [(shard, f"{hub_prefix}{shard}") for shard in missing_shards]
+    if pending_remote is not None:
+        pending_remote.extend(pending_pairs)
+        return total
+    return total + _resolve_remote_shard_sizes(hub_repository, hub_revision, source, pending_pairs)
+
+
+def _is_diffusers_snapshot(snapshot: Path) -> bool:
+    return not (snapshot / "config.json").exists() and (snapshot / "model_index.json").is_file()
+
+
+def _diffusers_component_dirs(snapshot: Path, source: str) -> tuple[str, ...]:
+    """Return validated single-segment component directory names declared in `model_index.json`."""
+    from ignition.declaration import validate_relative_path
+
+    index_file = snapshot / "model_index.json"
+    try:
+        metadata = json.loads(index_file.read_text())
+    except (OSError, ValueError) as error:
+        raise UsageError(f"{source} has unreadable model_index.json: {error}") from error
+    if not isinstance(metadata, dict):
+        raise UsageError(f"{source} has invalid model_index.json metadata")
+    components: list[str] = []
+    for name, component in metadata.items():
+        if isinstance(name, str) and name.startswith("_"):
+            continue
+        if (
+            isinstance(component, list)
+            and len(component) == 2
+            and all(isinstance(part, str) and part.strip() for part in component)
+        ):
+            try:
+                canonical = validate_relative_path(name, "model_index.json component")
+            except ValueError as error:
+                raise UsageError(
+                    f"{source} has invalid model_index.json component {name!r}: {error}"
+                ) from error
+            if len(PurePosixPath(canonical).parts) != 1:
+                raise UsageError(
+                    f"{source} has invalid model_index.json component {name!r}: must be a single directory name"
+                )
+            components.append(canonical)
+    return tuple(dict.fromkeys(components))
+
+
+def _diffusers_local_weight_entry(snapshot: Path, directory: str) -> tuple[str, Path] | None:
+    """Return `('index', path)` or `('single', path)` for the first matching stem in `directory`."""
+    base = snapshot / directory if directory else snapshot
+    for stem in _DIFFUSERS_WEIGHT_STEMS:
+        index_path = base / f"{stem}.safetensors.index.json"
+        if index_path.is_file():
+            return "index", index_path
+    for stem in _DIFFUSERS_WEIGHT_STEMS:
+        single_path = base / f"{stem}.safetensors"
+        if _local_shard_size(single_path) is not None:
+            return "single", single_path
+    return None
+
+
+def _diffusers_dir_is_weight_bearing(entries: Sequence[Path]) -> bool:
+    return any(
+        (entry.name == "config.json" and entry.is_file())
+        or entry.name.endswith(".safetensors")
+        or entry.name.endswith(".safetensors.index.json")
+        for entry in entries
+    )
+
+
+def _verify_diffusers_snapshot(snapshot: Path, source: str, *, require_complete: bool) -> None:
+    """Validate `model_index.json` and component weight indexes (and completeness when requested)."""
+    if require_complete:
+        _diffusers_stored_bytes(snapshot, source, require_complete=True)
+        return
+    from ignition.preparation.checkpoint import parse_safetensors_index
+
+    component_dirs = _diffusers_component_dirs(snapshot, source)
+    for directory in ("", *component_dirs):
+        base = snapshot / directory if directory else snapshot
+        if not base.is_dir():
+            continue
+        for stem in _DIFFUSERS_WEIGHT_STEMS:
+            index_path = base / f"{stem}.safetensors.index.json"
+            if index_path.is_file():
+                try:
+                    index = json.loads(index_path.read_text())
+                except (OSError, ValueError) as error:
+                    raise UsageError(
+                        f"{source} has an unreadable safetensors index ({index_path.name}): {error}"
+                    ) from error
+                try:
+                    _, shard_names = parse_safetensors_index(index, source, require_shards=False)
+                except ValueError as error:
+                    raise UsageError(str(error)) from error
+                for shard in shard_names:
+                    size = _local_shard_size(base / shard)
+                    if size is not None and size <= 0:
+                        prefix = f"{directory}/" if directory else ""
+                        raise UsageError(f"{source} has an empty safetensors shard: {prefix}{shard}")
+            single_path = base / f"{stem}.safetensors"
+            size = _local_shard_size(single_path)
+            if size is not None and size <= 0:
+                prefix = f"{directory}/" if directory else ""
+                raise UsageError(f"{source} has an empty safetensors shard: {prefix}{stem}.safetensors")
+
+
+def _diffusers_stored_bytes(
+    snapshot: Path,
+    source: str,
+    *,
+    hub_repository: str | None = None,
+    hub_revision: str | None = None,
+    hub_cache: Path | None = None,
+    require_complete: bool = False,
+) -> int:
+    """Size native Diffusers root and declared component weights without downloading tensor payloads."""
+    component_dirs = _diffusers_component_dirs(snapshot, source)
+    scan_dirs = ("", *component_dirs)
+    total = 0
+    found = False
+    unresolved_dirs: list[str] = []
+    pending_remote_shards: list[tuple[str, str]] = []
+    all_components_present = True
+    for directory in scan_dirs:
+        prefix = f"{directory}/" if directory else ""
+        entry = _diffusers_local_weight_entry(snapshot, directory)
+        if entry is not None:
+            kind, path = entry
+            if kind == "index":
+                total += _stored_bytes(
+                    path,
+                    source,
+                    require_complete=require_complete,
+                    hub_repository=hub_repository,
+                    hub_revision=hub_revision,
+                    hub_prefix=prefix,
+                    pending_remote=pending_remote_shards if hub_repository is not None else None,
+                )
+            else:
+                size = _local_shard_size(path)
+                if size is None or size <= 0:
+                    raise UsageError(f"{source} has an empty safetensors shard: {prefix}{path.name}")
+                total += size
+            found = True
+            continue
+        if directory:
+            component_dir = snapshot / directory
+            if not component_dir.is_dir():
+                all_components_present = False
+                if require_complete:
+                    raise UsageError(f"{source} lacks declared component directory {directory}")
+                if hub_repository is not None:
+                    unresolved_dirs.append(directory)
+                continue
+            entries = list(component_dir.iterdir())
+            if not entries:
+                all_components_present = False
+                if require_complete:
+                    raise UsageError(f"{source} lacks files for component {directory}")
+                if hub_repository is not None:
+                    unresolved_dirs.append(directory)
+                continue
+            if _diffusers_dir_is_weight_bearing(entries):
+                all_components_present = False
+                if require_complete:
+                    raise UsageError(f"{source} lacks safetensors for component {directory}")
+                if hub_repository is not None:
+                    unresolved_dirs.append(directory)
+        elif hub_repository is not None:
+            unresolved_dirs.append("")
+    remote_probe_dirs = [
+        directory
+        for directory in unresolved_dirs
+        if directory or not (found and all_components_present)
+    ]
+    if hub_repository is not None and remote_probe_dirs:
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
+
+        candidate_paths: list[str] = []
+        for directory in remote_probe_dirs:
+            prefix = f"{directory}/" if directory else ""
+            for stem in _DIFFUSERS_WEIGHT_STEMS:
+                candidate_paths.append(f"{prefix}{stem}.safetensors.index.json")
+                candidate_paths.append(f"{prefix}{stem}.safetensors")
+        remote_info = _hub_shard_sizes(hub_repository, hub_revision, candidate_paths)
+        for directory in remote_probe_dirs:
+            prefix = f"{directory}/" if directory else ""
+            matched_index = next(
+                (
+                    f"{prefix}{stem}.safetensors.index.json"
+                    for stem in _DIFFUSERS_WEIGHT_STEMS
+                    if f"{prefix}{stem}.safetensors.index.json" in remote_info
+                ),
+                None,
+            )
+            if matched_index is not None:
+                try:
+                    downloaded = Path(
+                        hf_hub_download(
+                            hub_repository, matched_index, revision=hub_revision, cache_dir=hub_cache
+                        )
+                    )
+                except (RepositoryNotFoundError, RevisionNotFoundError, EntryNotFoundError) as error:
+                    raise UsageError(
+                        f"{source} lacks readable component index {matched_index}: {type(error).__name__}"
+                    ) from error
+                except Exception as error:  # noqa: BLE001 - Network and authorization failures share one exit code.
+                    raise FetchError(f"cannot read {hub_repository} from Hugging Face: {error}") from error
+                total += _stored_bytes(
+                    downloaded,
+                    source,
+                    require_complete=require_complete,
+                    hub_repository=hub_repository,
+                    hub_revision=hub_revision,
+                    hub_prefix=prefix,
+                    pending_remote=pending_remote_shards,
+                )
+                found = True
+                continue
+            for stem in _DIFFUSERS_WEIGHT_STEMS:
+                repo_path = f"{prefix}{stem}.safetensors"
+                if repo_path not in remote_info:
+                    continue
+                size = remote_info[repo_path]
+                if size <= 0:
+                    raise UsageError(f"{source} has an empty safetensors shard: {repo_path}")
+                total += size
+                found = True
+                break
+    if pending_remote_shards and hub_repository is not None:
+        total += _resolve_remote_shard_sizes(hub_repository, hub_revision, source, pending_remote_shards)
+    if not found:
+        raise UsageError(f"{source} has no readable component safetensors metadata")
+    return total
 
 
 def _replacement(qualified: Checkpoint, repository: str, revision: str, stored_bytes: int) -> Checkpoint:
@@ -316,8 +699,8 @@ def _resolve_replacement(recipe: Recipe, qualified: Checkpoint, metadata: Path, 
                          revision: str, stored_bytes: int, source: str) -> Checkpoint:
     """Describe an unregistered checkpoint, letting the recipe inspect alternate weight containers.
 
-    `metadata` is the directory holding `config.json`: the checkpoint root for
-    plain checkpoints, `metadata/` for MXFP4-CSF containers, and
+    `metadata` is the directory holding `config.json` or `model_index.json`:
+    the checkpoint root for plain checkpoints, `metadata/` for MXFP4-CSF containers, and
     `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
     for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
     """
@@ -334,7 +717,7 @@ def _resolve_replacement(recipe: Recipe, qualified: Checkpoint, metadata: Path, 
         return replacement
     if not isinstance(inspected, Checkpoint):
         raise UsageError(f"{source}: recipe replacement inspection returned {type(inspected).__name__}")
-    if inspected.context is not None and inspected.context % recipe.page_tokens:
+    if recipe.page_tokens > 0 and inspected.context is not None and inspected.context % recipe.page_tokens:
         raise UsageError(
             f"{source}: checkpoint context ({inspected.context:,}) must be a multiple of"
             f" the recipe page size ({recipe.page_tokens})"
@@ -378,15 +761,26 @@ def _overlays_for_manifests(
 
 
 def _hub_metadata(repository: str, revision: str | None, hub_cache: Path | None,
-                  recipes: Sequence[Recipe]) -> tuple[Path, Path]:
-    """Fetch a repository's root config and safetensors index without its tensors."""
+                  recipes: Sequence[Recipe]) -> tuple[Path, Path | None]:
+    """Fetch root checkpoint architecture metadata (and plain safetensors index) without tensor payloads."""
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
 
     active_revision = revision
     try:
-        config_path = Path(hf_hub_download(repository, "config.json", revision=active_revision, cache_dir=hub_cache))
-        active_revision = _pin_hub_revision(active_revision, config_path, "config.json")
+        metadata_file = "config.json"
+        try:
+            config_path = Path(
+                hf_hub_download(repository, metadata_file, revision=active_revision, cache_dir=hub_cache)
+            )
+        except EntryNotFoundError:
+            metadata_file = "model_index.json"
+            config_path = Path(
+                hf_hub_download(repository, metadata_file, revision=active_revision, cache_dir=hub_cache)
+            )
+        active_revision = _pin_hub_revision(active_revision, config_path, metadata_file)
+        if metadata_file == "model_index.json":
+            return config_path, None
         index_path = Path(
             hf_hub_download(repository, "model.safetensors.index.json", revision=active_revision, cache_dir=hub_cache)
         )
@@ -492,10 +886,14 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
     """Resolve an alias, a Hugging Face repository id with an optional `@revision`, or a checkpoint directory.
 
     A directory or repository that no recipe declares is served by the recipe
-    whose architecture its `config.json` names (from `overlay.assets_subdir`
-    when an overlay manifest matches). For local directories, MXFP4-CSF
-    containers (`manifest.json` with schema `lil-mxfp4-csf-checkpoint/1`) take
-    precedence over overlay detection.
+    whose architecture its `config.json` names; when a root `config.json` is
+    present it takes precedence and disables Diffusers `model_index.json`
+    component aggregation. Plain checkpoints without a root `config.json` fall
+    back to the top-level `model_index.json` pipeline class (`_class_name`) and
+    aggregate weights across declared component subdirectories. Overlay
+    carriers always use `config.json` from `overlay.assets_subdir` (or the
+    checkpoint root when empty), and MXFP4-CSF containers (`manifest.json` with
+    schema `lil-mxfp4-csf-checkpoint/1`) take precedence over overlay detection.
     """
     if recipes is None:
         recipes = current_recipes()
@@ -529,7 +927,10 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
                 raise UsageError(f"{directory} has an invalid overlay release: {error}") from error
         else:
             metadata = directory
-        recipe, qualified = _supporting(metadata / "config.json", str(directory), recipes, overlays)
+        recipe, qualified = _supporting(
+            metadata / "config.json", str(directory), recipes, overlays,
+            allow_model_index=container is None and not overlays,
+        )
         # The directory's path identifies its measurements on this host.
         revision = hashlib.sha256(str(directory).encode()).hexdigest()[:40]
         if qualified.overlay is not None:
@@ -537,16 +938,24 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
 
             try:
                 _, stored = check_overlay(
-                    directory, qualified.overlay, manifest=matched_overlays[qualified.overlay], complete=False
+                    directory,
+                    qualified.overlay,
+                    manifest=matched_overlays[qualified.overlay],
+                    complete=False,
+                    require_carrier_size=True,
                 )
             except ValueError as error:
                 raise UsageError(f"{directory} has an invalid overlay release: {error}") from error
         else:
-            index = directory / "model.safetensors.index.json"
-            single = directory / "model.safetensors"
+            from ignition.preparation.checkpoint import safetensors_index_path, safetensors_single_path
+
+            index = safetensors_index_path(directory)
+            single = None if index is not None else safetensors_single_path(directory)
             stored = (_csf_stored_bytes(container, directory) if container is not None else
-                      _stored_bytes(index, str(directory)) if index.exists() else
-                      single.stat().st_size if single.is_file() else qualified.stored_bytes)
+                      _diffusers_stored_bytes(directory, str(directory), require_complete=True)
+                      if _is_diffusers_snapshot(directory) else
+                      _stored_bytes(index, str(directory)) if index is not None else
+                      single.stat().st_size if single is not None else qualified.stored_bytes)
         replacement = _resolve_replacement(recipe, qualified, metadata, str(directory), revision, stored, str(directory))
         return ResolvedModel(recipe, replacement, directory)
     repository, _, revision = model.partition("@")
@@ -600,25 +1009,34 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
                 raise
         else:
             before = active_revision[0]
-            active_revision[0] = _pin_hub_revision(before, config_path, "config.json")
+            active_revision[0] = _pin_hub_revision(before, config_path, config_path.name)
             if not _is_commit_sha(before) and _is_commit_sha(active_revision[0]):
                 for key in [name for name, value in manifest_cache.items() if value is None]:
                     del manifest_cache[key]
-            try:
-                architectures = json.loads(config_path.read_text()).get("architectures")
-            except (OSError, ValueError, TypeError, AttributeError):
-                architectures = None
-            arch_overlays = tuple(dict.fromkeys(
-                checkpoint.overlay for recipe in recipes for checkpoint in recipe.checkpoints
-                if checkpoint.overlay is not None
-                and isinstance(architectures, list) and checkpoint.architecture in architectures
-            ))
-            arch_probe = _overlays_for_manifests(arch_overlays, all_overlays)
-            hub_overlay = _hub_overlay_metadata(
-                repository, active_revision[0], hub_cache, arch_probe, recipes,
-                parsed_by_name=manifest_cache, root_metadata=(config_path, index_path),
-                pinned_revision=active_revision,
+            is_model_index = config_path.name == "model_index.json"
+            root_metadata = (
+                (config_path, index_path)
+                if (not is_model_index and index_path is not None)
+                else None
             )
+            if is_model_index:
+                hub_overlay = None
+            else:
+                try:
+                    architectures = _checkpoint_architectures(config_path, allow_model_index=False)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    architectures = None
+                arch_overlays = tuple(dict.fromkeys(
+                    checkpoint.overlay for recipe in recipes for checkpoint in recipe.checkpoints
+                    if checkpoint.overlay is not None
+                    and isinstance(architectures, list) and checkpoint.architecture in architectures
+                ))
+                arch_probe = _overlays_for_manifests(arch_overlays, all_overlays)
+                hub_overlay = _hub_overlay_metadata(
+                    repository, active_revision[0], hub_cache, arch_probe, recipes,
+                    parsed_by_name=manifest_cache, root_metadata=root_metadata,
+                    pinned_revision=active_revision,
+                )
             if hub_overlay is None:
                 try:
                     recipe, qualified = _supporting(config_path, model, recipes)
@@ -626,24 +1044,49 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
                     remaining = tuple(o for o in all_overlays if o.manifest not in manifest_cache)
                     hub_overlay = _hub_overlay_metadata(
                         repository, active_revision[0], hub_cache, remaining, recipes,
-                        parsed_by_name=manifest_cache, root_metadata=(config_path, index_path),
+                        parsed_by_name=manifest_cache, root_metadata=root_metadata,
                         pinned_revision=active_revision,
                     )
                     if hub_overlay is None:
                         raise
                 else:
                     # The hub cache stores each file under its commit hash.
+                    snapshot_revision = config_path.parent.name
+                    hub_revision = snapshot_revision if _is_commit_sha(snapshot_revision) else active_revision[0]
+                    stored = (
+                        _diffusers_stored_bytes(
+                            config_path.parent,
+                            model,
+                            hub_repository=repository,
+                            hub_revision=hub_revision,
+                            hub_cache=hub_cache,
+                        )
+                        if is_model_index else
+                        _stored_bytes(index_path, model, hub_repository=repository, hub_revision=hub_revision)
+                    )
                     replacement = _resolve_replacement(
-                        recipe, qualified, config_path.parent, repository, config_path.parent.name,
-                        _stored_bytes(index_path, model), model,
+                        recipe, qualified, config_path.parent, repository, snapshot_revision, stored, model,
                     )
                     return ResolvedModel(recipe, replacement)
     config_path, index_path, matched_bytes = hub_overlay
-    recipe, qualified = _supporting(config_path, model, recipes, tuple(matched_bytes))
+    recipe, qualified = _supporting(
+        config_path, model, recipes, tuple(matched_bytes), allow_model_index=False,
+    )
     matched_overlay = qualified.overlay
     depth = len(PurePosixPath(matched_overlay.assets_subdir).parts) if matched_overlay.assets_subdir else 0
     snapshot_root = config_path.parents[depth]
-    stored = _stored_bytes(index_path, model) + matched_bytes[matched_overlay]
+    hub_revision = snapshot_root.name if _is_commit_sha(snapshot_root.name) else active_revision[0]
+    hub_prefix = f"{matched_overlay.assets_subdir}/" if matched_overlay.assets_subdir else ""
+    stored = (
+        _stored_bytes(
+            index_path,
+            model,
+            hub_repository=repository,
+            hub_revision=hub_revision,
+            hub_prefix=hub_prefix,
+        )
+        + matched_bytes[matched_overlay]
+    )
     replacement = _resolve_replacement(
         recipe, qualified, config_path.parent, repository, snapshot_root.name, stored, model
     )

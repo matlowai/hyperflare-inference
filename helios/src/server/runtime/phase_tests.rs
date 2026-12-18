@@ -16,8 +16,14 @@ use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(target_os = "linux")]
+#[path = "capture_pressure_tests.rs"]
+mod capture_pressure_tests;
+
 #[path = "response_lifecycle_tests.rs"]
 mod response_lifecycle_tests;
+#[path = "responses_websocket_tests.rs"]
+mod responses_websocket_tests;
 
 struct Fixture {
     config: ModelConfig,
@@ -69,6 +75,10 @@ impl Fixture {
     }
 
     fn with_template(template: &[u8], special_tokens: &[&str], text_tokens: &[&str]) -> Self {
+        Self::with_template_and_bos(template, special_tokens, text_tokens, false)
+    }
+
+    fn with_template_and_bos(template: &[u8], special_tokens: &[&str], text_tokens: &[&str], bos: bool) -> Self {
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let directory = std::env::temp_dir().join(format!(
             "flare-worker-phase-{}-{}",
@@ -97,6 +107,15 @@ impl Fixture {
             )
             .unwrap();
         let eos = tokenizer.token_to_id("<eos>").unwrap();
+        if bos {
+            tokenizer.add_special_tokens([tokenizers::AddedToken::from("<bos>", true)]).unwrap();
+            let id = tokenizer.token_to_id("<bos>").unwrap();
+            let processor = tokenizers::processors::template::TemplateProcessing::builder()
+                .try_single("<bos> $A").unwrap()
+                .special_tokens(vec![("<bos>", id)])
+                .build().unwrap();
+            tokenizer.with_post_processor(Some(processor));
+        }
         let asset = |name: &str, bytes: &[u8]| {
             let path = directory.join(name);
             std::fs::write(&path, bytes).unwrap();
@@ -144,6 +163,7 @@ impl Fixture {
                 speculative_fixed_width: None,
                 speculative_token_capacity: 512,
                 decode_weight_bytes: 0,
+                device_pages: None,
             },
             frontend,
             stop: AtomicBool::new(false),
@@ -151,11 +171,11 @@ impl Fixture {
         }
     }
 
-    fn worker(&self, receiver: mpsc::Receiver<Vec<Incoming>>) -> Worker<'_> {
+    fn worker(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
         self.worker_for(receiver)
     }
 
-    fn worker_for(&self, receiver: mpsc::Receiver<Vec<Incoming>>) -> Worker<'_> {
+    fn worker_for(&self, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
         let manifest = crate::model::testing::manifest(&self.config);
         let mut scheduler = RequestScheduler::new(
             self.config.identity,
@@ -167,6 +187,7 @@ impl Fixture {
             graph.estimated_duration_ns = 1000;
         }
         scheduler.measured_graph_durations(&graphs).unwrap();
+        let (_admin_tx, admin_rx) = mpsc::channel();
         let mut worker = Worker::new(
             &self.config,
             &self.frontend,
@@ -174,6 +195,9 @@ impl Fixture {
             &self.metrics,
             scheduler,
             receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
             4,
         );
         worker.inputs = Some(
@@ -207,28 +231,30 @@ impl Fixture {
             core_parameters: Default::default(),
             max_new_tokens: limit,
             reasoning_cut: None,
-            loop_breaker: None,
-            loop_breaker_profile: Default::default(),
-            wait_fork_governor: None,
             stop_sequences: vec![],
             stop_strings: vec![],
             logprobs: false,
-            internal_logprobs: false,
             logprob_token_ids: vec![],
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            loop_breaker: None,
+            loop_breaker_profile: Default::default(),
+            wait_fork_governor: None,
+            grammar_reasoning: None,
+            internal_logprobs: false,
             force_boundary_snapshots: false,
             skip_host_prefix_offload: false,
             include_loop_telemetry: false,
             loop_telemetry_output: None,
             kvlink_checkpoint_id: None,
-            kvlink_agent_id: None,
             kvlink_tail_only: false,
             kvlink_tail_cache: false,
+            kvlink_agent_id: None,
             explicit_output_limit: false,
             ignore_eos: false,
+            cache_salt: None,
             grammar: None,
-            grammar_reasoning: None,
+            tml_guard: None,
         }
     }
 
@@ -244,16 +270,15 @@ impl Fixture {
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let outcome = RequestOutcome::new(self.metrics.clone(), false);
+        let prompt = Self::prompt_for(tokens, limit, data);
+        let derived_cache_salt = prompt.derive_cache_salt();
         (
             Incoming {
-                initial_kvlink_checkpoint_id: None,
-                initial_prompt_len: None,
-                ephemeral_hotswap_handles: Vec::new(),
-                hotswap_count: 0,
                 _capacity: None,
                 arrival_ns: super::super::observation::monotonic_ns(),
                 publications: Default::default(),
-                prompt: Self::prompt_for(tokens, limit, data),
+                prompt,
+                derived_cache_salt,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -262,6 +287,7 @@ impl Fixture {
                 outcome: outcome.clone(),
                 metrics: self.metrics.clone(),
                 observation: Some(false),
+                timings: Default::default(),
                 host_lookup: true,
                 readmitted: false,
                 prompt_score_end: 0,
@@ -274,13 +300,20 @@ impl Fixture {
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
                 grammar_reasoning_mode: None,
-                pending_extract: None,
                 parked_synthetic_handle: None,
+                pending_extract: None,
+                initial_kvlink_checkpoint_id: None,
+                initial_prompt_len: None,
+                ephemeral_hotswap_handles: Vec::new(),
+                hotswap_count: 0,
+                one_shot_mask: None,
+                fanout_leader: None,
             },
             Generation {
                 events: receiver,
                 _capacity: None,
                 admission: admitted,
+                admission_resolved: false,
                 first_token: Some(first_token_ready),
                 cancelled,
                 failure,
@@ -304,6 +337,7 @@ fn image_admission_queues_excess_images_and_admits_text() {
         max_images: 1,
         patches_per_feature: 4,
         patch_capacities: vec![256],
+        patch_features: 0,
     };
     let vision_contract: crate::model::contract::PreparedContract =
         serde_json::from_str(include_str!("../../../tests/support/contracts/qwen38.json")).unwrap();
@@ -342,7 +376,7 @@ fn image_admission_queues_excess_images_and_admits_text() {
     let (first, first_generation) = image();
     let (waiting, waiting_generation) = image();
     let (text, text_generation) = fixture.incoming(vec![2, 3], 1);
-    sender.send(vec![first, waiting, text]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, waiting, text])).unwrap();
     assert!(matches!(
         worker.admit().unwrap(),
         ControlFlow::Continue(true)
@@ -407,6 +441,8 @@ fn completion(
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        outputs: Vec::new(),
+        video_outputs: Vec::new(),
         fence: Fence(sequence),
         graph_index: 0,
         timing: Default::default(),
@@ -418,6 +454,207 @@ fn advance(worker: &mut Worker<'_>, kind: GraphKind, sequence: u64, token: Optio
     let step = planned(worker, kind, sequence);
     let frame = completion(worker, &step, sequence, token);
     worker.complete(kind, frame).unwrap();
+}
+
+struct TimingStubExecutor {
+    manifest: ExecutionManifest,
+    next_fence: u64,
+}
+
+impl TimingStubExecutor {
+    fn new(config: &ModelConfig) -> Self {
+        Self {
+            manifest: crate::model::testing::manifest(config),
+            next_fence: 1,
+        }
+    }
+}
+
+impl RuntimeExecutor for TimingStubExecutor {
+    fn manifest(&self) -> &ExecutionManifest {
+        &self.manifest
+    }
+
+    fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+        true
+    }
+
+    fn next_fence(&self) -> Result<Fence> {
+        Ok(Fence(self.next_fence))
+    }
+
+    fn submit_step(
+        &mut self,
+        _graph: usize,
+        _uploads: &[crate::execution::Upload<'_>],
+        _empty: bool,
+        _feedback: bool,
+    ) -> Result<Option<Fence>> {
+        let fence = Fence(self.next_fence);
+        self.next_fence += 1;
+        Ok(Some(fence))
+    }
+
+    fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+        Ok(None)
+    }
+
+    fn park(&self) -> bool {
+        false
+    }
+
+    fn outstanding(&self) -> usize {
+        0
+    }
+
+    fn has_copy_gate(&self) -> bool {
+        false
+    }
+
+    fn set_offload_background_urgent(&self, _urgent: bool) {}
+
+    fn close(&mut self) -> Shutdown {
+        Shutdown { drained: true, error: None }
+    }
+}
+
+fn submit_and_complete(
+    worker: &mut Worker<'_>,
+    executor: &mut TimingStubExecutor,
+    expected: GraphKind,
+    token: Option<u32>,
+) -> crate::scheduler::ScheduledPlan {
+    let step = worker.plan().unwrap().0.expect("planned step");
+    assert_eq!(step.kind, expected);
+    let fence = executor.next_fence().unwrap().0;
+    assert!(worker.submit(executor, &step).unwrap());
+    let frame = completion(worker, &step, fence, token);
+    worker.complete(expected, frame).unwrap();
+    step
+}
+
+#[test]
+fn worker_complete_records_request_timing_snapshot() {
+    let mut fixture = Fixture::new();
+    fixture.config.speculative_widths = vec![1, 4];
+    fixture.config.speculative_fixed_width = Some(4);
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, generation) = fixture.incoming(vec![0; 13], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.inputs = Some(crate::model::Inputs::new(worker.config, executor.manifest()).unwrap());
+    worker.scheduler.enable_speculation(&[1, 4]).unwrap();
+    worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
+    let _ = worker.admit().unwrap();
+
+    // Init is not a forward graph and must not stamp first_step_ns.
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+    assert_eq!(
+        worker.active[0].as_ref().unwrap().incoming.timings.get().first_step_ns,
+        None
+    );
+
+    // Prefill stamps first_step_ns and commits the first token.
+    let before_prefill = super::super::observation::monotonic_ns();
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, Some(1));
+    let first_step_ns = worker.active[0]
+        .as_ref()
+        .unwrap()
+        .incoming
+        .timings
+        .get()
+        .first_step_ns
+        .expect("prefill submission stamped");
+    assert!(first_step_ns >= before_prefill);
+
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Snapshot, None);
+    let step = worker.plan().unwrap().0.expect("speculative step");
+    assert_eq!(step.kind, GraphKind::Speculative);
+    let fence = executor.next_fence().unwrap().0;
+    assert!(worker.submit(&mut executor, &step).unwrap());
+    let mut frame = completion(&worker, &step, fence, None);
+    let record = &mut frame.records[step.lanes[0].request.slot as usize];
+    record.consumed_tokens = 16;
+    record.generated_tokens = 4;
+    record.token_id = 1;
+    record.vector = Some(crate::execution::TokenVector {
+        emitted_count: 3,
+        offered_drafts: 2,
+        accepted_drafts: 2,
+        verification_width: 4,
+        draft_cache_consumed: 15,
+        tokens: vec![1, 1, 1, -1, -1, -1, -1, -1],
+        ..Default::default()
+    });
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(generation.request_timings(), RequestTimings::default());
+    assert!(worker.publish().unwrap());
+    let timings = generation.request_timings();
+    assert_eq!(timings.first_step_ns, Some(first_step_ns));
+    assert!(timings.first_token_ns.is_some_and(|first| first >= first_step_ns));
+    assert!(timings.last_token_ns >= timings.first_token_ns);
+    assert_eq!(timings.offered_drafts, 2);
+    assert_eq!(timings.accepted_drafts, 2);
+}
+
+#[test]
+fn worker_submit_filters_graph_kinds_and_requeue_resets_pre_token_submission() {
+    let fixture = Fixture::new();
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let (sender, receiver) = mpsc::channel();
+    // 80 prompt tokens span two 64-token prefill chunks so chunk 1 finishes before first token.
+    let (incoming, generation) = fixture.incoming(vec![0; 80], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let mut worker = fixture.worker(receiver);
+    worker.inputs = Some(crate::model::Inputs::new(worker.config, executor.manifest()).unwrap());
+    let _ = worker.admit().unwrap();
+
+    // Non-forward Init must not stamp first_step_ns.
+    let handle = worker.active[0].as_ref().unwrap().request;
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+    assert_eq!(worker.active(handle).unwrap().incoming.timings.get().first_step_ns, None);
+
+    // Pre-token Prefill chunk stamps first_step_ns; requeue before first token clears it.
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, None);
+    let first_attempt_ns = worker
+        .active(handle)
+        .unwrap()
+        .incoming
+        .timings
+        .get()
+        .first_step_ns
+        .expect("prefill stamped");
+    assert_eq!(worker.active(handle).unwrap().incoming.timings.get().first_token_ns, None);
+    worker.scheduler.cancel(handle).unwrap();
+    worker.requeue(handle, true);
+    assert_eq!(worker.parked.front().unwrap().0.timings.get().first_step_ns, None);
+
+    assert!(worker.metrics.render().contains("\nflare_swapped_requests 0\n"));
+
+    // Re-admission submits Init (still None), then two Prefill chunks ending in the first token.
+    let _ = worker.admit().unwrap();
+    let readmitted = worker.active.iter().flatten().next().unwrap().request;
+    assert_ne!(readmitted, handle);
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+    assert_eq!(worker.active(readmitted).unwrap().incoming.timings.get().first_step_ns, None);
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, None);
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, Some(1));
+    let stamped = worker.active(readmitted).unwrap().incoming.timings.get();
+    assert!(stamped.first_step_ns.is_some_and(|ns| ns >= first_attempt_ns));
+    assert!(stamped.first_token_ns.is_some_and(|ns| ns >= stamped.first_step_ns.unwrap()));
+
+    // Requeue after first token preserves first_step_ns and first_token_ns.
+    worker.scheduler.cancel(readmitted).unwrap();
+    worker.requeue(readmitted, false);
+    let parked_timings = worker.parked.front().unwrap().0.timings.get();
+    assert_eq!(parked_timings.first_step_ns, stamped.first_step_ns);
+    assert_eq!(parked_timings.first_token_ns, stamped.first_token_ns);
+
+    // Cancelled completion publishes RequestTimings so tool-limit stops can still report it.
+    let (parked_incoming, parked) = worker.parked.pop_front().unwrap();
+    parked_incoming.finish_cancelled(parked.carried);
+    assert_eq!(generation.request_timings(), parked_timings);
 }
 
 fn budget_cut(close: u32, after: u32) -> ReasoningCut {
@@ -547,7 +784,7 @@ fn reasoning_budget_cuts_or_plainly_continues_with_exact_history_and_usage() {
             let (sender, receiver) = mpsc::channel();
             let (mut incoming, mut generation) = fixture.incoming(vec![0], 3);
             incoming.prompt.reasoning_cut = Some(budget_cut(4, after));
-            sender.send(vec![incoming]).unwrap();
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
             let mut worker = fixture.worker(receiver);
             let _ = worker.admit().unwrap();
             let mut first = [1; 3];
@@ -607,7 +844,7 @@ fn reasoning_budget_cuts_when_ignored_eos_is_the_last_pass_token() {
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 3);
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
     incoming.prompt.ignore_eos = true;
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let _ = worker.admit().unwrap();
     let mut sequence = 0;
@@ -633,7 +870,7 @@ fn reasoning_budget_cuts_after_a_multi_token_speculative_completion() {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0; 13], 4);
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 2));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.scheduler.enable_speculation(&[1, 4]).unwrap();
     worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
@@ -723,6 +960,8 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         ReasoningCut {
             close: vec![end_tok, model_tok, text_tok],
@@ -751,7 +990,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
         let cut = make_cut(5);
         let output_cfg = cut.output.clone();
         incoming.prompt.reasoning_cut = Some(cut);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -799,7 +1038,7 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
         let (sender, receiver) = mpsc::channel();
         let (mut incoming, mut generation) = fixture.incoming(vec![0], 3);
         incoming.prompt.reasoning_cut = Some(make_cut(5));
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -849,7 +1088,7 @@ fn reasoning_budget_park_trims_incomplete_utf8_tail_without_affecting_plain_cont
         let budget = first_pass.len() as u32;
         let (mut incoming, mut generation) = fixture.incoming(vec![0], budget);
         incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -870,7 +1109,7 @@ fn reasoning_budget_park_trims_incomplete_utf8_tail_without_affecting_plain_cont
         let (sender, receiver) = mpsc::channel();
         let (mut incoming, _generation) = fixture.incoming(vec![0], 3);
         incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -941,6 +1180,8 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         let mut body = json!({"messages":[{"role":"user","content":"a"}],
             "max_tokens":8,"thinking_token_budget":budget,"add_generation_prompt":true,
@@ -952,7 +1193,7 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
         let (incoming, mut generation, mut decoder, prompt_tokens) =
             prepared_budget_request(&fixture, Protocol::Chat, body);
         let (sender, receiver) = mpsc::channel();
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -967,7 +1208,7 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
             token("</function>"),
             token("</tool_call>"),
         ];
-        let park_at = if constrained && budget > 2 { 2 } else { budget };
+        let park_at = budget;
         let first = &samples[..park_at];
         budget_pass(&mut worker, &mut sequence, first);
         let (mut tokens, finished, _) = budget_events(&mut generation);
@@ -1037,7 +1278,7 @@ fn reasoning_budget_streams_reasoning_then_content_on_chat_and_messages() {
         );
         let mut frames = encoder.start();
         let (sender, receiver) = mpsc::channel();
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -1119,7 +1360,7 @@ fn reasoning_budget_does_not_readmit_eos_or_user_stops() {
         incoming.prompt.reasoning_cut = Some(budget_cut(4, 4));
         incoming.prompt.stop_strings = strings;
         incoming.prompt.stop_sequences = sequences;
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         budget_pass(&mut worker, &mut 0, &samples);
@@ -1140,7 +1381,7 @@ fn forced_reasoning_close_obeys_text_stops_and_park_cancellation() {
         let (mut incoming, mut generation) = fixture.incoming(vec![0], 2);
         incoming.prompt.reasoning_cut = Some(budget_cut(4, 4));
         incoming.prompt.stop_strings = vec![if mode == 0 { "bx" } else { "xc" }.into()];
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -1153,6 +1394,7 @@ fn forced_reasoning_close_obeys_text_stops_and_park_cancellation() {
         } else {
             assert!(finished.is_empty());
             assert_eq!(worker.parked.len(), 1);
+            assert!(worker.metrics.render().contains("\nflare_swapped_requests 0\n"));
             if mode == 1 {
                 let carried = worker.parked[0].1.carried;
                 generation.cancel();
@@ -1200,7 +1442,7 @@ fn reasoning_budget_only_injects_a_close_allowed_by_the_grammar() {
                 })
                 .unwrap(),
         );
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -1250,7 +1492,7 @@ fn reasoning_budget_omits_only_the_forced_tokens_logprob() {
         if text_stops {
             incoming.prompt.stop_strings = vec!["dx".into()];
         }
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let _ = worker.admit().unwrap();
         let mut sequence = 0;
@@ -1270,8 +1512,8 @@ fn all_lanes_validate_before_scheduler_or_observation_mutation() {
     let (sender, receiver) = mpsc::channel();
     let (first, mut first_generation) = fixture.incoming(vec![0], 8);
     let (second, mut second_generation) = fixture.incoming(vec![1], 8);
-    sender.send(vec![first]).unwrap();
-    sender.send(vec![second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
+    sender.send(WorkerMessage::Text(vec![second])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let step = planned(&mut worker, GraphKind::Init, 1);
@@ -1305,7 +1547,7 @@ fn worker_observes_prefill_decode_and_prerequisite_timings() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 13], 8);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     for (kind, fence, token) in [
@@ -1358,7 +1600,7 @@ fn worker_discovers_indeterminate_costs_and_records_actual_progress() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 13], 8);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker
         .scheduler
@@ -1409,7 +1651,7 @@ fn output_clock_advances_only_after_stop_buffering_releases_tokens() {
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 8);
     let arrival = incoming.arrival_ns;
     incoming.prompt.stop_sequences = vec![vec![1, 2]];
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let h = worker.active[0].as_ref().unwrap().request;
@@ -1516,7 +1758,7 @@ fn packing_sees_reserved_pages_and_pack_failure_retains_submission_until_drain()
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 65], 8);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     advance(&mut worker, GraphKind::Init, 1, None);
@@ -1572,7 +1814,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0; prompt_len], 2);
     incoming.prompt.message_boundaries = vec![boundary];
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
     for graph in &mut graphs {
@@ -1647,7 +1889,7 @@ fn exact_system_and_prompt_checkpoints_publish_only_after_snapshot_completion() 
     }
     assert_eq!(finished, 1);
     let (repeat, _generation) = fixture.incoming(vec![0; prompt_len], 2);
-    sender.send(vec![repeat]).unwrap();
+    sender.send(WorkerMessage::Text(vec![repeat])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let live = worker
         .scheduler
@@ -1669,7 +1911,7 @@ fn ignored_eos_at_the_output_limit_finishes_for_length() {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 2);
     incoming.prompt.ignore_eos = true;
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     advance(&mut worker, GraphKind::Init, 1, None);
@@ -1693,6 +1935,7 @@ fn ignored_eos_at_the_output_limit_finishes_for_length() {
         finished,
         vec![(2, "length", crate::output::Termination::OutputLimit)]
     );
+    assert_finish_counts(&worker.metrics.render(), &[("length", 1)]);
 }
 
 #[test]
@@ -1700,7 +1943,7 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, mut generation) = fixture.incoming(vec![0; 13], 1);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert!(worker.store.is_none());
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -1733,7 +1976,7 @@ fn disabled_host_store_preserves_decode_prefix_reuse_and_cancellation() {
     }
     assert!(finished);
     let (incoming, mut generation) = fixture.incoming(vec![0; 13], 2);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     let request = worker.scheduler.request(handle).unwrap();
@@ -1800,7 +2043,7 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
     fixture.config.speculative_fixed_width = Some(4);
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 13], 8);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.scheduler.enable_speculation(&[1, 4]).unwrap();
     worker.scheduler.fixed_speculative_width(Some(4)).unwrap();
@@ -1838,6 +2081,8 @@ fn speculative_dashboard_counts_live_rounds_and_batched_forward_passes() {
                     prompt_logprobs: None,
                     proposal_confidence: None,
                     speculative_survival: None,
+                    outputs: Vec::new(),
+                    video_outputs: Vec::new(),
                     records: invalid,
                     ..frame
                 }
@@ -1921,9 +2166,10 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     let mut generations = Vec::new();
     for token in 0..3 {
         let (incoming, generation) = fixture.incoming(vec![token; 13], 16);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         generations.push(generation);
     }
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
         &fixture.frontend,
@@ -1931,6 +2177,9 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -2007,7 +2256,7 @@ fn observations_precede_grammar_failures_and_token_stop_completion() {
         } else {
             incoming.prompt.stop_sequences = vec![vec![0]];
         }
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         advance(&mut worker, GraphKind::Init, 1, None);
@@ -2049,13 +2298,13 @@ fn fatal_broadcast_preserves_first_failure_and_reaches_pending_and_ingress() {
         ExecutionError::Completion,
         "first completion failure",
     ));
-    sender.send(vec![first]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let (pending, pending_generation) = fixture.incoming(vec![1], 8);
     worker.pending.push_back(pending);
     let (queued, queued_generation) = fixture.incoming(vec![2], 8);
-    sender.send(vec![queued]).unwrap();
+    sender.send(WorkerMessage::Text(vec![queued])).unwrap();
     worker.fail_all(&Error::execution(ExecutionError::Worker, "worker failed"));
     assert_eq!(
         first_generation.failure().to_string(),
@@ -2082,6 +2331,8 @@ struct FakeStore {
     hit: Option<flare_selene::HostHit>,
     pool_hit: Option<flare_selene::HostHit>,
     reject_fetch: bool,
+    max_inbound: Option<usize>,
+    lookup_calls: usize,
     store_outcomes: VecDeque<flare_selene::StoreOutcome>,
     progress: u64,
     inbound_in_flight: usize,
@@ -2123,6 +2374,8 @@ struct FakeStore {
     pool_candidates: Vec<flare_selene::pool::PoolCandidate>,
     /// Optional set of checkpoint IDs allowed to retry after `StoreReason::Slabs`.
     retry_slabs_ready: Option<std::collections::HashSet<crate::cache::CheckpointId>>,
+    inbound_rate: f64,
+    active_inbound_rate: f64,
 }
 
 impl FakeStore {
@@ -2132,6 +2385,8 @@ impl FakeStore {
             pool_hit: None,
             copies: Default::default(),
             reject_fetch: false,
+            max_inbound: None,
+            lookup_calls: 0,
             store_outcomes: VecDeque::new(),
             progress: 0,
             inbound_in_flight: 0,
@@ -2161,6 +2416,8 @@ impl FakeStore {
             evicted: Vec::new(),
             pool_candidates: Vec::new(),
             retry_slabs_ready: None,
+            inbound_rate: 0.0,
+            active_inbound_rate: 0.0,
         }
     }
 }
@@ -2261,6 +2518,7 @@ impl flare_selene::HostStore for FakeStore {
         resident: u64,
         before: u64,
     ) -> Option<flare_selene::HostHit> {
+        self.lookup_calls += 1;
         self.hit.clone().filter(|hit| {
             history.key_at(hit.consumed_tokens) == Some(hit.key)
                 && hit.consumed_tokens > resident
@@ -2287,12 +2545,19 @@ impl flare_selene::HostStore for FakeStore {
             .as_ref()
             .is_none_or(|ready| ready.contains(&checkpoint.id))
     }
+    fn can_fetch(&self, _hit: &flare_selene::HostHit) -> bool {
+        self.max_inbound
+            .is_none_or(|limit| self.inbound_in_flight < limit)
+    }
+    fn inbound_in_flight(&self) -> usize {
+        self.inbound_in_flight
+    }
     fn fetch(
         &mut self,
         hit: flare_selene::HostHit,
         ticket: flare_selene::InboundTicket,
     ) -> flare_selene::Result<()> {
-        if self.reject_fetch {
+        if self.reject_fetch || !self.can_fetch(&hit) {
             return Err("fetch rejected".into());
         }
         self.fetched.push((hit, ticket));
@@ -2315,6 +2580,8 @@ impl flare_selene::HostStore for FakeStore {
             progress: self.progress,
             inbound_in_flight: self.inbound_in_flight,
             outbound_in_flight: self.outbound_in_flight,
+            inbound_rate: self.inbound_rate,
+            active_inbound_rate: self.active_inbound_rate,
             ..Default::default()
         }
     }
@@ -2595,13 +2862,13 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
     let handle = worker
         .scheduler
         .admit(RequestSpec {
+            prompt,
+            message_boundaries: vec![],
+            preserve_message_anchor: false,
             force_boundary_snapshots: false,
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
-            prompt,
-            message_boundaries: vec![],
-            preserve_message_anchor: false,
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
@@ -2638,6 +2905,7 @@ fn observe_prefill(worker: &mut Worker<'_>, cap: usize, work: usize, pos: u64, n
             wall_ns: ns,
             queued: false,
             readiness: None,
+            grammar_wait_ns: None,
         },
     );
 }
@@ -2651,7 +2919,7 @@ fn a_gpu_hit_refreshes_the_host_record_at_admission() {
     let key = worker.scheduler.publication(checkpoint).unwrap().key;
     worker.attach_store(Some(Box::new(FakeStore::new(None))));
     let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let _ = worker.admit().unwrap();
     assert!(worker.active[0].is_some());
     assert_eq!(fake_store(&mut worker).reused, [key]);
@@ -2670,7 +2938,7 @@ fn two_prompt_store(identity: [u8; 32]) -> flare_selene::memory::MemoryStore {
     MemoryStore::new(identity, pool, copier).unwrap()
 }
 
-fn prompt_capture_worker<'a>(fixture: &'a Fixture, receiver: mpsc::Receiver<Vec<Incoming>>) -> Worker<'a> {
+fn prompt_capture_worker<'a>(fixture: &'a Fixture, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'a> {
     let mut worker = fixture.worker(receiver);
     let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
     for graph in &mut graphs {
@@ -2680,9 +2948,9 @@ fn prompt_capture_worker<'a>(fixture: &'a Fixture, receiver: mpsc::Receiver<Vec<
     worker
 }
 
-fn capture_store_prompt(fixture: &Fixture, worker: &mut Worker<'_>, sender: &mpsc::Sender<Vec<Incoming>>, token: u32, limit: u32, fence: u64) -> Generation {
+fn capture_store_prompt(fixture: &Fixture, worker: &mut Worker<'_>, sender: &mpsc::Sender<WorkerMessage>, token: u32, limit: u32, fence: u64) -> Generation {
     let (incoming, generation) = fixture.incoming(vec![token; 64], limit);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     advance(worker, GraphKind::Init, fence, None);
     advance(worker, GraphKind::Prefill, fence + 1, Some(1));
@@ -2741,6 +3009,7 @@ fn completion_reuse_follows_copy_settlement_and_precedes_store_submission() {
     struct OrderStore(MemoryStore, mpsc::Sender<(&'static str, PrefixKey)>);
     impl HostStore for OrderStore {
         fn lookup(&mut self, h: &dyn History, r: u64, b: u64) -> Option<HostHit> { self.0.lookup(h, r, b) }
+        fn can_fetch(&self, h: &HostHit) -> bool { self.0.can_fetch(h) }
         fn fetch(&mut self, h: HostHit, t: InboundTicket) -> StoreResult<()> { self.0.fetch(h, t) }
         fn stats(&self) -> StoreStats { self.0.stats() }
         fn close(&mut self) -> StoreResult<()> { self.0.close() }
@@ -2780,7 +3049,7 @@ fn host_hit_holds_the_request_inbound_until_the_restore_completes() {
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     let expected_key = hit.key;
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -2848,7 +3117,7 @@ fn host_hit_recomputes_when_snapshot_backing_would_prevent_admission() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker
         .scheduler
@@ -2879,14 +3148,16 @@ fn host_hit_waits_for_snapshot_backing_held_by_a_running_request() {
             .share_snapshot_pages(&vec![0..2; 16])
             .unwrap();
         let (running, running_generation) = fixture.incoming(vec![7; 70], 4);
-        sender.send(vec![running]).unwrap();
+        sender.send(WorkerMessage::Text(vec![running])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let (req0, _g0, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
         let (req1, _g1) = fixture.incoming(vec![0; 70], 4);
         let mut store = FakeStore::new(Some(hit));
         store.pooled = pooled;
         worker.attach_store(Some(Box::new(store)));
-        sender.send(vec![req0, req1]).unwrap();
+        // Two independent client requests arriving concurrently for the same host-cached prefix.
+        sender.send(WorkerMessage::Text(vec![req0])).unwrap();
+        sender.send(WorkerMessage::Text(vec![req1])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert_eq!(worker.pending.len(), 2);
         assert_eq!(worker.scheduler.stats().host_lookups, 0);
@@ -2934,11 +3205,11 @@ fn host_restore_wait_expires_without_a_resource_change() {
         .share_snapshot_pages(&vec![0..2; 16])
         .unwrap();
     let (running, _running_generation) = fixture.incoming(vec![7; 70], 4);
-    sender.send(vec![running]).unwrap();
+    sender.send(WorkerMessage::Text(vec![running])).unwrap();
     let _ = worker.admit().unwrap();
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 1);
     let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
@@ -2959,6 +3230,270 @@ fn host_restore_wait_expires_without_a_resource_change() {
 }
 
 #[test]
+fn host_restore_waits_for_free_inbound_slot_and_restores() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (first, _g0, hit0) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let (second, _g1, hit1) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
+    let (unrelated, _g2) = fixture.incoming(vec![2; 70], 4);
+    let mut store = FakeStore::new(Some(hit0.clone()));
+    store.max_inbound = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+
+    // First request fills the single inbound restore slot.
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    fake_store(&mut worker).inbound_in_flight = 1;
+    fake_store(&mut worker).hit = Some(hit1.clone());
+
+    // Second request sees the busy store, defers without blocking unrelated work,
+    // and does not consume a lookup count or scheduler slot while waiting.
+    sender.send(WorkerMessage::Text(vec![second, unrelated])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].restore_wait.started.is_some());
+    assert!(worker.pending[0].restore_wait.retry_at.is_some());
+    // Lookup count reflects `first` (Admitted) + `unrelated` (NoMatch), not the deferred `second`.
+    assert_eq!(worker.scheduler.stats().host_lookups, 2);
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    assert!(worker.active.iter().flatten().any(|a| a.incoming.prompt.tokens == vec![2; 70]));
+
+    // Completing the first inbound restore frees the slot and wakes the waiting request.
+    {
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 0;
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: hit0.key,
+            result: Ok(hit0.bytes),
+        });
+    }
+    worker.service_store().unwrap();
+    assert!(worker.pending[0].blocked.is_none());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 2);
+    assert_eq!(fake_store(&mut worker).fetched[1].0.key, hit1.key);
+    assert_eq!(worker.scheduler.stats().host_lookups, 3);
+    let restored = worker
+        .active
+        .iter()
+        .flatten()
+        .find(|a| a.incoming.prompt.tokens == vec![1; 70])
+        .unwrap();
+    assert_eq!(
+        worker.scheduler.request(restored.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+    assert!(matches!(
+        restored.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::Admitted)
+    ));
+}
+
+#[test]
+fn host_restore_inbound_slot_wait_expires_to_enqueue_rejected() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let mut store = FakeStore::new(Some(hit));
+    store.max_inbound = Some(1);
+    store.inbound_in_flight = 1;
+    worker.attach_store(Some(Box::new(store)));
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.scheduler.stats().host_lookups, 0);
+
+    let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    worker.pending[0].restore_wait.started = Some(expired);
+    worker.pending[0].restore_wait.retry_at = Some(expired);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    let active = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active.request).unwrap().phase,
+        RequestPhase::Initialize
+    );
+    assert!(matches!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::EnqueueRejected)
+    ));
+    assert_eq!(worker.scheduler.stats().host_lookups, 1);
+    assert!(fake_store(&mut worker).fetched.is_empty());
+}
+
+#[test]
+fn host_restore_does_not_wait_when_store_is_busy_with_zero_in_flight() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let mut store = FakeStore::new(Some(hit));
+    store.max_inbound = Some(0);
+    store.inbound_in_flight = 0;
+    worker.attach_store(Some(Box::new(store)));
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    let active = worker.active[0].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(active.request).unwrap().phase,
+        RequestPhase::Initialize
+    );
+    assert!(matches!(
+        active.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::EnqueueRejected)
+    ));
+}
+
+#[test]
+fn host_restore_same_key_waiter_attaches_when_inbound_slots_full() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (first, _g0, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let (second, _g1) = fixture.incoming(vec![0; 70], 4);
+    let mut store = FakeStore::new(Some(hit));
+    store.max_inbound = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    fake_store(&mut worker).inbound_in_flight = 1;
+
+    // A second request for the same in-flight prefix attaches to the existing ticket
+    // without needing another inbound fetch slot.
+    sender.send(WorkerMessage::Text(vec![second])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let waiter = worker.active[1].as_ref().unwrap();
+    assert_eq!(
+        worker.scheduler.request(waiter.request).unwrap().phase,
+        RequestPhase::Inbound
+    );
+    assert!(matches!(
+        waiter.incoming.host_lookup_outcome,
+        Some(crate::offload::LookupOutcome::Admitted)
+    ));
+}
+
+#[test]
+fn host_restore_store_inbound_waiter_stays_blocked_across_gpu_steps_and_stores() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    let (first, _g0, hit0) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    let (waiter, _g1, hit1) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
+    let (runner, _g2) = fixture.incoming(vec![2; 70], 4);
+    let mut store = FakeStore::new(Some(hit0.clone()));
+    store.max_inbound = Some(1);
+    worker.attach_store(Some(Box::new(store)));
+
+    sender.send(WorkerMessage::Text(vec![first])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    fake_store(&mut worker).inbound_in_flight = 1;
+    fake_store(&mut worker).hit = Some(hit1.clone());
+
+    sender.send(WorkerMessage::Text(vec![waiter, runner])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::StoreInbound)
+    ));
+    let lookups_after_defer = fake_store(&mut worker).lookup_calls;
+    let cost_samples = || -> u64 {
+        fixture
+            .metrics
+            .render()
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("flare_host_cache_missing_tokens_count ")
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .unwrap()
+    };
+    // Only `first` (Admitted) recorded a lookup cost sample; `waiter` deferred and `runner` missed.
+    assert_eq!(cost_samples(), 1);
+
+    // Advance GPU steps on the unrelated running request until it publishes a checkpoint:
+    // `scheduler.completed()` increments must NOT wake or re-probe the store-inbound waiter.
+    let completed_before = worker.scheduler.completed();
+    let mut seq = 0u64;
+    for _ in 0..8 {
+        fake_store(&mut worker)
+            .store_outcomes
+            .push_back(flare_selene::StoreOutcome::Queued);
+        let step = worker.plan().unwrap().0.expect("runner step must plan");
+        seq += 1;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = matches!(step.kind, GraphKind::Decode | GraphKind::Resume).then_some(7);
+        let frame = completion(&worker, &step, seq, token);
+        worker.complete(step.kind, frame).unwrap();
+        worker.service_store().unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+        if !fake_store(&mut worker).stored.is_empty() {
+            break;
+        }
+    }
+    assert!(worker.scheduler.completed() > completed_before);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::StoreInbound)
+    ));
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_defer);
+    assert_eq!(cost_samples(), 1);
+
+    // An unrelated StoreEvent::Stored unpin for a real copy-out checkpoint must NOT wake
+    // the store-inbound waiter.
+    let stored = fake_store(&mut worker)
+        .stored
+        .pop()
+        .expect("runner must publish a checkpoint for copy-out");
+    fake_store(&mut worker).events.push_back(flare_selene::StoreEvent::Stored {
+        checkpoint: stored.id,
+        key: stored.key,
+        result: Ok(0),
+    });
+    worker.service_store().unwrap();
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::StoreInbound)
+    ));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(false));
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_defer);
+    assert_eq!(cost_samples(), 1);
+
+    // Completing the in-flight fetch wakes the store-inbound waiter, restores it, and records
+    // its host_lookup_cost sample exactly once.
+    {
+        let store = fake_store(&mut worker);
+        store.inbound_in_flight = 0;
+        store.events.push_back(flare_selene::StoreEvent::Fetched {
+            key: hit0.key,
+            result: Ok(hit0.bytes),
+        });
+    }
+    worker.service_store().unwrap();
+    assert!(worker.pending[0].blocked.is_none());
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 2);
+    assert_eq!(fake_store(&mut worker).fetched[1].0.key, hit1.key);
+    assert_eq!(cost_samples(), 2);
+}
+
+#[test]
 fn host_restore_wait_does_not_block_other_requests_or_cancellation() {
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
@@ -2969,7 +3504,7 @@ fn host_restore_wait_does_not_block_other_requests_or_cancellation() {
         .share_snapshot_pages(&vec![0..2; 16])
         .unwrap();
     let (running, _running_generation) = fixture.incoming(vec![7; 70], 4);
-    sender.send(vec![running]).unwrap();
+    sender.send(WorkerMessage::Text(vec![running])).unwrap();
     let _ = worker.admit().unwrap();
     let (waiting, waiting_generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     let (unrelated, _unrelated_generation) = fixture.incoming(vec![1; 70], 4);
@@ -2977,7 +3512,7 @@ fn host_restore_wait_does_not_block_other_requests_or_cancellation() {
     store.pooled = true;
     let withdrawn = store.withdrawn.clone();
     worker.attach_store(Some(Box::new(store)));
-    sender.send(vec![waiting, unrelated]).unwrap();
+    sender.send(WorkerMessage::Text(vec![waiting, unrelated])).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 1);
     assert_eq!(worker.scheduler.stats().active_requests, 2);
@@ -2998,11 +3533,11 @@ fn host_restore_wait_expires_once_when_recomputation_also_needs_capacity() {
     let mut worker = fixture.worker(receiver);
     set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
     let (running, _running_generation) = fixture.incoming(vec![7; 70], 4);
-    sender.send(vec![running]).unwrap();
+    sender.send(WorkerMessage::Text(vec![running])).unwrap();
     let _ = worker.admit().unwrap();
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let _ = worker.admit().unwrap();
     let expired = std::time::Instant::now() - std::time::Duration::from_secs(60);
     worker.pending[0].restore_wait.started = Some(expired);
@@ -3026,7 +3561,7 @@ fn host_restore_waits_for_a_transfer_after_its_last_waiter_is_cancelled() {
         let (first, first_generation, first_hit) = incoming_with_hit(&fixture, vec![1; 70], 4, 70);
         worker.attach_store(Some(Box::new(FakeStore::new(Some(first_hit)))));
         set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
-        sender.send(vec![first]).unwrap();
+        sender.send(WorkerMessage::Text(vec![first])).unwrap();
         let _ = worker.admit().unwrap();
         let (_, ticket) = fake_store(&mut worker).fetched.pop().unwrap();
         first_generation.cancelled.store(true, Ordering::Release);
@@ -3036,7 +3571,7 @@ fn host_restore_waits_for_a_transfer_after_its_last_waiter_is_cancelled() {
 
         let (incoming, _generation, second_hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
         fake_store(&mut worker).hit = Some(second_hit);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let _ = worker.admit().unwrap();
         assert_eq!(worker.pending.len(), 1);
         assert_eq!(worker.scheduler.stats().active_requests, 0);
@@ -3076,7 +3611,7 @@ fn host_restore_waits_for_a_copyout_pin_without_live_requests() {
     let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
     fake_store(&mut worker).hit = Some(hit);
     set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(worker.pending.len(), 1);
     assert!(fake_store(&mut worker).fetched.is_empty());
@@ -3094,7 +3629,7 @@ fn failed_restores_readmit_the_request_without_the_host_store() {
         let fixture = Fixture::new();
         let (sender, receiver) = mpsc::channel();
         let (incoming, _generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let mut store = FakeStore::new(Some(hit));
         store.reject_fetch = reject_at_fetch;
@@ -3161,7 +3696,7 @@ fn worker_with_checkpoint(
     pooled: bool,
 ) -> (
     Worker<'_>,
-    mpsc::Sender<Vec<Incoming>>,
+    mpsc::Sender<WorkerMessage>,
     RequestHandle,
     crate::cache::CheckpointId,
     crate::cache::PrefixKey,
@@ -3171,7 +3706,7 @@ fn worker_with_checkpoint(
     std::mem::forget(generation);
     let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
     history.append(&incoming.prompt.tokens, &[]).unwrap();
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let mut store = FakeStore::new(Some(host_hit(&history, 70)));
     store.pooled = pooled;
@@ -3384,7 +3919,7 @@ fn a_pooled_lookup_starts_at_arrival_and_ends_at_admission() {
         generations.push(generation);
         group.push(incoming);
     }
-    sender.send(group).unwrap();
+    sender.send(WorkerMessage::Text(group)).unwrap();
     let _ = worker.admit().unwrap();
     assert_eq!(fake_store(&mut worker).begun, [70; 5]);
     // Admission consulted the ticket and then released it.
@@ -3520,12 +4055,13 @@ fn a_first_pool_lookup_starts_while_blocked_and_retries_when_selected() {
     let (mut incoming, _generation) = fixture.incoming(vec![0; 70], 4);
     incoming.prompt_score_end = 70;
     let stats = worker.scheduler.stats();
-    incoming.blocked = Some((
+    incoming.blocked = Some(AdmissionBlock::Capacity((
         worker.scheduler.completed(),
         stats.free_pages,
         stats.free_snapshots,
         stats.free_slots,
-    ));
+        worker.scheduler.free_audio_slot_count(),
+    )));
     worker.enqueue(vec![incoming]);
     assert!(fake_store(&mut worker).begun.is_empty());
     worker.pending[0].prompt_scored = 70;
@@ -3726,7 +4262,10 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
     fake_store(&mut worker).pending_tickets = true;
     let (requests, _generations): (Vec<_>, Vec<_>) =
         (0..3).map(|_| fixture.incoming(vec![0; 70], 4)).unzip();
-    worker.enqueue(requests);
+    // Enqueue three independent client requests arriving for the same prefix.
+    for request in requests {
+        worker.enqueue(vec![request]);
+    }
     for incoming in &mut worker.pending {
         incoming.pool_lookup_started =
             Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
@@ -3739,9 +4278,10 @@ fn late_pool_replies_retry_all_capacity_blocked_requests() {
         stats.free_pages,
         stats.free_snapshots,
         stats.free_slots,
+        worker.scheduler.free_audio_slot_count(),
     );
     for incoming in &worker.pending {
-        assert_eq!(incoming.blocked, Some(resources));
+        assert_eq!(incoming.blocked, Some(AdmissionBlock::Capacity(resources)));
         incoming
             .pool_lookup
             .as_ref()
@@ -3778,7 +4318,7 @@ fn a_local_store_builds_no_lookup_and_a_failed_restore_starts_none() {
     let (incoming, _generation) = fixture.incoming(vec![0; 70], 4);
     let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
     history.append(&incoming.prompt.tokens, &[]).unwrap();
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let mut store = FakeStore::new(Some(host_hit(&history, 70)));
     store.pooled = true;
@@ -4061,18 +4601,24 @@ fn idle_wait_uses_short_interval_during_active_inbound_restore() {
 fn group_runtime(
     fixture: &Fixture,
     capacity: usize,
-) -> (ModelRuntime, mpsc::Receiver<Vec<Incoming>>) {
+) -> (ModelRuntime, mpsc::Receiver<WorkerMessage>) {
     let (sender, receiver) = mpsc::sync_channel(2);
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     (
         ModelRuntime {
+            sender,
+            admin_tx,
             kv_sender: mpsc::sync_channel(1).0,
             kvlink_nvme_offload_dir: None,
             #[cfg(feature = "runtime-core")]
             lora_patcher: None,
-            sender,
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
+            sleep_controller: Arc::new(Mutex::new(None)),
+            sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
             config: Arc::new(fixture.config.clone()),
+            diffusion_catalog: None,
             event_capacity: 16,
             capacity: Arc::new(tokio::sync::Semaphore::new(capacity)),
             thread: Mutex::new(None),
@@ -4194,7 +4740,7 @@ fn grouped_submission_validates_all_children_before_enqueue_and_releases_capacit
     assert_eq!(runtime.capacity.available_permits(), 4);
     let prompts = (0..3).map(|_| prompt()).collect();
     let generations = runtime.generate_many(prompts).unwrap();
-    let group = receiver.try_recv().unwrap();
+    let group = receiver.try_recv().unwrap().into_text();
     assert_eq!(group.len(), 3);
     assert_eq!(runtime.capacity.available_permits(), 1);
     let prompts = (0..2).map(|_| prompt()).collect();
@@ -4230,7 +4776,7 @@ fn exercise_text_preemption(
     second.prompt.message_boundaries = vec![32];
     first.prompt.reasoning_cut = reasoning_cut.clone();
     second.prompt.reasoning_cut = reasoning_cut.clone();
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker_for(receiver);
     let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
     for graph in &mut graphs {
@@ -4281,6 +4827,7 @@ fn exercise_text_preemption(
         }
     }
     assert!(worker.scheduler.stats().preemptions > 0);
+    assert!(worker.metrics.render().contains("\nflare_swapped_requests 1\n"));
     let (incoming, parked) = worker.parked.front_mut().unwrap();
     assert!(parked.carried.generated_tokens > 0);
     assert_eq!(
@@ -4331,14 +4878,14 @@ fn exercise_text_preemption(
         let pressure = worker
             .scheduler
             .admit(RequestSpec {
-                force_boundary_snapshots: false,
-                skip_host_prefix_offload: false,
-                synthetic_checkpoint: None,
-                synthetic_tail_cache: false,
                 prompt: vec![3; page_tokens * 5],
                 max_new_tokens: 1,
                 growable_output: false,
                 preserve_message_anchor: false,
+                force_boundary_snapshots: false,
+                skip_host_prefix_offload: false,
+                synthetic_checkpoint: None,
+                synthetic_tail_cache: false,
                 message_boundaries: vec![],
                 conditioning: vec![],
                 grammar_constrained: false,
@@ -4349,6 +4896,7 @@ fn exercise_text_preemption(
     }
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(worker.parked.is_empty());
+    assert!(worker.metrics.render().contains("\nflare_swapped_requests 0\n"));
     let resumed = worker.active.iter().flatten().next().unwrap().request;
     let live = worker.scheduler.request(resumed).unwrap();
     let resumed_accounting = live.checkpoint_accounting();
@@ -4478,7 +5026,7 @@ fn text_and_conditioned_admission_reserve_prompt_and_initial_output_pages() {
     let (first, _first_generation) = fixture.incoming(vec![0; 60], 1024);
     let (second, _second_generation) = fixture.incoming(vec![1; 60], 1024);
     let (third, mut third_generation) = fixture.incoming(vec![2; 60], 1024);
-    sender.send(vec![first, second, third]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second, third])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.active.iter().flatten().count(), 2);
@@ -4496,7 +5044,7 @@ fn text_and_conditioned_admission_reserve_prompt_and_initial_output_pages() {
         position: 0,
         identity: [3; 32],
     });
-    sender.send(vec![conditioned]).unwrap();
+    sender.send(WorkerMessage::Text(vec![conditioned])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.active.iter().flatten().count(), 1);
@@ -4522,7 +5070,7 @@ fn prompt_reservations_wait_for_capacity_without_blocking_smaller_requests() {
             identity: [3; 32],
         });
         let (small, mut small_generation) = fixture.incoming(vec![2], 1);
-        sender.send(vec![first, waiting, small]).unwrap();
+        sender.send(WorkerMessage::Text(vec![first, waiting, small])).unwrap();
         let mut worker = fixture.worker(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert_eq!(worker.active.iter().flatten().count(), 2);
@@ -4553,7 +5101,7 @@ fn cancelling_a_capacity_waiter_releases_it_without_admission() {
     let (sender, receiver) = mpsc::channel();
     let (first, _first_generation) = fixture.incoming(vec![0; 60], 60);
     let (waiting, waiting_generation) = fixture.incoming(vec![1], 1);
-    sender.send(vec![first, waiting]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, waiting])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
@@ -4567,15 +5115,25 @@ fn cancelling_a_capacity_waiter_releases_it_without_admission() {
 
 /// HTTP state over an idle model runtime whose requests arrive on `sender`.
 fn http_state(
-    sender: mpsc::SyncSender<Vec<Incoming>>,
+    sender: mpsc::SyncSender<WorkerMessage>,
     api_key: Option<String>,
 ) -> Arc<super::super::HttpState> {
     http_state_for(Fixture::new(), sender, api_key, &[])
 }
 
 fn http_state_for(
+    fixture: Fixture,
+    sender: mpsc::SyncSender<WorkerMessage>,
+    api_key: Option<String>,
+    served_names: &[String],
+) -> Arc<super::super::HttpState> {
+    http_state_for_manifest(fixture, None, sender, api_key, served_names)
+}
+
+fn http_state_for_manifest(
     mut fixture: Fixture,
-    sender: mpsc::SyncSender<Vec<Incoming>>,
+    manifest: Option<crate::execution::ExecutionManifest>,
+    sender: mpsc::SyncSender<WorkerMessage>,
     api_key: Option<String>,
     served_names: &[String],
 ) -> Arc<super::super::HttpState> {
@@ -4592,15 +5150,21 @@ fn http_state_for(
         &[],
     )
     .unwrap();
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
     let model = Arc::new(ModelRuntime {
-            kv_sender: mpsc::sync_channel(1).0,
-            kvlink_nvme_offload_dir: None,
-            #[cfg(feature = "runtime-core")]
-            lora_patcher: None,
         sender,
+        admin_tx,
+        kv_sender: mpsc::sync_channel(1).0,
+        kvlink_nvme_offload_dir: None,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: None,
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(None)),
+        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
         config: Arc::new(fixture.config),
+        diffusion_catalog: None,
         event_capacity: 64,
         capacity: Arc::new(Semaphore::new(4)),
         thread: Mutex::new(None),
@@ -4614,21 +5178,33 @@ fn http_state_for(
     });
     let response_model =
         super::super::models::response_name(model.config(), served_names).to_owned();
+    let manifest = manifest.unwrap_or_else(|| crate::model::testing::manifest(model.config()));
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(&model.config().contract, &manifest)
+            .unwrap(),
+    );
     Arc::new(HttpState {
         first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
         log_to_stderr: false,
-        model,
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
         frontend: Arc::new(fixture.frontend),
         images: None,
-        grammar: Arc::new(grammar),
         frontend_slots: Arc::new(Semaphore::new(1)),
         ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
         max_body_bytes: 65536,
         frontend_capacity: 1,
         ingress_capacity: 4,
         run: crate::server::run_id(),
         ids: Default::default(),
         api_key,
+        videos: None,
+            voice_store: None,
         thinking_token_budget: None,
         context_hint: String::new(),
         capacity_hint: String::new(),
@@ -4636,6 +5212,12 @@ fn http_state_for(
         started: std::time::Instant::now(),
         generated: Default::default(),
         accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
     })
 }
 
@@ -4646,7 +5228,7 @@ fn server_snapshot_and_request_drain_preserve_pause_resume_state() {
     let state = http_state(sender, None);
     let server = Server {
         address: "127.0.0.1:0".parse().unwrap(),
-        model: state.model.clone(),
+        runtime: state.runtime.clone(),
         control: Mutex::new(HttpControl { stop: None, thread: None }),
         shutdown: Mutex::new(None),
         dashboard: Mutex::new(None),
@@ -4670,6 +5252,39 @@ fn server_snapshot_and_request_drain_preserve_pause_resume_state() {
     assert_eq!(after.ingress_active, 0);
     assert_eq!(after.session_id, before.session_id);
     assert!(after.sampled_at_ns >= before.sampled_at_ns);
+}
+
+#[tokio::test]
+async fn images_generations_on_text_core_returns_unsupported_feature() {
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let ingress = Arc::new(
+        state
+            .ingress_slots
+            .clone()
+            .try_acquire_owned()
+            .unwrap(),
+    );
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/images/generations")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({"prompt": "a cat"}).to_string(),
+        ))
+        .unwrap();
+    let response = super::super::images::generate(
+        axum::extract::State(state),
+        axum::Extension(ingress),
+        request,
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "unsupported_feature");
 }
 
 async fn http_generation(
@@ -4709,7 +5324,7 @@ fn http_worker_exit_or_panic_invalidates_readiness_while_model_stays_healthy() {
             Ok(())
         });
         let server = Server {
-            address: "127.0.0.1:0".parse().unwrap(), model: state.model.clone(),
+            address: "127.0.0.1:0".parse().unwrap(), runtime: state.runtime.clone(),
             control: Mutex::new(HttpControl { stop: None, thread: Some(worker) }),
             shutdown: Mutex::new(None), dashboard: Mutex::new(None), state: state.clone(), http_alive: alive.clone(),
         };
@@ -4721,7 +5336,7 @@ fn http_worker_exit_or_panic_invalidates_readiness_while_model_stays_healthy() {
             thread::sleep(Duration::from_millis(1));
         }
         let after = server.snapshot();
-        let model_healthy = state.model.healthy();
+        let model_healthy = state.runtime.healthy();
         let wait_healthy = server.wait(Duration::ZERO);
         let shutdown = server.close();
         assert!(before.ready);
@@ -4753,7 +5368,7 @@ fn server_snapshot_does_not_wait_for_http_shutdown_join() {
         Ok(())
     });
     let server = Arc::new(Server {
-        address: "127.0.0.1:0".parse().unwrap(), model: state.model.clone(),
+        address: "127.0.0.1:0".parse().unwrap(), runtime: state.runtime.clone(),
         control: Mutex::new(HttpControl { stop: Some(stop), thread: Some(worker) }),
         shutdown: Mutex::new(None), dashboard: Mutex::new(None), state, http_alive: alive,
     });
@@ -4827,6 +5442,7 @@ async fn http_generation_request_observed(
         receiver
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap()
+            .into_text()
     })
     .await
     .unwrap();
@@ -4949,6 +5565,8 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
                 kind: ToolParserKind::QwenCoder, wrapping_newlines: 0, tag_separator: String::new(),
                 open: String::new(),
                 close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
             });
             let samples = ["</think>", "<tool_call>", "<function=lookup>",
                 "<parameter=n>", "c", "</parameter>", "</function>", "</tool_call>",
@@ -4978,14 +5596,19 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
                 .body(axum::body::Body::from(body.to_string())).unwrap();
             let response = tokio::spawn(super::super::http::generate(State(state.clone()), Extension(ingress), request));
             let mut incoming = tokio::task::spawn_blocking(move || {
-                receiver.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
-            }).await.unwrap();
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .into_text()
+            })
+            .await
+            .unwrap();
             let cancellation = incoming[0].cancelled.clone();
             let fixture = Fixture::reasoning();
             // The worker consumes the prepared HTTP prompt through the ordinary scheduler.
             let (worker_tx, worker_rx) = mpsc::channel();
             incoming[0].prompt.data.vision_token_indices = vec![-1; incoming[0].prompt.tokens.len()];
-            worker_tx.send(incoming).unwrap();
+            worker_tx.send(WorkerMessage::Text(incoming)).unwrap();
             let mut worker = fixture.worker(worker_rx);
             assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
             let reader = tokio::spawn(async move {
@@ -5121,6 +5744,8 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
             tag_separator: String::new(),
             open: String::new(),
             close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
         });
         for graph in &mut fixture.config.contract.graphs {
             graph.inputs.retain(|binding| {
@@ -5218,7 +5843,7 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
             .await
             .unwrap()
             {
-                Ok(incoming) => incoming,
+                Ok(incoming) => incoming.into_text(),
                 Err(err) => {
                     let response = handle.await.unwrap();
                     let status = response.status();
@@ -5357,7 +5982,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
         let response =
             super::super::http::generate(State(state.clone()), Extension(ingress), request).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
-        let incoming = receiver.try_recv().unwrap().remove(0);
+        let incoming = receiver.try_recv().unwrap().into_text().remove(0);
         incoming.notify_admission(Ok(()));
         incoming.observe_token(1, 0);
         incoming.emit_token(1);
@@ -5382,7 +6007,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
         assert_eq!(incoming.metrics.failed.load(Ordering::Relaxed), 0);
         drop(incoming);
         // The unread response body still holds its native admission permit.
-        assert_eq!(state.model.capacity.available_permits(), 3);
+        assert_eq!(state.runtime.as_text().unwrap().capacity.available_permits(), 3);
         let mut bytes = first.to_vec();
         while let Some(chunk) = reader.next().await {
             bytes.extend_from_slice(&chunk.unwrap());
@@ -5409,7 +6034,7 @@ async fn paused_http_bodies_preserve_output_and_completion_for_every_protocol() 
             }
         }
         assert_eq!(content, "b".repeat(3000), "{path}");
-        assert_eq!(state.model.capacity.available_permits(), 4);
+        assert_eq!(state.runtime.as_text().unwrap().capacity.available_permits(), 4);
     }
 }
 
@@ -5456,6 +6081,7 @@ async fn http_operator_thinking_budget_defaults_and_request_overrides() {
                 receiver
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap()
+                    .into_text()
             })
             .await
             .unwrap();
@@ -5649,7 +6275,7 @@ async fn responses_carry_the_first_non_empty_served_name() {
     let response = response.await.unwrap();
     let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(value["model"].as_str(), Some(state.model.config().model_id.as_str()));
+    assert_eq!(value["model"].as_str(), Some(state.runtime.config().model_id.as_str()));
 }
 
 #[tokio::test]
@@ -5695,7 +6321,7 @@ async fn chat_stream_role_waits_for_final_prefill_even_when_stop_matching_hides_
         // The fixture's graph bindings include an image-index view for text rows.
         incoming[0].prompt.data.vision_token_indices = vec![-1; incoming[0].prompt.tokens.len()];
         let (sender, receiver) = mpsc::channel();
-        sender.send(incoming).unwrap();
+        sender.send(WorkerMessage::Text(incoming)).unwrap();
         let mut worker = fixture.worker(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         assert!(futures_util::poll!(body.next()).is_pending());
@@ -5850,6 +6476,7 @@ async fn chat_stream_flushes_headers_over_tcp_before_admission_or_tokens() {
         receiver
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap()
+            .into_text()
     })
     .await
     .unwrap();
@@ -5967,7 +6594,7 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     use std::io::{Read, Write};
     let (sender, _receiver) = mpsc::sync_channel(4);
     let state = http_state(sender, Some("serving-key".into()));
-    state.model.metrics().progress(10, 3, 0, 0, 0, 0);
+    state.runtime.metrics().progress(10, 3, 0, 0, 0, 0);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router = super::super::router(state.clone(), &[], 65536);
@@ -6009,6 +6636,23 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
     assert!(body.contains("\nflare_prefill_tokens_total 10\n"));
     assert!(body.contains("\nflare_first_response_samples 0\n"));
     assert!(!body.contains("flare_first_response_median_seconds"));
+    #[cfg(target_os = "linux")]
+    {
+        let process = flare_eos::process_metrics();
+        for (name, available) in [
+            ("process_cpu_seconds_total", process.cpu_seconds.is_some()),
+            ("process_resident_memory_bytes", process.resident_memory_bytes.is_some()),
+            ("process_open_fds", process.open_fds.is_some()),
+            ("process_start_time_seconds", process.start_time_seconds.is_some()),
+        ] {
+            if available {
+                let prefix = format!("{name} ");
+                let mut samples = body.lines().filter_map(|line| line.strip_prefix(&prefix));
+                assert!(samples.next().unwrap().parse::<f64>().unwrap().is_finite());
+                assert_eq!(samples.next(), None, "duplicate {name}");
+            }
+        }
+    }
     for (path, accept) in [
         ("/metrics", Some("application/json")),
         ("/metrics?format=json", Some("text/plain")),
@@ -6022,6 +6666,7 @@ async fn metrics_route_serves_prometheus_or_json_without_the_api_key() {
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["learned_drafter"], false);
         assert!(value["first_response"]["median_seconds"].is_null());
+        assert!(!value.as_object().unwrap().keys().any(|key| key.starts_with("process_")));
         assert_eq!(value["first_response"]["samples"], 0);
         assert_eq!(value["first_response"]["window_seconds"], 60);
         let snapshot: super::super::Snapshot = serde_json::from_value(value).unwrap();
@@ -6090,6 +6735,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
             max_images: 4,
             patches_per_feature: 4,
             patch_capacities: vec![256],
+            patch_features: 0,
         };
         fixture.config.contract.frontend =
             serde_json::from_str::<crate::model::contract::PreparedContract>(include_str!(
@@ -6106,7 +6752,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
         let canonical = incoming.prompt.data.vision_token_indices.clone();
         let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
         history.append(&incoming.prompt.tokens, &[]).unwrap();
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         // Observe a fill-proportional prefill slope so partial-chunk prefix hits save positive work.
         for (work, ns) in [(16, 500_000), (64, 2_000_000), (64, 2_000_000)] {
@@ -6116,10 +6762,6 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
             let occupied = worker
                 .scheduler
                 .admit(RequestSpec {
-                    force_boundary_snapshots: false,
-                    skip_host_prefix_offload: false,
-                    synthetic_checkpoint: None,
-                    synthetic_tail_cache: false,
                     prompt: vec![1; 2],
                     message_boundaries: vec![],
                     conditioning: vec![],
@@ -6128,6 +6770,10 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     prompt_logprobs: false,
                     growable_output: true,
                     preserve_message_anchor: false,
+                    force_boundary_snapshots: false,
+                    skip_host_prefix_offload: false,
+                    synthetic_checkpoint: None,
+                    synthetic_tail_cache: false,
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -6164,6 +6810,7 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
         max_images: 4,
         patches_per_feature: 4,
         patch_capacities: vec![256],
+        patch_features: 0,
     };
     fixture.config.contract.frontend =
         serde_json::from_str::<crate::model::contract::PreparedContract>(include_str!(
@@ -6179,7 +6826,7 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
     ];
     let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
     history.append(&incoming.prompt.tokens, &[]).unwrap();
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(
         &history, 100,
@@ -6232,6 +6879,7 @@ fn image_materialization_failure_retires_only_its_request() {
         max_images: 4,
         patches_per_feature: 4,
         patch_capacities: vec![256],
+        patch_features: 0,
     };
     fixture.config.contract.frontend =
         serde_json::from_str::<crate::model::contract::PreparedContract>(include_str!(
@@ -6243,7 +6891,7 @@ fn image_materialization_failure_retires_only_its_request() {
     let (mut image, mut image_generation) = fixture.incoming(vec![0; 30], 4);
     image.prompt.conditioned_inputs = vec![described_image(10..26, 0..16)];
     let (text, _text_generation) = fixture.incoming(vec![1; 30], 4);
-    sender.send(vec![image, text]).unwrap();
+    sender.send(WorkerMessage::Text(vec![image, text])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.image_preparation = Some(ImagePreparation::new(None));
     let _ = worker.admit().unwrap();
@@ -6279,6 +6927,7 @@ fn prepared_image_window_stays_global_until_pack_or_cancellation() {
         max_images: 4,
         patches_per_feature: 4,
         patch_capacities: vec![256],
+        patch_features: 0,
     };
     fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
         include_str!("../../../tests/support/contracts/qwen38.json"),
@@ -6302,7 +6951,7 @@ fn prepared_image_window_stays_global_until_pack_or_cancellation() {
     first.prompt.conditioned_inputs = vec![descriptor.clone()];
     let (mut second, _second_generation) = fixture.incoming(vec![1; 30], 4);
     second.prompt.conditioned_inputs = vec![descriptor];
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.image_preparation = Some(ImagePreparation::new(None));
     let _ = worker.admit().unwrap();
@@ -6345,6 +6994,7 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
             max_images: 4,
             patches_per_feature: 4,
             patch_capacities: vec![256],
+            patch_features: 0,
         };
         fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
             include_str!("../../../tests/support/contracts/qwen38.json"),
@@ -6375,7 +7025,7 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
     first.prompt.conditioned_inputs = vec![descriptor.clone()];
     let (mut second, _second_generation) = fixture.incoming(vec![1; 30], 4);
     second.prompt.conditioned_inputs = vec![descriptor.clone()];
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.image_preparation = Some(ImagePreparation::new(None));
     let _ = worker.admit().unwrap();
@@ -6436,7 +7086,7 @@ fn park_and_device_error_teardown_release_prepared_image_slot_for_next_request()
     first.prompt.conditioned_inputs = vec![descriptor.clone()];
     let (mut second, _second_generation) = fixture.incoming(vec![1; 30], 4);
     second.prompt.conditioned_inputs = vec![descriptor];
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.image_preparation = Some(ImagePreparation::new(None));
     let _ = worker.admit().unwrap();
@@ -6496,7 +7146,7 @@ fn clear_active_slot_retains_in_flight_preparing_image_until_stale_reply_arrives
     let fixture = Fixture::new();
     let (sender, receiver) = mpsc::channel();
     let (incoming, _generation) = fixture.incoming(vec![0; 8], 4);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let _ = worker.admit().unwrap();
     let handle = worker.active[0].as_ref().unwrap().request;
@@ -6542,6 +7192,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         max_images: 4,
         patches_per_feature: 4,
         patch_capacities: vec![256],
+        patch_features: 0,
     };
     fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
         include_str!("../../../tests/support/contracts/qwen38.json"),
@@ -6602,8 +7253,9 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         draft_cursor: None,
         embedding_tables: vec![],
         pending_token: None,
+        outputs: vec![],
     });
-    manifest.graphs.push(GraphDescriptor { tuned_bindings: vec![],
+    manifest.graphs.push(GraphDescriptor { grammar_delivery: false, tuned_bindings: vec![],
         confidence_width: 0,
         draft_tokens: 0,
         name: "Vision-1-256".into(),
@@ -6615,6 +7267,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         estimated_duration_ns: 1000,
         input_bindings: bindings,
         packed_token_capacity: 0,
+        output_bindings: vec![],
         sampling_mode: SamplingMode::General,
     });
     let processor = Arc::new(
@@ -6658,7 +7311,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
     let (mut incoming, mut generation) = fixture.incoming_for(tokens, 1, data);
     incoming.prompt.conditioned_inputs = images;
     incoming.prompt.sampling.seed = 1234567;
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut scheduler = RequestScheduler::new(
         fixture.config.identity,
         fixture.config.limits,
@@ -6668,6 +7321,7 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
     scheduler
         .measured_graph_durations(&manifest.graphs)
         .unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
         &fixture.frontend,
@@ -6675,6 +7329,9 @@ fn worker_restores_conditioned_windows_with_fresh_generation_and_unchanged_sampl
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -6784,7 +7441,7 @@ fn completed_copyout_retries_capacity_waiters_without_a_new_model_fence() {
     history.append(&incoming.prompt.tokens, &[]).unwrap();
     let mut worker = fixture.worker(receiver);
     worker.attach_store(Some(Box::new(FakeStore::new(Some(host_hit(&history, 64))))));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     fake_store(&mut worker)
@@ -6803,7 +7460,7 @@ fn completed_copyout_retries_capacity_waiters_without_a_new_model_fence() {
     worker.service_store().unwrap();
     assert_eq!(fake_store(&mut worker).stored.len(), 1);
     let (incoming, _other_generation) = fixture.incoming(vec![1; 64], 1);
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
     assert!(worker.pending[0].blocked.is_some());
@@ -6861,10 +7518,6 @@ fn unpinned_checkpoint(
     end: usize,
 ) -> crate::cache::CheckpointId {
     let spec = RequestSpec {
-        force_boundary_snapshots: false,
-        skip_host_prefix_offload: false,
-        synthetic_checkpoint: None,
-        synthetic_tail_cache: false,
         prompt: vec![token; end + 1],
         message_boundaries: vec![],
         conditioning: vec![],
@@ -6873,6 +7526,10 @@ fn unpinned_checkpoint(
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -7027,10 +7684,6 @@ fn publication_copy_pins_survive_ancestor_compaction() {
     assert_eq!(pins(&worker, b), 1);
     let (incoming, generation) = fixture.incoming(vec![1; 70], 4);
     let spec = RequestSpec {
-        force_boundary_snapshots: false,
-        skip_host_prefix_offload: false,
-        synthetic_checkpoint: None,
-        synthetic_tail_cache: false,
         prompt: incoming.prompt.tokens.clone(),
         message_boundaries: vec![],
         conditioning: vec![],
@@ -7039,6 +7692,10 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -7205,10 +7862,6 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
         assert_eq!(pins(&worker, id), 0);
         assert_eq!(worker.deferred_stores, [(id, reason)]);
         let spec = RequestSpec {
-            force_boundary_snapshots: false,
-            skip_host_prefix_offload: false,
-            synthetic_checkpoint: None,
-            synthetic_tail_cache: false,
             prompt: vec![1; 70],
             message_boundaries: vec![],
             conditioning: vec![],
@@ -7217,6 +7870,10 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             prompt_logprobs: false,
             growable_output: true,
             preserve_message_anchor: false,
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -7226,6 +7883,400 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             1
         );
     }
+}
+
+#[test]
+fn offload_gate_urgency_promotes_on_queue_slabs_and_pool_exports_only() {
+    use flare_selene::{ExportId, StoreOutcome::*, StoreReason};
+    use std::cell::RefCell;
+
+    struct UrgencyProbeExecutor {
+        manifest: ExecutionManifest,
+        transitions: RefCell<Vec<bool>>,
+    }
+
+    impl RuntimeExecutor for UrgencyProbeExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<crate::cache::Fence> {
+            Ok(crate::cache::Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<crate::cache::Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, urgent: bool) {
+            self.transitions.borrow_mut().push(urgent);
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 64;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let exec = UrgencyProbeExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        transitions: RefCell::new(Vec::new()),
+    };
+
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Budget),
+    ]);
+    worker.attach_store(Some(Box::new(store)));
+
+    // 1. Single active outbound capture with no queue/slab/export/VRAM pressure stays non-urgent
+    //    (preserves low-concurrency decode isolation).
+    let in_flight = unpinned_checkpoint(&mut worker, 0, 64);
+    worker.service_store().unwrap();
+    fake_store(&mut worker).outbound_in_flight = 1;
+    assert_eq!(pins(&worker, in_flight), 1);
+    assert_eq!(worker.store_outbound_in_flight, 1);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    assert!(exec.transitions.borrow().is_empty());
+
+    // 2. StoreReason::Queue backlog promotes urgency immediately while in_flight is pinned.
+    let queued_retry = unpinned_checkpoint(&mut worker, 1, 64);
+    worker.service_store().unwrap();
+    assert_eq!(worker.deferred_stores, [(queued_retry, StoreReason::Queue)]);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true]);
+
+    // 3. Hysteresis: once promoted by queue saturation, urgency stays active while
+    //    saturated outbound captures drain (store_outbound_in_flight > 0) and demotes
+    //    cleanly once in-flight outbound captures finish draining (0), even if only
+    //    Budget deferrals remain.
+    worker.store_outbound_in_flight = 4;
+    worker.deferred_stores.clear();
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true]);
+
+    worker.store_outbound_in_flight = 1;
+    let budget_retry = unpinned_checkpoint(&mut worker, 2, 64);
+    worker.service_store().unwrap();
+    assert_eq!(worker.deferred_stores, [(budget_retry, StoreReason::Budget)]);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true]);
+
+    worker.store_outbound_in_flight = 0;
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true, false]);
+
+    // 4. Budget-only deferral while outbound_in_flight > 0 never promotes urgency,
+    //    whereas StoreReason::Slabs while GPU D2H is actively pinned promotes urgency.
+    worker.store_outbound_in_flight = 1;
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    worker.deferred_stores = vec![(budget_retry, StoreReason::Slabs)];
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true, false, true]);
+
+    // 5. Draining in-flight outbound captures demotes; an active remote pool export
+    //    promotes urgency even when store_outbound_in_flight == 0.
+    worker.deferred_stores.clear();
+    worker.store_outbound_in_flight = 0;
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    worker.exports.insert(ExportId(1), in_flight);
+    worker.update_offload_gate_urgency(&exec);
+    assert!(worker.offload_background_urgent);
+    assert_eq!(*exec.transitions.borrow(), vec![true, false, true, false, true]);
+
+    // 6. Once the export ends and the pinned copy finishes, urgency demotes cleanly.
+    worker.exports.clear();
+    worker.scheduler.unpin_checkpoint(in_flight).unwrap();
+    worker.store_outbound_in_flight = 0;
+    worker.update_offload_gate_urgency(&exec);
+    assert!(!worker.offload_background_urgent);
+    assert_eq!(
+        *exec.transitions.borrow(),
+        vec![true, false, true, false, true, false]
+    );
+}
+
+#[test]
+fn queue_retry_promotion_preserves_ancestor_order_and_reoffers() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    // Defer a shared-prefix parent (64t) and child (256t) on Queue.
+    // Because `parent` returns Retry(Queue), `child` is transitively deferred in
+    // the same pass without calling `store.store(&child)` ahead of its parent.
+    store.store_outcomes.push_back(Retry(StoreReason::Queue));
+    worker.attach_store(Some(Box::new(store)));
+    let parent = unpinned_checkpoint(&mut worker, 7, 64);
+    let child = unpinned_checkpoint(&mut worker, 7, 256);
+    let child_pub = worker.scheduler.publication(child).unwrap();
+    let parent_key = worker.scheduler.cache().checkpoint(parent).unwrap().prefix();
+    assert!(child_pub.ancestors.contains(&parent_key));
+    worker.service_store().unwrap();
+    assert_eq!(
+        fake_store(&mut worker)
+            .stored
+            .iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>(),
+        [parent]
+    );
+    assert_eq!(
+        worker.deferred_stores,
+        [(parent, StoreReason::Queue), (child, StoreReason::Queue)]
+    );
+
+    // Next progress tick: an unrelated fresh arrival joins the queue.
+    // Promotion targets the 256t chain but resolves to its rootmost pending
+    // ancestor (`parent`) so `parent` runs first, strictly before `child`.
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    let fresh1 = unpinned_checkpoint(&mut worker, 2, 128);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted, [parent, fresh1, child]);
+    assert_eq!(pins(&worker, parent), 1);
+    assert_eq!(pins(&worker, child), 0);
+
+    // Alternation fairness: after promoting `parent`, the next slot goes to an
+    // ordinary publication (`fresh2`), which re-arms promotion.
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    let fresh2 = unpinned_checkpoint(&mut worker, 3, 64);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted[0], fresh2);
+
+    // Re-armed promotion now picks `child` (256t, no pending ancestor left)
+    // ahead of `fresh3` and `fresh1` (128t).
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    let fresh3 = unpinned_checkpoint(&mut worker, 4, 64);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted[0], child);
+    assert_eq!(pins(&worker, child), 1);
+    let _ = fresh3;
+}
+
+#[test]
+fn reoffered_queue_retry_keeps_ancestor_order_and_beats_shallower_retry() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store
+        .store_outcomes
+        .extend([Retry(StoreReason::Queue), Retry(StoreReason::Queue)]);
+    worker.attach_store(Some(Box::new(store)));
+    let deep = unpinned_checkpoint(&mut worker, 11, 256);
+    let shallow = unpinned_checkpoint(&mut worker, 12, 64);
+    worker.service_store().unwrap();
+    assert_eq!(
+        worker.deferred_stores,
+        [(deep, StoreReason::Queue), (shallow, StoreReason::Queue)]
+    );
+
+    // Re-offering `deep` sets `fresh = true` while preserving `prior_retry = Some(Queue)`.
+    // Promotion must not exclude `deep` or let `shallow` preempt it.
+    worker.scheduler.reoffer_publication(deep);
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    let fresh_other = unpinned_checkpoint(&mut worker, 13, 64);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted[0], deep);
+    let _ = fresh_other;
+
+    // Now simulate a fresh parent (like a compaction heir) published in the same
+    // tick ahead of a re-offered child that already has `prior_retry = Some(Queue)`:
+    // the parent must still be submitted before its child.
+    let mut worker2 = fixture.worker(mpsc::channel().1);
+    let mut store2 = FakeStore::new(None);
+    store2.store_outcomes.push_back(Retry(StoreReason::Queue));
+    worker2.attach_store(Some(Box::new(store2)));
+    let heir = unpinned_checkpoint(&mut worker2, 15, 64);
+    let heir_child = unpinned_checkpoint(&mut worker2, 15, 256);
+    worker2.service_store().unwrap();
+    // Keep only `heir_child` in deferred_stores and publish `fresh_unrelated` + re-offer
+    // `heir` (fresh, no prior_retry) before `heir_child` (fresh + prior_retry=Queue).
+    worker2.deferred_stores = vec![(heir_child, StoreReason::Queue)];
+    let fresh_unrelated = unpinned_checkpoint(&mut worker2, 16, 64);
+    worker2.scheduler.reoffer_publication(heir);
+    worker2.scheduler.reoffer_publication(heir_child);
+    fake_store(&mut worker2).stored.clear();
+    fake_store(&mut worker2).progress += 1;
+    fake_store(&mut worker2).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    worker2.service_store().unwrap();
+    let submitted2: Vec<_> = fake_store(&mut worker2).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted2, [heir, fresh_unrelated, heir_child]);
+}
+
+#[test]
+fn three_level_chain_child_only_reoffer_preserves_full_ancestor_order() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    for yield_latch in [false, true] {
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        store.store_outcomes.push_back(Retry(StoreReason::Queue));
+        worker.attach_store(Some(Box::new(store)));
+        let a = unpinned_checkpoint(&mut worker, 21, 64);
+        let b = unpinned_checkpoint(&mut worker, 21, 128);
+        let c = unpinned_checkpoint(&mut worker, 21, 256);
+        worker.service_store().unwrap();
+        assert_eq!(
+            worker.deferred_stores,
+            [
+                (a, StoreReason::Queue),
+                (b, StoreReason::Queue),
+                (c, StoreReason::Queue),
+            ]
+        );
+
+        // First, re-offer ONLY `c` WITHOUT advancing store progress (`retry == false`):
+        // its deferred parents `a` and `b` stay carried over in `waiting`, so `c` must
+        // NOT reach `store.store` and must remain unpinned.
+        worker.yield_capture_priority = yield_latch;
+        worker.scheduler.reoffer_publication(c);
+        fake_store(&mut worker).stored.clear();
+        worker.service_store().unwrap();
+        assert!(
+            fake_store(&mut worker).stored.is_empty(),
+            "child-only reoffer without store progress must not submit ahead of deferred ancestors (yield_latch={yield_latch})"
+        );
+        assert_eq!(pins(&worker, c), 0);
+        assert_eq!(
+            worker.deferred_stores,
+            [
+                (a, StoreReason::Queue),
+                (b, StoreReason::Queue),
+                (c, StoreReason::Queue),
+            ]
+        );
+
+        // Next, re-offer ONLY `c` WITH store progress (`retry == true`) so
+        // `take_publications()` produces `[c]` before `deferred_stores` adds `[a, b]`.
+        // Regardless of whether the fairness latch is armed, the store must receive
+        // `[a, b, c]` in strict topological order.
+        worker.yield_capture_priority = yield_latch;
+        worker.scheduler.reoffer_publication(c);
+        fake_store(&mut worker).stored.clear();
+        fake_store(&mut worker).progress += 1;
+        fake_store(&mut worker)
+            .store_outcomes
+            .extend([Queued, Queued, Queued]);
+        worker.service_store().unwrap();
+        let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+        assert_eq!(submitted, [a, b, c], "yield_latch={yield_latch}");
+    }
+}
+
+#[test]
+fn slabs_blocked_parent_defers_descendant_in_same_pass() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(Retry(StoreReason::Slabs));
+    worker.attach_store(Some(Box::new(store)));
+    let parent = unpinned_checkpoint(&mut worker, 25, 64);
+    let child = unpinned_checkpoint(&mut worker, 25, 256);
+    worker.service_store().unwrap();
+    assert_eq!(
+        worker.deferred_stores,
+        [(parent, StoreReason::Slabs), (child, StoreReason::Slabs)]
+    );
+
+    // Block `parent` at `can_retry_slabs` and give `child` a Queue retry reason
+    // alongside an unrelated fresh arrival. `parent` and `child` must stay
+    // deferred while only `unrelated` reaches `store.store`.
+    worker.deferred_stores = vec![(parent, StoreReason::Slabs), (child, StoreReason::Queue)];
+    fake_store(&mut worker).retry_slabs_ready = Some(HashSet::new());
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    fake_store(&mut worker).store_outcomes.push_back(Queued);
+    let unrelated = unpinned_checkpoint(&mut worker, 26, 64);
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker).stored.iter().map(|p| p.id).collect();
+    assert_eq!(submitted, [unrelated]);
+    assert_eq!(
+        worker.deferred_stores,
+        [(parent, StoreReason::Slabs), (child, StoreReason::Queue)]
+    );
 }
 
 #[test]
@@ -7356,6 +8407,25 @@ fn local_copyout_rechecks_headroom_after_each_queued_pin() {
     assert_eq!(pins(&worker, first), 1);
     assert_eq!(pins(&worker, second), 0);
     assert_eq!(worker.deferred_copyouts, [second]);
+    // Queuing `first` mutated observational cached_pages_pinned/cached_pages_idle
+    // counters, which must not invalidate copyout_resources or spuriously retry
+    // `deferred_copyouts` before any real headroom changes.
+    assert_eq!(worker.scheduler.stats().cached_pages_pinned, 1);
+    let saved_resources = worker.copyout_resources;
+    assert_eq!(
+        saved_resources,
+        Some(CopyoutResources::capture(
+            &worker.scheduler,
+            worker.exports.len(),
+            &worker.parked,
+            &worker.pending,
+        ))
+    );
+    worker.service_store().unwrap();
+    assert_eq!(worker.copyout_resources, saved_resources);
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(pins(&worker, second), 0);
+    assert_eq!(worker.deferred_copyouts, [second]);
     complete_store(&mut worker, first, true);
     worker.service_store().unwrap();
     assert_eq!(fake_store(&mut worker).stored.len(), 2);
@@ -7421,7 +8491,7 @@ fn core_parameter_pool_lookup_retry_preserves_declared_history_and_value() {
     store.refused_lookups = 1;
     worker.attach_store(Some(Box::new(store)));
 
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     let live = worker.scheduler.request(handle).unwrap();
@@ -7458,7 +8528,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
     let parameters = std::collections::BTreeMap::from([("gain".into(), 0.75)]);
     first.prompt.core_parameters = parameters.clone();
     second.prompt.core_parameters = parameters.clone();
-    sender.send(vec![first, second]).unwrap();
+    sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
     let mut worker = fixture.worker_for(receiver);
     let manifest = crate::model::testing::manifest(&fixture.config);
     worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
@@ -7504,10 +8574,6 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
     let parked_tokens = parked_incoming.prompt.tokens.clone();
 
     let request = RequestSpec {
-        force_boundary_snapshots: false,
-        skip_host_prefix_offload: false,
-        synthetic_checkpoint: None,
-        synthetic_tail_cache: false,
         prompt: parked_tokens,
         message_boundaries: vec![],
         conditioning: vec![],
@@ -7516,6 +8582,10 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         prompt_logprobs: false,
         growable_output: true,
         preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
     };
     let running = worker
         .active
@@ -7679,7 +8749,7 @@ fn speculative_host_stop_truncates_burst_and_reports_observed_token_count() {
         } else {
             incoming.prompt.stop_sequences = vec![vec![1]];
         }
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         worker.scheduler.enable_speculation(&[1, 8]).unwrap();
         worker.scheduler.fixed_speculative_width(Some(8)).unwrap();
@@ -7761,6 +8831,7 @@ fn speculative_host_stop_truncates_burst_and_reports_observed_token_count() {
                 },
             ))
         );
+        assert_finish_counts(&worker.metrics.render(), &[("stop_sequence", 1)]);
         assert!(worker.active.iter().all(Option::is_none));
         assert_eq!(worker.scheduler.stats().active_requests, 0);
         assert!(worker.plan().unwrap().0.is_none());
@@ -7781,7 +8852,7 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
         } else {
             incoming.prompt.stop_sequences = vec![vec![1]];
         }
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         let mut worker = fixture.worker(receiver);
         let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
         for graph in &mut graphs {
@@ -7882,6 +8953,7 @@ fn pipelined_speculative_host_stop_retires_in_flight_frame_without_leaking_outpu
                 },
             ))
         );
+        assert_finish_counts(&worker.metrics.render(), &[("stop_sequence", 1)]);
 
         // Frame 2 completes cleanly: no extra events, no snapshot, pages reclaimed.
         worker.complete(GraphKind::Speculative, frame2).unwrap();
@@ -7971,7 +9043,7 @@ fn enable_speculative_worker(worker: &mut Worker<'_>, config: &ModelConfig) {
 }
 
 #[test]
-fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_overshoot() {
+fn grammar_with_reasoning_stays_device_constrained_and_integrates_with_thinking_budget() {
     let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
     let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
     let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
@@ -7979,97 +9051,60 @@ fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_ov
         .compile_lark_in("start: \"cd\"", Some(&envelope))
         .unwrap();
     let (sender, receiver) = mpsc::channel();
-    // Tokens: 0="a", 1="b", 2="c", 3="d", 4="x".
-    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1, 0, 1], 2);
     incoming.prompt.grammar = Some(grammar);
-    incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
+    incoming.prompt.reasoning_cut = Some(ReasoningCut {
+        close: vec![think_end],
+        after: 4,
+        output: Some(output_cfg),
+    });
+    assert!(incoming.spec().grammar_constrained);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
     let mut worker = fixture.worker(receiver);
     enable_speculative_worker(&mut worker, &fixture.config);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
     let slot = handle.slot as usize;
-    assert!(!worker.scheduler.request(handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_none());
+    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
+    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_some());
 
     advance(&mut worker, GraphKind::Init, 1, None);
     advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // "a" (reasoning)
     advance(&mut worker, GraphKind::Snapshot, 3, None);
-
-    // Two width-8 speculative frames pipeline concurrently while reasoning is open.
-    let first = planned(&mut worker, GraphKind::Speculative, 4);
-    assert_eq!(first.token_capacity, 8);
-    assert_eq!(first.lanes[0].tokens, 8);
-    assert!(!first.requires_feedback);
-
-    let second = planned(&mut worker, GraphKind::Speculative, 5);
-    assert_eq!(second.token_capacity, 8);
-    assert_eq!(second.lanes[0].tokens, 7); // 16 output limit - 1 prefill - 8 in frame 1
-    assert!(!second.requires_feedback);
-    let free_while_active = worker.scheduler.free_page_count();
-
-    let live = worker.scheduler.request(handle).unwrap();
-    let consumed_before = live.consumed_tokens as i64;
-    let generated_before = live.generated_tokens as i64;
-    // Burst crosses `</think>` with two invalid overshoot tokens `[4 ("x"), 4 ("x")]`.
-    let frame1 = speculative_burst_frame(
-        &worker,
-        &first,
-        4,
-        slot,
-        consumed_before,
-        generated_before,
-        &[1, think_end, 4, 4],
-        false,
-    );
-    let frame2 = speculative_burst_frame(
-        &worker,
-        &second,
-        5,
-        slot,
-        consumed_before + 4,
-        generated_before + 4,
-        &[4, 4],
-        false,
-    );
-
-    worker.complete(GraphKind::Speculative, frame1).unwrap();
-    assert!(worker.active.iter().all(Option::is_none));
-    assert_eq!(worker.parked.len(), 1);
-    let (parked_in, parked_state) = worker.parked.front().unwrap();
-    assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, think_end]);
-    assert_eq!(parked_in.prompt.max_new_tokens, 13);
-    assert_eq!(parked_state.carried.generated_tokens, 3);
-    assert!(parked_state.reasoning.is_none());
-    let synced = parked_in.prompt.grammar.as_ref().unwrap();
-    assert!(synced.allows(2)); // "c" allowed after </think>
-    assert!(!synced.allows(4)); // "x" forbidden
-
-    // Frame 2 drains cleanly without emitting any tokens or corrupting state.
-    worker.complete(GraphKind::Speculative, frame2).unwrap();
-    assert!(worker.scheduler.free_page_count() > free_while_active);
-
-    // Readmission reuses the cached prompt checkpoint (`Restore`) and switches to
-    // device-constrained width-1 decoding with uploaded grammar mask.
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let next_handle = worker.active.iter().flatten().next().unwrap().request;
-    let next_slot = next_handle.slot as usize;
-    assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[next_slot].as_ref().unwrap().grammar.mask().is_some());
-
-    advance(&mut worker, GraphKind::Restore, 6, None);
-    advance(&mut worker, GraphKind::Prefill, 7, Some(2)); // "c"
-    advance(&mut worker, GraphKind::Snapshot, 8, None);
-
-    let step = planned(&mut worker, GraphKind::Speculative, 9);
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
     assert_eq!(step.lanes[0].tokens, 1);
-    assert!(step.requires_feedback);
-    let live = worker.scheduler.request(next_handle).unwrap();
+    let live = worker.scheduler.request(handle).unwrap();
     let frame = speculative_burst_frame(
         &worker,
         &step,
-        9,
+        4,
+        slot,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[1], // "b" hits thinking budget cap (2) while reasoning is open
+        true,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert!(worker.publish().unwrap());
+    assert_eq!(worker.parked.len(), 1);
+    let (parked_in, _) = worker.parked.front().unwrap();
+    assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, 0, 1, think_end]);
+    assert!(parked_in.prompt.grammar.as_ref().unwrap().allows(2)); // "c" allowed after </think>
+    assert!(!parked_in.prompt.grammar.as_ref().unwrap().allows(think_end));
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let next = worker.active.iter().flatten().next().unwrap().request;
+    let next_slot = next.slot as usize;
+    advance(&mut worker, GraphKind::Restore, 5, None);
+    advance(&mut worker, GraphKind::Prefill, 6, Some(2)); // "c"
+    advance(&mut worker, GraphKind::Snapshot, 7, None);
+    let step = planned(&mut worker, GraphKind::Speculative, 8);
+    let live = worker.scheduler.request(next).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        8,
         next_slot,
         live.consumed_tokens as i64,
         live.generated_tokens as i64,
@@ -8077,1363 +9112,813 @@ fn speculative_grammar_reasoning_runs_pipelined_and_transitions_on_close_with_ov
         false,
     );
     worker.complete(GraphKind::Speculative, frame).unwrap();
-
-    let step = planned(&mut worker, GraphKind::Speculative, 10);
-    assert_eq!(step.lanes[0].tokens, 1);
-    assert!(step.requires_feedback);
-    let live = worker.scheduler.request(next_handle).unwrap();
-    let frame = speculative_burst_frame(
+    let step = planned(&mut worker, GraphKind::Speculative, 9);
+    let live = worker.scheduler.request(next).unwrap();
+    let eos_frame = speculative_burst_frame(
         &worker,
         &step,
-        10,
+        9,
         next_slot,
         live.consumed_tokens as i64,
         live.generated_tokens as i64,
         &[eos],
         true,
     );
-    worker.complete(GraphKind::Speculative, frame).unwrap();
-    if worker
-        .scheduler
-        .request(next_handle)
-        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-    {
-        advance(&mut worker, GraphKind::Snapshot, 11, None);
+    worker.complete(GraphKind::Speculative, eos_frame).unwrap();
+    let (next_step, _) = worker.plan().unwrap();
+    if let Some(snap) = next_step {
+        assert_eq!(snap.kind, GraphKind::Snapshot);
+        worker.reserve_and_pack(&snap, Fence(10)).unwrap();
+        let snap_frame = completion(&worker, &snap, 10, None);
+        worker.complete(GraphKind::Snapshot, snap_frame).unwrap();
     }
     assert!(worker.publish().unwrap());
-
-    let mut observed = Vec::new();
-    let mut tokens = Vec::new();
-    let mut finished = None;
-    while let Ok(event) = generation.events.try_recv() {
-        match event {
-            GenerationEvent::ObservedToken { token, .. } => observed.push(token),
-            GenerationEvent::Token(token) => tokens.push(token),
-            GenerationEvent::Finished {
-                prompt_tokens,
-                generated_tokens,
-                reason,
-                termination,
-                ..
-            } => finished = Some((prompt_tokens, generated_tokens, reason, termination)),
-            other => panic!("unexpected event: {other:?}"),
-        }
-    }
-    assert_eq!(observed, vec![0, 1, think_end, 2, 3, eos]);
+    let (tokens, finished, _) = budget_events(&mut generation);
     assert_eq!(tokens, vec![0, 1, think_end, 2, 3, eos]);
-    assert_eq!(
-        finished,
-        Some((2, 6, "stop", crate::output::Termination::Eos))
-    );
+    assert_eq!(finished, vec![(4, 6, "stop")]);
 }
 
+#[cfg(feature = "runtime-core")]
 #[test]
-fn speculative_grammar_reasoning_rolls_back_forbidden_token_including_premature_eos() {
-    check_rollback_during_swap(false);
-}
-
-#[test]
-fn live_swap_resume_rollback_takes_priority() {
-    check_rollback_during_swap(true);
-}
-
-fn check_rollback_during_swap(swap: bool) {
-    for first_token_forbidden in [false, true] {
-        let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
-        let output_cfg =
-            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
-        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
-        let grammar = compiler
-            .compile_lark_in("start: \"c\"", Some(&envelope))
+fn async_grammar_reclaims_and_advances_grammar_across_thinking_budget_cut() {
+    if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let driver = crate::runtime_core::driver::Driver::load().expect("load CUDA driver");
+    let mut device = 0i32;
+    let mut context = std::ptr::null_mut();
+    unsafe {
+        driver.check("cuInit", (driver.init)(0)).unwrap();
+        driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+        driver
+            .check("cuCtxCreate_v2", (driver.context_create)(&mut context, 0, device))
             .unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 10);
-        incoming.prompt.grammar = Some(grammar);
-        incoming.prompt.grammar_reasoning = Some(output_cfg);
-        sender.send(vec![incoming]).unwrap();
-
-        let mut worker = fixture.worker(receiver);
-        enable_speculative_worker(&mut worker, &fixture.config);
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        let handle = worker.active[0].as_ref().unwrap().request;
-        let slot = handle.slot as usize;
-
-        advance(&mut worker, GraphKind::Init, 1, None);
-        if first_token_forbidden {
-            // Prefill emits premature EOS as token 0 while reasoning is still open.
-            let step = planned(&mut worker, GraphKind::Prefill, 2);
-            let mut frame = completion(&worker, &step, 2, Some(eos));
-            frame.records[slot].status = 2;
-            let reply = swap.then(|| request_live_swap(&mut worker));
-            worker.complete(GraphKind::Prefill, frame).unwrap();
-            if let Some(mut reply) = reply {
-                let receipt = reply.try_recv().expect("swap reply").unwrap();
-                assert_eq!(receipt.results[0].status, "skipped_grammar_transition");
-                assert!(worker.kvlink.hotswap_batches.is_empty());
-            }
-            assert!(worker.active.iter().all(Option::is_none));
-            assert_eq!(worker.parked.len(), 1);
-            let (parked_in, parked_state) = worker.parked.front().unwrap();
-            assert_eq!(parked_in.prompt.tokens, vec![0, 1]);
-            assert_eq!(parked_in.prompt.max_new_tokens, 10);
-            assert_eq!(parked_state.carried.generated_tokens, 0);
-            assert!(!parked_in.prompt.grammar.as_ref().unwrap().allows(eos));
-            assert!(generation.events.try_recv().is_err());
-        } else {
-            advance(&mut worker, GraphKind::Prefill, 2, Some(0));
-            advance(&mut worker, GraphKind::Snapshot, 3, None);
-            let step = planned(&mut worker, GraphKind::Speculative, 4);
-            assert_eq!(step.lanes[0].tokens, 8);
-            let live = worker.scheduler.request(handle).unwrap();
-            // Speculative burst emits valid reasoning token `1` then premature EOS (`status = 2`).
-            let frame = speculative_burst_frame(
-                &worker,
-                &step,
-                4,
-                slot,
-                live.consumed_tokens as i64,
-                live.generated_tokens as i64,
-                &[1, eos],
-                true,
-            );
-            worker.complete(GraphKind::Speculative, frame).unwrap();
-            assert!(worker.active.iter().all(Option::is_none));
-            assert_eq!(worker.parked.len(), 1);
-            let (parked_in, parked_state) = worker.parked.front().unwrap();
-            assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1]);
-            assert_eq!(parked_in.prompt.max_new_tokens, 8);
-            assert_eq!(parked_state.carried.generated_tokens, 2);
-            assert!(!parked_in.prompt.grammar.as_ref().unwrap().allows(eos));
-        }
-
-        // Readmission runs device-constrained so the forbidden EOS cannot be re-sampled.
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        let next_handle = worker.active.iter().flatten().next().unwrap().request;
-        let next_slot = next_handle.slot as usize;
-        assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
-        assert!(worker.admissions[next_slot].as_ref().unwrap().grammar.mask().is_some());
-
-        let mut seq = 10;
-        if first_token_forbidden {
-            // Token 0 failed during Prefill before any prompt checkpoint was captured.
-            advance(&mut worker, GraphKind::Init, seq, None);
-        } else {
-            // Prompt checkpoint was published before the speculative burst; readmission restores it.
-            advance(&mut worker, GraphKind::Restore, seq, None);
-        }
-        seq += 1;
-        advance(&mut worker, GraphKind::Prefill, seq, Some(think_end));
-        seq += 1;
-        if worker
-            .scheduler
-            .request(next_handle)
-            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-        {
-            advance(&mut worker, GraphKind::Snapshot, seq, None);
-            seq += 1;
-        }
-        for &(token, done) in &[(2u32, false), (eos, true)] {
-            let step = planned(&mut worker, GraphKind::Speculative, seq);
-            assert_eq!(step.lanes[0].tokens, 1);
-            let live = worker.scheduler.request(next_handle).unwrap();
-            let frame = speculative_burst_frame(
-                &worker,
-                &step,
-                seq,
-                next_slot,
-                live.consumed_tokens as i64,
-                live.generated_tokens as i64,
-                &[token],
-                done,
-            );
-            worker.complete(GraphKind::Speculative, frame).unwrap();
-            seq += 1;
-        }
-        if worker
-            .scheduler
-            .request(next_handle)
-            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-        {
-            advance(&mut worker, GraphKind::Snapshot, seq, None);
-        }
-        assert!(worker.publish().unwrap());
-
-        let mut observed = Vec::new();
-        let mut finished = None;
-        while let Ok(event) = generation.events.try_recv() {
-            match event {
-                GenerationEvent::ObservedToken { token, .. } => observed.push(token),
-                GenerationEvent::Token(_) => {}
-                GenerationEvent::Finished {
-                    generated_tokens,
-                    reason,
-                    ..
-                } => finished = Some((generated_tokens, reason)),
-                other => panic!("unexpected event: {other:?}"),
-            }
-        }
-        if first_token_forbidden {
-            assert_eq!(observed, vec![think_end, 2, eos]);
-            assert_eq!(finished, Some((3, "stop")));
-        } else {
-            assert_eq!(observed, vec![0, 1, think_end, 2, eos]);
-            assert_eq!(finished, Some((5, "stop")));
-        }
     }
-}
-
-#[test]
-fn speculative_grammar_reasoning_integrates_with_thinking_budget_and_logprobs() {
-    for natural_close_before_budget in [true, false] {
-        let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
-        fixture.config.max_top_logprobs = 2;
-        let output_cfg =
-            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
-        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
-        let grammar = compiler
-            .compile_lark_in("start: \"c\"", Some(&envelope))
-            .unwrap();
-        let (sender, receiver) = mpsc::channel();
-        // Total output budget = 4 (thinking budget) + 6 (after) = 10.
-        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 4);
-        incoming.prompt.logprobs = true;
-        incoming.prompt.grammar = Some(grammar);
-        incoming.prompt.grammar_reasoning = Some(output_cfg.clone());
-        incoming.prompt.reasoning_cut = Some(ReasoningCut {
-            close: vec![think_end],
-            after: 6,
-            output: Some(output_cfg),
-        });
-        sender.send(vec![incoming]).unwrap();
-
-        let mut worker = fixture.worker(receiver);
-        enable_speculative_worker(&mut worker, &fixture.config);
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        let handle = worker.active[0].as_ref().unwrap().request;
-        let slot = handle.slot as usize;
-        assert!(!worker.scheduler.request(handle).unwrap().grammar_constrained);
-
-        let lp = |token: u32| crate::execution::TokenLogprobs {
-            token,
-            logprob: -0.1,
-            top: vec![(token, -0.1)],
-        };
-        advance(&mut worker, GraphKind::Init, 1, None);
-        let prefill = planned(&mut worker, GraphKind::Prefill, 2);
-        let mut frame = completion(&worker, &prefill, 2, Some(0));
-        let mut logprobs = vec![vec![None; 16]; fixture.config.limits.request_capacity()];
-        logprobs[slot][0] = Some(lp(0));
-        frame.logprobs = Some(logprobs);
-        worker.complete(GraphKind::Prefill, frame).unwrap();
-        advance(&mut worker, GraphKind::Snapshot, 3, None);
-
-        let step = planned(&mut worker, GraphKind::Speculative, 4);
-        assert_eq!(step.lanes[0].tokens, 3); // capped at remaining thinking budget (4 - 1)
-        let live = worker.scheduler.request(handle).unwrap();
-        if natural_close_before_budget {
-            // Closes on token 2 of the burst with overshoot token `4` ("x").
-            let mut frame = speculative_burst_frame(
-                &worker,
-                &step,
-                4,
-                slot,
-                live.consumed_tokens as i64,
-                live.generated_tokens as i64,
-                &[think_end, 4],
-                false,
-            );
-            let mut logprobs = vec![vec![None; 16]; fixture.config.limits.request_capacity()];
-            logprobs[slot][0] = Some(lp(think_end));
-            logprobs[slot][1] = Some(lp(4));
-            frame.logprobs = Some(logprobs);
-            worker.complete(GraphKind::Speculative, frame).unwrap();
-
-            assert_eq!(worker.parked.len(), 1);
-            let (parked_in, parked_state) = worker.parked.front().unwrap();
-            // Thinking budget remaining (4 - 2 = 2) merged with cut.after (6) = 8.
-            assert_eq!(parked_in.prompt.max_new_tokens, 8);
-            assert!(parked_in.prompt.reasoning_cut.is_none());
-            assert_eq!(parked_state.carried.generated_tokens, 2);
-            assert!(parked_in.prompt.grammar.as_ref().unwrap().allows(2));
-        } else {
-            // Exhausts all 3 remaining budget tokens while reasoning stays open.
-            let mut frame = speculative_burst_frame(
-                &worker,
-                &step,
-                4,
-                slot,
-                live.consumed_tokens as i64,
-                live.generated_tokens as i64,
-                &[1, 1, 1],
-                true,
-            );
-            let mut logprobs = vec![vec![None; 16]; fixture.config.limits.request_capacity()];
-            logprobs[slot][0] = Some(lp(1));
-            logprobs[slot][1] = Some(lp(1));
-            logprobs[slot][2] = Some(lp(1));
-            frame.logprobs = Some(logprobs);
-            worker.complete(GraphKind::Speculative, frame).unwrap();
-            if worker
-                .scheduler
-                .request(handle)
-                .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-            {
-                advance(&mut worker, GraphKind::Snapshot, 5, None);
-            }
-            assert!(worker.publish().unwrap());
-            assert_eq!(worker.parked.len(), 1);
-            let (parked_in, parked_state) = worker.parked.front().unwrap();
-            // Forced `</think>` injected from `cut.after = 6`, leaving 5 answer tokens.
-            assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, 1, 1, think_end]);
-            assert_eq!(parked_in.prompt.max_new_tokens, 5);
-            assert_eq!(parked_state.carried.generated_tokens, 5);
-            assert!(parked_in.prompt.grammar.as_ref().unwrap().allows(2));
-        }
-
-        // Readmitted answer runs device-constrained.
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        let next_handle = worker.active.iter().flatten().next().unwrap().request;
-        let next_slot = next_handle.slot as usize;
-        assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
-        assert!(worker.admissions[next_slot].as_ref().unwrap().grammar.mask().is_some());
-
-        let mut logprob_tokens = Vec::new();
-        let mut plain_tokens = Vec::new();
-        while let Ok(event) = generation.events.try_recv() {
-            match event {
-                GenerationEvent::LogprobToken(value) => logprob_tokens.push(value.token),
-                GenerationEvent::Token(token) => plain_tokens.push(token),
-                GenerationEvent::ObservedToken { .. } => {}
-                other => panic!("unexpected event: {other:?}"),
-            }
-        }
-        if natural_close_before_budget {
-            // Overshoot token `4` never leaked into logprobs.
-            assert_eq!(logprob_tokens, vec![0, think_end]);
-            assert!(plain_tokens.is_empty());
-        } else {
-            // Forced `</think>` has no logprob; generated reasoning tokens keep theirs.
-            assert_eq!(logprob_tokens, vec![0, 1, 1, 1]);
-            assert_eq!(plain_tokens, vec![think_end]);
-        }
-        let _ = eos;
-    }
-}
-
-#[test]
-fn speculative_grammar_reasoning_preserves_mode_on_preemption_and_stays_constrained_without_reasoning() {
-    // 1. Without open reasoning (`OutputStart::Content`), admission is immediately constrained.
-    let (fixture, compiler, _eos, _think_end) = speculative_reasoning_fixture();
-    let content_cfg =
-        reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Content);
-    let envelope = crate::output::OutputPipeline::grammar_envelope(&content_cfg).unwrap();
-    let grammar = compiler
-        .compile_lark_in("start: \"cd\"", Some(&envelope))
-        .unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 8);
-    incoming.prompt.grammar = Some(grammar);
-    incoming.prompt.grammar_reasoning = None;
-    sender.send(vec![incoming]).unwrap();
-    let mut worker = fixture.worker(receiver);
-    enable_speculative_worker(&mut worker, &fixture.config);
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let handle = worker.active[0].as_ref().unwrap().request;
-    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[0].as_ref().unwrap().grammar.mask().is_some());
-    advance(&mut worker, GraphKind::Init, 1, None);
-    advance(&mut worker, GraphKind::Prefill, 2, Some(2));
-    advance(&mut worker, GraphKind::Snapshot, 3, None);
-    let step = planned(&mut worker, GraphKind::Speculative, 4);
-    assert_eq!(step.lanes[0].tokens, 1);
-    assert!(step.requires_feedback);
-
-    // 2. Preemption during speculative reasoning preserves speculative mode on readmission.
-    let (fixture, compiler, _eos, _think_end) = speculative_reasoning_fixture();
-    let output_cfg =
-        reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
-    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
-    let grammar = compiler
-        .compile_lark_in("start: \"cd\"", Some(&envelope))
-        .unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 12);
-    incoming.prompt.grammar = Some(grammar);
-    incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
-    let mut worker = fixture.worker(receiver);
-    enable_speculative_worker(&mut worker, &fixture.config);
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let handle = worker.active[0].as_ref().unwrap().request;
-    advance(&mut worker, GraphKind::Init, 1, None);
-    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
-    advance(&mut worker, GraphKind::Snapshot, 3, None);
-    let step = planned(&mut worker, GraphKind::Speculative, 4);
-    let live = worker.scheduler.request(handle).unwrap();
-    let frame = speculative_burst_frame(
-        &worker,
-        &step,
-        4,
-        0,
-        live.consumed_tokens as i64,
-        live.generated_tokens as i64,
-        &[1],
-        true,
-    );
-    worker.complete(GraphKind::Speculative, frame).unwrap();
-    if worker
-        .scheduler
-        .request(handle)
-        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-    {
-        advance(&mut worker, GraphKind::Snapshot, 5, None);
-    }
-    // Park as preemption does (without altering `grammar_reasoning_mode`).
-    worker.park(0, &[], 10).unwrap();
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let next_handle = worker.active.iter().flatten().next().unwrap().request;
-    let next_slot = next_handle.slot as usize;
-    assert!(!worker.scheduler.request(next_handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[next_slot].as_ref().unwrap().grammar.mask().is_none());
-}
-
-#[test]
-fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns_to_constrained() {
-    let mut fixture = Fixture::with_template(
-        b"{% mark %}{{ messages[0].content }}",
-        &[
-            "<eos>",
-            "<|message_model|>",
-            "<|message_user|>",
-            "<|message_system|>",
-            "<|message_tool|>",
-            "<|content_text|>",
-            "<|content_thinking|>",
-            "<|content_invoke_tool_json|>",
-            "<|content_invoke_tool_text|>",
-            "<|content_tool_error|>",
-            "<|content_xml|>",
-            "<|content_image|>",
-            "<|end_message|>",
-            "<|content_model_end_sampling|>",
-            "<|begin_of_text|>",
-        ],
-        &[],
-    );
-    fixture.config.speculative_widths = vec![1, 8];
-    fixture.config.speculative_fixed_width = Some(8);
-    fixture.config.contract.frontend.reasoning = Some(crate::model::contract::ReasoningParser {
-        kind: crate::model::contract::ReasoningParserKind::ContentHeaders,
-        open: "<|content_thinking|>".into(),
-        close: "<|end_message|>".into(),
-        wrapping_newlines: 0,
-        terminal_markers: vec![],
-    });
-    fixture.config.contract.frontend.tools = Some(crate::model::contract::ToolParser {
-        kind: crate::model::contract::ToolParserKind::TmlJson,
-        wrapping_newlines: 0,
-        tag_separator: String::new(),
-        open: String::new(),
-        close: String::new(),
-    });
-    let tok = fixture.frontend.tokenizer();
-    let id = |s: &str| tok.token_to_id(s).unwrap();
-    let eos = id("<eos>");
-    let model = id("<|message_model|>");
-    let think = id("<|content_thinking|>");
-    let text = id("<|content_text|>");
-    let end = id("<|end_message|>");
-    let controls: Vec<(u32, String)> = [
-        "<|message_model|>",
-        "<|message_user|>",
-        "<|message_system|>",
-        "<|message_tool|>",
-        "<|content_text|>",
-        "<|content_thinking|>",
-        "<|content_invoke_tool_json|>",
-        "<|content_invoke_tool_text|>",
-        "<|content_tool_error|>",
-        "<|content_xml|>",
-        "<|content_image|>",
-        "<|end_message|>",
-        "<|content_model_end_sampling|>",
-        "<|begin_of_text|>",
-    ]
-    .into_iter()
-    .map(|s| (id(s), s.to_owned()))
-    .collect();
-    let output_cfg = crate::output::OutputConfig {
-        syntax: fixture.config.contract.frontend.clone(),
-        control_tokens: controls.clone(),
-        content: crate::output::tagged::OutputConfig {
-            structured: true,
-            start: crate::output::tagged::OutputStart::RecipientHeader,
-            tools: vec![],
-        },
-    };
-    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
-    let compiler = crate::grammar::GrammarCompiler::new(
-        tok,
-        fixture.config.contract.vocabulary,
-        &[eos],
-        &controls,
-    )
-    .unwrap();
-    let grammar = compiler
-        .compile_lark_in("start: \"c\"", Some(&envelope))
-        .unwrap();
-
-    let (sender, receiver) = mpsc::channel();
-    let (mut incoming, mut generation) = fixture.incoming(vec![0, model], 16);
-    incoming.prompt.grammar = Some(grammar);
-    incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
-
-    let mut worker = fixture.worker(receiver);
-    enable_speculative_worker(&mut worker, &fixture.config);
-    // Starts constrained at RecipientHeader until the header opens thinking.
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let h0 = worker.active[0].as_ref().unwrap().request;
-    assert!(worker.scheduler.request(h0).unwrap().grammar_constrained);
-    assert!(worker.admissions[0].as_ref().unwrap().grammar.mask().is_some());
-
-    advance(&mut worker, GraphKind::Init, 1, None);
-    // Prefill emits `<|content_thinking|>`, opening reasoning and triggering a checkpoint-preserving
-    // transition (Snapshot -> publish -> Restore) instead of discarding the prompt KV via cancel.
-    advance(&mut worker, GraphKind::Prefill, 2, Some(think));
-    advance(&mut worker, GraphKind::Snapshot, 3, None);
-    assert!(worker.publish().unwrap());
-    assert_eq!(worker.parked.len(), 1);
-
-    // Readmits in unconstrained speculative reasoning mode, restoring the cached prompt checkpoint.
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let h1 = worker.active.iter().flatten().next().unwrap().request;
-    let s1 = h1.slot as usize;
-    assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
-    assert!(worker.admissions[s1].as_ref().unwrap().grammar.mask().is_none());
-
-    advance(&mut worker, GraphKind::Restore, 4, None);
-    advance(&mut worker, GraphKind::Prefill, 5, Some(1)); // "b"
-    advance(&mut worker, GraphKind::Snapshot, 6, None);
-
-    let step = planned(&mut worker, GraphKind::Speculative, 7);
-    assert_eq!(step.lanes[0].tokens, 8);
-    assert!(!step.requires_feedback);
-    let live = worker.scheduler.request(h1).unwrap();
-    // Speculative burst closes reasoning with `<|end_message|>` and overshoots with invalid `4`.
-    let frame = speculative_burst_frame(
-        &worker,
-        &step,
-        7,
-        s1,
-        live.consumed_tokens as i64,
-        live.generated_tokens as i64,
-        &[0, end, 4],
-        false,
-    );
-    worker.complete(GraphKind::Speculative, frame).unwrap();
-    assert_eq!(worker.parked.len(), 1);
-    let (parked_in, _) = worker.parked.front().unwrap();
-    assert_eq!(parked_in.prompt.tokens, vec![0, model, think, 1, 0, end]);
-    assert!(parked_in.prompt.grammar.as_ref().unwrap().allows(model));
-    assert!(!parked_in.prompt.grammar.as_ref().unwrap().allows(4));
-
-    // Readmits constrained (restoring the cached prompt checkpoint) for
-    // `<|message_model|><|content_text|>c<|end_message|><eos>`.
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let h2 = worker.active.iter().flatten().next().unwrap().request;
-    let s2 = h2.slot as usize;
-    assert!(worker.scheduler.request(h2).unwrap().grammar_constrained);
-    assert!(worker.admissions[s2].as_ref().unwrap().grammar.mask().is_some());
-
-    advance(&mut worker, GraphKind::Restore, 8, None);
-    advance(&mut worker, GraphKind::Prefill, 9, Some(model));
-    if worker
-        .scheduler
-        .request(h2)
-        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-    {
-        advance(&mut worker, GraphKind::Snapshot, 10, None);
-    }
-    let mut seq = 11;
-    for &(token, done) in &[(text, false), (2u32, false), (end, false), (eos, true)] {
-        let step = planned(&mut worker, GraphKind::Speculative, seq);
-        assert_eq!(step.lanes[0].tokens, 1);
-        assert!(step.requires_feedback);
-        let live = worker.scheduler.request(h2).unwrap();
-        let frame = speculative_burst_frame(
-            &worker,
-            &step,
-            seq,
-            s2,
-            live.consumed_tokens as i64,
-            live.generated_tokens as i64,
-            &[token],
-            done,
-        );
-        worker.complete(GraphKind::Speculative, frame).unwrap();
-        seq += 1;
-    }
-    if worker
-        .scheduler
-        .request(h2)
-        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-    {
-        advance(&mut worker, GraphKind::Snapshot, seq, None);
-    }
-    assert!(worker.publish().unwrap());
-
-    let mut observed = Vec::new();
-    let mut finished = None;
-    while let Ok(event) = generation.events.try_recv() {
-        match event {
-            GenerationEvent::ObservedToken { token, .. } => observed.push(token),
-            GenerationEvent::Token(_) => {}
-            GenerationEvent::Finished {
-                generated_tokens,
-                reason,
-                ..
-            } => finished = Some((generated_tokens, reason)),
-            other => panic!("unexpected event: {other:?}"),
-        }
-    }
-    assert_eq!(
-        observed,
-        vec![think, 1, 0, end, model, text, 2, end, eos]
-    );
-    assert_eq!(finished, Some((9, "stop")));
-}
-
-#[test]
-fn non_speculative_grammar_reasoning_toggles_in_place_without_cancel_or_reprefill() {
-    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
-    // Non-speculative core: empty speculative_widths.
-    fixture.config.speculative_widths.clear();
-    fixture.config.speculative_fixed_width = None;
-    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
-    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
-    let grammar = compiler
-        .compile_lark_in("start: \"cd\"", Some(&envelope))
-        .unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
-    incoming.prompt.grammar = Some(grammar);
-    incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
-
-    let mut worker = fixture.worker(receiver);
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let handle = worker.active[0].as_ref().unwrap().request;
-    let slot = handle.slot as usize;
-    // Non-speculative models keep grammar_constrained=true (no 2-frame pipelining) while
-    // initializing device grammar_enabled=true with a cached all-ones mask during reasoning.
-    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[slot].as_ref().unwrap().grammar.is_enabled());
-    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_none());
-
-    advance(&mut worker, GraphKind::Init, 1, None);
-    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // "a" (reasoning)
-    advance(&mut worker, GraphKind::Snapshot, 3, None);
-
-    // Decode emits reasoning token 1 then closes reasoning with `</think>`.
-    let d1 = planned(&mut worker, GraphKind::Decode, 4);
-    assert!(d1.requires_feedback);
-    let f1 = completion(&worker, &d1, 4, Some(1));
-    worker.complete(GraphKind::Decode, f1).unwrap();
-    assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
-    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_none());
-
-    let d2 = planned(&mut worker, GraphKind::Decode, 5);
-    assert!(d2.requires_feedback);
-    let f2 = completion(&worker, &d2, 5, Some(think_end));
-    worker.complete(GraphKind::Decode, f2).unwrap();
-
-    // Must stay live on the exact same handle with zero park, zero cancel, and synced mask.
-    assert!(worker.parked.is_empty());
-    assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
-    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[slot].as_ref().unwrap().grammar.is_enabled());
-    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_some());
-    assert!(worker.active[slot].as_ref().unwrap().reasoning.is_none());
-    let synced = worker.active[slot]
-        .as_ref()
-        .unwrap()
-        .incoming
-        .prompt
-        .grammar
-        .as_ref()
-        .unwrap();
-    assert!(synced.allows(2));
-    assert!(!synced.allows(4));
-
-    // Continue decoding answer directly on the live KV cache without Restore or Prefill.
-    let d3 = planned(&mut worker, GraphKind::Decode, 6);
-    let f3 = completion(&worker, &d3, 6, Some(2)); // "c"
-    worker.complete(GraphKind::Decode, f3).unwrap();
-    let d4 = planned(&mut worker, GraphKind::Decode, 7);
-    let f4 = completion(&worker, &d4, 7, Some(3)); // "d"
-    worker.complete(GraphKind::Decode, f4).unwrap();
-    let d5 = planned(&mut worker, GraphKind::Decode, 8);
-    let mut f5 = completion(&worker, &d5, 8, Some(eos));
-    f5.records[slot].status = 2;
-    worker.complete(GraphKind::Decode, f5).unwrap();
-    if worker
-        .scheduler
-        .request(handle)
-        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-    {
-        advance(&mut worker, GraphKind::Snapshot, 9, None);
-    }
-    assert!(worker.publish().unwrap());
-
-    let mut tokens = Vec::new();
-    let mut finished = None;
-    while let Ok(event) = generation.events.try_recv() {
-        match event {
-            GenerationEvent::Token(t) => tokens.push(t),
-            GenerationEvent::ObservedToken { .. } => {}
-            GenerationEvent::Finished { generated_tokens, reason, .. } => {
-                finished = Some((generated_tokens, reason));
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-    }
-    assert_eq!(tokens, vec![0, 1, think_end, 2, 3, eos]);
-    assert_eq!(finished, Some((6, "stop")));
-}
-
-#[test]
-fn speculative_grammar_reasoning_with_grammar_enabled_binding_toggles_in_place() {
-    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
-
-    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
-    // Declare per-step `GrammarEnabled` binding on every sampling graph in the contract.
-    for graph in &mut fixture.config.contract.graphs {
-        if matches!(
-            graph.kind,
-            GraphOperation::Prefill
-                | GraphOperation::TerminalPrefill
-                | GraphOperation::ScoredPrefill
-                | GraphOperation::Decode
-                | GraphOperation::Speculative
-                | GraphOperation::Mixed
-                | GraphOperation::Resume
-        ) {
-            graph.inputs.push(ValueBinding {
-                buffer: "sampling_grammar_enabled".into(),
-                source: ValueSource::GrammarEnabled,
-                indexing: InputIndexing::RequestRow,
-                value_offset: 0,
-                padding: 0,
-                tensor: String::new(),
-                parameter: String::new(),
-            });
-        }
-    }
-    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
-    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
-    let grammar = compiler
-        .compile_lark_in("start: \"cd\"", Some(&envelope))
-        .unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
-    incoming.prompt.grammar = Some(grammar);
-    incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
-
-    let mut worker = fixture.worker(receiver);
-    enable_speculative_worker(&mut worker, &fixture.config);
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let handle = worker.active[0].as_ref().unwrap().request;
-    let slot = handle.slot as usize;
-    assert!(!worker.scheduler.request(handle).unwrap().grammar_constrained);
-    assert!(!worker.admissions[slot].as_ref().unwrap().grammar.is_enabled());
-
-    advance(&mut worker, GraphKind::Init, 1, None);
-    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
-    advance(&mut worker, GraphKind::Snapshot, 3, None);
-
-    // Single speculative frame closes cleanly on `</think>` with skipped == 0 && pending == 0.
-    let step = planned(&mut worker, GraphKind::Speculative, 4);
-    assert_eq!(step.lanes[0].tokens, 8);
-    assert!(!step.requires_feedback);
-    let live = worker.scheduler.request(handle).unwrap();
-    let frame = speculative_burst_frame(
-        &worker,
-        &step,
-        4,
-        slot,
-        live.consumed_tokens as i64,
-        live.generated_tokens as i64,
-        &[1, think_end],
-        false,
-    );
-    worker.complete(GraphKind::Speculative, frame).unwrap();
-
-    // Toggled strictly in place on the exact same handle: zero cancel, zero park, zero Restore.
-    assert!(worker.parked.is_empty());
-    assert_eq!(worker.active[slot].as_ref().unwrap().request, handle);
-    assert!(worker.scheduler.request(handle).unwrap().grammar_constrained);
-    assert!(worker.admissions[slot].as_ref().unwrap().grammar.is_enabled());
-    assert!(worker.admissions[slot].as_ref().unwrap().grammar.mask().is_some());
-
-    // Next speculative step runs width-1 constrained directly on the live slot.
-    for (seq, &(tok, done)) in [(2u32, false), (3u32, false), (eos, true)].iter().enumerate() {
-        let s = 5 + seq as u64;
-        let next = planned(&mut worker, GraphKind::Speculative, s);
-        assert_eq!(next.lanes[0].tokens, 1);
-        assert!(next.requires_feedback);
-        let live = worker.scheduler.request(handle).unwrap();
-        let f = speculative_burst_frame(
-            &worker,
-            &next,
-            s,
-            slot,
-            live.consumed_tokens as i64,
-            live.generated_tokens as i64,
-            &[tok],
-            done,
-        );
-        worker.complete(GraphKind::Speculative, f).unwrap();
-    }
-    if worker
-        .scheduler
-        .request(handle)
-        .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-    {
-        advance(&mut worker, GraphKind::Snapshot, 8, None);
-    }
-    assert!(worker.publish().unwrap());
-
-    let mut tokens = Vec::new();
-    while let Ok(event) = generation.events.try_recv() {
-        if let GenerationEvent::Token(t) = event {
-            tokens.push(t);
-        }
-    }
-    assert_eq!(tokens, vec![0, 1, think_end, 2, 3, eos]);
-}
-
-#[test]
-fn speculative_grammar_reasoning_without_binding_publishes_terminal_checkpoint_for_zero_overshoot_and_pending_frame() {
-    check_checkpoint_during_swap(false);
-}
-
-#[test]
-fn live_swap_resume_checkpoint_takes_priority() {
-    check_checkpoint_during_swap(true);
-}
-
-fn check_checkpoint_during_swap(swap: bool) {
-    // 1. Existing speculative core (no per-step GrammarEnabled binding) with skipped == 0, pending == 0:
-    //    publishes a terminal checkpoint covering reasoning KV state so Restore reuses all reasoning tokens.
-    {
-        let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
-        let output_cfg =
-            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
-        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
-        let grammar = compiler
-            .compile_lark_in("start: \"c\"", Some(&envelope))
-            .unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
-        incoming.prompt.grammar = Some(grammar);
-        incoming.prompt.grammar_reasoning = Some(output_cfg);
-        sender.send(vec![incoming]).unwrap();
-
-        let mut worker = fixture.worker(receiver);
-        enable_speculative_worker(&mut worker, &fixture.config);
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        let handle = worker.active[0].as_ref().unwrap().request;
-        let slot = handle.slot as usize;
-
-        advance(&mut worker, GraphKind::Init, 1, None);
-        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
-        advance(&mut worker, GraphKind::Snapshot, 3, None);
-
-        let step = planned(&mut worker, GraphKind::Speculative, 4);
-        let live = worker.scheduler.request(handle).unwrap();
-        // Reasoning burst ends cleanly on `</think>` with skipped == 0 and no 2nd frame queued.
-        let frame = speculative_burst_frame(
-            &worker,
-            &step,
-            4,
-            slot,
-            live.consumed_tokens as i64,
-            live.generated_tokens as i64,
-            &[1, 1, think_end],
-            false,
-        );
-        let reply = swap.then(|| request_live_swap(&mut worker));
-        worker.complete(GraphKind::Speculative, frame).unwrap();
-        if let Some(mut reply) = reply {
-            let receipt = reply.try_recv().expect("swap reply").unwrap();
-            assert_eq!(receipt.results[0].status, "skipped_grammar_transition");
-            assert!(worker.kvlink.hotswap_batches.is_empty());
-        }
-        // Must arm terminal Snapshot rather than discarding reasoning KV via cancel.
-        assert_eq!(
-            worker.scheduler.request(handle).unwrap().phase,
-            RequestPhase::Snapshot
-        );
-        advance(&mut worker, GraphKind::Snapshot, 5, None);
-        assert!(worker.publish().unwrap());
-        assert_eq!(worker.parked.len(), 1);
-
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        let next = worker.active.iter().flatten().next().unwrap().request;
-        let next_live = worker.scheduler.request(next).unwrap();
-        assert!(next_live.grammar_constrained);
-        // Reuses all 5 consumed tokens ([0, 1, 0, 1, 1]) instead of rolling back to 2 prompt tokens!
-        assert_eq!(next_live.consumed_tokens, 5);
-        assert_eq!(next_live.prompt_tokens, 6);
-        advance(&mut worker, GraphKind::Restore, 6, None);
-        advance(&mut worker, GraphKind::Prefill, 7, Some(2)); // only 1 token (`</think>`) prefilled!
-        if worker
-            .scheduler
-            .request(next)
-            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-        {
-            advance(&mut worker, GraphKind::Snapshot, 8, None);
-        }
-        let s = planned(&mut worker, GraphKind::Speculative, 9);
-        let live = worker.scheduler.request(next).unwrap();
-        let f = speculative_burst_frame(
-            &worker,
-            &s,
-            9,
-            next.slot as usize,
-            live.consumed_tokens as i64,
-            live.generated_tokens as i64,
-            &[eos],
-            true,
-        );
-        worker.complete(GraphKind::Speculative, f).unwrap();
-        if worker
-            .scheduler
-            .request(next)
-            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-        {
-            advance(&mut worker, GraphKind::Snapshot, 10, None);
-        }
-        assert!(worker.publish().unwrap());
-        let tokens: Vec<u32> = std::iter::from_fn(|| generation.events.try_recv().ok())
-            .filter_map(|e| match e {
-                GenerationEvent::Token(t) => Some(t),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(tokens, vec![0, 1, 1, think_end, 2, eos]);
-    }
-
-    // 2. Existing speculative core with skipped == 0 && pending == 1:
-    //    Frame 2 consumes only `</think>` (0 accepted overshoot drafts) -> suppresses Frame 2 token,
-    //    publishes terminal checkpoint at exact_len, and readmits via Restore -> Resume (0 re-prefill!).
-    {
-        let (fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
-        let output_cfg =
-            reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
-        let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
-        let grammar = compiler
-            .compile_lark_in("start: \"c\"", Some(&envelope))
-            .unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let (mut incoming, mut generation) = fixture.incoming(vec![0, 1], 16);
-        incoming.prompt.grammar = Some(grammar);
-        incoming.prompt.grammar_reasoning = Some(output_cfg);
-        sender.send(vec![incoming]).unwrap();
-
-        let mut worker = fixture.worker(receiver);
-        enable_speculative_worker(&mut worker, &fixture.config);
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        let handle = worker.active[0].as_ref().unwrap().request;
-        let slot = handle.slot as usize;
-
-        advance(&mut worker, GraphKind::Init, 1, None);
-        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
-        advance(&mut worker, GraphKind::Snapshot, 3, None);
-
-        let first = planned(&mut worker, GraphKind::Speculative, 4);
-        let second = planned(&mut worker, GraphKind::Speculative, 5);
-        assert_eq!(worker.scheduler.request(handle).unwrap().pending(), 2);
-
-        let live = worker.scheduler.request(handle).unwrap();
-        let consumed_before = live.consumed_tokens as i64;
-        let generated_before = live.generated_tokens as i64;
-        let frame1 = speculative_burst_frame(
-            &worker,
-            &first,
-            4,
-            slot,
-            consumed_before,
-            generated_before,
-            &[1, think_end],
-            false,
-        );
-        // Frame 2 consumes `</think>` (consumed += 1 -> exact_len = 5) and emits 1 overshoot token `4`.
-        let frame2 = speculative_burst_frame(
-            &worker,
-            &second,
-            5,
-            slot,
-            consumed_before + 2,
-            generated_before + 2,
-            &[4],
-            false,
-        );
-
-        worker.complete(GraphKind::Speculative, frame1).unwrap();
-        assert_eq!(worker.scheduler.request(handle).unwrap().pending(), 1);
-        // Must pause the slot so no Frame 3 can be scheduled while Frame 2 drains.
-        assert!(worker.scheduler.plan().is_none());
-        assert!(worker.parked.is_empty());
-
-        worker.complete(GraphKind::Speculative, frame2).unwrap();
-        // Frame 2 consumed exactly through `</think>` (5 == exact_len), so terminal Snapshot arms!
-        assert_eq!(
-            worker.scheduler.request(handle).unwrap().phase,
-            RequestPhase::Snapshot
-        );
-        advance(&mut worker, GraphKind::Snapshot, 6, None);
-        assert!(worker.publish().unwrap());
-        assert_eq!(worker.parked.len(), 1);
-
-        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-        let next = worker.active.iter().flatten().next().unwrap().request;
-        let next_live = worker.scheduler.request(next).unwrap();
-        assert!(next_live.grammar_constrained);
-        // Full exact_len (5/5 tokens) cached: Restore -> Resume with zero re-prefill!
-        assert_eq!(next_live.consumed_tokens, 5);
-        assert_eq!(next_live.prompt_tokens, 5);
-        advance(&mut worker, GraphKind::Restore, 7, None);
-        advance(&mut worker, GraphKind::Resume, 8, Some(2)); // "c"
-        let s = planned(&mut worker, GraphKind::Speculative, 9);
-        let live = worker.scheduler.request(next).unwrap();
-        let f = speculative_burst_frame(
-            &worker,
-            &s,
-            9,
-            next.slot as usize,
-            live.consumed_tokens as i64,
-            live.generated_tokens as i64,
-            &[eos],
-            true,
-        );
-        worker.complete(GraphKind::Speculative, f).unwrap();
-        if worker
-            .scheduler
-            .request(next)
-            .is_ok_and(|r| r.phase == RequestPhase::Snapshot)
-        {
-            advance(&mut worker, GraphKind::Snapshot, 10, None);
-        }
-        assert!(worker.publish().unwrap());
-        let tokens: Vec<u32> = std::iter::from_fn(|| generation.events.try_recv().ok())
-            .filter_map(|e| match e {
-                GenerationEvent::Token(t) => Some(t),
-                _ => None,
-            })
-            .collect();
-        // Overshoot token `4` from Frame 2 was never emitted!
-        assert_eq!(tokens, vec![0, 1, think_end, 2, eos]);
-    }
-
-    // 3. Existing speculative core with skipped == 0 && pending == 1 where Frame 2 DOES accept
-    //    an overshoot draft into KV/state (consumed_tokens > exact_len): safely falls back to cancel.
     {
         let (fixture, compiler, _eos, think_end) = speculative_reasoning_fixture();
+        let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+        let controller = crate::grammar_delivery::Controller::new(
+            crate::grammar_delivery::Descriptor {
+                mailbox_buffer: "grammar_proposal_mailbox".into(),
+                row_mask_index_buffer: "grammar_row_mask_index".into(),
+                masks_buffer: "grammar_masks".into(),
+                ready_event: "grammar_ready".into(),
+                max_packed_rows: 16,
+                mask_words: vocab_words,
+                commit_token_capacity: 8,
+                readiness_interval: None,
+            },
+            fixture.config.limits.request_capacity(),
+            8,
+            context as usize,
+            device,
+        )
+        .unwrap();
         let output_cfg =
             reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
         let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
         let grammar = compiler
-            .compile_lark_in("start: \"c\"", Some(&envelope))
+            .compile_lark_in("start: \"cd\"", Some(&envelope))
             .unwrap();
         let (sender, receiver) = mpsc::channel();
-        let (mut incoming, _generation) = fixture.incoming(vec![0, 1], 16);
+        let (mut incoming, _generation) = fixture.incoming(vec![0, 1, 0, 1], 2);
         incoming.prompt.grammar = Some(grammar);
-        incoming.prompt.grammar_reasoning = Some(output_cfg);
-        sender.send(vec![incoming]).unwrap();
+        incoming.prompt.reasoning_cut = Some(ReasoningCut {
+            close: vec![think_end],
+            after: 4,
+            output: Some(output_cfg),
+        });
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
 
         let mut worker = fixture.worker(receiver);
-        enable_speculative_worker(&mut worker, &fixture.config);
+        worker.grammar_delivery = Some(controller.clone());
+        worker.async_grammar_covers_standard = true;
+        worker.async_grammar_covers_scored = true;
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let handle = worker.active[0].as_ref().unwrap().request;
         let slot = handle.slot as usize;
+        assert!(worker.active[slot].as_ref().unwrap().async_grammar);
+        assert!(worker.active[slot].as_ref().unwrap().incoming.prompt.grammar.is_none());
 
         advance(&mut worker, GraphKind::Init, 1, None);
-        advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+        advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // "a"
         advance(&mut worker, GraphKind::Snapshot, 3, None);
-
-        let first = planned(&mut worker, GraphKind::Speculative, 4);
-        let second = planned(&mut worker, GraphKind::Speculative, 5);
-        let live = worker.scheduler.request(handle).unwrap();
-        let consumed_before = live.consumed_tokens as i64;
-        let generated_before = live.generated_tokens as i64;
-        let frame1 = speculative_burst_frame(
-            &worker,
-            &first,
-            4,
-            slot,
-            consumed_before,
-            generated_before,
-            &[1, think_end],
-            false,
-        );
-        // Frame 2 emits TWO overshoot tokens `[4, 4]`, advancing consumed_tokens to 6 > exact_len (5).
-        let frame2 = speculative_burst_frame(
-            &worker,
-            &second,
-            5,
-            slot,
-            consumed_before + 2,
-            generated_before + 2,
-            &[4, 4],
-            false,
-        );
-
-        worker.complete(GraphKind::Speculative, frame1).unwrap();
-        worker.complete(GraphKind::Speculative, frame2).unwrap();
-        assert!(worker.active.iter().all(Option::is_none));
+        advance_eos(&mut worker, GraphKind::Decode, 4, 1); // "b" hits thinking budget cap (2)
+        assert!(worker.publish().unwrap());
         assert_eq!(worker.parked.len(), 1);
-        let (parked_in, parked_state) = worker.parked.front().unwrap();
-        assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, think_end]);
-        assert_eq!(parked_state.carried.generated_tokens, 3);
+        let (parked_in, _) = worker.parked.front().unwrap();
+        assert_eq!(parked_in.prompt.tokens, vec![0, 1, 0, 1, 0, 1, think_end]);
+        let reclaimed = parked_in
+            .prompt
+            .grammar
+            .as_ref()
+            .expect("reasoning_cut must reclaim RequestGrammar from grammar_delivery");
+        assert!(
+            reclaimed.allows(2),
+            "advanced grammar must allow \"c\" after forced </think>"
+        );
+        assert!(
+            !reclaimed.allows(think_end),
+            "advanced grammar must not expect a second </think>"
+        );
+        assert_eq!(controller.active_slot_mask(), 0);
+        drop(worker);
+        controller.cancel();
+        drop(controller);
+    }
+    unsafe {
+        driver
+            .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+            .unwrap();
     }
 }
 
 #[test]
-fn preemption_coincident_with_grammar_transition_preserves_grammar_mode_and_reasoning_budget() {
-    // Under page pressure, `complete_inner` can invoke `preempt_newest()` on the exact step where
-    // a growable request closes reasoning with `reasoning_cut.after > 0`. `Worker::publish()` must
-    // apply `PendingGrammarPark` rather than letting `park_if_preempted` discard the transition.
-    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
-    let caps = crate::model::scheduler_capabilities(&fixture.config);
-    let page_tokens = caps.page_tokens;
-    fixture.config.prepared_sequence_tokens = page_tokens * 8;
-    fixture.config.limits.max_sequence_tokens = page_tokens * 8;
-    // Both requests hold `2 + draft_pages` pages each (prompt + 1 growable output + draft),
-    // leaving 0 free pages so h0 crossing into page 3 preempts h1.
-    fixture.config.limits.pages = ((2 + caps.draft_pages_per_request) * 2) as u32;
+fn async_grammar_rekeys_controller_slot_on_conditioned_window_resume() {
+    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
+    use crate::frontend::images::{
+        ImageInput, ImageLimits, ImageProcessor, ImageSettings, ImageSource, PreparedImageInput,
+        QwenImageSettings, RgbImage,
+    };
+    use crate::model::PromptData;
+    use crate::model::contract::{GraphContract, GraphOperation, InputIndexing, ValueSource};
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 512;
+    fixture.config.prepared_sequence_tokens = 512;
+    fixture.config.contract.input_vocabulary = 250_000;
+    fixture.config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 1,
+        max_images: 4,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+        patch_features: 0,
+    };
+    fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+        include_str!("../../../tests/support/contracts/qwen38.json"),
+    )
+    .unwrap()
+    .frontend;
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let mut bindings = vec![];
+    let mut semantic = vec![];
+    for (index, (name, source, dtype)) in [
+        ("window_vision_slot", ValueSource::RequestSlot, Dtype::Int64),
+        (
+            "window_vision_generation",
+            ValueSource::RequestGeneration,
+            Dtype::Int64,
+        ),
+        (
+            "window_vision_feature_slot",
+            ValueSource::ImageFeatureSlot,
+            Dtype::Int32,
+        ),
+        (
+            "window_vision_feature_offset",
+            ValueSource::ImageTensor,
+            Dtype::Int32,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut binding = crate::model::testing::binding(name, source, InputIndexing::Scalar, 0, 0);
+        if source == ValueSource::ImageTensor {
+            binding.tensor = "vision_feature_offset".into();
+        }
+        semantic.push(binding);
+        let nbytes = dtype.size();
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            address: 1_000_000 + index * 16,
+            nbytes,
+            dtype,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        bindings.push(InputBinding {
+            buffer_name: name.into(),
+            host_offset: manifest.input_frame_bytes,
+            nbytes,
+        });
+        manifest.input_frame_bytes += 16;
+    }
+    fixture.config.contract.graphs.push(GraphContract {
+        tuned_bindings: vec![],
+        graph: "Vision-1-256".into(),
+        kind: GraphOperation::Vision,
+        inputs: semantic,
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        outputs: vec![],
+    });
+    manifest.graphs.push(GraphDescriptor {
+        grammar_delivery: false,
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        name: "Vision-1-256".into(),
+        kind: GraphKind::Vision,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: 256,
+        prefill_capacity: 0,
+        estimated_duration_ns: 1000,
+        input_bindings: bindings,
+        packed_token_capacity: 0,
+        output_bindings: vec![],
+        sampling_mode: SamplingMode::General,
+    });
+    let processor = Arc::new(
+        ImageProcessor::load(
+            ImageSettings::Qwen(QwenImageSettings {
+                min_pixels: 1024,
+                max_pixels: 1024,
+                position_side: 48,
+                image_token_id: 248056,
+                video_token_id: 248057,
+            }),
+            ImageLimits {
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut tokens = vec![0; 100];
+    let mut data = PromptData {
+        positions: (0..100).map(|n| [n; 3]).collect(),
+        vision_token_indices: vec![-1; 100],
+        ..Default::default()
+    };
+    let mut images = vec![];
+    for (index, position) in [10, 40, 70].into_iter().enumerate() {
+        let source = Arc::new(RgbImage::new(32, 32, vec![index as u8; 32 * 32 * 3]).unwrap());
+        images.push(PreparedImageInput::new(
+            ImageInput {
+                description: processor.describe_image(&source).unwrap(),
+                source: ImageSource::Decoded(source),
+            },
+            position..position + 1,
+            index..index + 1,
+            processor.clone(),
+        ));
+        tokens[position] = 248056;
+        data.vision_token_indices[position] = index as i32;
+    }
+
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: fixture.config.contract.vocabulary.div_ceil(32),
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming_for(tokens, 1, data);
+    incoming.prompt.conditioned_inputs = images;
+    incoming.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities(&fixture.config),
+    )
+    .unwrap();
+    scheduler
+        .measured_graph_durations(&manifest.graphs)
+        .unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        4,
+    );
+    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    worker.image_preparation = Some(ImagePreparation::new(None));
+    worker.grammar_delivery = Some(controller.clone());
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = true;
+
+    let _ = worker.admit().unwrap();
+    let original = worker.active[0].as_ref().unwrap().request;
+    let slot = original.slot as usize;
+    assert!(worker.active[slot].as_ref().unwrap().async_grammar);
+
+    let mut sequence = 0;
+    let mut saw_rollover = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !saw_rollover {
+        let _ = worker.admit().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        let Some(step) = worker.scheduler.plan() else {
+            std::thread::yield_now();
+            continue;
+        };
+        sequence += 1;
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let frame = completion(&worker, &step, sequence, None);
+        worker.complete(step.kind, frame).unwrap();
+        let ready = worker.active[slot].as_ref().is_some_and(|active| {
+            worker
+                .scheduler
+                .request(active.request)
+                .unwrap()
+                .conditioned_window_ready()
+        });
+        worker.publish().unwrap();
+        if ready {
+            saw_rollover = true;
+            let resumed = worker.active[slot].as_ref().unwrap().request;
+            assert_eq!(resumed.generation, original.generation + 1);
+            assert!(worker.active[slot].as_ref().unwrap().async_grammar);
+            assert_eq!(controller.active_slot_mask(), 1u64 << slot);
+            // Controller slot must now be keyed under the new generation, not the old one.
+            assert!(controller.take_slot(slot, original.generation).unwrap().is_none());
+            let reclaimed = controller.take_slot(slot, resumed.generation).unwrap();
+            assert!(reclaimed.is_some());
+        }
+    }
+}
+
+#[test]
+fn async_grammar_preemption_error_isolates_affected_request_without_crashing_worker() {
+    let (fixture, compiler, _eos, _think_end) = speculative_reasoning_fixture();
+    let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: vocab_words,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
+    let grammar_a = compiler.compile_lark("start: \"a\"").unwrap();
+    let grammar_b = compiler.compile_lark("start: \"b\"").unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut req_a, mut gen_a) = fixture.incoming(vec![0, 1], 4);
+    req_a.prompt.grammar = Some(grammar_a);
+    let (mut req_b, _gen_b) = fixture.incoming(vec![0, 2], 4);
+    req_b.prompt.grammar = Some(grammar_b);
+    sender.send(WorkerMessage::Text(vec![req_a, req_b])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    worker.grammar_delivery = Some(controller.clone());
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = true;
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle_a = worker.active[0].as_ref().unwrap().request;
+    let handle_b = worker.active[1].as_ref().unwrap().request;
+
+    // Latch an evaluator error on slot 0 by confirming an illegal token ("b" = token 1 when only "a" = token 0 is valid).
+    controller
+        .confirm_committed(0, handle_a.generation, 1, vec![1])
+        .unwrap();
+
+    // Parking slot 0 must isolate the error to request A without returning Err to worker.run,
+    // and must leave slot 1 active and healthy.
+    worker
+        .park_with_tokens_and_mask(0, vec![0, 1], 0, 4, false, None)
+        .unwrap();
+    assert!(worker.active[0].is_none());
+    assert!(worker.parked.is_empty());
+    assert!(worker.active[1].as_ref().is_some_and(|a| a.request == handle_b));
+    let outcome = gen_a.events.try_recv();
+    assert!(
+        matches!(outcome, Ok(GenerationEvent::Error(_))),
+        "expected Error event for request A, got {outcome:?}"
+    );
+}
+
+#[test]
+fn async_grammar_missing_evaluator_fails_closed_on_preemption_and_reasoning_cut() {
+    let (fixture, compiler, _eos, think_end) = speculative_reasoning_fixture();
+    let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: vocab_words,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
+
+    // Case 1: missing evaluator on park_with_tokens_and_mask fails closed instead of parking unconstrained.
+    let (sender, receiver) = mpsc::channel();
+    let (mut req, mut gen1) = fixture.incoming(vec![0, 1], 4);
+    req.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    sender.send(WorkerMessage::Text(vec![req])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    worker.grammar_delivery = Some(controller.clone());
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = true;
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    controller.unregister_slot(0, handle.generation);
+
+    worker
+        .park_with_tokens_and_mask(0, vec![0, 1], 0, 4, false, None)
+        .unwrap();
+    assert!(worker.active[0].is_none());
+    assert!(worker.parked.is_empty());
+    assert!(matches!(gen1.events.try_recv(), Ok(GenerationEvent::Error(_))));
+
+    // Case 2: missing evaluator on reasoning_cut fails closed instead of continuing unconstrained.
     let output_cfg =
         reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
     let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
     let grammar = compiler
-        .compile_lark_in("start: \"c\"", Some(&envelope))
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
         .unwrap();
-
-    let (sender, receiver) = mpsc::channel();
-    let (mut older, _older_gen) = fixture.incoming(vec![0; page_tokens], (page_tokens * 2) as u32);
-    older.prompt.max_new_tokens = (page_tokens * 2) as u32;
-    let (mut newer, mut newer_gen) = fixture.incoming(vec![1; page_tokens], 20);
-    newer.prompt.max_new_tokens = 20;
-    newer.prompt.grammar = Some(grammar);
-    newer.prompt.grammar_reasoning = Some(output_cfg.clone());
-    newer.prompt.reasoning_cut = Some(ReasoningCut {
-        after: 10,
+    let (mut req2, mut gen2) = fixture.incoming(vec![0, 1, 0, 1], 2);
+    req2.prompt.grammar = Some(grammar);
+    req2.prompt.reasoning_cut = Some(ReasoningCut {
         close: vec![think_end],
+        after: 4,
         output: Some(output_cfg),
     });
-    sender.send(vec![older, newer]).unwrap();
-
-    let mut worker = fixture.worker(receiver);
-    enable_speculative_worker(&mut worker, &fixture.config);
-    let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
-    for graph in &mut graphs {
-        graph.estimated_duration_ns = if matches!(
-            graph.kind,
-            GraphKind::Init | GraphKind::Prefill | GraphKind::Snapshot
-        ) {
-            1_000
-        } else {
-            10_000_000_000
-        };
-    }
-    worker.scheduler.measured_graph_durations(&graphs).unwrap();
+    sender.send(WorkerMessage::Text(vec![req2])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    assert_eq!(worker.active.iter().flatten().count(), 2);
-    assert_eq!(worker.scheduler.free_page_count(), 0);
-    let h0 = worker.active[0].as_ref().unwrap().request;
-    let h1 = worker.active[1].as_ref().unwrap().request;
+    let handle2 = worker.active[0].as_ref().unwrap().request;
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    advance_eos(&mut worker, GraphKind::Decode, 4, 1);
+    controller.unregister_slot(0, handle2.generation);
 
-    let make_spec_frame =
-        |worker: &Worker<'_>, step: &ScheduledStep, seq: u64, bursts: &[(RequestHandle, &[u32])]| {
-            let mut frame = completion(worker, step, seq, Some(0));
-            for (lane_idx, lane) in step.lanes.iter().enumerate() {
-                let r = worker.scheduler.request(lane.request).unwrap();
-                let tokens = bursts
-                    .iter()
-                    .find(|(h, _)| *h == lane.request)
-                    .map(|(_, t)| *t)
-                    .unwrap_or(&[0]);
-                let count = tokens.len() as i64;
-                let rec = &mut frame.records[lane.request.slot as usize];
-                rec.consumed_tokens = r.consumed_tokens as i64 + count;
-                rec.generated_tokens = i64::from(r.generated_tokens) + count;
-                rec.token_id = i64::from(*tokens.last().unwrap());
-                rec.status = 1;
-                let mut vec_tokens = vec![-1i64; 16];
-                for (i, &t) in tokens.iter().enumerate() {
-                    vec_tokens[i] = i64::from(t);
-                }
-                rec.vector = Some(crate::execution::TokenVector {
-                    verification_width: step.token_capacity as i64,
-                    offered_drafts: step.lanes[lane_idx].tokens as i64 - 1,
-                    emitted_count: count,
-                    accepted_drafts: (count - 1).max(0),
-                    draft_cache_consumed: rec.consumed_tokens - 1,
-                    tokens: vec_tokens,
-                    ..Default::default()
-                });
-            }
-            frame
-        };
-
-    // Advance both through Init -> Prefill -> Snapshot -> Decode.
-    let mut seq = 1u64;
-    for _ in 0..16 {
-        let p0 = worker.scheduler.request(h0).unwrap().phase;
-        let p1 = worker.scheduler.request(h1).unwrap().phase;
-        if p0 == RequestPhase::Decode && p1 == RequestPhase::Decode {
-            break;
-        }
-        let step = worker.plan().unwrap().0.expect("warmup step");
-        let kind = step.kind;
-        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
-        let frame = if kind == GraphKind::Speculative {
-            make_spec_frame(&worker, &step, seq, &[])
-        } else {
-            let token = kind.is_prefill().then_some(0);
-            completion(&worker, &step, seq, token)
-        };
-        worker.complete(kind, frame).unwrap();
-        seq += 1;
-    }
-    assert_eq!(worker.scheduler.request(h0).unwrap().phase, RequestPhase::Decode);
-    assert_eq!(worker.scheduler.request(h1).unwrap().phase, RequestPhase::Decode);
-
-    // Advance h0 close to its 2nd page boundary so one more speculative burst pushes
-    // `consumed + decode_horizon (16) > page_tokens * 2`, triggering `refill_reservations()` ->
-    // `preempt_newest()` on h1 in the same `complete_inner` call where h1 closes reasoning with
-    // `</think>` (`skipped == 0`, `pending == 0`).
-    let mut h1_closed = false;
-    while !h1_closed {
-        let step = worker.plan().unwrap().0.expect("decode step");
-        let kind = step.kind;
-        assert!(step.lanes.iter().any(|l| l.request == h0));
-        assert!(step.lanes.iter().any(|l| l.request == h1));
-        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
-        let r0 = worker.scheduler.request(h0).unwrap();
-        let burst0 = ((page_tokens * 2) as i64 - r0.consumed_tokens as i64).clamp(1, 8) as usize;
-        let b0 = vec![0u32; burst0];
-        let tok1 = if r0.consumed_tokens as usize + burst0 + 16 > page_tokens * 2 {
-            h1_closed = true;
-            think_end
-        } else {
-            0
-        };
-        let b1 = [tok1];
-        let frame = make_spec_frame(&worker, &step, seq, &[(h0, &b0), (h1, &b1)]);
-        worker.complete(kind, frame).unwrap();
-        seq += 1;
-    }
-
-    // Verify h1 WAS preempted in complete_inner AND still retained PendingGrammarPark.
-    assert!(
-        worker.scheduler.request(h1).unwrap().preempted(),
-        "test setup must trigger preempt_newest on the grammar-transitioning request"
-    );
-    assert!(
-        worker.active[h1.slot as usize]
-            .as_ref()
-            .unwrap()
-            .pending_grammar_park
-            .is_some()
-    );
-
-    if worker.scheduler.request(h1).unwrap().phase == RequestPhase::Snapshot {
-        advance(&mut worker, GraphKind::Snapshot, seq, None);
-    }
     assert!(worker.publish().unwrap());
-    assert_eq!(
-        worker.parked.len(),
-        1,
-        "publish must apply pending_grammar_park before park_if_preempted"
-    );
-    let (parked_in, parked_state) = worker.parked.front().unwrap();
-    // Must switch to constrained answer mode, drop reasoning decoder, and preserve cut.after (+10).
-    assert_eq!(
-        parked_in.grammar_reasoning_mode,
-        Some(false),
-        "publish must apply pending_grammar_park before park_if_preempted"
-    );
-    assert!(!parked_in.speculative_grammar_reasoning());
-    assert!(parked_state.reasoning.is_none());
-    let expected_remaining = 20u32
-        .saturating_sub(parked_state.carried.generated_tokens)
-        .saturating_add(10);
-    assert_eq!(parked_in.prompt.max_new_tokens, expected_remaining);
-    let _ = (eos, &mut newer_gen);
+    assert!(worker.active[0].is_none());
+    assert!(worker.parked.is_empty());
+    let mut saw_failed = false;
+    while let Ok(ev) = gen2.events.try_recv() {
+        if matches!(ev, GenerationEvent::Error(_)) {
+            saw_failed = true;
+        }
+    }
+    assert!(saw_failed, "missing evaluator on reasoning_cut must fail request closed");
 }
 
 #[test]
-fn prepare_inference_enables_speculative_grammar_reasoning_only_for_eligible_envelopes() {
-    use crate::server::protocol::Protocol;
-    use serde_json::json;
+fn partial_grammar_delivery_core_disables_async_grammar_for_uncovered_requests() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
 
-    // 1. Reasoning-open chat request with grammar gets `grammar_reasoning: Some(...)`.
-    let reasoning_fixture = Fixture::reasoning();
-    let (incoming, _, _, _) = prepared_budget_request(
-        &reasoning_fixture,
-        Protocol::Chat,
-        json!({
-            "model": "qwen-worker-phases",
-            "messages": [{"role": "user", "content": "a"}],
-            "add_generation_prompt": true,
-            "max_tokens": 8,
-            "grammar": "start: \"c\""
-        }),
-    );
-    assert!(incoming.prompt.grammar.is_some());
-    assert!(incoming.prompt.grammar_reasoning.is_some());
-    assert!(incoming.speculative_grammar_reasoning());
-    assert!(!incoming.spec(true).grammar_constrained);
-    assert!(incoming.spec(false).grammar_constrained);
+    let fixture = Fixture::new();
+    let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: vocab_words,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
 
-    // 2. Content-start chat request with grammar gets `grammar_reasoning: None` (constrained immediately).
-    let content_fixture = Fixture::new();
-    let (incoming, _, _, _) = prepared_budget_request(
-        &content_fixture,
-        Protocol::Chat,
-        json!({
-            "model": "qwen-worker-phases",
-            "messages": [{"role": "user", "content": "a"}],
-            "add_generation_prompt": true,
-            "max_tokens": 8,
-            "grammar": "start: \"c\""
-        }),
-    );
-    assert!(incoming.prompt.grammar.is_some());
-    assert!(incoming.prompt.grammar_reasoning.is_none());
-    assert!(!incoming.speculative_grammar_reasoning());
-    assert!(incoming.spec(true).grammar_constrained);
-    assert!(incoming.spec(false).grammar_constrained);
+    // Build a manifest where Prefill/Decode have grammar_delivery=true but ScoredPrefill has false.
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: controller.clone(),
+        event: 0x1,
+    });
+    for g in &mut manifest.graphs {
+        if matches!(
+            g.kind,
+            GraphKind::Prefill
+                | GraphKind::TerminalPrefill
+                | GraphKind::Resume
+                | GraphKind::Decode
+                | GraphKind::Speculative
+        ) {
+            g.grammar_delivery = true;
+        }
+    }
+    manifest.graphs.push(GraphDescriptor {
+        grammar_delivery: false,
+        tuned_bindings: vec![],
+        output_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        name: "scored_prefill".into(),
+        kind: GraphKind::ScoredPrefill,
+        sampling_mode: SamplingMode::General,
+        batch_capacity: 1,
+        token_capacity: 8,
+        prefill_capacity: 0,
+        input_bindings: vec![],
+        handle: 99,
+        estimated_duration_ns: 1_000,
+    });
+    assert_eq!(async_grammar_coverage(&manifest), (true, false));
 
-    // 3. Raw completions request with grammar gets `grammar_reasoning: None` (constrained immediately).
-    let (incoming, _, _, _) = prepared_budget_request(
-        &reasoning_fixture,
-        Protocol::Completions,
-        json!({
-            "model": "qwen-worker-phases",
-            "prompt": "a",
-            "max_tokens": 8,
-            "grammar": "start: \"c\""
-        }),
+    // When ScoredPrefill also declares grammar_delivery=true, both standard and scored are covered.
+    manifest.graphs.last_mut().unwrap().grammar_delivery = true;
+    assert_eq!(async_grammar_coverage(&manifest), (true, true));
+
+    // If a Decode graph lacks grammar_delivery, neither standard nor scored uses async grammar,
+    // ensuring GrammarEnabled is never left frozen at token 0.
+    for g in &mut manifest.graphs {
+        if g.kind == GraphKind::Decode {
+            g.grammar_delivery = false;
+        }
+    }
+    assert_eq!(async_grammar_coverage(&manifest), (false, false));
+
+    // Per-shape Prefill <-> TerminalPrefill pairing check:
+    // Re-enable Decode grammar_delivery and test paired vs unpaired solo/packed Prefill shapes.
+    for g in &mut manifest.graphs {
+        if matches!(
+            g.kind,
+            GraphKind::Prefill
+                | GraphKind::TerminalPrefill
+                | GraphKind::Resume
+                | GraphKind::Decode
+                | GraphKind::Speculative
+                | GraphKind::ScoredPrefill
+        ) {
+            g.grammar_delivery = true;
+        }
+    }
+    let mk_prefill = |name: &str,
+                      kind: GraphKind,
+                      batch: usize,
+                      tokens: usize,
+                      packed: usize,
+                      gd: bool,
+                      handle: usize| GraphDescriptor {
+        grammar_delivery: gd,
+        tuned_bindings: vec![],
+        output_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        packed_token_capacity: packed,
+        name: name.into(),
+        kind,
+        sampling_mode: SamplingMode::General,
+        batch_capacity: batch,
+        token_capacity: tokens,
+        prefill_capacity: 0,
+        input_bindings: vec![],
+        handle,
+        estimated_duration_ns: 1_000,
+    };
+    // Add a paired solo TerminalPrefill(1, 512, 0) + non-terminal Prefill(1, 512, 0) without
+    // grammar_delivery: the paired Prefill never samples, so standard coverage stays true.
+    manifest.graphs.push(mk_prefill(
+        "terminal_prefill_512",
+        GraphKind::TerminalPrefill,
+        1,
+        512,
+        0,
+        true,
+        100,
+    ));
+    manifest.graphs.push(mk_prefill(
+        "prefill_512_paired",
+        GraphKind::Prefill,
+        1,
+        512,
+        0,
+        false,
+        101,
+    ));
+    assert_eq!(async_grammar_coverage(&manifest), (true, true));
+
+    // An unpaired solo Prefill(1, 256, 0) without grammar_delivery remains terminal-capable even
+    // though TerminalPrefill(1, 512, 0) exists, so coverage must fail closed to (false, false).
+    manifest.graphs.push(mk_prefill(
+        "prefill_256_unpaired",
+        GraphKind::Prefill,
+        1,
+        256,
+        0,
+        false,
+        102,
+    ));
+    assert_eq!(async_grammar_coverage(&manifest), (false, false));
+    manifest.graphs.pop();
+    assert_eq!(async_grammar_coverage(&manifest), (true, true));
+
+    // An unpaired packed Prefill(4, 128, 512) without grammar_delivery must also disable coverage
+    // until paired with TerminalPrefill(4, 128, 512, grammar_delivery=true).
+    manifest.graphs.push(mk_prefill(
+        "packed_prefill_4x128x512",
+        GraphKind::Prefill,
+        4,
+        128,
+        512,
+        false,
+        103,
+    ));
+    assert_eq!(async_grammar_coverage(&manifest), (false, false));
+    manifest.graphs.push(mk_prefill(
+        "packed_terminal_4x128x512",
+        GraphKind::TerminalPrefill,
+        4,
+        128,
+        512,
+        true,
+        104,
+    ));
+    assert_eq!(async_grammar_coverage(&manifest), (true, true));
+
+    // Verify admission behavior: standard request gets async grammar (GrammarEnabled=0) while
+    // prompt_logprobs request on (true, false) core falls back to sync grammar (GrammarEnabled=1).
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut std_req, _std_gen) = fixture.incoming(vec![0, 1], 4);
+    std_req.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    let (mut scored_req, _scored_gen) = fixture.incoming(vec![0, 1], 4);
+    scored_req.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    scored_req.prompt.prompt_logprobs = true;
+    sender
+        .send(WorkerMessage::Text(vec![std_req, scored_req]))
+        .unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.scored_prefill_graphs(&[64]).unwrap();
+    worker.scheduler.enable_speculation(&[1, 2, 4]).unwrap();
+    let spec_geom = (GraphKind::Speculative, 1, 3, 4, 4, 0);
+    worker.scheduler.set_async_grammar_graphs_for_test(vec![
+        (GraphKind::Prefill, 1, 0, 64, 0, 0),
+        (GraphKind::Decode, 1, 0, 1, 0, 0),
+        spec_geom,
+    ]);
+    worker.grammar_delivery = Some(controller.clone());
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = false;
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let std_handle = worker.active[0].as_ref().unwrap().request;
+    let scored_handle = worker.active[1].as_ref().unwrap().request;
+    assert!(worker.active[0].as_ref().unwrap().async_grammar);
+    assert!(!worker.admissions[0].as_ref().unwrap().grammar.is_enabled());
+    assert!(worker.scheduler.request(std_handle).unwrap().async_grammar);
+    assert!(
+        !worker
+            .scheduler
+            .requires_sync_grammar_for_test(std_handle, spec_geom)
+            .unwrap()
     );
-    assert!(incoming.prompt.grammar.is_some());
-    assert!(incoming.prompt.grammar_reasoning.is_none());
-    assert!(!incoming.speculative_grammar_reasoning());
-    assert!(incoming.spec(true).grammar_constrained);
-    assert!(incoming.spec(false).grammar_constrained);
+
+    // Uncovered prompt_logprobs request must demote LiveRequest.async_grammar to false so the
+    // scheduler retains synchronous width-1 clamping and feedback barriers.
+    assert!(!worker.active[1].as_ref().unwrap().async_grammar);
+    assert!(worker.admissions[1].as_ref().unwrap().grammar.is_enabled());
+    assert!(worker.active[1].as_ref().unwrap().incoming.prompt.grammar.is_some());
+    assert!(!worker.scheduler.request(scored_handle).unwrap().async_grammar);
+    assert!(
+        worker
+            .scheduler
+            .requires_sync_grammar_for_test(scored_handle, spec_geom)
+            .unwrap()
+    );
+}
+
+#[test]
+fn async_grammar_admits_selene_inbound_prefix_hit_and_preserves_grammar_across_requeue() {
+    let fixture = Fixture::new();
+    let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: vocab_words,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    // 1. Admitting a constrained async-grammar request on a Selene host prefix hit enters
+    // RequestPhase::Inbound without aborting Worker::admit.
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    incoming.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+    worker.grammar_delivery = Some(controller.clone());
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = true;
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let live = worker.scheduler.request(handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Inbound);
+    assert!(live.grammar_constrained);
+    assert!(live.async_grammar);
+    assert!(worker.active[0].as_ref().unwrap().async_grammar);
+    assert!(worker.active[0].as_ref().unwrap().incoming.prompt.grammar.is_none());
+    assert_ne!(controller.active_slot_mask(), 0);
+    // Lifecycle.tla parity: set_grammar_constrained still rejects RequestPhase::Inbound.
+    assert!(worker.scheduler.set_grammar_constrained(handle, false).is_err());
+
+    // 2. Worker::requeue (e.g., failed inbound fetch or late pool answer) reclaims the registered
+    // RequestGrammar back onto incoming.prompt.grammar instead of dropping it unconstrained.
+    worker.scheduler.cancel(handle).unwrap();
+    worker.requeue(handle, false);
+    assert!(worker.active[0].is_none());
+    assert_eq!(worker.parked.len(), 1);
+    assert!(worker.parked[0].0.prompt.grammar.is_some());
+    assert_eq!(controller.active_slot_mask(), 0);
+
+    // Re-admitting the requeued request re-registers async grammar cleanly.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let readmitted_handle = worker.active[0].as_ref().unwrap().request;
+    assert_ne!(readmitted_handle.generation, handle.generation);
+    assert!(worker.active[0].as_ref().unwrap().async_grammar);
+    assert!(worker.scheduler.request(readmitted_handle).unwrap().async_grammar);
+    assert!(worker.active[0].as_ref().unwrap().incoming.prompt.grammar.is_none());
+    assert_ne!(controller.active_slot_mask(), 0);
+
+    // 3. If reclamation fails inside Worker::requeue (missing evaluator), the request fails closed
+    // instead of re-entering parked unconstrained.
+    controller.unregister_slot(readmitted_handle.slot as usize, readmitted_handle.generation);
+    worker.scheduler.cancel(readmitted_handle).unwrap();
+    worker.requeue(readmitted_handle, false);
+    assert!(worker.active[0].is_none());
+    assert!(worker.parked.is_empty());
+    let mut saw_failed = false;
+    while let Ok(event) = generation.events.try_recv() {
+        if matches!(event, GenerationEvent::Error(_)) {
+            saw_failed = true;
+            break;
+        }
+    }
+    assert!(
+        saw_failed,
+        "missing evaluator during requeue must fail request closed instead of requeuing unconstrained"
+    );
 }
 
 #[test]
@@ -9481,9 +9966,9 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
     let (incoming, _generation, _, _) =
         prepared_budget_request(&reasoning_fixture, Protocol::Chat, reasoning_body);
     assert!(incoming.prompt.preserve_message_anchor);
-    assert!(incoming.spec(false).preserve_message_anchor);
+    assert!(incoming.spec().preserve_message_anchor);
     let (sender, receiver) = mpsc::channel();
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = reasoning_fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let handle = worker.active[0].as_ref().unwrap().request;
@@ -9503,6 +9988,30 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
         advance(&mut worker, kind, seq, emits.then_some(1));
         seq += 1;
     }
+    assert!(
+        !prepared_reasoning.prompt.message_boundaries.is_empty(),
+        "reasoning fixture must emit an interior message boundary before <think>"
+    );
+    let anchor_end = *prepared_reasoning.prompt.message_boundaries.last().unwrap();
+    let mut anchor_hist = crate::cache::PrefixHistory::new(reasoning_fixture.config.identity);
+    anchor_hist
+        .append(&prepared_reasoning.prompt.tokens[..anchor_end], &[])
+        .unwrap();
+    let anchor_key = anchor_hist.key_at(anchor_end as u64).unwrap();
+    let anchor_id = worker
+        .scheduler
+        .cache()
+        .ready_by_prefix(&anchor_key)
+        .expect("reasoning worker run must publish interior boundary anchor");
+    assert!(
+        worker
+            .scheduler
+            .cache()
+            .checkpoint(anchor_id)
+            .unwrap()
+            .preserves_boundary(),
+        "prepared OutputStart::Reasoning boundary checkpoint must set preserve_boundary"
+    );
     worker.park(0, &[], 6).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let readmitted = worker.active.iter().flatten().next().unwrap().request;
@@ -9565,6 +10074,8 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     atem_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
         kind: ReasoningParserKind::RecipientHeaders,
@@ -9607,63 +10118,77 @@ fn prepare_inference_sets_preserve_message_anchor_and_preserves_across_readmissi
     );
     assert!(!prepared_atem_frame.prompt.preserve_message_anchor);
 
-    let mut tml_fixture = Fixture::with_template(
-        b"<|begin_of_text|><|message_user|><|content_text|>a<|end_message|>{% mark %}",
-        &[
-            "<eos>",
-            "<|message_model|>",
-            "<|message_user|>",
-            "<|message_system|>",
-            "<|message_tool|>",
-            "<|content_text|>",
-            "<|content_thinking|>",
-            "<|content_invoke_tool_json|>",
-            "<|content_invoke_tool_text|>",
-            "<|content_tool_error|>",
-            "<|content_xml|>",
-            "<|content_image|>",
-            "<|end_message|>",
-            "<|content_model_end_sampling|>",
-            "<|begin_of_text|>",
-        ],
-        &[],
-    );
-    tml_fixture.config.contract.frontend.assistant_marker = "<|message_model|>".into();
-    tml_fixture.config.contract.frontend.message_end_markers = vec![
-        "<|end_message|>".into(),
-        "<|content_model_end_sampling|>".into(),
-    ];
-    tml_fixture.config.contract.frontend.tools = Some(ToolParser {
-        kind: ToolParserKind::TmlJson,
-        wrapping_newlines: 0,
-        tag_separator: String::new(),
-        open: String::new(),
-        close: String::new(),
-    });
-    tml_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
-        kind: ReasoningParserKind::ContentHeaders,
-        open: "<|content_thinking|>".into(),
-        close: "<|end_message|>".into(),
-        wrapping_newlines: 0,
-        terminal_markers: vec![],
-    });
-    let prepared_tml_frame = prepare(
-        &tml_fixture,
-        Protocol::Chat,
-        json!({
-            "model": "qwen-worker-phases",
-            "messages": [{"role": "user", "content": "a"}],
-            "add_generation_prompt": true,
-            "max_tokens": 8
-        }),
-    );
-    assert_eq!(
-        prepared_tml_frame.output.as_ref().unwrap().content.start,
-        OutputStart::RecipientFrame
-    );
-    assert!(!prepared_tml_frame.prompt.preserve_message_anchor);
+    // 4b & 5. TML RecipientFrame and ToolBody prompt prefixes set preserve_message_anchor = false.
+    for (template, expected_start) in [
+        (
+            &b"<|begin_of_text|><|message_user|><|content_text|>a<|end_message|>{% mark %}"[..],
+            OutputStart::RecipientFrame,
+        ),
+        (
+            &b"<|begin_of_text|><|message_user|><|content_text|>a<|end_message|>{% mark %}<|message_model|><|content_invoke_tool_json|>"[..],
+            OutputStart::ToolBody,
+        ),
+    ] {
+        let mut tml_fixture = Fixture::with_template(
+            template,
+            &[
+                "<eos>",
+                "<|message_model|>",
+                "<|message_user|>",
+                "<|message_system|>",
+                "<|message_tool|>",
+                "<|content_text|>",
+                "<|content_thinking|>",
+                "<|content_invoke_tool_json|>",
+                "<|content_invoke_tool_text|>",
+                "<|content_tool_error|>",
+                "<|content_xml|>",
+                "<|content_image|>",
+                "<|end_message|>",
+                "<|content_model_end_sampling|>",
+                "<|begin_of_text|>",
+            ],
+            &[],
+        );
+        tml_fixture.config.contract.frontend.assistant_marker = "<|message_model|>".into();
+        tml_fixture.config.contract.frontend.message_end_markers = vec![
+            "<|end_message|>".into(),
+            "<|content_model_end_sampling|>".into(),
+        ];
+        tml_fixture.config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::TmlJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        tml_fixture.config.contract.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ContentHeaders,
+            open: "<|content_thinking|>".into(),
+            close: "<|end_message|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let prepared_tml = prepare(
+            &tml_fixture,
+            Protocol::Chat,
+            json!({
+                "model": "qwen-worker-phases",
+                "messages": [{"role": "user", "content": "a"}],
+                "add_generation_prompt": true,
+                "max_tokens": 8
+            }),
+        );
+        assert_eq!(
+            prepared_tml.output.as_ref().unwrap().content.start,
+            expected_start
+        );
+        assert!(!prepared_tml.prompt.preserve_message_anchor);
+    }
 
-    // 5. Raw completions prompt (no output config) sets preserve_message_anchor = false.
+    // 6. Raw completions prompt (no output config) sets preserve_message_anchor = false.
     let prepared_completions = prepare(
         &reasoning_fixture,
         Protocol::Completions,
@@ -9685,7 +10210,7 @@ fn forced_reasoning_close_readmission_anchors_first_output_wait_with_and_without
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, _generation) = fixture.incoming(vec![0], 2);
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let _ = worker.admit().unwrap();
     let handle = worker.active[0].as_ref().unwrap().request;
@@ -9737,7 +10262,7 @@ fn forced_reasoning_close_readmission_anchors_first_output_wait_with_and_without
     let (mut incoming, _generation) = fixture.incoming(vec![0], 1);
     incoming.prompt.stop_sequences = vec![vec![1, 9]];
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     let _ = worker.admit().unwrap();
     let handle = worker.active[0].as_ref().unwrap().request;
@@ -9945,6 +10470,10 @@ async fn http_preparation_failures_preserve_typed_error_codes_and_protocol_envel
             json!({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}]}),
         ),
         (
+            "/v1/responses",
+            json!({"input": [{"type": "agent_message", "author": "/root", "recipient": "/root/worker", "content": [{"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"}, {"type": "encrypted_content", "encrypted_content": "opaque"}]}]}),
+        ),
+        (
             "/v1/messages",
             json!({"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}], "max_tokens": 4}),
         ),
@@ -10112,7 +10641,7 @@ fn host_restore_pricing_uses_scheduler_prefill_delta_instead_of_noisy_ema() {
         incoming_with_hit(&fixture, vec![1; 70], 4, 70);
     expensive_hit.estimated_seconds = 0.015; // 15 ms >= 10 ms threshold
     worker.attach_store(Some(Box::new(FakeStore::new(Some(expensive_hit)))));
-    sender.send(vec![rejected_incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![rejected_incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(
         fake_store(&mut worker).fetched.is_empty(),
@@ -10132,7 +10661,7 @@ fn host_restore_pricing_uses_scheduler_prefill_delta_instead_of_noisy_ema() {
     let (admitted_incoming, _g2, mut cheap_hit) = incoming_with_hit(&fixture, vec![2; 70], 4, 70);
     cheap_hit.estimated_seconds = 0.005;
     fake_store(&mut worker).hit = Some(cheap_hit);
-    sender.send(vec![admitted_incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![admitted_incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     let active1 = worker.active[1].as_ref().unwrap();
@@ -10154,7 +10683,7 @@ fn host_restore_same_chunk_zero_delta_is_rejected_without_ema_fallback() {
     let (incoming, _gen, mut zero_savings_hit) = incoming_with_hit(&fixture, vec![3; 100], 4, 18);
     zero_savings_hit.estimated_seconds = 0.0;
     worker.attach_store(Some(Box::new(FakeStore::new(Some(zero_savings_hit)))));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
     assert_eq!(
@@ -10178,6 +10707,7 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
         crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
     )
     .unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
         &fixture.frontend,
@@ -10185,6 +10715,9 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
         &fixture.metrics,
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     assert_eq!(
@@ -10197,14 +10730,14 @@ fn host_restore_cold_fallback_works_when_prefill_costs_are_unmeasured() {
     let (incoming1, _g1, mut slow_hit) = incoming_with_hit(&fixture, vec![4; 70], 4, 70);
     slow_hit.estimated_seconds = 0.010;
     worker.attach_store(Some(Box::new(FakeStore::new(Some(slow_hit)))));
-    sender.send(vec![incoming1]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming1])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
 
     let (incoming2, _g2, mut fast_hit) = incoming_with_hit(&fixture, vec![5; 70], 4, 70);
     fast_hit.estimated_seconds = 0.002;
     fake_store(&mut worker).hit = Some(fast_hit);
-    sender.send(vec![incoming2]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming2])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
 }
@@ -10224,13 +10757,13 @@ fn host_restore_bounded_wait_uses_same_scheduler_prefill_delta_as_fetch_gating()
     worker.prefill_rate = 0.001;
 
     let (running, _running_gen) = fixture.incoming(vec![7; 70], 4);
-    sender.send(vec![running]).unwrap();
+    sender.send(WorkerMessage::Text(vec![running])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
 
     let (waiting, _waiting_gen, mut hit) = incoming_with_hit(&fixture, vec![8; 70], 4, 70);
     hit.estimated_seconds = 0.050; // 50 ms transfer => remaining wait budget = 50 ms
     worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
-    sender.send(vec![waiting]).unwrap();
+    sender.send(WorkerMessage::Text(vec![waiting])).unwrap();
     let before = std::time::Instant::now();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(worker.pending.len(), 1);
@@ -10304,7 +10837,7 @@ fn row_only_restore_latency_is_measured_separately_from_bulk_page_transfers() {
     assert_eq!(row_hit.pages, 0);
     row_hit.estimated_seconds = 0.001;
     worker.attach_store(Some(Box::new(FakeStore::new(Some(row_hit)))));
-    sender.send(vec![row_only_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![row_only_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
     assert_eq!(
@@ -10322,7 +10855,7 @@ fn row_only_restore_latency_is_measured_separately_from_bulk_page_transfers() {
     assert_eq!(bulk_hit.pages, 1);
     bulk_hit.estimated_seconds = 0.002;
     fake_store(&mut worker).hit = Some(bulk_hit);
-    sender.send(vec![bulk_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![bulk_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
 }
@@ -10358,7 +10891,7 @@ fn slow_nvme_and_pool_row_restore_latency_does_not_reject_local_dram_row_hit() {
     nvme_hit.tier = flare_selene::Tier::Nvme;
     nvme_hit.estimated_seconds = 0.001;
     worker.attach_store(Some(Box::new(FakeStore::new(Some(nvme_hit)))));
-    sender.send(vec![nvme_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![nvme_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
     assert_eq!(
@@ -10380,7 +10913,7 @@ fn slow_nvme_and_pool_row_restore_latency_does_not_reject_local_dram_row_hit() {
     store.pooled = true;
     store.pool_candidates = vec![pool_dram_candidate(pool_key)];
     store.hit = Some(pool_hit);
-    sender.send(vec![pool_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![pool_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert!(fake_store(&mut worker).fetched.is_empty());
     assert_eq!(
@@ -10399,7 +10932,7 @@ fn slow_nvme_and_pool_row_restore_latency_does_not_reject_local_dram_row_hit() {
     let store = fake_store(&mut worker);
     store.pool_candidates.clear();
     store.hit = Some(dram_hit);
-    sender.send(vec![dram_req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![dram_req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     let active2 = worker.active[2].as_ref().unwrap();
@@ -10444,7 +10977,7 @@ fn local_dram_hit_with_same_key_in_pool_ticket_charges_local_dram_row_latency() 
     fake.pool_candidates = vec![pool_dram_candidate(key)];
     worker.attach_store(Some(Box::new(fake)));
 
-    sender.send(vec![req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(
         fake_store(&mut worker).fetched.len(),
@@ -10540,7 +11073,7 @@ fn rejected_slow_pooled_row_hit_falls_back_to_affordable_local_dram_at_same_endp
     fake.pool_hit = Some(pooled_hit);
     worker.attach_store(Some(Box::new(fake)));
 
-    sender.send(vec![req]).unwrap();
+    sender.send(WorkerMessage::Text(vec![req])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let fetched = &fake_store(&mut worker).fetched;
     assert_eq!(
@@ -10596,7 +11129,7 @@ fn rejected_slow_pooled_row_hit_falls_back_to_affordable_local_dram_at_same_endp
     store.pool_hit = Some(pooled_hit2);
     store.hit = Some(local_hit2);
 
-    sender.send(vec![req2]).unwrap();
+    sender.send(WorkerMessage::Text(vec![req2])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     assert_eq!(fake_store(&mut worker).fetched.len(), 1);
     assert_eq!(
@@ -10644,6 +11177,7 @@ fn observe_prefill_rate_updates_on_half_filled_single_lane_prefill_and_skips_par
         wall_ns: 10_000_000,
         queued: false,
         readiness: None,
+        grammar_wait_ns: None,
     };
 
     // Under 50% fill (31 * 2 < 64) must be ignored.
@@ -10796,6 +11330,7 @@ fn enable_vlm_image_tokens(
         features_per_request: 64,
         max_images: 4,
         patches_per_feature: 4,
+        patch_features: 0,
         patch_capacities: vec![256],
     };
     config.contract.frontend.image_preparation =
@@ -10814,6 +11349,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
         positions: (0..n).map(|p| [p as i64; 3]).collect(),
         vision_token_indices: vec![-1; n],
         spans: vec![],
+            ..PromptData::default()
     };
 
     // 1. KV preemption after decoding in-vocab feature_token (both with and without checkpoint
@@ -10831,7 +11367,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
         let (first, mut first_generation) = fixture.incoming_for(vec![0; 60], budget, prompt_data(60));
         let (second, mut second_generation) =
             fixture.incoming_for(vec![2; 60], budget, prompt_data(60));
-        sender.send(vec![first, second]).unwrap();
+        sender.send(WorkerMessage::Text(vec![first, second])).unwrap();
         let mut worker = fixture.worker_for(receiver);
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let mut sequence = 0;
@@ -10872,14 +11408,14 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
             let pressure = worker
                 .scheduler
                 .admit(RequestSpec {
-                    force_boundary_snapshots: false,
-                    skip_host_prefix_offload: false,
-                    synthetic_checkpoint: None,
-                    synthetic_tail_cache: false,
                     prompt: vec![3; page_tokens * 5],
                     max_new_tokens: 1,
                     growable_output: false,
                     preserve_message_anchor: false,
+                    force_boundary_snapshots: false,
+                    skip_host_prefix_offload: false,
+                    synthetic_checkpoint: None,
+                    synthetic_tail_cache: false,
                     message_boundaries: vec![],
                     conditioning: vec![],
                     grammar_constrained: false,
@@ -10944,7 +11480,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
         assert!(saw_prefill, "evict_checkpoint={evict_checkpoint}");
         assert!(decoded_after_readmit, "evict_checkpoint={evict_checkpoint}");
 
-        // Trigger a second park (via non-terminal park_with_tokens, as grammar transition does)
+        // Trigger a second park (via non-terminal park_with_tokens)
         // and verify carried.prompt_tokens remains anchored at the original 60 prompt tokens.
         let live = worker
             .scheduler
@@ -10961,7 +11497,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
             .saturating_sub(generated)
             .max(1);
         worker
-            .park_with_tokens(resumed_slot, tokens, generated, remaining, false, None, false)
+            .park_with_tokens(resumed_slot, tokens, generated, remaining, false)
             .unwrap();
         assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(60));
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
@@ -10974,7 +11510,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
     let (sender, receiver) = mpsc::channel();
     let (mut incoming, mut generation) = fixture.incoming_for(vec![0; 4], 2, prompt_data(4));
     incoming.prompt.reasoning_cut = Some(budget_cut(4, 3));
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker_for(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let mut sequence = 0;
@@ -10991,115 +11527,6 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
     let (tokens, finished, _) = budget_events(&mut generation);
     assert_eq!(tokens, vec![feature_token, feature_token, 4, 2, 2]);
     assert_eq!(finished, vec![(4, 5, "length")]);
-}
-
-#[test]
-fn vlm_feature_and_span_tokens_survive_grammar_transition_readmission() {
-    let (mut fixture, compiler, eos, think_end) = speculative_reasoning_fixture();
-    // Tokens in speculative_reasoning_fixture: 0="a", 1="b", 2="c", 3="d", 4="x".
-    // Configure token 0 as in-vocab feature_token and tokens 1/4 as in-vocab atomic span bounds.
-    enable_vlm_image_tokens(
-        &mut fixture.config,
-        0,
-        Some(crate::model::contract::ImageSpan {
-            start_token: 1,
-            end_token: 4,
-            max_tokens: 16,
-            interior_tokens: vec![2],
-            unscoped_tokens: vec![],
-        }),
-    );
-    let output_cfg = reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
-    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
-    let grammar = compiler
-        .compile_lark_in("start: \"cd\"", Some(&envelope))
-        .unwrap();
-    let (sender, receiver) = mpsc::channel();
-    // Initial prompt uses non-image token 3 ("d") only.
-    let (mut incoming, mut generation) = fixture.incoming_for(
-        vec![3, 3],
-        16,
-        PromptData {
-            positions: vec![[0; 3], [1; 3]],
-            vision_token_indices: vec![-1, -1],
-            spans: vec![],
-        },
-    );
-    incoming.prompt.grammar = Some(grammar);
-    incoming.prompt.grammar_reasoning = Some(output_cfg);
-    sender.send(vec![incoming]).unwrap();
-
-    let mut worker = fixture.worker_for(receiver);
-    enable_speculative_worker(&mut worker, &fixture.config);
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let handle = worker.active[0].as_ref().unwrap().request;
-    let slot = handle.slot as usize;
-
-    advance(&mut worker, GraphKind::Init, 1, None);
-    advance(&mut worker, GraphKind::Prefill, 2, Some(0)); // decodes feature_token (0)
-    advance(&mut worker, GraphKind::Snapshot, 3, None);
-
-    let first = planned(&mut worker, GraphKind::Speculative, 4);
-    let live = worker.scheduler.request(handle).unwrap();
-    // Burst decodes span start_token (1), feature_token (0), then </think> with overshoot.
-    let frame = speculative_burst_frame(
-        &worker,
-        &first,
-        4,
-        slot,
-        live.consumed_tokens as i64,
-        live.generated_tokens as i64,
-        &[1, 0, think_end, 4],
-        false,
-    );
-    worker.complete(GraphKind::Speculative, frame).unwrap();
-    assert_eq!(worker.parked.len(), 1);
-    assert_eq!(
-        worker.parked.front().unwrap().0.prompt.tokens,
-        vec![3, 3, 0, 1, 0, think_end]
-    );
-    assert_eq!(worker.parked.front().unwrap().1.carried.prompt_tokens, Some(2));
-
-    // Readmission transitions to constrained mode with decoded feature and span tokens treated as
-    // ordinary text.
-    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
-    let next_handle = worker.active.iter().flatten().next().unwrap().request;
-    let next_slot = next_handle.slot as usize;
-    assert!(worker.scheduler.request(next_handle).unwrap().grammar_constrained);
-
-    advance(&mut worker, GraphKind::Restore, 5, None);
-    advance(&mut worker, GraphKind::Prefill, 6, Some(2)); // "c"
-    advance(&mut worker, GraphKind::Snapshot, 7, None);
-    let step = planned(&mut worker, GraphKind::Speculative, 8);
-    let live = worker.scheduler.request(next_handle).unwrap();
-    let final_frame = speculative_burst_frame(
-        &worker,
-        &step,
-        8,
-        next_slot,
-        live.consumed_tokens as i64,
-        live.generated_tokens as i64,
-        &[3], // "d"
-        false,
-    );
-    worker.complete(GraphKind::Speculative, final_frame).unwrap();
-    let step = planned(&mut worker, GraphKind::Speculative, 9);
-    let live = worker.scheduler.request(next_handle).unwrap();
-    let eos_frame = speculative_burst_frame(
-        &worker,
-        &step,
-        9,
-        next_slot,
-        live.consumed_tokens as i64,
-        live.generated_tokens as i64,
-        &[eos],
-        true,
-    );
-    worker.complete(GraphKind::Speculative, eos_frame).unwrap();
-    worker.publish().unwrap();
-    let (tokens, finished, _) = budget_events(&mut generation);
-    assert_eq!(tokens, vec![0, 1, 0, think_end, 2, 3, eos]);
-    assert_eq!(finished, vec![(2, 7, "stop")]);
 }
 
 #[test]
@@ -11123,6 +11550,7 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
             positions: vec![[0; 3], [1; 3]],
             vision_token_indices: vec![-1, -1],
             spans: vec![],
+            ..PromptData::default()
         };
         let (mut bad, mut bad_generation) = fixture.incoming_for(vec![1, 2], 4, good_data.clone());
         match kind {
@@ -11138,7 +11566,7 @@ fn worker_admit_isolates_admission_and_stop_matcher_failures_without_killing_wor
             }
         }
         let (healthy, mut healthy_generation) = fixture.incoming_for(vec![1, 2], 4, good_data);
-        sender.send(vec![bad, healthy]).unwrap();
+        sender.send(WorkerMessage::Text(vec![bad, healthy])).unwrap();
 
         let mut worker = fixture.worker_for(receiver);
         let initial_pages = worker.scheduler.free_page_count();
@@ -11186,16 +11614,38 @@ fn chatml_tool_fixture() -> Fixture {
         tag_separator: String::new(),
         open: String::new(),
         close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
     });
     fixture
+}
+
+fn assert_finish_counts(text: &str, expected: &[(&str, u64)]) {
+    let mut counts = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        if let Some(sample) = line.strip_prefix("flare_requests_finished_total{finish_reason=\"") {
+            let (label, count) = sample.split_once("\"} ").unwrap();
+            assert!(counts.insert(label, count.parse::<u64>().unwrap()).is_none());
+        }
+    }
+    for label in [
+        "stop", "length", "stop_sequence", "tool_calls", "protocol_stop", "abort", "error",
+    ] {
+        let count = expected
+            .iter()
+            .find(|(reason, _)| *reason == label)
+            .map_or(0, |&(_, n)| n);
+        assert_eq!(counts.remove(label), Some(count), "{label}");
+    }
+    assert!(counts.is_empty(), "unexpected finish labels: {counts:?}");
 }
 
 fn worker_for_http_state<'a>(
     state: &'a super::super::HttpState,
     stop: &'a AtomicBool,
-    receiver: mpsc::Receiver<Vec<Incoming>>,
+    receiver: mpsc::Receiver<WorkerMessage>,
 ) -> Worker<'a> {
-    let config = state.model.config();
+    let config = state.runtime.config();
     let manifest = crate::model::testing::manifest(config);
     let mut scheduler = RequestScheduler::new(
         config.identity,
@@ -11208,13 +11658,17 @@ fn worker_for_http_state<'a>(
         graph.estimated_duration_ns = 1000;
     }
     scheduler.measured_graph_durations(&graphs).unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         config,
         &state.frontend,
         stop,
-        state.model.metrics(),
+        state.runtime.metrics(),
         scheduler,
         receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
         4,
     );
     worker.inputs = Some(crate::model::Inputs::new(config, &manifest).unwrap());
@@ -11334,6 +11788,105 @@ fn plain_request_body(path: &str, stream: bool, max_tokens: u32) -> serde_json::
     }
 }
 
+#[tokio::test]
+async fn http_final_responses_carry_request_timings_for_every_protocol() {
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/responses",
+    ] {
+        for (stream, include_usage) in [(false, false), (true, true), (true, false)] {
+            let has_usage_option = matches!(path, "/v1/chat/completions" | "/v1/completions");
+            if stream && !include_usage && !has_usage_option {
+                continue;
+            }
+            let (sender, receiver) = mpsc::sync_channel(4);
+            let state = http_state_for(Fixture::new(), sender, None, &[]);
+            let mut body = plain_request_body(path, stream, 1);
+            if include_usage && has_usage_option {
+                body["stream_options"] = serde_json::json!({"include_usage": true});
+            }
+            let response_task = send_http_generate(&state, path, body).await;
+            let incoming = tokio::task::spawn_blocking(move || {
+                receiver
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                    .into_text()
+            })
+            .await
+            .unwrap();
+            incoming[0].record_submission(1_000_000);
+            incoming[0].record_generated(11_000_000);
+            incoming[0].record_drafts(2, 1);
+            incoming[0].notify_admission(Ok(()));
+            incoming[0].observe_token(1, 1);
+            incoming[0].emit_token(1);
+            let expected_prompt = incoming[0].prompt.tokens.len() as u64;
+            incoming[0].emit_finished(GenerationEvent::Finished {
+                prompt_tokens: incoming[0].prompt.tokens.len(),
+                generated_tokens: 1,
+                reused_prompt_tokens: 1,
+                reason: "stop",
+                stop_sequence: None,
+                termination: crate::output::Termination::Eos,
+            });
+            let response = response_task.await.unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            let frames: Vec<serde_json::Value> = if stream {
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter(|data| *data != "[DONE]")
+                    .map(|data| serde_json::from_str(data).unwrap())
+                    .collect()
+            } else {
+                vec![serde_json::from_slice(&bytes).unwrap()]
+            };
+            let terminal = if stream {
+                match path {
+                    "/v1/messages" => frames.iter().find(|frame| frame["type"] == "message_delta").unwrap(),
+                    "/v1/responses" => frames.iter().find(|frame| frame["type"] == "response.completed").unwrap(),
+                    _ => frames.last().unwrap(),
+                }
+            } else {
+                &frames[0]
+            };
+            assert_eq!(frames.iter().filter(|f| f.get("timings").is_some()).count(), 1);
+            let timings = &terminal["timings"];
+            assert_eq!(timings["cache_n"], 1, "{path} stream={stream}");
+            assert_eq!(timings["prompt_ms"], 10.0, "{path} stream={stream}");
+            assert_eq!(timings["predicted_n"], 1, "{path} stream={stream}");
+            assert_eq!(timings["predicted_ms"], 0.0, "{path} stream={stream}");
+            assert_eq!(timings["predicted_per_token_ms"], 0.0);
+            assert_eq!(timings["predicted_per_second"], 0.0);
+            assert_eq!(timings["draft_n"], 2);
+            assert_eq!(timings["draft_n_accepted"], 1);
+            for key in ["prompt_per_token_ms", "prompt_per_second"] {
+                assert!(timings[key].as_f64().is_some_and(f64::is_finite));
+            }
+            let prompt_tokens = match (path, stream) {
+                ("/v1/messages", _) => terminal["usage"]["input_tokens"].as_u64().unwrap()
+                    + terminal["usage"]["cache_read_input_tokens"].as_u64().unwrap(),
+                ("/v1/responses", true) => terminal["response"]["usage"]["input_tokens"].as_u64().unwrap(),
+                ("/v1/responses", false) => terminal["usage"]["input_tokens"].as_u64().unwrap(),
+                (_, true) if !include_usage => {
+                    assert!(terminal.get("usage").is_none_or(serde_json::Value::is_null));
+                    assert!(terminal["choices"][0]["finish_reason"].is_string());
+                    expected_prompt
+                }
+                _ => terminal["usage"]["prompt_tokens"].as_u64().unwrap(),
+            };
+            assert_eq!(timings["prompt_n"].as_u64().unwrap() + 1, prompt_tokens);
+            if path == "/v1/responses" {
+                assert!(terminal["response"].get("timings").is_none());
+            }
+        }
+    }
+}
+
 async fn send_http_generate(
     state: &Arc<super::super::HttpState>,
     path: &str,
@@ -11355,6 +11908,291 @@ async fn send_http_generate(
     ))
 }
 
+#[tokio::test]
+async fn tokenize_matches_prepared_chat_prompt() {
+    use crate::model::contract::{ToolParser, ToolParserKind};
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        extract::State,
+        http::{Request, StatusCode},
+    };
+    use serde_json::json;
+
+    let mut fixture = Fixture::with_template(
+        br#"{%- for m in messages -%}
+            {%- if 'JSON schema:' in m.content -%}cccccc{%- else -%}a{%- endif -%}{%- mark -%}
+        {%- endfor -%}
+        {%- if tools -%}bbb{%- endif -%}
+        {%- if enable_thinking == false -%}dd{%- endif -%}"#,
+        &["<eos>", "<tool_call>", "</tool_call>", "</function>"],
+        &["{", "}", "\"", ":", "1"],
+    );
+    fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::QwenCoder,
+        wrapping_newlines: 0,
+        tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
+    });
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let (model, grammar) = state.text_runtime().unwrap();
+    let messages = json!([{"role":"user","content":"a"}]);
+    let tools = json!([{
+        "type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}
+    }]);
+    let response_format = json!({
+        "type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "object"}}
+    });
+    let cases = [
+        (json!({"messages":messages}), 1),
+        (json!({"messages":messages,"response_format":response_format}), 7),
+        (json!({"messages":messages,"tools":tools}), 4),
+        (json!({"messages":messages,"tools":tools,"tool_choice":"none"}), 1),
+        (json!({"messages":messages,"reasoning_effort":"none"}), 3),
+    ];
+    for (body, expected_count) in cases {
+        let response = super::super::tokenize::handle(
+            State(state.clone()),
+            Extension(Arc::from([model.config().model_id.clone()])),
+            Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
+            Request::post("/tokenize")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}: {actual}");
+        let decoded =
+            super::super::protocol::decode(super::super::protocol::Protocol::Chat, body.clone(), false)
+                .unwrap();
+        let chat = super::super::request::prepare_inference_cached(
+            &state.frontend,
+            None,
+            grammar,
+            model.config(),
+            &decoded.request,
+            0,
+            true,
+            model.input_store(),
+        )
+        .unwrap_or_else(|error| panic!("chat preparation failed for {body}: {error}"));
+        assert_eq!(actual["tokens"], json!(chat.prompt.tokens), "{body}");
+        assert_eq!(actual["count"], json!(expected_count), "{body}");
+    }
+    assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn tokenize_continuation_and_strict_tool_validation() {
+    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    use crate::model::contract::{ToolParser, ToolParserKind};
+    let mut alphabet = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+        .into_iter().filter(|ch| !matches!(ch, 'a' | 'b' | 'c' | 'd' | 'x'))
+        .map(|ch| ch.to_string()).collect::<Vec<_>>();
+    alphabet.sort();
+    let alphabet_refs = alphabet.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut fixture = Fixture::with_template(
+        br#"{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}{% if add_generation_prompt %}b{% endif %}"#,
+        &["<eos>", "<tool_call>", "</tool_call>", "</function>"], &alphabet_refs,
+    );
+    fixture.config.limits.max_sequence_tokens = 1;
+    fixture.config.contract.frontend.tools = Some(ToolParser {
+        kind: ToolParserKind::QwenCoder, wrapping_newlines: 0,
+        tag_separator: String::new(), open: String::new(), close: String::new(),
+        args_marker: String::new(),
+        call_id_marker: String::new(),
+    });
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let messages = serde_json::json!([{"role":"assistant","content":"aaa"}]);
+    let user = serde_json::json!([{"role":"user","content":"aaa"}]);
+    let tool = |schema| serde_json::json!([{"type":"function","function":{
+        "name":"lookup","strict":true,"parameters":schema
+    }}]);
+    let cases = [
+        (serde_json::json!({"messages":messages,"chat_template_kwargs":{"continue_final_message":true}}), StatusCode::OK),
+        (serde_json::json!({"messages":messages,"continue_final_message":"content"}), StatusCode::OK),
+        (serde_json::json!({"messages":messages,"continue_final_message":true,"add_generation_prompt":true}), StatusCode::BAD_REQUEST),
+        (serde_json::json!({"messages":messages,"continue_final_message":true,"response_format":{"type":"json_object"}}), StatusCode::BAD_REQUEST),
+        (serde_json::json!({"messages":user,"tools":tool(serde_json::json!({"type":"object","properties":{},"required":[],"additionalProperties":false}))}), StatusCode::OK),
+        (serde_json::json!({"messages":user,"tools":tool(serde_json::json!({"type":"object"}))}), StatusCode::BAD_REQUEST),
+        (serde_json::json!({"messages":user,"truncate_prompt_tokens":1}), StatusCode::BAD_REQUEST),
+        (serde_json::json!({"messages":user,"media_io_kwargs":{"image":{"timeout":1}}}), StatusCode::BAD_REQUEST),
+    ];
+    for (body, expected) in cases {
+        let response = super::super::tokenize::handle(
+            State(state.clone()), Extension(Arc::from([state.runtime.config().model_id.clone()])),
+            Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
+            Request::post("/tokenize").body(Body::from(body.to_string())).unwrap(),
+        ).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, expected, "{body}: {actual}");
+        if status == StatusCode::OK {
+            assert!(actual["count"].as_u64().unwrap() > 1, "{body}: {actual}");
+            assert_eq!(actual["max_model_len"], 1);
+        }
+    }
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tokenize_chat_rejects_special_tokens_even_with_bos_template() {
+    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    for bos in [false, true] {
+        let fixture = Fixture::with_template_and_bos(
+            b"{% mark %}{{ messages[0].content }}", &["<eos>"], &[], bos,
+        );
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let (model, grammar) = state.text_runtime().unwrap();
+        let call = |body: serde_json::Value| {
+            let state = state.clone();
+            let names = Extension(Arc::from([state.runtime.config().model_id.clone()]));
+            async move {
+                let ingress = Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap()));
+                super::super::tokenize::handle(
+                    State(state), names, ingress,
+                    Request::post("/tokenize").body(Body::from(body.to_string())).unwrap(),
+                ).await
+            }
+        };
+        let response = call(serde_json::json!({"messages":[{"role":"user","content":"aaa"}],"add_special_tokens":true})).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value["error"]["message"].as_str().unwrap().contains("add_special_tokens"), "{value}");
+        // Chat matches the shared preparation pipeline exactly: no BOS is
+        // prepended even when the tokenizer post-processor injects one.
+        let body = serde_json::json!({"messages":[{"role":"user","content":"aaa"}],"add_special_tokens":false});
+        let response = call(body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let decoded = super::super::protocol::decode(
+            super::super::protocol::Protocol::Chat, body, false).unwrap();
+        let chat = super::super::request::prepare_inference_cached(
+            &state.frontend, None, grammar, model.config(), &decoded.request, 0, true,
+            model.input_store()).unwrap();
+        assert_eq!(value["tokens"], serde_json::json!(chat.prompt.tokens), "{value}");
+        // Raw control on the same fixture: the post-processor is live, so a
+        // chat path that had run it would have gained a leading BOS.
+        for add in [true, false] {
+            let response = call(serde_json::json!({"prompt":"ab","add_special_tokens":add})).await;
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["count"].as_u64().unwrap(), 2 + u64::from(add && bos), "{value}");
+        }
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn tokenize_caps_over_context_prompts_and_enforces_rejected_tokens() {
+    use axum::{Extension, body::{Body, to_bytes}, extract::State, http::{Request, StatusCode}};
+    let mut fixture = Fixture::with_template(b"{% mark %}{{ messages[0].content }}", &["<eos>"], &[]);
+    fixture.config.limits.max_sequence_tokens = 1;
+    // Fixture vocabulary: a=0, b=1, c=2, d=3, x=4.
+    fixture.config.contract.frontend.rejected_tokens = vec![1];
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &[]);
+    let cases = [
+        // Exactly four times the context stays countable; one more does not.
+        (r#"{"prompt":"acdx","add_special_tokens":false}"#, StatusCode::OK, None),
+        (r#"{"prompt":"acdxa","add_special_tokens":false}"#, StatusCode::BAD_REQUEST, Some("tokenization limit")),
+        // The raw path is the only one the frontend contract guards itself.
+        (r#"{"prompt":"cab","add_special_tokens":false}"#, StatusCode::BAD_REQUEST, Some("outside the prepared frontend contract")),
+    ];
+    for (body, expected, message) in cases {
+        let response = super::super::tokenize::handle(
+            State(state.clone()), Extension(Arc::from([state.runtime.config().model_id.clone()])),
+            Extension(Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap())),
+            Request::post("/tokenize").body(Body::from(body)).unwrap(),
+        ).await;
+        assert_eq!(response.status(), expected, "{body}");
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        if let Some(message) = message {
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(value["error"]["message"].as_str().unwrap().contains(message), "{body}: {value}");
+        }
+    }
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn tokenize_router_validates_requests_and_authentication() {
+    use std::io::{Read, Write};
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1;
+    let state = http_state_for(fixture, sender, Some("serving-key".into()), &[]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let counted = state.clone();
+    let router = super::super::router(state, &["alias".into()], 65536);
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let result = tokio::task::spawn_blocking(move || {
+        let cases = [
+            ("", r#"{"prompt":"aaa"}"#, 401, Some("authentication_error")),
+            ("Authorization: Bearer serving-key\r\n", r#"{"model":"missing","prompt":"a"}"#, 404, Some("model_not_found")),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","messages":[]}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","truncation":true}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","max_length":1}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","chat_template":"x"}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","mm_processor_kwargs":{"x":1}}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","media_io_kwargs":{"image":{"timeout":1}}}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"prompt":"a","unknown":true}"#, 400, None),
+            ("Authorization: Bearer serving-key\r\n", r#"{"model":"alias","prompt":"aaa","return_token_strs":true}"#, 200, None),
+        ];
+        for (auth, body, expected, code) in cases {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            write!(stream, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            assert_eq!(status, expected, "{body}");
+            let value: serde_json::Value = serde_json::from_str(body).unwrap();
+            if let Some(code) = code { assert_eq!(value["error"]["code"], code); }
+            if status == 200 {
+                assert_eq!(value["max_model_len"], 1);
+                assert!(value["count"].as_u64().unwrap() > 1, "{value}");
+                assert_eq!(value["tokens"].as_array().unwrap().len(), value["token_strs"].as_array().unwrap().len());
+            }
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, br#"{"prompt":"aaa"}"#).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        write!(stream, "POST /tokenize HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer serving-key\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", compressed.len()).unwrap();
+        stream.write_all(&compressed).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(head.split_whitespace().nth(1).unwrap(), "200", "{body}");
+        assert!(body.contains("\"count\":3"), "{body}");
+        // Every request that reached the handler counted: all cases except
+        // the unauthenticated one, which the router layer rejects first.
+        assert_eq!(
+            counted.runtime.metrics().http_requests[super::super::metrics::Metrics::HTTP_REQUEST_TOKENIZE]
+                .load(std::sync::atomic::Ordering::Relaxed),
+            10
+        );
+        assert!(receiver.try_recv().is_err());
+    }).await;
+    server.abort();
+    result.unwrap();
+}
+
 async fn wait_for_admitted(worker: &mut Worker<'_>, count: usize) {
     for _ in 0..1000 {
         let _ = worker.admit().unwrap();
@@ -11367,6 +12205,193 @@ async fn wait_for_admitted(worker: &mut Worker<'_>, count: usize) {
         "timed out waiting for {count} admitted request(s); active={}",
         worker.active.iter().filter(|slot| slot.is_some()).count()
     );
+}
+
+async fn scrape_metrics(state: &Arc<super::super::HttpState>) -> String {
+    let response = super::super::metrics(
+        axum::extract::State(state.clone()),
+        "/metrics".parse().unwrap(),
+        axum::http::HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.into()).unwrap()
+}
+
+#[tokio::test]
+async fn metrics_scrape_reports_configured_draft_depth_before_the_first_round() {
+    for (enabled, fixed, expected) in [(false, None, 0), (true, None, 7), (true, Some(2), 5)] {
+        let mut fixture = Fixture::new();
+        if enabled {
+            fixture.config.speculative_widths = (1..=8).collect();
+            fixture.config.speculative_fixed_width = fixed;
+        }
+        let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
+        // A width-two target can verify a prefix of a longer proposal.
+        for graph in &mut graphs {
+            if graph.kind == GraphKind::Speculative && graph.token_capacity == 2 {
+                graph.draft_tokens = 5;
+            }
+        }
+        fixture.metrics = Arc::new(
+            super::super::metrics::Metrics::new(0, 0, 0, fixture.config.completion_token_capacity)
+                .with_speculation(&fixture.config, &graphs),
+        );
+        let (sender, _receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let text = scrape_metrics(&state).await;
+        for (name, kind) in [
+            ("speculative_draft_tokens", "gauge"),
+            ("swapped_requests", "gauge"),
+            ("requests_finished_total", "counter"),
+        ] {
+            assert_eq!(text.matches(&format!("# HELP flare_{name} ")).count(), 1);
+            assert_eq!(text.matches(&format!("# TYPE flare_{name} {kind}\n")).count(), 1);
+        }
+        assert!(text.contains(&format!("\nflare_speculative_draft_tokens {expected}\n")));
+        assert!(text.contains("\nflare_swapped_requests 0\n"));
+        assert_finish_counts(&text, &[]);
+        assert!(text.contains("flare_speculative_drafts_total{depth=\"15\",source=\"mtp\",outcome=\"offered\"} 0\n"));
+    }
+}
+
+#[tokio::test]
+async fn metrics_scrape_tracks_preemption_through_blocked_readmission_and_abort() {
+    for shutdown in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.config.prepared_sequence_tokens = 512;
+        fixture.config.limits.max_sequence_tokens = 512;
+        fixture.config.limits.pages = 4;
+        fixture.config.limits.max_active = 2;
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let model = state.runtime.as_text().unwrap();
+        let prompt = |token| {
+            let data = PromptData {
+                positions: (0..64).map(|i| [i; 3]).collect(),
+                vision_token_indices: vec![-1; 64],
+                ..Default::default()
+            };
+            let mut prompt = Fixture::prompt_for(vec![token; 64], 192, data);
+            prompt.sampling = model.config().sampling_defaults.clone();
+            prompt
+        };
+        let generations = model.generate_many(vec![prompt(0), prompt(2)]).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.scheduler.stats().active_requests, 2);
+        let mut seq = 0;
+        while worker.parked.is_empty() {
+            assert!(seq < 256, "expected page pressure");
+            emit_worker_tokens(&mut worker, &mut seq, &[1]);
+        }
+        // Both decoders can run out of pages before either checkpoint retires.
+        // Readmission leaves only one request waiting, regardless of which won.
+        let _ = worker.admit().unwrap();
+        assert_eq!(worker.parked.len(), 1);
+        let waiting = &worker.parked[0].0;
+        assert!(waiting.blocked.is_some());
+        let reader = generations
+            .iter()
+            .find(|g| Arc::ptr_eq(&g.cancelled, &waiting.cancelled))
+            .unwrap();
+        let preemptions = worker.scheduler.stats().preemptions;
+        assert!(preemptions > 0);
+        let events = format!("\nflare_preemptions_total {preemptions}\n");
+        worker.update_metrics();
+        let parked = scrape_metrics(&state).await;
+        assert!(parked.contains("\nflare_swapped_requests 1\n"));
+        assert!(parked.contains(&events));
+        assert_finish_counts(&parked, &[]);
+        if shutdown {
+            worker.fail_all(&Error::execution(ExecutionError::Worker, "worker stopped"));
+        } else {
+            reader.cancel();
+            let _ = worker.admit().unwrap();
+            assert!(worker.parked.is_empty());
+        }
+        worker.update_metrics();
+        let terminal = scrape_metrics(&state).await;
+        assert!(terminal.contains("\nflare_swapped_requests 0\n"));
+        assert!(terminal.contains(&events));
+        if shutdown {
+            assert_finish_counts(&terminal, &[("error", 2)]);
+        } else {
+            assert_finish_counts(&terminal, &[("abort", 1)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn metrics_scrape_counts_validated_tool_calls_but_not_truncated_or_stopped_calls() {
+    for reason in ["tool_calls", "length", "stop_sequence"] {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(chatml_tool_fixture(), sender, None, &[]);
+        let stop = AtomicBool::new(false);
+        let path = "/v1/chat/completions";
+        let mut body = tool_request_body(path, true, 9);
+        let mut tokens = [
+            "</think>", "<tool_call>", "<function=lookup>", "<parameter=n>", "a",
+            "</parameter>", "</function>", "</tool_call>", "<eos>",
+        ].map(|s| state.frontend.tokenizer().token_to_id(s).unwrap());
+        if reason != "tool_calls" {
+            tokens[8] = state.frontend.tokenizer().token_to_id("b").unwrap();
+        }
+        if reason == "stop_sequence" {
+            body["stop"] = serde_json::json!("b");
+        }
+        let response = send_http_generate(&state, path, body).await;
+        let mut worker = worker_for_http_state(&state, &stop, receiver);
+        wait_for_admitted(&mut worker, 1).await;
+        emit_worker_tokens(&mut worker, &mut 0, &tokens);
+        assert!(worker.active.iter().all(Option::is_none));
+        let response = response.await.unwrap();
+        assert_finish_counts(&scrape_metrics(&state).await, &[]);
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let wire_reason = if reason == "stop_sequence" { "stop" } else { reason };
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains(&format!("\"finish_reason\":\"{wire_reason}\""))
+        );
+        let text = scrape_metrics(&state).await;
+        assert_finish_counts(&text, &[(reason, 1)]);
+        assert!(text.contains("\nflare_requests_completed_total 1\n"));
+    }
+}
+
+#[test]
+fn validated_native_output_keeps_the_worker_finish_reason() {
+    let fixture = Fixture::new();
+    let (runtime, receiver) = group_runtime(&fixture, 1);
+    let data = PromptData {
+        positions: vec![[0; 3]],
+        vision_token_indices: vec![-1],
+        ..Default::default()
+    };
+    let prompt = Fixture::prompt_for(vec![0], 1, data);
+    let mut generation = runtime
+        .generate_for_output(vec![prompt], None)
+        .unwrap()
+        .remove(0);
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    budget_pass(&mut worker, &mut 0, &[1]);
+    assert_eq!(budget_events(&mut generation).1, [(1, 1, "length")]);
+    assert_finish_counts(&worker.metrics.render(), &[]);
+    generation.complete_output();
+    drop(generation);
+    assert_finish_counts(&worker.metrics.render(), &[("length", 1)]);
 }
 
 #[tokio::test]
@@ -11423,9 +12448,9 @@ async fn output_stream_tool_call_parse_failure_counts_as_failed_not_cancelled() 
         let _ = worker.admit().unwrap();
         assert!(worker.active.iter().all(Option::is_none), "{path}");
         assert_eq!(worker.scheduler.stats().active_requests, 0, "{path}");
-        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1, "{path}");
-        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 0, "{path}");
-        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1, "{path}");
+        assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
     }
 }
 
@@ -11491,9 +12516,10 @@ async fn output_failure_after_worker_completion_counts_as_failed_without_double_
         } else {
             assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         }
-        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
-        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
-        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 0);
+        assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1);
+        assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
+        assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 0);
+        assert_finish_counts(&state.runtime.metrics().render(), &[("error", 1)]);
     }
 }
 
@@ -11524,9 +12550,9 @@ async fn http_client_disconnect_without_output_error_still_counts_as_cancelled()
         emit_worker_tokens(&mut worker, &mut seq, &[tok("b")]);
         let _ = worker.admit().unwrap();
         assert!(worker.active.iter().all(Option::is_none), "{path}");
-        assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1, "{path}");
-        assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 0, "{path}");
-        assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1, "{path}");
+        assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 0, "{path}");
+        assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
     }
 }
 
@@ -11565,20 +12591,21 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
                 assert!(chunk.is_ok(), "{path} stream={stream_mode}");
             }
             assert_eq!(
-                state.model.metrics().completed.load(Ordering::Relaxed),
+                state.runtime.metrics().completed.load(Ordering::Relaxed),
                 1,
                 "{path} stream={stream_mode}"
             );
             assert_eq!(
-                state.model.metrics().cancelled.load(Ordering::Relaxed),
+                state.runtime.metrics().cancelled.load(Ordering::Relaxed),
                 0,
                 "{path} stream={stream_mode}"
             );
             assert_eq!(
-                state.model.metrics().failed.load(Ordering::Relaxed),
+                state.runtime.metrics().failed.load(Ordering::Relaxed),
                 0,
                 "{path} stream={stream_mode}"
             );
+            assert_finish_counts(&state.runtime.metrics().render(), &[("stop", 1)]);
         }
     }
 
@@ -11619,9 +12646,9 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
     );
     let _ = worker.admit().unwrap();
     assert!(worker.active.iter().all(Option::is_none));
-    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+    assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
 
     // Multi-choice (n = 2): sibling choice 1 already finished generating in the
     // worker (`GENERATED`) before choice 0 fails in output decoding on its first
@@ -11675,9 +12702,11 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
     );
     let _ = worker.admit().unwrap();
     assert!(worker.active.iter().all(Option::is_none));
-    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
+    assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
+
+    assert_finish_counts(&state.runtime.metrics().render(), &[("error", 1), ("abort", 1)]);
 
     // Deferred client disconnect after the worker already finished generating
     // (`GENERATED`) and retired the active slot, before the HTTP stream reads
@@ -11707,10 +12736,12 @@ async fn http_normal_completion_and_multichoice_output_failure_accounting() {
     let response = response_task.await.unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);
     // Drop the unread SSE stream without consuming or validating `Finished`.
+    assert_finish_counts(&state.runtime.metrics().render(), &[]);
     drop(response);
-    assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 1);
-    assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0);
-    assert_eq!(state.model.metrics().failed.load(Ordering::Relaxed), 0);
+    assert_finish_counts(&state.runtime.metrics().render(), &[("abort", 1)]);
+    assert_eq!(state.runtime.metrics().cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(state.runtime.metrics().completed.load(Ordering::Relaxed), 0);
+    assert_eq!(state.runtime.metrics().failed.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -11767,7 +12798,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
 
     // Warm the prefix cache with a 13-token prompt of token 0 ("a").
     let (warm_incoming, _warm_generation) = worker_fixture.incoming(vec![0; 13], 1);
-    worker_tx.send(vec![warm_incoming]).unwrap();
+    worker_tx.send(WorkerMessage::Text(vec![warm_incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     for (kind, token) in [
         (GraphKind::Init, None),
@@ -11782,8 +12813,8 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
 
     async fn run_http_with_worker(
         state: &Arc<super::super::HttpState>,
-        http_rx: &mpsc::Receiver<Vec<Incoming>>,
-        worker_tx: &mpsc::Sender<Vec<Incoming>>,
+        http_rx: &mpsc::Receiver<WorkerMessage>,
+        worker_tx: &mpsc::Sender<WorkerMessage>,
         worker: &mut Worker<'_>,
         fence: &mut u64,
         path: &str,
@@ -11806,7 +12837,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
         let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 match http_rx.try_recv() {
-                    Ok(incoming) => return incoming,
+                    Ok(incoming) => return incoming.into_text(),
                     Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
                     Err(error) => panic!("{error}"),
                 }
@@ -11817,7 +12848,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
         for item in &mut incoming {
             item.prompt.data.vision_token_indices = vec![-1; item.prompt.tokens.len()];
         }
-        worker_tx.send(incoming).unwrap();
+        worker_tx.send(WorkerMessage::Text(incoming)).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let reused_per_slot: Vec<u64> = worker
             .active
@@ -11878,6 +12909,7 @@ async fn continuous_usage_streams_report_reused_prompt_tokens_and_preserve_messa
                 prompt_logprobs: None,
                 proposal_confidence: None,
                 speculative_survival: None,
+                outputs: Vec::new(), video_outputs: Vec::new(),
                 fence: Fence(seq),
                 graph_index: 0,
                 timing: Default::default(),
@@ -12171,7 +13203,7 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         // Warm prefix cache with 13 tokens of "a" so "aaaaaaaaaaaaa" hits (13)
         // while "bbbbbbbbbbbbb" misses (0).
         let (warm_incoming, _warm_generation) = worker_fixture.incoming(vec![0; 13], 1);
-        worker_tx.send(vec![warm_incoming]).unwrap();
+        worker_tx.send(WorkerMessage::Text(vec![warm_incoming])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         for (kind, token) in [
             (GraphKind::Init, None),
@@ -12206,7 +13238,7 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         let mut incoming = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 match http_rx.try_recv() {
-                    Ok(incoming) => return incoming,
+                    Ok(incoming) => return incoming.into_text(),
                     Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
                     Err(error) => panic!("{error}"),
                 }
@@ -12215,7 +13247,7 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         .await
         .unwrap();
         incoming[0].prompt.data.vision_token_indices = vec![-1; incoming[0].prompt.tokens.len()];
-        worker_tx.send(incoming).unwrap();
+        worker_tx.send(WorkerMessage::Text(incoming)).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let handle = worker.active[0].as_ref().unwrap().request;
         assert_eq!(
@@ -12259,12 +13291,12 @@ async fn chat_continuous_usage_preserves_initial_cached_tokens_across_preemption
         // live.reused_prompt_tokens() in the initial-miss case, then readmit and finish.
         let continuation = worker.scheduler.request(handle).unwrap().tokens().to_vec();
         worker
-            .park_with_tokens(0, continuation.clone(), 1, 2, false, None, false)
+            .park_with_tokens(0, continuation.clone(), 1, 2, false)
             .unwrap();
         if expected_cached == 0 {
             let (warm_cont, _warm_cont_gen) = worker_fixture.incoming(vec![1; 13], 1);
             let saved_parked = worker.parked.pop_front().unwrap();
-            worker_tx.send(vec![warm_cont]).unwrap();
+            worker_tx.send(WorkerMessage::Text(vec![warm_cont])).unwrap();
             assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
             for (kind, token) in [
                 (GraphKind::Init, None),
@@ -12571,7 +13603,7 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
     let (mut incoming, mut generation) = fixture.incoming(vec![0], 8);
     incoming.prompt.grammar = Some(compiler.compile_lark("start: \"abcd\"").unwrap());
     incoming.prompt.stop_strings = vec!["bc".to_owned()];
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     let mut worker = fixture.worker(receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     drive(&mut worker, &[0, 1, 2]);
@@ -12618,7 +13650,7 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
     let (mut incoming2, mut generation2) = fixture.incoming(vec![0], 8);
     incoming2.prompt.grammar = Some(compiler.compile_lark("start: \"ab\"").unwrap());
     incoming2.prompt.stop_strings = vec!["bc".to_owned()];
-    sender2.send(vec![incoming2]).unwrap();
+    sender2.send(WorkerMessage::Text(vec![incoming2])).unwrap();
     let mut worker2 = fixture.worker(receiver2);
     assert_eq!(worker2.admit().unwrap(), ControlFlow::Continue(true));
     drive(&mut worker2, &[0, 1, 5]);
@@ -12657,6 +13689,6035 @@ fn grammar_constrained_request_honors_string_stops_and_flushes_on_eos() {
         finished2,
         Some((3, "stop", crate::output::Termination::Eos, None))
     );
+}
+
+const TML_TEST_SPECIALS: &[&str] = &[
+    "<eos>",
+    "<|message_model|>",
+    "<|message_user|>",
+    "<|message_system|>",
+    "<|message_tool|>",
+    "<|content_text|>",
+    "<|content_thinking|>",
+    "<|content_invoke_tool_json|>",
+    "<|content_invoke_tool_text|>",
+    "<|content_tool_error|>",
+    "<|content_xml|>",
+    "<|content_image|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+    "<|begin_of_text|>",
+];
+
+struct TmlTestIds {
+    eos: u32,
+    model: u32,
+    text: u32,
+    think: u32,
+    json_call: u32,
+    end: u32,
+    controls: Vec<(u32, String)>,
+}
+
+fn tml_test_fixture(speculative: bool, bind_grammar_enabled: bool) -> (Fixture, TmlTestIds) {
+    use crate::model::contract::{GraphOperation, InputIndexing, ValueBinding, ValueSource};
+
+    let mut fixture = Fixture::with_template(
+        b"{% mark %}{{ messages[0].content }}",
+        TML_TEST_SPECIALS,
+        &[],
+    );
+    if speculative {
+        fixture.config.speculative_widths = vec![1, 8];
+        fixture.config.speculative_fixed_width = Some(8);
+    }
+    if bind_grammar_enabled {
+        for graph in &mut fixture.config.contract.graphs {
+            if matches!(
+                graph.kind,
+                GraphOperation::Prefill
+                    | GraphOperation::TerminalPrefill
+                    | GraphOperation::ScoredPrefill
+                    | GraphOperation::Decode
+                    | GraphOperation::Speculative
+                    | GraphOperation::Mixed
+                    | GraphOperation::Resume
+            ) {
+                graph.inputs.push(ValueBinding {
+                    buffer: "sampling_grammar_enabled".into(),
+                    source: ValueSource::GrammarEnabled,
+                    indexing: InputIndexing::RequestRow,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: String::new(),
+                });
+            }
+        }
+    }
+    let tok = fixture.frontend.tokenizer();
+    let id = |s: &str| tok.token_to_id(s).unwrap();
+    let controls = TML_TEST_SPECIALS[1..]
+        .iter()
+        .map(|&s| (id(s), s.to_owned()))
+        .collect();
+    let ids = TmlTestIds {
+        eos: id("<eos>"),
+        model: id("<|message_model|>"),
+        text: id("<|content_text|>"),
+        think: id("<|content_thinking|>"),
+        json_call: id("<|content_invoke_tool_json|>"),
+        end: id("<|end_message|>"),
+        controls,
+    };
+    (fixture, ids)
+}
+
+fn advance_eos(worker: &mut Worker<'_>, kind: GraphKind, sequence: u64, eos: u32) {
+    let step = planned(worker, kind, sequence);
+    let mut frame = completion(worker, &step, sequence, Some(eos));
+    frame.records[step.lanes[0].request.slot as usize].status = 2;
+    worker.complete(kind, frame).unwrap();
+}
+
+#[test]
+fn tml_frame_guard_injects_text_and_recovers_from_bash_invoke_burst() {
+    let (fixture, ids) = tml_test_fixture(true, false);
+    let guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        false,
+    )
+    .unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 24);
+    incoming.prompt.tml_guard = Some(guard);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+
+    // Starts unconstrained (grammar_constrained == false, full speculative width).
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    let s0 = h0.slot as usize;
+    assert!(!worker.scheduler.request(h0).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s0].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    // Frame 1: model attempts THINK in a speculative burst -> caught, TEXT injected!
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    assert_eq!(step.lanes[0].tokens, 8);
+    let live = worker.scheduler.request(h0).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        4,
+        s0,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[ids.think, 1, 2],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(worker.parked.len(), 1);
+    let (parked_in, _) = worker.parked.front().unwrap();
+    assert_eq!(parked_in.prompt.tokens, vec![0, ids.end, ids.model, ids.text]);
+    assert!(parked_in.one_shot_mask.is_none());
+
+    // Readmits unconstrained!
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h1 = worker.active.iter().flatten().next().unwrap().request;
+    let s1 = h1.slot as usize;
+    assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s1].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+
+    advance(&mut worker, GraphKind::Restore, 5, None);
+    advance(&mut worker, GraphKind::Prefill, 6, Some(1));
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 7, None);
+    }
+
+    // Frame 2: preface ends, model emits END, MODEL, then hallucinates 'Bash' (4) + JSON_CALL loop!
+    let step = planned(&mut worker, GraphKind::Speculative, 8);
+    assert_eq!(step.lanes[0].tokens, 8);
+    let live = worker.scheduler.request(h1).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        8,
+        s1,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[ids.end, ids.model, 4, ids.json_call, ids.json_call],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(worker.parked.len(), 1);
+    let (parked_in, _) = worker.parked.front().unwrap();
+    assert_eq!(
+        parked_in.prompt.tokens,
+        vec![0, ids.end, ids.model, ids.text, 1, ids.end, ids.model, ids.text]
+    );
+    assert!(parked_in.one_shot_mask.is_none());
+
+    // Readmits unconstrained and completes cleanly.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h2 = worker.active.iter().flatten().next().unwrap().request;
+    let s2 = h2.slot as usize;
+    assert!(!worker.scheduler.request(h2).unwrap().grammar_constrained);
+    advance(&mut worker, GraphKind::Restore, 9, None);
+    advance(&mut worker, GraphKind::Prefill, 10, Some(2));
+    if worker.scheduler.request(h2).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 11, None);
+    }
+    let step = planned(&mut worker, GraphKind::Speculative, 12);
+    let live = worker.scheduler.request(h2).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        12,
+        s2,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[ids.end, ids.eos],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    if worker.scheduler.request(h2).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 13, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut tokens = Vec::new();
+    let mut finished = None;
+    while let Ok(event) = generation.events.try_recv() {
+        match event {
+            GenerationEvent::Token(t) => tokens.push(t),
+            GenerationEvent::ObservedToken { .. } => {}
+            GenerationEvent::Finished { generated_tokens, reason, .. } => {
+                finished = Some((generated_tokens, reason))
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        tokens,
+        vec![ids.model, ids.text, 1, ids.end, ids.model, ids.text, 2, ids.end, ids.eos]
+    );
+    assert_eq!(finished, Some((9, "stop")));
+}
+
+#[test]
+fn tml_frame_guard_one_shot_mask_clears_in_place_on_non_speculative_and_bound_speculative_cores() {
+    // 1. Non-speculative core: one-shot mask clears in place without parking.
+    {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::RecipientFrame,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            true,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
+        incoming.prompt.tml_guard = Some(guard);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert!(worker.can_toggle_grammar_in_place);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        // Illegal header token 4 triggers MaskSingleStep({TEXT, THINK}).
+        advance(&mut worker, GraphKind::Decode, 4, Some(4));
+        assert_eq!(worker.parked.len(), 1);
+        assert!(worker.parked.front().unwrap().0.one_shot_mask.is_some());
+
+        // Readmit constrained for 1 token; Prefill emits TEXT and clears in place!
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h1 = worker.active.iter().flatten().next().unwrap().request;
+        let s1 = h1.slot as usize;
+        assert!(worker.scheduler.request(h1).unwrap().grammar_constrained);
+        assert!(matches!(
+            worker.admissions[s1].as_ref().unwrap().grammar,
+            crate::model::AdmissionGrammar::Masked(_)
+        ));
+        advance(&mut worker, GraphKind::Restore, 5, None);
+        advance(&mut worker, GraphKind::Prefill, 6, Some(ids.text));
+        assert!(worker.parked.is_empty(), "non-speculative core must clear one-shot mask in place");
+        assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
+        assert!(matches!(
+            worker.admissions[s1].as_ref().unwrap().grammar,
+            crate::model::AdmissionGrammar::Disabled
+        ));
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 7, None);
+        }
+        advance(&mut worker, GraphKind::Decode, 8, Some(2));
+        advance(&mut worker, GraphKind::Decode, 9, Some(ids.end));
+        advance_eos(&mut worker, GraphKind::Decode, 10, ids.eos);
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 11, None);
+        }
+        assert!(worker.publish().unwrap());
+        let mut tokens = Vec::new();
+        while let Ok(event) = generation.events.try_recv() {
+            if let GenerationEvent::Token(t) = event {
+                tokens.push(t);
+            }
+        }
+        assert_eq!(tokens, vec![ids.model, ids.text, 2, ids.end, ids.eos]);
+    }
+
+    // 2. Speculative core binding ValueSource::GrammarEnabled: clears in place and immediately
+    //    resumes full width-8 speculative decode without parking.
+    {
+        let (fixture, ids) = tml_test_fixture(true, true);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::RecipientFrame,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            true,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
+        incoming.prompt.tml_guard = Some(guard);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        enable_speculative_worker(&mut worker, &fixture.config);
+        assert!(worker.can_toggle_grammar_in_place);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h0 = worker.active[0].as_ref().unwrap().request;
+        let s0 = h0.slot as usize;
+
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+        let step = planned(&mut worker, GraphKind::Speculative, 4);
+        let live = worker.scheduler.request(h0).unwrap();
+        let frame = speculative_burst_frame(
+            &worker,
+            &step,
+            4,
+            s0,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[4, ids.json_call],
+            false,
+        );
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        assert_eq!(worker.parked.len(), 1);
+        let mask = worker.parked.front().unwrap().0.one_shot_mask.as_ref().unwrap();
+        assert_eq!(((mask[ids.text as usize / 32] as u32) >> (ids.text % 32)) & 1, 1);
+        assert_eq!(((mask[ids.think as usize / 32] as u32) >> (ids.think % 32)) & 1, 1);
+        assert_eq!(((mask[4 / 32] as u32) >> (4 % 32)) & 1, 0);
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h1 = worker.active.iter().flatten().next().unwrap().request;
+        let s1 = h1.slot as usize;
+        assert!(worker.scheduler.request(h1).unwrap().grammar_constrained);
+        assert!(matches!(
+            worker.admissions[s1].as_ref().unwrap().grammar,
+            crate::model::AdmissionGrammar::Masked(_)
+        ));
+        advance(&mut worker, GraphKind::Restore, 5, None);
+        advance(&mut worker, GraphKind::Prefill, 6, Some(ids.text));
+        assert!(worker.parked.is_empty(), "bound speculative core must clear one-shot mask in place");
+        assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
+        assert!(matches!(
+            worker.admissions[s1].as_ref().unwrap().grammar,
+            crate::model::AdmissionGrammar::Disabled
+        ));
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 7, None);
+        }
+        let step = planned(&mut worker, GraphKind::Speculative, 8);
+        assert_eq!(step.lanes[0].tokens, 8);
+        let live = worker.scheduler.request(h1).unwrap();
+        let frame = speculative_burst_frame(
+            &worker,
+            &step,
+            8,
+            s1,
+            live.consumed_tokens as i64,
+            live.generated_tokens as i64,
+            &[2, ids.end, ids.eos],
+            true,
+        );
+        worker.complete(GraphKind::Speculative, frame).unwrap();
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 9, None);
+        }
+        assert!(worker.publish().unwrap());
+
+        let mut tokens = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Token(t) => tokens.push(t),
+                GenerationEvent::ObservedToken { .. } => {}
+                GenerationEvent::Finished { generated_tokens, reason, .. } => {
+                    finished = Some((generated_tokens, reason))
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(tokens, vec![ids.model, ids.text, 2, ids.end, ids.eos]);
+        assert_eq!(finished, Some((5, "stop")));
+    }
+}
+
+#[test]
+fn tml_frame_guard_one_shot_mask_checkpoint_parks_when_in_place_toggle_unavailable() {
+    let (fixture, ids) = tml_test_fixture(true, false);
+    let guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        true,
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
+    incoming.prompt.tml_guard = Some(guard);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    assert!(!worker.can_toggle_grammar_in_place);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    let s0 = h0.slot as usize;
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+
+    let step = planned(&mut worker, GraphKind::Speculative, 4);
+    let live = worker.scheduler.request(h0).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        4,
+        s0,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[4, ids.json_call],
+        false,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert_eq!(worker.parked.len(), 1);
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h1 = worker.active.iter().flatten().next().unwrap().request;
+    let s1 = h1.slot as usize;
+    advance(&mut worker, GraphKind::Restore, 5, None);
+    advance(&mut worker, GraphKind::Prefill, 6, Some(ids.text));
+    // Without ValueSource::GrammarEnabled, one-shot mask exit parks through a terminal snapshot
+    // so KV state is preserved before readmitting unconstrained.
+    assert!(worker.active[s1].as_ref().unwrap().pending_one_shot_park.is_some());
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 7, None);
+    }
+    assert!(worker.publish().unwrap());
+    assert_eq!(worker.parked.len(), 1);
+    assert!(worker.parked.front().unwrap().0.one_shot_mask.is_none());
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h2 = worker.active.iter().flatten().next().unwrap().request;
+    let s2 = h2.slot as usize;
+    assert!(!worker.scheduler.request(h2).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s2].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+    advance(&mut worker, GraphKind::Restore, 8, None);
+    advance(&mut worker, GraphKind::Prefill, 9, Some(2));
+    if worker.scheduler.request(h2).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 10, None);
+    }
+    let step = planned(&mut worker, GraphKind::Speculative, 11);
+    assert_eq!(step.lanes[0].tokens, 8);
+    let live = worker.scheduler.request(h2).unwrap();
+    let frame = speculative_burst_frame(
+        &worker,
+        &step,
+        11,
+        s2,
+        live.consumed_tokens as i64,
+        live.generated_tokens as i64,
+        &[ids.end, ids.eos],
+        true,
+    );
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    if worker.scheduler.request(h2).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 12, None);
+    }
+    assert!(worker.publish().unwrap());
+
+    let mut tokens = Vec::new();
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            tokens.push(t);
+        }
+    }
+    assert_eq!(tokens, vec![ids.model, ids.text, 2, ids.end, ids.eos]);
+}
+
+#[test]
+fn tml_frame_guard_preemption_coincident_with_one_shot_mask_does_not_crash_worker() {
+    // Under zero-free-page pressure, h0 and h1 both decode with 0 free pages. When h0 crosses
+    // into page 3 on the exact step h1 completes a `one_shot_mask` token (`pending == 0`,
+    // `skipped == 0`, `can_toggle_in_place == true`), `complete_inner` -> `refill_reservations()`
+    // -> `preempt_newest()` transitions h1 to preempted Finishing/Snapshot before Worker::complete
+    // clears the mask. Worker::complete must skip `set_grammar_constrained` rather than failing.
+    let (mut fixture, ids) = tml_test_fixture(false, false);
+    let caps = crate::model::scheduler_capabilities(&fixture.config);
+    let page_tokens = caps.page_tokens;
+    fixture.config.prepared_sequence_tokens = page_tokens * 8;
+    fixture.config.limits.max_sequence_tokens = page_tokens * 8;
+    fixture.config.limits.pages = 4;
+
+    let guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        true,
+    )
+    .unwrap();
+    let mut mask = vec![0i32; fixture.config.contract.vocabulary.div_ceil(32)];
+    mask[ids.text as usize / 32] |= (1u32 << (ids.text % 32)) as i32;
+    mask[ids.think as usize / 32] |= (1u32 << (ids.think % 32)) as i32;
+
+    let (sender, receiver) = mpsc::channel();
+    let (older, _older_gen) = fixture.incoming(vec![0; page_tokens], (page_tokens * 2) as u32);
+    let (mut newer, mut newer_gen) = fixture.incoming(vec![1; page_tokens], (page_tokens * 2) as u32);
+    newer.prompt.tml_guard = Some(guard);
+    sender.send(WorkerMessage::Text(vec![older, newer])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    assert!(worker.can_toggle_grammar_in_place);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert_eq!(worker.scheduler.free_page_count(), 0);
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    let h1 = worker.active[1].as_ref().unwrap().request;
+
+    // Advance both into Decode (h1 emits MODEL on Prefill -> guard is in ModelHeaderStart).
+    let begin = fixture
+        .frontend
+        .tokenizer()
+        .token_to_id("<|begin_of_text|>")
+        .unwrap();
+    let mut seq = 1u64;
+    for _ in 0..16 {
+        if worker.scheduler.request(h0).unwrap().phase == RequestPhase::Decode
+            && worker.scheduler.request(h1).unwrap().phase == RequestPhase::Decode
+        {
+            break;
+        }
+        let step = worker.plan().unwrap().0.expect("warmup step");
+        let kind = step.kind;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = (kind.is_prefill() || kind == GraphKind::Decode).then_some(0);
+        let mut frame = completion(&worker, &step, seq, token);
+        if token.is_some() {
+            for lane in &step.lanes {
+                if lane.request == h1 {
+                    frame.records[h1.slot as usize].token_id = i64::from(if kind.is_prefill() {
+                        ids.model
+                    } else {
+                        begin
+                    });
+                }
+            }
+        }
+        worker.complete(kind, frame).unwrap();
+        seq += 1;
+    }
+    assert_eq!(worker.scheduler.request(h0).unwrap().phase, RequestPhase::Decode);
+    assert_eq!(worker.scheduler.request(h1).unwrap().phase, RequestPhase::Decode);
+
+    // Decode both together until the step where h0 crossing page 2 preempts h1; on that exact
+    // step, arm `one_shot_mask` on h1 so `was_one_shot_mask` coincides with `live.preempted()`.
+    let mut tokens = Vec::new();
+    let mut drain_tokens = |gen_events: &mut Generation| {
+        while let Ok(event) = gen_events.events.try_recv() {
+            if let GenerationEvent::Token(t) = event {
+                tokens.push(t);
+            }
+        }
+    };
+    let mut saw_preempt = false;
+    for _ in 0..page_tokens * 2 {
+        let r0 = worker.scheduler.request(h0).unwrap();
+        let will_preempt = r0.consumed_tokens as usize + 1 + 2 > page_tokens * 2;
+        if will_preempt {
+            worker.scheduler.set_grammar_constrained(h1, true).unwrap();
+            worker.active[h1.slot as usize]
+                .as_mut()
+                .unwrap()
+                .incoming
+                .one_shot_mask = Some(mask.clone());
+            worker.admissions[h1.slot as usize]
+                .as_mut()
+                .unwrap()
+                .set_grammar(crate::model::AdmissionGrammar::Masked(mask.clone()));
+        }
+        let step = worker.plan().unwrap().0.expect("decode step");
+        let kind = step.kind;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let mut frame = completion(&worker, &step, seq, Some(0));
+        for lane in &step.lanes {
+            if lane.request == h1 {
+                frame.records[h1.slot as usize].token_id =
+                    i64::from(if will_preempt { ids.text } else { begin });
+            }
+        }
+        // Must NOT return Err from set_grammar_constrained when h1 is preempted!
+        worker.complete(kind, frame).unwrap();
+        drain_tokens(&mut newer_gen);
+        seq += 1;
+        if worker.scheduler.request(h1).is_ok_and(|r| r.preempted()) {
+            saw_preempt = true;
+            break;
+        }
+    }
+    assert!(saw_preempt, "test setup must preempt h1 on its one-shot masked Prefill token");
+    assert!(
+        worker.active[h1.slot as usize]
+            .as_ref()
+            .unwrap()
+            .pending_one_shot_park
+            .is_none(),
+        "preempted one-shot mask request must not schedule a one-shot park"
+    );
+
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, seq, None);
+        seq += 1;
+    }
+    assert!(worker.publish().unwrap());
+    assert_eq!(worker.parked.len(), 1);
+    let (parked_h1, _) = worker.parked.front().unwrap();
+    assert!(parked_h1.one_shot_mask.is_none(), "preempted request must readmit unconstrained");
+
+    // Finish h0 so pages free up, then verify h1 readmits unconstrained and completes cleanly.
+    worker.scheduler.cancel(h0).unwrap();
+    worker.clear_active_slot(h0.slot as usize);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h1_resumed = worker.active.iter().flatten().next().unwrap().request;
+    let s1_resumed = h1_resumed.slot as usize;
+    assert!(!worker.scheduler.request(h1_resumed).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s1_resumed].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+    advance(&mut worker, GraphKind::Restore, seq, None);
+    advance_eos(&mut worker, GraphKind::Prefill, seq + 1, ids.eos);
+    if worker.scheduler.request(h1_resumed).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, seq + 2, None);
+    }
+    assert!(worker.publish().unwrap());
+    drain_tokens(&mut newer_gen);
+    assert_eq!(tokens.first(), Some(&ids.model));
+    assert!(tokens.ends_with(&[ids.text, ids.eos]));
+}
+
+#[test]
+fn tml_frame_guard_allow_tools_recovers_repeated_json_call_in_place() {
+    let (fixture, ids) = tml_test_fixture(false, false);
+    let guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        true,
+        true,
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 16);
+    incoming.prompt.tml_guard = Some(guard);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    // Tool name token (1) + JSON_CALL allowed when allow_tools == true.
+    advance(&mut worker, GraphKind::Decode, 4, Some(1));
+    advance(&mut worker, GraphKind::Decode, 5, Some(ids.json_call));
+    assert!(worker.parked.is_empty());
+    // Repeated JSON_CALL inside Body::Call triggers MaskSingleStep banning JSON_CALL.
+    advance(&mut worker, GraphKind::Decode, 6, Some(ids.json_call));
+    assert_eq!(worker.parked.len(), 1);
+    let mask = worker.parked.front().unwrap().0.one_shot_mask.as_ref().unwrap();
+    assert_eq!(((mask[ids.json_call as usize / 32] as u32) >> (ids.json_call % 32)) & 1, 0);
+    assert_eq!(((mask[2 / 32] as u32) >> (2 % 32)) & 1, 1);
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h1 = worker.active.iter().flatten().next().unwrap().request;
+    let s1 = h1.slot as usize;
+    advance(&mut worker, GraphKind::Restore, 7, None);
+    advance(&mut worker, GraphKind::Prefill, 8, Some(2));
+    assert!(worker.parked.is_empty());
+    assert!(!worker.scheduler.request(h1).unwrap().grammar_constrained);
+    assert!(matches!(
+        worker.admissions[s1].as_ref().unwrap().grammar,
+        crate::model::AdmissionGrammar::Disabled
+    ));
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 9, None);
+    }
+    advance(&mut worker, GraphKind::Decode, 10, Some(ids.end));
+    advance_eos(&mut worker, GraphKind::Decode, 11, ids.eos);
+    if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+        advance(&mut worker, GraphKind::Snapshot, 12, None);
+    }
+    assert!(worker.publish().unwrap());
+    let mut tokens = Vec::new();
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            tokens.push(t);
+        }
+    }
+    assert_eq!(tokens, vec![ids.model, 1, ids.json_call, 2, ids.end, ids.eos]);
+}
+
+#[test]
+fn tml_frame_guard_flushes_text_stops_and_continues_thinking_budget_on_inject() {
+    // 1. Output-limit guard termination must flush buffered TextStops prefix ("b" held for "bc").
+    {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::Content,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            false,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        // max_new_tokens = 4: emit "b" (1), END, MODEL -> 3 emitted (remaining=1), then illegal
+        // THINK triggers InjectToken with remaining == 1 and no reasoning_cut -> OutputLimit flush!
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], 4);
+        incoming.prompt.stop_strings = vec!["bc".to_owned()];
+        incoming.prompt.tml_guard = Some(guard);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(1)); // "b" held as prefix of "bc"
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        advance(&mut worker, GraphKind::Decode, 4, Some(ids.end));
+        advance(&mut worker, GraphKind::Decode, 5, Some(ids.model));
+        advance(&mut worker, GraphKind::Decode, 6, Some(ids.think));
+
+        let mut pieces = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Protocol(chunk) => pieces.extend(chunk),
+                GenerationEvent::Finished { generated_tokens, reason, termination, .. } => {
+                    finished = Some((generated_tokens, reason, termination));
+                }
+                GenerationEvent::ObservedToken { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(
+            pieces.iter().any(|p| matches!(p, crate::output::Piece::Text(t) if t.contains('b'))),
+            "held TextStops prefix 'b' must be flushed on OutputLimit guard termination: {pieces:?}"
+        );
+        assert_eq!(finished, Some((3, "length", crate::output::Termination::OutputLimit)));
+    }
+
+    // 2. Guard Terminate (8 empty frames) also flushes buffered TextStops and emits stop/Eos.
+    {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::Content,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            false,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (mut incoming, mut generation) = fixture.incoming(vec![0], 32);
+        incoming.prompt.stop_strings = vec!["bc".to_owned()];
+        incoming.prompt.tml_guard = Some(guard);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(1)); // "b" buffered
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        advance(&mut worker, GraphKind::Decode, 4, Some(ids.end)); // closes non-empty body
+        // 8 consecutive empty END frames trigger Terminate.
+        for i in 0..8u64 {
+            advance(&mut worker, GraphKind::Decode, 5 + i, Some(ids.end));
+        }
+
+        let mut pieces = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Protocol(chunk) => pieces.extend(chunk),
+                GenerationEvent::Finished { generated_tokens, reason, termination, .. } => {
+                    finished = Some((generated_tokens, reason, termination));
+                }
+                GenerationEvent::ObservedToken { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(
+            pieces.iter().any(|p| matches!(p, crate::output::Piece::Text(t) if t.contains('b'))),
+            "held TextStops prefix 'b' must be flushed on Terminate: {pieces:?}"
+        );
+        assert_eq!(finished, Some((9, "stop", crate::output::Termination::ProtocolStop)));
+        assert_finish_counts(&worker.metrics.render(), &[("protocol_stop", 1)]);
+    }
+
+    // 3. InjectToken on the final token (remaining == 1) of a thinking_token_budget pass must
+    //    consume reasoning_cut and continue into cut.after answer tokens instead of aborting.
+    {
+        let (fixture, ids) = tml_test_fixture(false, false);
+        let guard = crate::output::tml::TmlFrameGuard::new(
+            crate::output::tagged::OutputStart::RecipientFrame,
+            &ids.controls,
+            &[ids.eos],
+            fixture.config.contract.vocabulary,
+            false,
+            false,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        // Budget pass has max_new_tokens = 2: token 1 is MODEL (remaining=1), token 2 is illegal
+        // THINK -> InjectToken(TEXT) must transition into cut.after = 6 answer tokens!
+        let (mut incoming, mut generation) = fixture.incoming(vec![0, ids.end], 2);
+        incoming.prompt.tml_guard = Some(guard);
+        incoming.prompt.reasoning_cut = Some(ReasoningCut {
+            close: vec![ids.end, ids.model, ids.text],
+            after: 6,
+            output: None,
+        });
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+        let mut worker = fixture.worker(receiver);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        advance(&mut worker, GraphKind::Init, 1, None);
+        advance(&mut worker, GraphKind::Prefill, 2, Some(ids.model));
+        advance(&mut worker, GraphKind::Snapshot, 3, None);
+        advance(&mut worker, GraphKind::Decode, 4, Some(ids.think));
+
+        assert_eq!(worker.parked.len(), 1, "must park into cut.after answer budget");
+        let (parked_in, _) = worker.parked.front().unwrap();
+        assert_eq!(parked_in.prompt.tokens, vec![0, ids.end, ids.model, ids.text]);
+        assert_eq!(parked_in.prompt.max_new_tokens, 6);
+        assert!(parked_in.prompt.reasoning_cut.is_none());
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        let h1 = worker.active.iter().flatten().next().unwrap().request;
+        advance(&mut worker, GraphKind::Restore, 5, None);
+        advance(&mut worker, GraphKind::Prefill, 6, Some(2));
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 7, None);
+        }
+        advance(&mut worker, GraphKind::Decode, 8, Some(ids.end));
+        advance_eos(&mut worker, GraphKind::Decode, 9, ids.eos);
+        if worker.scheduler.request(h1).is_ok_and(|r| r.phase == RequestPhase::Snapshot) {
+            advance(&mut worker, GraphKind::Snapshot, 10, None);
+        }
+        assert!(worker.publish().unwrap());
+
+        let mut tokens = Vec::new();
+        let mut finished = None;
+        while let Ok(event) = generation.events.try_recv() {
+            match event {
+                GenerationEvent::Token(t) => tokens.push(t),
+                GenerationEvent::Finished { generated_tokens, reason, .. } => {
+                    finished = Some((generated_tokens, reason));
+                }
+                GenerationEvent::ObservedToken { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(tokens, vec![ids.model, ids.text, 2, ids.end, ids.eos]);
+        assert_eq!(finished, Some((5, "stop")));
+    }
+}
+
+#[test]
+fn tml_frame_guard_multi_slot_concurrent_transitions_and_validate_prompt_rejection() {
+    let (fixture, ids) = tml_test_fixture(true, true);
+
+    // validate_prompt must reject combining request grammar with tml_guard.
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let (mut invalid, _) = fixture.incoming(vec![0], 8);
+    invalid.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    invalid.prompt.tml_guard = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        true,
+    );
+    let err = crate::model::admission::validate_prompt(&fixture.config, &invalid.prompt)
+        .err()
+        .expect("grammar + tml_guard must be rejected");
+    assert!(err.to_string().contains("TMLv0 frame guarding"), "{err}");
+
+    // Two slots in the same speculative step: slot 0 triggers InjectToken(TEXT) while slot 1
+    // triggers MaskSingleStep({TEXT, THINK}). Both must park independently and resume cleanly.
+    let guard0 = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        false,
+    )
+    .unwrap();
+    let guard1 = crate::output::tml::TmlFrameGuard::new(
+        crate::output::tagged::OutputStart::RecipientFrame,
+        &ids.controls,
+        &[ids.eos],
+        fixture.config.contract.vocabulary,
+        false,
+        true,
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut req0, mut gen0) = fixture.incoming(vec![0, ids.end], 16);
+    let (mut req1, mut gen1) = fixture.incoming(vec![1, ids.end], 16);
+    req0.prompt.tml_guard = Some(guard0);
+    req1.prompt.tml_guard = Some(guard1);
+    sender.send(WorkerMessage::Text(vec![req0, req1])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    enable_speculative_worker(&mut worker, &fixture.config);
+    // Prefer Init/Prefill/Snapshot over Speculative so both slots reach Decode together.
+    let mut graphs = crate::model::testing::manifest(&fixture.config).graphs;
+    for graph in &mut graphs {
+        graph.estimated_duration_ns = if matches!(
+            graph.kind,
+            GraphKind::Init | GraphKind::Prefill | GraphKind::Snapshot
+        ) {
+            1_000
+        } else {
+            10_000_000_000
+        };
+    }
+    worker.scheduler.measured_graph_durations(&graphs).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let h0 = worker.active[0].as_ref().unwrap().request;
+    let h1 = worker.active[1].as_ref().unwrap().request;
+
+    let begin = fixture
+        .frontend
+        .tokenizer()
+        .token_to_id("<|begin_of_text|>")
+        .unwrap();
+    let mut seq = 1u64;
+    for _ in 0..32 {
+        if worker.scheduler.request(h0).unwrap().phase == RequestPhase::Decode
+            && worker.scheduler.request(h1).unwrap().phase == RequestPhase::Decode
+        {
+            break;
+        }
+        let step = worker.plan().unwrap().0.expect("warmup step");
+        let kind = step.kind;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = kind.is_prefill().then_some(ids.model);
+        let frame = if kind == GraphKind::Speculative {
+            let lane = &step.lanes[0];
+            let r = worker.scheduler.request(lane.request).unwrap();
+            speculative_burst_frame(
+                &worker,
+                &step,
+                seq,
+                lane.request.slot as usize,
+                r.consumed_tokens as i64,
+                r.generated_tokens as i64,
+                &[begin],
+                false,
+            )
+        } else {
+            completion(&worker, &step, seq, token)
+        };
+        worker.complete(kind, frame).unwrap();
+        seq += 1;
+    }
+    assert_eq!(worker.scheduler.request(h0).unwrap().phase, RequestPhase::Decode);
+    assert_eq!(worker.scheduler.request(h1).unwrap().phase, RequestPhase::Decode);
+
+    // One speculative step where BOTH slots violate concurrently.
+    let step = planned(&mut worker, GraphKind::Speculative, seq);
+    assert_eq!(step.lanes.len(), 2);
+    let mut frame = completion(&worker, &step, seq, Some(0));
+    for (lane_idx, lane) in step.lanes.iter().enumerate() {
+        let r = worker.scheduler.request(lane.request).unwrap();
+        let burst: &[u32] = if lane.request == h0 {
+            &[ids.think, 2]
+        } else {
+            &[4, ids.json_call]
+        };
+        let count = burst.len() as i64;
+        let rec = &mut frame.records[lane.request.slot as usize];
+        rec.consumed_tokens = r.consumed_tokens as i64 + count;
+        rec.generated_tokens = i64::from(r.generated_tokens) + count;
+        rec.token_id = i64::from(*burst.last().unwrap());
+        rec.status = 1;
+        let mut vec_tokens = vec![-1i64; 16];
+        for (i, &t) in burst.iter().enumerate() {
+            vec_tokens[i] = i64::from(t);
+        }
+        rec.vector = Some(crate::execution::TokenVector {
+            verification_width: step.token_capacity as i64,
+            offered_drafts: step.lanes[lane_idx].tokens as i64 - 1,
+            emitted_count: count,
+            accepted_drafts: (count - 1).max(0),
+            draft_cache_consumed: rec.consumed_tokens - 1,
+            tokens: vec_tokens,
+            ..Default::default()
+        });
+    }
+    worker.complete(GraphKind::Speculative, frame).unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+    assert_eq!(worker.parked.len(), 2);
+    // Slot 0 injected TEXT (unconstrained); Slot 1 parked with one_shot_mask ({TEXT, THINK}).
+    let p0 = worker
+        .parked
+        .iter()
+        .find(|(inc, _)| inc.prompt.tokens.first() == Some(&0))
+        .unwrap();
+    let p1 = worker
+        .parked
+        .iter()
+        .find(|(inc, _)| inc.prompt.tokens.first() == Some(&1))
+        .unwrap();
+    assert_eq!(p0.0.prompt.tokens.last(), Some(&ids.text));
+    assert!(!p0.0.prompt.tokens.contains(&ids.think));
+    assert!(p0.0.one_shot_mask.is_none());
+    assert!(!p1.0.prompt.tokens.contains(&4));
+    assert!(!p1.0.prompt.tokens.contains(&ids.json_call));
+    assert!(p1.0.one_shot_mask.is_some());
+
+    // Confirm slot 0 emitted injected TEXT without any leaked THINK token, and slot 1 leaked neither 4 nor JSON_CALL.
+    let mut t0 = Vec::new();
+    while let Ok(event) = gen0.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            t0.push(t);
+        }
+    }
+    let mut t1 = Vec::new();
+    while let Ok(event) = gen1.events.try_recv() {
+        if let GenerationEvent::Token(t) = event {
+            t1.push(t);
+        }
+    }
+    assert_eq!(t0.first(), Some(&ids.model));
+    assert_eq!(t0.last(), Some(&ids.text));
+    assert!(!t0.contains(&ids.think));
+    assert_eq!(t1.first(), Some(&ids.model));
+    assert!(!t1.contains(&4));
+    assert!(!t1.contains(&ids.json_call));
+}
+
+#[test]
+fn worker_complete_and_health_fail_active_request_on_faulted_async_transfer() {
+    use crate::async_transfer::{ChannelState, ErrorCode, validate_channel_health};
+    use crate::execution::{AsyncTransferHealth, RankPeers};
+    use std::sync::atomic::AtomicU32;
+
+    let fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
+    let fault_check = fault.clone();
+    let health_hook = AsyncTransferHealth::new(Arc::new(move || {
+        let raw = fault_check.load(Ordering::Acquire);
+        let code = ErrorCode::from_u32(raw).filter(|c| c.is_fatal_transfer_fault());
+        let state = if code.is_some() {
+            ChannelState::Stopped
+        } else {
+            ChannelState::Running
+        };
+        validate_channel_health("experts", 1, state, code)
+    }));
+
+    // Verify collect_async_transfer_health aggregates rank 0 and threaded peer manifests.
+    let mut fixture = Fixture::new();
+    let mut rank0 = crate::model::testing::manifest(&fixture.config);
+    let mut rank1 = rank0.clone();
+    rank0.async_transfers = Some(AsyncTransferHealth::new(Arc::new(|| Ok(()))));
+    rank1.async_transfers = Some(health_hook.clone());
+    let peers = RankPeers::Threads(vec![rank1]);
+    let collected = collect_async_transfer_health(&rank0, Some(&peers));
+    assert_eq!(collected.len(), 2);
+
+    Arc::get_mut(&mut fixture.metrics)
+        .unwrap()
+        .async_transfer_health = collected;
+    assert!(check_async_transfers_health(&fixture.metrics).is_ok());
+
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    let (incoming, mut generation) = fixture.incoming(vec![0, 1], 4);
+    worker.enqueue(vec![incoming]);
+    assert!(matches!(worker.admit().unwrap(), ControlFlow::Continue(true)));
+
+    // Healthy channel allows Init + Prefill completion and emits the first token.
+    let init = planned(&mut worker, GraphKind::Init, 1);
+    let init_frame = completion(&worker, &init, 1, None);
+    worker.complete(GraphKind::Init, init_frame).unwrap();
+
+    let prefill = planned(&mut worker, GraphKind::Prefill, 2);
+    let prefill_frame = completion(&worker, &prefill, 2, Some(2));
+    worker.complete(GraphKind::Prefill, prefill_frame).unwrap();
+    let mut emitted_before_fault = Vec::new();
+    while let Ok(event) = generation.events.try_recv() {
+        if let GenerationEvent::Token(token) = event {
+            emitted_before_fault.push(token);
+        }
+    }
+    assert_eq!(emitted_before_fault, vec![2]);
+
+    // Complete the post-prefill Snapshot, then schedule Decode and fault the peer async transfer
+    // channel before the decode completion arrives.
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let decode = planned(&mut worker, GraphKind::Decode, 4);
+    let decode_frame = completion(&worker, &decode, 4, Some(3));
+    fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
+
+    // Health check degrades immediately (driving /health -> 503 and admission rejection).
+    let health_err = check_async_transfers_health(&fixture.metrics)
+        .expect_err("faulted async transfer channel must degrade runtime health");
+    assert!(health_err.to_string().contains("IoFailure"));
+
+    // Worker::complete must reject the completion BEFORE publishing token 3.
+    let err = worker
+        .complete(GraphKind::Decode, decode_frame)
+        .expect_err("Worker::complete must fail when an async transfer channel faulted");
+    assert!(err.to_string().contains("IoFailure"));
+    assert!(
+        generation.events.try_recv().is_err(),
+        "corrupted decode token must not be published after channel fault"
+    );
+
+    // Worker::run teardown fails all active requests with GenerationEvent::Error instead of tokens.
+    worker.fail_all(&err);
+    let terminal = generation
+        .events
+        .try_recv()
+        .expect("failed request must deliver GenerationEvent::Error");
+    assert!(
+        matches!(terminal, GenerationEvent::Error(ref e) if e.to_string().contains("IoFailure")),
+        "expected GenerationEvent::Error with IoFailure, got {terminal:?}"
+    );
+    assert!(
+        generation.events.try_recv().is_err(),
+        "failed request must not emit further events"
+    );
+    let recorded = generation.failure.lock().unwrap().clone();
+    assert!(
+        recorded
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("IoFailure")),
+        "active request must record the async transfer fault: {recorded:?}"
+    );
+    assert!(rank0.check_async_transfers().is_ok());
+}
+
+#[test]
+fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fails_stopped_or_fault()
+{
+    use crate::async_transfer::{
+        ChannelState, ErrorCode, validate_channel_health, validate_channel_health_paused,
+    };
+    use crate::execution::AsyncTransferHealth;
+    use std::sync::atomic::AtomicU32;
+
+    let state = Arc::new(AtomicU32::new(ChannelState::Running as u32));
+    let fault = Arc::new(AtomicU32::new(ErrorCode::Ok as u32));
+    let hook = {
+        let state = state.clone();
+        let fault = fault.clone();
+        AsyncTransferHealth::with_pause_mode(Arc::new(move |allow_paused| {
+            let st = ChannelState::from_u32(state.load(Ordering::Acquire));
+            let code = ErrorCode::from_u32(fault.load(Ordering::Acquire))
+                .filter(|c| c.is_fatal_transfer_fault());
+            if allow_paused {
+                validate_channel_health_paused("experts", 0, st, code)
+            } else {
+                validate_channel_health("experts", 0, st, code)
+            }
+        }))
+    };
+
+    let mut fixture = Fixture::new();
+    Arc::get_mut(&mut fixture.metrics)
+        .unwrap()
+        .async_transfer_health = vec![hook];
+
+    let (sender, _rx) = mpsc::sync_channel(4);
+    let (admin_tx, _admin_rx) = mpsc::sync_channel(4);
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let sleep_transitioning = Arc::new(AtomicBool::new(false));
+    let model = ModelRuntime {
+        sender,
+        admin_tx,
+        kv_sender: mpsc::sync_channel(1).0,
+        kvlink_nvme_offload_dir: None,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(None)),
+        sleep_state: sleep_state.clone(),
+        sleep_transitioning: sleep_transitioning.clone(),
+        config: Arc::new(fixture.config.clone()),
+        diffusion_catalog: None,
+        event_capacity: 16,
+        capacity: Arc::new(tokio::sync::Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(Some(Shutdown {
+            drained: true,
+            error: None,
+        })),
+        finished: Arc::new((Mutex::new(true), Condvar::new())),
+        metrics: fixture.metrics.clone(),
+        input_store: None,
+    };
+
+    // Running is healthy in both awake and paused checks.
+    assert!(check_async_transfers_health(&fixture.metrics).is_ok());
+    assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
+    assert!(model.healthy());
+
+    // Draining and Idle fail the awake check but stay healthy while sleep_transitioning is set
+    // (before sleep_state.is_sleeping becomes true) and while is_sleeping is true.
+    for paused_state in [ChannelState::Draining, ChannelState::Idle] {
+        state.store(paused_state as u32, Ordering::Release);
+        assert!(check_async_transfers_health(&fixture.metrics).is_err());
+        assert!(check_async_transfers_fatal_only(&fixture.metrics).is_ok());
+        assert!(!model.healthy());
+        {
+            let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+            assert!(model.healthy());
+            let err = model
+                .generate(Fixture::prompt_for(vec![1], 1, PromptData::default()))
+                .err()
+                .expect("in-process generate must reject synchronously during sleep transitions");
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Unavailable(_))),
+                "{err:?}"
+            );
+        }
+        assert!(!model.healthy());
+        sleep_state.lock().unwrap().is_sleeping = true;
+        assert!(model.healthy());
+        sleep_state.lock().unwrap().is_sleeping = false;
+    }
+
+    // Stopped and FailedDrain fail both checks even during sleep or transition.
+    for terminal_state in [ChannelState::Stopped, ChannelState::FailedDrain] {
+        state.store(terminal_state as u32, Ordering::Release);
+        assert!(check_async_transfers_health(&fixture.metrics).is_err());
+        assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+        let _guard = SleepTransitionGuard::new(Some(&sleep_transitioning));
+        assert!(!model.healthy());
+    }
+
+    // A latched fatal error fails both checks even if state reports Idle while sleeping.
+    state.store(ChannelState::Idle as u32, Ordering::Release);
+    fault.store(ErrorCode::IoFailure as u32, Ordering::Release);
+    sleep_state.lock().unwrap().is_sleeping = true;
+    assert!(check_async_transfers_fatal_only(&fixture.metrics).is_err());
+    assert!(!model.healthy());
+}
+
+#[tokio::test]
+async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drain_rollback() {
+    use super::super::HttpState;
+    use tokio::sync::Semaphore;
+
+    struct MockSleep {
+        status: Mutex<crate::execution::SleepStatus>,
+        calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl MockSleep {
+        fn new() -> Self {
+            Self {
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::execution::SleepController for MockSleep {
+        fn validate(&self, level: crate::execution::SleepLevel) -> Result<()> {
+            let status = self.status.lock().unwrap();
+            if status.is_sleeping
+                && status.level == Some(2)
+                && level == crate::execution::SleepLevel::Level1
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "cannot transition from sleep level 2 to level 1",
+                ));
+            }
+            Ok(())
+        }
+
+        fn sleep(
+            &self,
+            level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            self.validate(level)?;
+            let mut status = self.status.lock().unwrap();
+            let mut calls = self.calls.lock().unwrap();
+            match level {
+                crate::execution::SleepLevel::Level1 => {
+                    calls.push("sleep_l1");
+                    status.is_sleeping = true;
+                    status.level = Some(1);
+                    status.reclaimed_bytes = 8 << 30;
+                    status.kept_mapped_bytes = 32 << 20;
+                    status.host_backup_bytes = 6 << 30;
+                }
+                crate::execution::SleepLevel::Level2 => {
+                    calls.push("sleep_l2");
+                    status.is_sleeping = true;
+                    status.level = Some(2);
+                    status.reclaimed_bytes = 8 << 30;
+                    status.kept_mapped_bytes = 32 << 20;
+                    status.host_backup_bytes = 0;
+                }
+            }
+            Ok(crate::execution::SleepOutcome {
+                level: status.level.unwrap(),
+                reclaimed_bytes: status.reclaimed_bytes,
+                kept_mapped_bytes: status.kept_mapped_bytes,
+                host_backup_bytes: status.host_backup_bytes,
+            })
+        }
+
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            let mut status = self.status.lock().unwrap();
+            if !status.is_sleeping {
+                return Ok(crate::execution::WakeOutcome { restored_bytes: 0 });
+            }
+            self.calls.lock().unwrap().push("wake");
+            *status = crate::execution::SleepStatus::default();
+            Ok(crate::execution::WakeOutcome {
+                restored_bytes: 8 << 30,
+            })
+        }
+
+        fn status(&self) -> crate::execution::SleepStatus {
+            *self.status.lock().unwrap()
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let mock_sleep = Arc::new(MockSleep::new());
+    let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock_sleep.clone();
+    let state_for_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(command) = admin_rx.recv() {
+            match command {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport {
+                        evicted_checkpoints: 3,
+                        evicted_pages: 12,
+                        evicted_snapshots: 3,
+                        remaining_checkpoints: 1,
+                    }));
+                }
+                AdminCommand::Sleep {
+                    level,
+                    timeout: _,
+                    reply,
+                } => {
+                    let result = controller_for_worker.sleep(level).map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 2,
+                            evicted_pages: 8,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake(reply) => {
+                    let result = controller_for_worker.wake().map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(crate::model::CoreCapabilities::from_contract(
+        &fixture.config.contract,
+        &crate::model::testing::manifest(&fixture.config),
+    ).unwrap());
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        kv_sender: mpsc::sync_channel(1).0,
+        kvlink_nvme_offload_dir: None,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(mock_sleep.clone());
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+        max_body_bytes: 65536,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: Some("secret-admin-key".into()),
+        videos: None,
+            voice_store: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+    });
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str,
+                     path: &'static str,
+                     auth: Option<&'static str>,
+                     body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            if let Some(token) = auth {
+                req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            }
+            if !body.is_empty() {
+                req.push_str("Content-Type: application/json\r\n");
+            }
+            req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+            (status, json)
+        })
+        .await
+        .unwrap()
+    };
+
+    // 1. Admin routes enforce API key authentication while /health remains unauthenticated.
+    let (code, body) = send("GET", "/health", None, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "ok");
+
+    for (method, uri) in [
+        ("GET", "/v1/sleep"),
+        ("POST", "/v1/sleep"),
+        ("POST", "/v1/wake_up"),
+        ("POST", "/v1/cache/reset"),
+    ] {
+        let (code, _) = send(method, uri, None, "").await;
+        assert_eq!(code, 401, "{method} {uri} must require auth");
+    }
+
+    // 2. GET /v1/sleep reports awake state and POST /v1/cache/reset reports eviction counts.
+    let (code, body) = send("GET", "/v1/sleep", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["is_sleeping"], false);
+    assert!(body.get("sleeping").is_none());
+    assert_eq!(body["host_backup_bytes"], 0);
+    assert!(body["level"].is_null());
+
+    let (code, body) = send("POST", "/v1/cache/reset", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["reset"], true);
+    assert_eq!(body["evicted_checkpoints"], 3);
+    assert_eq!(body["evicted_pages"], 12);
+    assert_eq!(body["remaining_checkpoints"], 1);
+
+    // 3. Active ingress permit causes POST /v1/sleep to time out with 409 and resume admission.
+    let held_permit = state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let (code, body) = send(
+        "POST",
+        "/v1/sleep",
+        Some("secret-admin-key"),
+        r#"{"level":1,"timeout_seconds":1}"#,
+    )
+    .await;
+    assert_eq!(code, 409, "{body}");
+    assert!(
+        *state.accepting.lock().unwrap(),
+        "admission must resume after timeout rollback"
+    );
+    assert!(!state.runtime.sleep_status().is_sleeping);
+    drop(held_permit);
+
+    // 4. POST /v1/sleep (level 1) succeeds, pauses admission, updates /health, and blocks completions with 503.
+    let (code, body) = send(
+        "POST",
+        "/v1/sleep",
+        Some("secret-admin-key"),
+        r#"{"level":1}"#,
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["is_sleeping"], true);
+    assert_eq!(body["level"], 1);
+    assert_eq!(body["reclaimed_bytes"], 8u64 << 30);
+    assert_eq!(body["host_backup_bytes"], 6u64 << 30);
+
+    let (code, body) = send("GET", "/health", None, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "sleeping");
+    assert_eq!(body["level"], 1);
+
+    let (code, body) = send(
+        "POST",
+        "/v1/completions",
+        Some("secret-admin-key"),
+        r#"{"prompt":"a","max_tokens":1}"#,
+    )
+    .await;
+    assert_eq!(code, 503, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("sleeping"));
+
+    // 5. Downgrade level 1 -> level 2 succeeds; upgrade level 2 -> level 1 returns 400.
+    let (code, body) = send("POST", "/v1/sleep?level=2", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["level"], 2);
+
+    let (code, body) = send(
+        "POST",
+        "/v1/sleep",
+        Some("secret-admin-key"),
+        r#"{"level":1}"#,
+    )
+    .await;
+    assert_eq!(code, 400, "{body}");
+
+    // 6. POST /v1/wake_up restores state and resumes admission; second wake is idempotent.
+    let (code, body) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["is_sleeping"], false);
+    assert_eq!(body["restored_bytes"], 8u64 << 30);
+    assert!(*state.accepting.lock().unwrap());
+
+    let (code, body) = send("GET", "/health", None, "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["status"], "ok");
+
+    let (code, body) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["is_sleeping"], false);
+    assert_eq!(body["restored_bytes"], 0);
+
+    // 7. Operator pause_admission() must NOT be overridden by POST /v1/wake_up (idempotent or after sleep).
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(false, Ordering::Release);
+    let (code, _) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert!(
+        !*state.accepting.lock().unwrap(),
+        "idempotent wake_up must preserve explicit operator pause_admission()"
+    );
+    let (code, _) = send("POST", "/v1/sleep", Some("secret-admin-key"), r#"{"level":1}"#).await;
+    assert_eq!(code, 200);
+    let (code, _) = send("POST", "/v1/wake_up", Some("secret-admin-key"), "").await;
+    assert_eq!(code, 200);
+    assert!(
+        !*state.accepting.lock().unwrap(),
+        "wake_up after sleep must preserve pre-existing explicit operator pause_admission()"
+    );
+
+    assert_eq!(
+        *mock_sleep.calls.lock().unwrap(),
+        vec!["sleep_l1", "sleep_l2", "wake", "sleep_l1", "wake"]
+    );
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    worker_handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
+    use super::super::HttpState;
+    use crate::error::{AdmissionError, Failure};
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use tokio::sync::Semaphore;
+
+    struct FaultySleep {
+        status: Mutex<SleepStatus>,
+        next_sleep_error: Mutex<Option<AdmissionError>>,
+        next_wake_error: Mutex<Option<AdmissionError>>,
+    }
+
+    impl SleepController for FaultySleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            if let Some(err) = self.next_sleep_error.lock().unwrap().take() {
+                return Err(Error::Admission(err));
+            }
+            let mut status = self.status.lock().unwrap();
+            status.is_sleeping = true;
+            status.level = Some(level.as_u8());
+            status.reclaimed_bytes = 4 << 30;
+            status.host_backup_bytes = if level == SleepLevel::Level1 { 2 << 30 } else { 0 };
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: status.reclaimed_bytes,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: status.host_backup_bytes,
+            })
+        }
+
+        fn wake(&self) -> Result<WakeOutcome> {
+            if let Some(err) = self.next_wake_error.lock().unwrap().take() {
+                return Err(Error::Admission(err));
+            }
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 4 << 30,
+            })
+        }
+
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn SleepController>>>> = Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
+    let faulty = Arc::new(FaultySleep {
+        status: Mutex::new(SleepStatus::default()),
+        next_sleep_error: Mutex::new(Some(AdmissionError::Conflict(Failure::new(
+            "injected drain timeout",
+        )))),
+        next_wake_error: Mutex::new(Some(AdmissionError::Capacity(Failure::new(
+            "injected wake OOM",
+        )))),
+    });
+    let ctrl_worker: Arc<dyn SleepController> = faulty.clone();
+    let state_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(command) = admin_rx.recv() {
+            match command {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::Sleep {
+                    level,
+                    timeout: _,
+                    reply,
+                } => {
+                    let result = ctrl_worker.sleep(level).map(|outcome| {
+                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 0,
+                            evicted_pages: 0,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake(reply) => {
+                    let result = ctrl_worker.wake().map(|outcome| {
+                        *state_worker.lock().unwrap() = ctrl_worker.status();
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(crate::model::CoreCapabilities::from_contract(
+        &fixture.config.contract,
+        &crate::model::testing::manifest(&fixture.config),
+    ).unwrap());
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        kv_sender: mpsc::sync_channel(1).0,
+        kvlink_nvme_offload_dir: None,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(faulty.clone());
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: super::super::ServingRuntime::Text {
+            model,
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(1)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+        max_body_bytes: 65536,
+        frontend_capacity: 1,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        videos: None,
+            voice_store: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: std::time::Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+    });
+    let app = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let send = move |method: &'static str, path: &'static str, body: &'static str| async move {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+            if !body.is_empty() {
+                req.push_str("Content-Type: application/json\r\n");
+            }
+            req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).unwrap();
+            let (head, payload) = raw.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(payload).unwrap();
+            (status, json)
+        })
+        .await
+        .unwrap()
+    };
+
+    // 1. Worker-side AdmissionError::Conflict (e.g., Selene drain timeout) maps to HTTP 409 and resumes admission.
+    let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(code, 409, "{body}");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.runtime.sleep_status().is_sleeping);
+
+    // 2. Worker-side AdmissionError::Capacity (host OOM) maps to HTTP 503 and leaves server healthy and awake.
+    *faulty.next_sleep_error.lock().unwrap() =
+        Some(AdmissionError::Capacity(Failure::new("injected host OOM")));
+    let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(code, 503, "{body}");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.runtime.sleep_status().is_sleeping);
+
+    // 3. Subsequent sleep succeeds.
+    let (code, body) = send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(state.runtime.sleep_status().is_sleeping);
+    assert!(!*state.accepting.lock().unwrap());
+
+    // 4. Worker-side wake OOM (AdmissionError::Capacity) returns HTTP 503 while preserving sleeping state for retry.
+    let (code, body) = send("POST", "/v1/wake_up", "").await;
+    assert_eq!(code, 503, "{body}");
+    assert!(state.runtime.sleep_status().is_sleeping);
+    assert!(!*state.accepting.lock().unwrap());
+
+    // 5. Retry wake succeeds and resumes admission.
+    let (code, body) = send("POST", "/v1/wake_up", "").await;
+    assert_eq!(code, 200, "{body}");
+    assert!(!state.runtime.sleep_status().is_sleeping);
+    assert!(*state.accepting.lock().unwrap());
+
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    worker_handle.join().unwrap();
+}
+
+#[test]
+fn sleep_step_breaks_on_request_or_admin_channel_disconnect() {
+    let fixture = Fixture::new();
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let make_worker = |receiver: mpsc::Receiver<WorkerMessage>,
+                       admin_rx: mpsc::Receiver<AdminCommand>| {
+        let mut scheduler = RequestScheduler::new(
+            fixture.config.identity,
+            fixture.config.limits,
+            crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+        )
+        .unwrap();
+        let mut graphs = manifest.graphs.clone();
+        for graph in &mut graphs {
+            graph.estimated_duration_ns = 1000;
+        }
+        scheduler.measured_graph_durations(&graphs).unwrap();
+        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus {
+            is_sleeping: true,
+            level: Some(1),
+            reclaimed_bytes: 1 << 30,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 1 << 30,
+        }));
+        Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            sleep_state,
+            4,
+        )
+    };
+
+    // 1. Disconnected request channel rejects buffered stray requests and breaks the sleep loop.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    let (incoming, mut generation) = fixture.incoming(vec![1, 2], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    drop(sender);
+    let mut worker = make_worker(receiver, admin_rx);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run after request disconnect"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    let rejected = generation
+        .admission
+        .try_recv()
+        .expect("buffered request must be rejected before exit");
+    assert!(
+        matches!(rejected, Err(Error::Admission(AdmissionError::Unavailable(_)))),
+        "expected Unavailable sleeping rejection, got {rejected:?}"
+    );
+    drop(admin_tx);
+
+    // 2. Disconnected admin channel breaks the sleep loop immediately without spinning.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    drop(admin_tx);
+    let mut worker = make_worker(receiver, admin_rx);
+    let flow = worker
+        .poll_sleep_channels(|_, _| panic!("admin handler must not run on disconnected admin_rx"))
+        .unwrap();
+    assert_eq!(flow, ControlFlow::Break(()));
+    drop(sender);
+
+    // 3. Connected channels with an admin command invoke the handler and keep looping.
+    let (sender, receiver) = mpsc::channel();
+    let (admin_tx, admin_rx) = mpsc::channel();
+    let (reply_tx, _reply_rx) = mpsc::sync_channel(1);
+    admin_tx.send(AdminCommand::Wake(reply_tx)).unwrap();
+    let mut worker = make_worker(receiver, admin_rx);
+    let mut handled = false;
+    let flow = worker
+        .poll_sleep_channels(|_, command| {
+            assert!(matches!(command, AdminCommand::Wake(_)));
+            handled = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(handled);
+    assert_eq!(flow, ControlFlow::Continue(()));
+    drop(sender);
+    drop(admin_tx);
+}
+
+#[test]
+fn server_resume_admission_while_sleeping_defers_until_wake() {
+    use super::super::{HttpControl, IngressRejection, Server};
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let server = Server {
+        address: "127.0.0.1:0".parse().unwrap(),
+        runtime: state.runtime.clone(),
+        control: Mutex::new(HttpControl {
+            stop: None,
+            thread: None,
+        }),
+        shutdown: Mutex::new(None),
+        dashboard: Mutex::new(None),
+        state: state.clone(),
+        http_alive: Arc::new(AtomicBool::new(true)),
+    };
+
+    // Enter sleeping state with sleep-owned admission pause.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(true, Ordering::Release);
+    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        reclaimed_bytes: 4 << 30,
+        kept_mapped_bytes: 0,
+        host_backup_bytes: 2 << 30,
+    };
+
+    // Cancelled model switch calls pause_admission() then resume_admission() while sleeping.
+    server.pause_admission();
+    server.resume_admission();
+    let sleeping_snap = server.snapshot();
+    assert!(sleeping_snap.healthy);
+    assert!(!sleeping_snap.accepting);
+    assert!(!sleeping_snap.ready);
+    assert!(matches!(
+        super::super::acquire_ingress(&state.accepting, &state.ingress_slots),
+        Err(IngressRejection::Paused)
+    ));
+    assert!(
+        state.sleep_paused_admission.load(Ordering::Acquire),
+        "resume_admission while sleeping must defer admission restore until wake"
+    );
+
+    // Completing wake restores admission because resume_admission requested it.
+    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    super::super::restore_sleep_paused_admission(&state);
+    let awake_snap = server.snapshot();
+    assert!(awake_snap.healthy);
+    assert!(awake_snap.accepting);
+    assert!(awake_snap.ready);
+
+    // Explicitly pausing while sleeping without calling resume_admission stays paused on wake.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(true, Ordering::Release);
+    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(1),
+        reclaimed_bytes: 4 << 30,
+        kept_mapped_bytes: 0,
+        host_backup_bytes: 2 << 30,
+    };
+    server.pause_admission();
+    *state.runtime.as_text().unwrap().sleep_state.lock().unwrap() = crate::execution::SleepStatus::default();
+    super::super::restore_sleep_paused_admission(&state);
+    let paused_snap = server.snapshot();
+    assert!(paused_snap.healthy);
+    assert!(!paused_snap.accepting);
+    assert!(!paused_snap.ready);
+}
+
+#[test]
+fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
+    worker.scheduler.set_device_pages(4);
+
+    // Publish an idle checkpoint A (64 tokens = 1 page) occupying device page 0.
+    let spec_a = RequestSpec {
+        prompt: vec![1; 64],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
+    };
+    let h_a = worker.scheduler.admit(spec_a).unwrap();
+    let init = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init, Fence(1)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(1), &completion(&worker, &init, 1, None).records, Default::default())
+        .unwrap();
+    let prefill = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(2),
+            &completion(&worker, &prefill, 2, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&snap, Fence(3)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(3), &completion(&worker, &snap, 3, None).records, Default::default())
+        .unwrap();
+    let cp_a = worker.scheduler.finish(h_a).unwrap().unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 3);
+
+    // Demote A into host VMM so A is resident in host pages [4..16).
+    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
+    assert_eq!(demote.checkpoint, cp_a);
+    worker.scheduler.commit_device_demotion(demote).unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 4);
+
+    // 1. Failed admission (prompt + max_new_tokens > max_sequence_tokens) must NOT migrate anything.
+    let migrated = std::cell::RefCell::new(Vec::new());
+    let invalid_spec = RequestSpec {
+        prompt: vec![1; 128],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 16,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
+    };
+    let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
+        migrated.borrow_mut().extend_from_slice(pairs);
+        Ok(())
+    };
+    assert!(
+        admit_with_checkpoint_accounting(
+            &mut worker.scheduler,
+            invalid_spec,
+            &Default::default(),
+            None,
+            None,
+            Some(&mut migrate),
+        )
+        .is_err()
+    );
+    assert!(
+        migrated.borrow().is_empty(),
+        "failed admission must not mutate VRAM"
+    );
+
+    // 2. Short reply (max_new_tokens == 1 < MIN_PROMOTE_DECODE_TOKENS) skips host->device promotion.
+    let short_hit_spec = RequestSpec {
+        prompt: vec![1; 65],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
+    };
+    let h_short = admit_with_checkpoint_accounting(
+        &mut worker.scheduler,
+        short_hit_spec,
+        &Default::default(),
+        None,
+        None,
+        Some(&mut migrate),
+    )
+    .unwrap();
+    assert!(
+        migrated.borrow().is_empty(),
+        "short 1-token reply must not promote host pages"
+    );
+    assert_eq!(worker.scheduler.request(h_short).unwrap().reused_prompt_tokens(), 64);
+
+    // 3. While `h_short` is active (even with zero submitted GPU frames!), admitting another
+    // decode-bound prefix hit skips migration so active requests never stall.
+    let concurrent_spec = RequestSpec {
+        prompt: vec![1; 65],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 16,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
+    };
+    let h_concurrent = admit_with_checkpoint_accounting(
+        &mut worker.scheduler,
+        concurrent_spec.clone(),
+        &Default::default(),
+        None,
+        None,
+        Some(&mut migrate),
+    )
+    .unwrap();
+    assert!(
+        migrated.borrow().is_empty(),
+        "concurrent active request must prevent blocking migration"
+    );
+    worker.scheduler.cancel(h_concurrent).unwrap();
+    worker.scheduler.cancel(h_short).unwrap();
+
+    // 4. Once idle, a decode-bound prefix hit promotes cp_a into VRAM AND refreshes the plan so
+    // the admitted request directly references the promoted device pages.
+    let h_promoted = admit_with_checkpoint_accounting(
+        &mut worker.scheduler,
+        concurrent_spec,
+        &Default::default(),
+        None,
+        None,
+        Some(&mut migrate),
+    )
+    .unwrap();
+    assert_eq!(
+        migrated.borrow().len(),
+        1,
+        "idle decode hit must promote host page"
+    );
+    let req = worker.scheduler.request(h_promoted).unwrap();
+    assert_eq!(req.reused_prompt_tokens(), 64);
+    assert!(
+        req.pages().all(|p| p.0 < 4),
+        "refreshed plan must bind newly promoted device VRAM pages"
+    );
+    worker.scheduler.cancel(h_promoted).unwrap();
+}
+
+#[test]
+fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    // 16 total pages: [0..4) device VRAM, [4..16) host VMM.
+    worker.scheduler.set_device_pages(4);
+
+    // Publish session A (64 tokens = 1 page) and demote it to host VMM.
+    let h_a = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![1; 64],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
+        })
+        .unwrap();
+    let init = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init, Fence(1)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(1), &completion(&worker, &init, 1, None).records, Default::default())
+        .unwrap();
+    let prefill = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(2),
+            &completion(&worker, &prefill, 2, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&snap, Fence(3)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(3), &completion(&worker, &snap, 3, None).records, Default::default())
+        .unwrap();
+    let _cp_a = worker.scheduler.finish(h_a).unwrap().unwrap();
+    let demote = worker.scheduler.begin_device_demotion(4).unwrap().unwrap();
+    worker.scheduler.commit_device_demotion(demote).unwrap();
+
+    // Publish unrelated session B (128 tokens = 2 pages) into device VRAM [0..2), leaving 2 free.
+    let h_b = worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![2; 128],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 1,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
+        })
+        .unwrap();
+    let init_b = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init_b, Fence(4)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(4), &completion(&worker, &init_b, 4, None).records, Default::default())
+        .unwrap();
+    let prefill_b = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill_b, Fence(5)).unwrap();
+    let mut fence = 5u64;
+    let mut emitted = worker
+        .scheduler
+        .complete(
+            Fence(fence),
+            &completion(&worker, &prefill_b, fence, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    for out in emitted.drain(..) {
+        worker.scheduler.published_output(out.request, Fence(fence)).unwrap();
+    }
+    let prefill_b2 = worker.scheduler.plan().unwrap();
+    fence += 1;
+    worker.scheduler.commit(&prefill_b2, Fence(fence)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(fence),
+            &completion(&worker, &prefill_b2, fence, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(fence)).unwrap();
+    }
+    let snap_b = worker.scheduler.plan().unwrap();
+    fence += 1;
+    worker.scheduler.commit(&snap_b, Fence(fence)).unwrap();
+    worker
+        .scheduler
+        .complete(Fence(fence), &completion(&worker, &snap_b, fence, None).records, Default::default())
+        .unwrap();
+    let _cp_b = worker.scheduler.finish(h_b).unwrap().unwrap();
+    assert_eq!(worker.scheduler.free_device_page_count(), 2);
+
+    // Incoming request matches A at 64 tokens in host VMM AND hits Selene at 128 tokens
+    // (+1 inbound page + 1 tail page + 1 promoted host page = 3 device pages needed).
+    // Because only 2 device pages are free, tiering must demote 1 page from B and promote A's page.
+    let tokens = vec![1; 128];
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(&tokens, &[]).unwrap();
+    let mut hit = host_hit(&history, 128);
+    hit.pages = 1;
+    let mut store = FakeStore::new(Some(hit));
+    let mut migrated = Vec::new();
+    let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
+        migrated.extend_from_slice(pairs);
+        Ok(())
+    };
+    let spec = RequestSpec {
+        prompt: tokens,
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 16,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
+    };
+    let mut restore_wait = RestoreWait::default();
+    let mut row_latency = RowRestoreLatency::default();
+    let result = admit_with_host_store(
+        &mut worker.scheduler,
+        &mut store,
+        HostAdmissionProbe {
+            spec,
+            prefill_spans: &[],
+            conditioned_images: &[],
+            core_parameters: &Default::default(),
+            cache_salt: None,
+            pool_lookup: None,
+            queued_plan: None,
+            plan_refreshed: false,
+            accounting: None,
+        },
+        1.0,
+        &mut row_latency,
+        &fixture.metrics,
+        &mut restore_wait,
+        Some(&mut migrate),
+    )
+    .unwrap();
+    let HostAdmission::Admitted(handle, Some(crate::offload::LookupOutcome::Admitted)) = result
+    else {
+        panic!("expected Selene inbound admission");
+    };
+    // 1 setup demotion (session A) + 1 admission-time demotion (session B) = 2 total.
+    assert_eq!(worker.scheduler.stats().device_pages_demoted, 2);
+    assert_eq!(worker.scheduler.stats().device_pages_promoted, 1);
+    // Inbound restore ticket pages must land in device VRAM [0..4).
+    assert_eq!(store.fetched.len(), 1);
+    assert!(
+        store.fetched[0].1.pages.iter().all(|p| p.0 < 4),
+        "Selene inbound pages should allocate in device VRAM after demotion"
+    );
+    worker.scheduler.cancel(handle).unwrap();
+}
+
+#[test]
+fn apply_sleep_undrained_shutdown_marks_shutdown_undrained_when_controller_flags_leaked_work() {
+    struct UndrainedMock(bool);
+
+    impl crate::execution::SleepController for UndrainedMock {
+        fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            crate::execution::SleepStatus::default()
+        }
+        fn sleep(
+            &self,
+            _level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            Ok(crate::execution::SleepOutcome::default())
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            Ok(crate::execution::WakeOutcome::default())
+        }
+        fn has_undrained_work(&self) -> bool {
+            self.0
+        }
+    }
+
+    let mut shutdown = Shutdown {
+        drained: true,
+        error: None,
+    };
+    apply_sleep_undrained_shutdown(&mut shutdown, None);
+    assert!(shutdown.drained);
+
+    let clean: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(false));
+    apply_sleep_undrained_shutdown(&mut shutdown, Some(&clean));
+    assert!(shutdown.drained);
+
+    let undrained: Arc<dyn crate::execution::SleepController> = Arc::new(UndrainedMock(true));
+    apply_sleep_undrained_shutdown(&mut shutdown, Some(&undrained));
+    assert!(!shutdown.drained);
+}
+
+#[tokio::test]
+async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_default_level() {
+    use super::super::{HttpState, ServingRuntime};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Semaphore;
+
+    struct CoalescedSleepMock {
+        integrated: bool,
+        wake_calls: AtomicUsize,
+        sleep_levels: Mutex<Vec<u8>>,
+        state: Mutex<crate::execution::SleepStatus>,
+    }
+
+    impl crate::execution::SleepController for CoalescedSleepMock {
+        fn validate(&self, level: crate::execution::SleepLevel) -> Result<()> {
+            if self.integrated && level == crate::execution::SleepLevel::Level1 {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "level-1 sleep unsupported on integrated GPU",
+                ));
+            }
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            *self.state.lock().unwrap()
+        }
+        fn default_sleep_level(&self) -> crate::execution::SleepLevel {
+            if self.integrated {
+                crate::execution::SleepLevel::Level2
+            } else {
+                crate::execution::SleepLevel::Level1
+            }
+        }
+        fn sleep(
+            &self,
+            level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            self.sleep_levels.lock().unwrap().push(level.as_u8());
+            let mut status = self.state.lock().unwrap();
+            status.is_sleeping = true;
+            status.level = Some(level.as_u8());
+            status.reclaimed_bytes = 4u64 << 30;
+            Ok(crate::execution::SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 4u64 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            })
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            self.wake_calls.fetch_add(1, Ordering::AcqRel);
+            // Hold briefly so concurrent callers overlap on admin_lock and coalesce.
+            std::thread::sleep(Duration::from_millis(40));
+            let mut status = self.state.lock().unwrap();
+            if !status.is_sleeping {
+                return Ok(crate::execution::WakeOutcome { restored_bytes: 0 });
+            }
+            *status = crate::execution::SleepStatus::default();
+            Ok(crate::execution::WakeOutcome {
+                restored_bytes: 4u64 << 30,
+            })
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+    let mock_sleep = Arc::new(CoalescedSleepMock {
+        integrated: true,
+        wake_calls: AtomicUsize::new(0),
+        sleep_levels: Mutex::new(Vec::new()),
+        state: Mutex::new(crate::execution::SleepStatus::default()),
+    });
+    let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock_sleep.clone();
+    let state_for_worker = sleep_state.clone();
+    let worker_handle = std::thread::spawn(move || {
+        while let Ok(command) = admin_rx.recv() {
+            match command {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::Sleep {
+                    level,
+                    timeout: _,
+                    reply,
+                } => {
+                    let result = controller_for_worker.sleep(level).map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        SleepReport {
+                            level: outcome.level,
+                            reclaimed_bytes: outcome.reclaimed_bytes,
+                            kept_mapped_bytes: outcome.kept_mapped_bytes,
+                            host_backup_bytes: outcome.host_backup_bytes,
+                            evicted_checkpoints: 0,
+                            evicted_pages: 0,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake(reply) => {
+                    let result = controller_for_worker.wake().map(|outcome| {
+                        let status = controller_for_worker.status();
+                        *state_for_worker.lock().unwrap() = status;
+                        WakeReport {
+                            restored_bytes: outcome.restored_bytes,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        kv_sender: mpsc::sync_channel(1).0,
+        kvlink_nvme_offload_dir: None,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(mock_sleep.clone());
+
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: ServingRuntime::Text {
+            model: model.clone(),
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(4)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        max_body_bytes: 65536,
+        frontend_capacity: 4,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        videos: None,
+        voice_store: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: Instant::now(),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: Some(Duration::from_millis(80)),
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: true,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: shutdown_tx.clone(),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+    });
+
+    let idle_state = state.clone();
+    let idle_task = tokio::spawn(async move {
+        super::super::idle_sleep_loop(idle_state, Duration::from_millis(80)).await;
+    });
+
+    let router = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let send = |method: &'static str, path: &'static str, body: &'static str| async move {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let (head, body_part) = text.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(body_part).unwrap_or(serde_json::Value::Null);
+        (code, json)
+    };
+
+    // 1. Wait for idle_sleep_loop to automatically sleep at level 2 (integrated Auto).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !model.sleep_status().is_sleeping && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        model.sleep_status().is_sleeping,
+        "idle_sleep_loop must sleep after idle timeout"
+    );
+    assert_eq!(model.sleep_status().level, Some(2));
+    assert_eq!(*mock_sleep.sleep_levels.lock().unwrap(), vec![2]);
+
+    // 2. /metrics?format=json reports live sleeping state.
+    let (code, metrics_json) = send("GET", "/metrics?format=json", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(metrics_json["sleep"]["is_sleeping"], true);
+    assert_eq!(metrics_json["sleep"]["level"], 2);
+
+    // 3. Two concurrent requests hitting admit_http coalesce onto a single wake_up().
+    let req_body = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+    let (r1, r2) = tokio::join!(
+        send("POST", "/v1/messages/count_tokens", req_body),
+        send("POST", "/v1/messages/count_tokens", req_body),
+    );
+    assert_ne!(r1.0, 503, "first coalesced request should wake instead of 503: {:?}", r1);
+    assert_ne!(r2.0, 503, "second coalesced request should wake instead of 503: {:?}", r2);
+    assert!(!model.sleep_status().is_sleeping);
+    assert_eq!(
+        mock_sleep.wake_calls.load(Ordering::Acquire),
+        1,
+        "concurrent arriving requests must coalesce onto exactly one wake_up() call"
+    );
+
+    // 4. Explicit operator pause_admission() must NOT be bypassed by wake_on_request.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(false, Ordering::Release);
+    let (code, body) = send("POST", "/v1/messages/count_tokens", req_body).await;
+    assert_eq!(code, 503, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("paused"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = idle_task.await;
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    drop(model);
+    let _ = worker_handle.join();
+}
+
+#[test]
+fn sleep_drain_does_not_resubmit_deferred_stores_or_publications() {
+    use flare_selene::StoreReason;
+
+    let fixture = Fixture::new();
+    let scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities(&fixture.config),
+    )
+    .unwrap();
+    let (_tx, rx) = mpsc::sync_channel(4);
+    let (_atx, arx) = mpsc::sync_channel(4);
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        rx,
+        arx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        4,
+    );
+    let mut store = FakeStore::new(None);
+    store.progress = 1;
+    worker.attach_store(Some(Box::new(store)));
+    worker
+        .deferred_stores
+        .push((crate::cache::CheckpointId::new(1), StoreReason::Queue));
+    worker
+        .deferred_copyouts
+        .push(crate::cache::CheckpointId::new(2));
+    worker.draining_for_sleep = true;
+
+    let _ = worker.service_store().unwrap();
+    assert_eq!(
+        worker.store_outbound_in_flight, 0,
+        "service_store() must not submit deferred stores or copyouts while draining_for_sleep"
+    );
+}
+
+#[tokio::test]
+async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
+    use super::super::{HttpState, ServingRuntime};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Semaphore;
+    use tokio_tungstenite::tungstenite::Message;
+
+    struct WsSleepMock {
+        wake_calls: AtomicUsize,
+        state: Mutex<crate::execution::SleepStatus>,
+    }
+
+    impl crate::execution::SleepController for WsSleepMock {
+        fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            *self.state.lock().unwrap()
+        }
+        fn sleep(
+            &self,
+            level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            let mut status = self.state.lock().unwrap();
+            status.is_sleeping = true;
+            status.level = Some(level.as_u8());
+            Ok(crate::execution::SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            })
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            self.wake_calls.fetch_add(1, Ordering::AcqRel);
+            *self.state.lock().unwrap() = crate::execution::SleepStatus::default();
+            Ok(crate::execution::WakeOutcome {
+                restored_bytes: 1024,
+            })
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::sync_channel::<WorkerMessage>(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel::<AdminCommand>(4);
+    let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+        Arc::new(Mutex::new(None));
+    let initial_status = crate::execution::SleepStatus {
+        is_sleeping: true,
+        level: Some(2),
+        reclaimed_bytes: 1024,
+        kept_mapped_bytes: 0,
+        host_backup_bytes: 0,
+    };
+    let sleep_state = Arc::new(Mutex::new(initial_status));
+    let mock_sleep = Arc::new(WsSleepMock {
+        wake_calls: AtomicUsize::new(0),
+        state: Mutex::new(initial_status),
+    });
+    let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock_sleep.clone();
+    let state_for_worker = sleep_state.clone();
+    let admin_worker = std::thread::spawn(move || {
+        while let Ok(command) = admin_rx.recv() {
+            match command {
+                AdminCommand::CacheReset(reply) => {
+                    let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                }
+                AdminCommand::Sleep { level, reply, .. } => {
+                    let result = controller_for_worker.sleep(level).map(|o| {
+                        *state_for_worker.lock().unwrap() = controller_for_worker.status();
+                        SleepReport {
+                            level: o.level,
+                            reclaimed_bytes: o.reclaimed_bytes,
+                            kept_mapped_bytes: o.kept_mapped_bytes,
+                            host_backup_bytes: o.host_backup_bytes,
+                            evicted_checkpoints: 0,
+                            evicted_pages: 0,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                AdminCommand::Wake(reply) => {
+                    let result = controller_for_worker.wake().map(|o| {
+                        *state_for_worker.lock().unwrap() = controller_for_worker.status();
+                        WakeReport {
+                            restored_bytes: o.restored_bytes,
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+            }
+        }
+    });
+    let gen_worker = std::thread::spawn(move || {
+        while let Ok(msg) = receiver.recv() {
+            if let WorkerMessage::Text(group) = msg {
+                for incoming in group {
+                    incoming.notify_admission(Ok(()));
+                    incoming.emit_token(1);
+                    incoming.emit(GenerationEvent::Finished {
+                        prompt_tokens: incoming.prompt.tokens.len(),
+                        generated_tokens: 1,
+                        reused_prompt_tokens: 0,
+                        reason: "stop",
+                        stop_sequence: None,
+                        termination: crate::output::Termination::Eos,
+                    });
+                }
+                break;
+            }
+        }
+    });
+
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        kv_sender: mpsc::sync_channel(1).0,
+        kvlink_nvme_offload_dir: None,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller,
+        sleep_state,
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    model.attach_sleep_controller(mock_sleep.clone());
+
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: ServingRuntime::Text {
+            model: model.clone(),
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(4)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        max_body_bytes: 65536,
+        frontend_capacity: 4,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        videos: None,
+        voice_store: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: Instant::now() - Duration::from_secs(10),
+        generated: Default::default(),
+        accepting: Mutex::new(false),
+        sleep_paused_admission: AtomicBool::new(true),
+        sleep_on_idle: Some(Duration::from_secs(60)),
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: true,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: shutdown_tx.clone(),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+    });
+
+    let router = super::super::router(state.clone(), &[], 65536);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let before_activity = state.last_activity_ms.load(Ordering::Acquire);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        serde_json::json!({
+            "type": "response.create",
+            "model": "test-model",
+            "input": "a",
+            "max_output_tokens": 4
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut completed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(deadline, ws.next()).await {
+        if let Message::Text(text) = frame {
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if value["type"] == "response.completed" {
+                completed = true;
+                break;
+            }
+            if value["type"] == "error" {
+                panic!("unexpected WebSocket error while waking: {value}");
+            }
+        }
+    }
+    assert!(completed, "WebSocket response.create must wake and complete");
+    assert!(!model.sleep_status().is_sleeping);
+    assert_eq!(mock_sleep.wake_calls.load(Ordering::Acquire), 1);
+    assert!(
+        state.last_activity_ms.load(Ordering::Acquire) > before_activity,
+        "WebSocket turn must advance last_activity_ms"
+    );
+
+    // Explicit operator pause must still return a 503 WebSocket error event.
+    *state.accepting.lock().unwrap() = false;
+    state.sleep_paused_admission.store(false, Ordering::Release);
+    ws.send(Message::Text(
+        serde_json::json!({
+            "type": "response.create",
+            "model": "test-model",
+            "input": "blocked",
+            "max_output_tokens": 4
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let msg = ws.next().await.unwrap().unwrap();
+    let Message::Text(text) = msg else {
+        panic!("expected text error frame");
+    };
+    let err_value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(err_value["type"], "error");
+    assert_eq!(err_value["status"], 503);
+
+    let _ = ws.close(None).await;
+    let _ = shutdown_tx.send(true);
+    serving.abort();
+    let _ = serving.await;
+    drop(state);
+    drop(model);
+    let _ = admin_worker.join();
+    let _ = gen_worker.join();
+}
+
+#[tokio::test]
+async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
+    use super::super::{HttpState, ServingRuntime};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Semaphore;
+
+    struct FeatureRejectSleep(AtomicUsize);
+    impl crate::execution::SleepController for FeatureRejectSleep {
+        fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Err(Error::admission(
+                AdmissionError::Feature,
+                "level-1 sleep unsupported on integrated GPU",
+            ))
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            crate::execution::SleepStatus::default()
+        }
+        fn sleep(
+            &self,
+            _level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            unreachable!("sleep should not run when validate rejects")
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            Ok(crate::execution::WakeOutcome::default())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _rx) = mpsc::sync_channel(4);
+    let (admin_tx, _arx) = mpsc::sync_channel(4);
+    let mock = Arc::new(FeatureRejectSleep(AtomicUsize::new(0)));
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        kv_sender: mpsc::sync_channel(1).0,
+        kvlink_nvme_offload_dir: None,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
+        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config.clone()),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: ServingRuntime::Text {
+            model,
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(4)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        max_body_bytes: 65536,
+        frontend_capacity: 4,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        videos: None,
+        voice_store: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: Instant::now() - Duration::from_secs(5),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: Some(Duration::from_millis(50)),
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx,
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        super::super::idle_sleep_loop(state, Duration::from_millis(50)),
+    )
+    .await
+    .expect("idle_sleep_loop must exit after permanent Feature rejection");
+    assert_eq!(mock.0.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn handle_sleep_downgrade_preserves_reclaimed_bytes_and_wake_oom_stays_sleeping() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    struct DowngradeAndOomSleep {
+        fail_next_wake_oom: AtomicBool,
+        state: Mutex<crate::execution::SleepStatus>,
+    }
+
+    impl crate::execution::SleepController for DowngradeAndOomSleep {
+        fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            *self.state.lock().unwrap()
+        }
+        fn sleep(
+            &self,
+            level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            let mut status = self.state.lock().unwrap();
+            // Simulate 4 GiB VMM + 64 MiB codec scratch preserved across Level 1 -> Level 2.
+            let reclaimed = (4u64 << 30) + (64u64 << 20);
+            let backup = if level == crate::execution::SleepLevel::Level1 {
+                2u64 << 30
+            } else {
+                0
+            };
+            *status = crate::execution::SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: reclaimed,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: backup,
+            };
+            Ok(crate::execution::SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: reclaimed,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: backup,
+            })
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            if self.fail_next_wake_oom.swap(false, Ordering::AcqRel) {
+                return Err(Error::admission(
+                    AdmissionError::Capacity,
+                    "simulated CUDA OOM on wake",
+                ));
+            }
+            let reclaimed = self.state.lock().unwrap().reclaimed_bytes;
+            *self.state.lock().unwrap() = crate::execution::SleepStatus::default();
+            Ok(crate::execution::WakeOutcome {
+                restored_bytes: reclaimed,
+            })
+        }
+    }
+
+    let fixture = Fixture::new();
+    let scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities(&fixture.config),
+    )
+    .unwrap();
+    let (_tx, rx) = mpsc::sync_channel(4);
+    let (_atx, arx) = mpsc::sync_channel(4);
+    let mock = Arc::new(DowngradeAndOomSleep {
+        fail_next_wake_oom: AtomicBool::new(true),
+        state: Mutex::new(crate::execution::SleepStatus::default()),
+    });
+    let health = AtomicBool::new(true);
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        rx,
+        arx,
+        Arc::new(Mutex::new(Some(mock.clone()))),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        4,
+    );
+    worker.attach_health(&health);
+    struct IdleExecutor(ExecutionManifest);
+    impl RuntimeExecutor for IdleExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.0
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+    let mut executor = IdleExecutor(crate::model::testing::manifest(&fixture.config));
+    let expected_reclaimed = (4u64 << 30) + (64u64 << 20);
+
+    // Level 1 sleep -> Level 1->2 downgrade keeps full VMM + codec reclaimed_bytes.
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: crate::execution::SleepLevel::Level1,
+                timeout: Duration::from_secs(5),
+                reply: reply_tx,
+            },
+        )
+        .unwrap();
+    let l1 = reply_rx.recv().unwrap().unwrap();
+    assert_eq!(l1.reclaimed_bytes, expected_reclaimed);
+    assert_eq!(l1.host_backup_bytes, 2u64 << 30);
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: crate::execution::SleepLevel::Level2,
+                timeout: Duration::from_secs(5),
+                reply: reply_tx,
+            },
+        )
+        .unwrap();
+    let l2 = reply_rx.recv().unwrap().unwrap();
+    assert_eq!(l2.level, 2);
+    assert_eq!(l2.reclaimed_bytes, expected_reclaimed);
+    assert_eq!(l2.host_backup_bytes, 0);
+
+    // Recoverable wake OOM leaves worker healthy and sleeping, and retry succeeds.
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .unwrap();
+    let oom_err = reply_rx.recv().unwrap().unwrap_err();
+    assert!(matches!(oom_err, Error::Admission(AdmissionError::Capacity(_))));
+    assert!(health.load(Ordering::Acquire));
+    assert_eq!(worker.sleeping_level(), Some(crate::execution::SleepLevel::Level2));
+
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(&mut executor, AdminCommand::Wake(reply_tx))
+        .unwrap();
+    let woken = reply_rx.recv().unwrap().unwrap();
+    assert_eq!(woken.restored_bytes, expected_reclaimed);
+    assert_eq!(worker.sleeping_level(), None);
+    assert!(health.load(Ordering::Acquire));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
+    use super::super::{HttpState, ServingRuntime, admit_generation_with_wake};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Semaphore;
+
+    struct GateValidateSleep {
+        entered_tx: Mutex<mpsc::Sender<()>>,
+        release_rx: Mutex<mpsc::Receiver<()>>,
+        sleep_calls: AtomicUsize,
+    }
+    impl crate::execution::SleepController for GateValidateSleep {
+        fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+            let _ = self.entered_tx.lock().unwrap().send(());
+            let _ = self.release_rx.lock().unwrap().recv();
+            Ok(())
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            crate::execution::SleepStatus::default()
+        }
+        fn sleep(
+            &self,
+            _level: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(crate::execution::SleepOutcome::default())
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            Ok(crate::execution::WakeOutcome::default())
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, _rx) = mpsc::sync_channel(4);
+    let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mock = Arc::new(GateValidateSleep {
+        entered_tx: Mutex::new(entered_tx),
+        release_rx: Mutex::new(release_rx),
+        sleep_calls: AtomicUsize::new(0),
+    });
+    let model = Arc::new(ModelRuntime {
+        sender,
+        admin_tx,
+        kv_sender: mpsc::sync_channel(1).0,
+        kvlink_nvme_offload_dir: None,
+        #[cfg(feature = "runtime-core")]
+        lora_patcher: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        healthy: Arc::new(AtomicBool::new(true)),
+        sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
+        sleep_state: Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        sleep_transitioning: Arc::new(AtomicBool::new(false)),
+        config: Arc::new(fixture.config.clone()),
+        diffusion_catalog: None,
+        event_capacity: 64,
+        capacity: Arc::new(Semaphore::new(4)),
+        thread: Mutex::new(None),
+        shutdown: Mutex::new(None),
+        finished: Arc::new((Mutex::new(false), Condvar::new())),
+        metrics: fixture.metrics,
+        input_store: None,
+    });
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(
+            &fixture.config.contract,
+            &crate::model::testing::manifest(&fixture.config),
+        )
+        .unwrap(),
+    );
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let idle_timeout = Duration::from_millis(400);
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: ServingRuntime::Text {
+            model,
+            grammar: Some(Arc::new(grammar)),
+        },
+        capabilities,
+        frontend: Arc::new(fixture.frontend),
+        images: None,
+        frontend_slots: Arc::new(Semaphore::new(4)),
+        ingress_slots: Arc::new(Semaphore::new(4)),
+        max_body_bytes: 65536,
+        frontend_capacity: 4,
+        ingress_capacity: 4,
+        run: crate::server::run_id(),
+        ids: Default::default(),
+        api_key: None,
+        videos: None,
+        voice_store: None,
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: "test-model".into(),
+        started: Instant::now() - Duration::from_secs(5),
+        generated: Default::default(),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: AtomicBool::new(false),
+        sleep_on_idle: Some(idle_timeout),
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
+        wake_on_request: true,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: shutdown_tx.clone(),
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+    });
+
+    let loop_task = tokio::spawn(super::super::idle_sleep_loop(state.clone(), idle_timeout));
+
+    // 1. A request arriving during `validate_sleep` and still holding an ingress permit must
+    //    prevent admission pause and idle sleep.
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("idle_sleep_loop must enter validate_sleep");
+    let permit = admit_generation_with_wake(&state)
+        .await
+        .expect("request arriving during validate_sleep must be admitted");
+    release_tx.send(()).unwrap();
+    let admin = tokio::time::timeout(Duration::from_secs(1), state.admin_lock.lock())
+        .await
+        .expect("idle_sleep_loop must release admin_lock without draining active request");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.sleep_paused_admission.load(Ordering::Acquire));
+    assert!(matches!(admin_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(mock.sleep_calls.load(Ordering::Acquire), 0);
+    drop(permit);
+    // Reset activity timestamp so the next poll immediately enters `validate_sleep` for case 2.
+    state.last_activity_ms.store(0, Ordering::Release);
+    drop(admin);
+
+    // 2. A request arriving and completing during `validate_sleep` (leaving permits full but
+    //    refreshing `last_activity_ms`) must also prevent admission pause and idle sleep.
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("idle_sleep_loop must enter validate_sleep a second time");
+    let completed_permit = admit_generation_with_wake(&state)
+        .await
+        .expect("second request arriving during validate_sleep must be admitted");
+    drop(completed_permit);
+    release_tx.send(()).unwrap();
+    let admin = tokio::time::timeout(Duration::from_secs(1), state.admin_lock.lock())
+        .await
+        .expect("idle_sleep_loop must release admin_lock without sleeping after fresh activity");
+    assert!(*state.accepting.lock().unwrap());
+    assert!(!state.sleep_paused_admission.load(Ordering::Acquire));
+    assert!(matches!(admin_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    assert_eq!(mock.sleep_calls.load(Ordering::Acquire), 0);
+    drop(admin);
+
+    let _ = shutdown_tx.send(true);
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .expect("idle_sleep_loop must exit on shutdown")
+        .unwrap();
+}
+
+#[test]
+fn concurrent_burst_under_gate_contention_admits_restores_via_restore_wait_without_cost_rejection() {
+    use flare_selene::{
+        HostStore, InboundTicket, Layout, PageId, StateSlotId, StoreOutcome,
+        copier::{Direction, Job, PageCopier, Reply},
+        memory::MemoryStore,
+        slab::SlabPool,
+        testing::{Ids, checkpoint},
+    };
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct ContendedCopier {
+        layout: Layout,
+        pending: Vec<Job>,
+        hold_inbound: bool,
+        wall_elapsed: Duration,
+        active_elapsed: Duration,
+    }
+
+    impl PageCopier for ContendedCopier {
+        fn layout(&self) -> &Layout {
+            &self.layout
+        }
+        fn submit(&mut self, job: Job) -> flare_selene::Result<()> {
+            self.pending.push(job);
+            Ok(())
+        }
+        fn poll(&mut self, out: &mut Vec<Reply>) {
+            let mut remaining = Vec::new();
+            for job in self.pending.drain(..) {
+                if job.direction == Direction::In && self.hold_inbound {
+                    remaining.push(job);
+                    continue;
+                }
+                let bytes = job.pages.len() as u64 * self.layout.page_record_bytes
+                    + if job.row.is_some() {
+                        self.layout.row_record_bytes
+                    } else {
+                        0
+                    };
+                out.push(Reply {
+                    id: job.id,
+                    window: job.window,
+                    direction: job.direction,
+                    result: Ok(()),
+                    bytes,
+                    elapsed: self.wall_elapsed,
+                    active_elapsed: Some(self.active_elapsed),
+                });
+            }
+            self.pending = remaining;
+        }
+        fn in_flight(&self) -> usize {
+            self.pending.len()
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct BoundedMemoryStore {
+        inner: MemoryStore,
+        max_inbound: usize,
+    }
+
+    impl HostStore for BoundedMemoryStore {
+        fn lookup(
+            &mut self,
+            history: &dyn flare_selene::History,
+            resident: u64,
+            before: u64,
+        ) -> Option<flare_selene::HostHit> {
+            self.inner.lookup(history, resident, before)
+        }
+        fn store(
+            &mut self,
+            checkpoint: &flare_selene::PublishedCheckpoint,
+        ) -> flare_selene::Result<StoreOutcome> {
+            self.inner.store(checkpoint)
+        }
+        fn can_fetch(&self, _hit: &flare_selene::HostHit) -> bool {
+            self.inner.inbound_in_flight() < self.max_inbound
+        }
+        fn inbound_in_flight(&self) -> usize {
+            self.inner.inbound_in_flight()
+        }
+        fn reused(&mut self, key: crate::cache::PrefixKey) {
+            self.inner.reused(key);
+        }
+        fn fetch(
+            &mut self,
+            hit: flare_selene::HostHit,
+            ticket: InboundTicket,
+        ) -> flare_selene::Result<()> {
+            if !self.can_fetch(&hit) {
+                return Err("inbound slot limit reached".into());
+            }
+            self.inner.fetch(hit, ticket)
+        }
+        fn poll(
+            &mut self,
+            events: &mut Vec<flare_selene::StoreEvent>,
+        ) -> flare_selene::Result<()> {
+            self.inner.poll(events)
+        }
+        fn stats(&self) -> flare_selene::StoreStats {
+            self.inner.stats()
+        }
+        fn close(&mut self) -> flare_selene::Result<()> {
+            self.inner.close()
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.request_slots = 12;
+    fixture.config.limits.max_active = 12;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 24;
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    // 200 ms per 64-token chunk => 70-token prompt saves 400 ms prefill (worth_restore threshold = 200 ms).
+    set_measured_prefill_ns(&fixture, &mut worker, 200_000_000);
+
+    let geom = vec![flare_selene::testing::geometry(
+        64,
+        &[("kv", 64 << 10)],
+        64 << 10,
+    )];
+    let layout = Layout::new(&geom).unwrap();
+    let pool = SlabPool::new(layout.page_record_bytes, 128, 0).unwrap();
+    let copier = Arc::new(Mutex::new(ContendedCopier {
+        layout: layout.clone(),
+        pending: Vec::new(),
+        hold_inbound: false,
+        wall_elapsed: Duration::from_millis(500),
+        active_elapsed: Duration::from_micros(500),
+    }));
+    let mut mem = MemoryStore::new(fixture.config.identity, pool, copier.clone()).unwrap();
+
+    // Populate 12 distinct cached prompts in MemoryStore.
+    let mut ids = Ids::new();
+    let mut prompts = Vec::new();
+    let mut events = Vec::new();
+    for idx in 0..12u32 {
+        let mut tokens = vec![idx % 5; 70];
+        tokens[0] = idx % 5;
+        tokens[1] = (idx / 5) % 5;
+        tokens[2] = idx;
+        let mut hist = crate::cache::PrefixHistory::new(fixture.config.identity);
+        hist.append(&tokens, &[]).unwrap();
+        let cp = checkpoint(
+            &mut ids,
+            &hist,
+            70,
+            None,
+            vec![PageId(idx + 1)],
+            1,
+            StateSlotId(idx + 1),
+        );
+        assert_eq!(mem.store(&cp).unwrap(), StoreOutcome::Queued);
+        events.clear();
+        mem.poll(&mut events).unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [flare_selene::StoreEvent::Stored { result: Ok(_), .. }]
+        ));
+        prompts.push((tokens, hist, cp.key));
+    }
+
+    // Train MemoryStore with one contended restore (500 ms wall vs 500 us active):
+    // wall-clock transfer (500 ms) exceeds 0.5 * 400 ms prefill, while active transfer (500 us) is fast.
+    let warmup_hit = mem.lookup(&prompts[0].1, 0, u64::MAX).unwrap();
+    mem.fetch(
+        warmup_hit,
+        InboundTicket {
+            key: prompts[0].2,
+            pages: vec![PageId(50)],
+            slot: StateSlotId(20),
+        },
+    )
+    .unwrap();
+    events.clear();
+    mem.poll(&mut events).unwrap();
+    assert!(matches!(
+        events.as_slice(),
+        [flare_selene::StoreEvent::Fetched { result: Ok(_), .. }]
+    ));
+    let trained = mem.stats();
+    let sample = mem.lookup(&prompts[0].1, 0, u64::MAX).unwrap();
+    assert!(
+        !flare_selene::worth_restore(sample.bytes as f64 / trained.inbound_rate.max(1.0), 0.400),
+        "expected depressed wall-clock inbound_rate to exceed worth_restore threshold"
+    );
+    assert!(
+        flare_selene::worth_restore(sample.estimated_seconds, 0.400),
+        "expected active_inbound_rate pricing to remain affordable under gate contention"
+    );
+
+    // Hold inbound replies so the 12-request burst saturates max_inbound=4 and queues 8 waiters.
+    copier.lock().unwrap().hold_inbound = true;
+    worker.attach_store(Some(Box::new(BoundedMemoryStore {
+        inner: mem,
+        max_inbound: 4,
+    })));
+
+    let mut guards = Vec::new();
+    let mut incoming_burst = Vec::new();
+    for (tokens, _, _) in &prompts {
+        let (inc, guard) = fixture.incoming(tokens.clone(), 4);
+        incoming_burst.push(inc);
+        guards.push(guard);
+    }
+    sender.send(WorkerMessage::Text(incoming_burst)).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.pending.len(), 8);
+    assert!(
+        worker
+            .pending
+            .iter()
+            .all(|inc| matches!(inc.blocked, Some(AdmissionBlock::StoreInbound))),
+        "remaining 8 burst requests should defer via RestoreWait into StoreInbound"
+    );
+
+    // Drain all 3 waves of 4 restores.
+    for wave in 0..3 {
+        copier.lock().unwrap().hold_inbound = false;
+        assert!(worker.service_store().unwrap());
+        copier.lock().unwrap().hold_inbound = true;
+        if wave < 2 {
+            assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        }
+    }
+    assert!(worker.pending.is_empty());
+    // Cancel active handles so Incoming drops record their host_lookup_outcome metrics.
+    for slot in 0..worker.active.len() {
+        if let Some(entry) = worker.active[slot].take() {
+            worker.scheduler.cancel(entry.request).unwrap();
+        }
+    }
+    // Poll once more so metrics export the store's depressed wall-clock inbound_rate gauge.
+    let _ = worker.service_store().unwrap();
+
+    let rendered = fixture.metrics.render();
+    let metric_val = |name: &str| -> u64 {
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(name).and_then(|v| v.trim().parse::<u64>().ok()))
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        metric_val("flare_host_cache_lookup_outcomes_total{reason=\"cost_rejected\"} "),
+        0,
+        "burst under CopyEngineGate contention must have zero cost_rejected refusals:\n{rendered}"
+    );
+    assert_eq!(
+        metric_val("flare_host_cache_lookup_outcomes_total{reason=\"admitted\"} "),
+        12,
+        "all 12 burst requests should admit restores via RestoreWait:\n{rendered}"
+    );
+    let wall_gauge = metric_val("flare_host_cache_inbound_bytes_per_second ");
+    assert!(
+        wall_gauge > 0 && (wall_gauge as f64) < trained.active_inbound_rate / 100.0,
+        "inbound_bytes_per_second gauge ({wall_gauge}) must continue reporting wall-clock contention"
+    );
+}
+
+#[test]
+fn gdsf_host_restore_hint_uses_active_inbound_rate_under_contention() {
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    // Wall-clock rate crashed to 1 MiB/s under CopyEngineGate contention while active DMA is 10 GiB/s.
+    store.inbound_rate = 1_000_000.0;
+    store.active_inbound_rate = 10_000_000_000.0;
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+
+    let (incoming, _guard) = fixture.incoming(vec![0; 70], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut seq = 0u64;
+    for _ in 0..8 {
+        let step = worker.plan().unwrap().0.expect("step must plan");
+        seq += 1;
+        worker.reserve_and_pack(&step, Fence(seq)).unwrap();
+        let token = matches!(step.kind, GraphKind::Decode | GraphKind::Resume).then_some(7);
+        let frame = completion(&worker, &step, seq, token);
+        worker.complete(step.kind, frame).unwrap();
+        worker.service_store().unwrap();
+        if !fake_store(&mut worker).stored.is_empty() {
+            break;
+        }
+    }
+    let stored = fake_store(&mut worker)
+        .stored
+        .pop()
+        .expect("expected checkpoint to publish for copy-out");
+    // 100_000_000-byte checkpoint: at 10e9 B/s active -> ~12 ms hint (2 ms + 10 ms);
+    // at 1e6 B/s wall -> ~100 s.
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Stored {
+            checkpoint: stored.id,
+            key: stored.key,
+            result: Ok(100_000_000),
+        });
+    worker.service_store().unwrap();
+
+    let hint_ns = worker
+        .scheduler
+        .cache()
+        .checkpoint(stored.id)
+        .unwrap()
+        .host_restore_ns()
+        .expect("stored checkpoint should carry host_restore_ns hint");
+    assert!(
+        hint_ns < 50_000_000,
+        "GDSF host_restore_ns hint ({hint_ns} ns) should use active_inbound_rate (~12 ms), not contended wall rate (~100 s)"
+    );
+
+    // If active_inbound_rate is unset (0.0), estimate_restore_ns falls back directly to
+    // INITIAL_STAGED_DISK_RATE (3e9 B/s -> ~35.3 ms) rather than wall-clock inbound_rate (~100 s).
+    fake_store(&mut worker).active_inbound_rate = 0.0;
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Stored {
+            checkpoint: stored.id,
+            key: stored.key,
+            result: Ok(100_000_000),
+        });
+    worker.service_store().unwrap();
+
+    let fallback_hint_ns = worker
+        .scheduler
+        .cache()
+        .checkpoint(stored.id)
+        .unwrap()
+        .host_restore_ns()
+        .expect("stored checkpoint should retain host_restore_ns hint on active-rate fallback");
+    assert!(
+        fallback_hint_ns > 20_000_000 && fallback_hint_ns < 60_000_000,
+        "unset active_inbound_rate should fall back to INITIAL_STAGED_DISK_RATE (~35 ms), not wall inbound_rate (~100 s), got {fallback_hint_ns} ns"
+    );
+}
+
+
+struct ControlledWakeMock {
+    wake_calls: std::sync::atomic::AtomicUsize,
+    sleep_calls: std::sync::atomic::AtomicUsize,
+    entered_tx: std::sync::mpsc::SyncSender<()>,
+    release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+    sleep_gate: Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
+    fail_next_sleep: Mutex<Option<String>>,
+    fail_next_wake: Mutex<Option<String>>,
+    state: Mutex<crate::execution::SleepStatus>,
+}
+
+impl crate::execution::SleepController for ControlledWakeMock {
+    fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+        Ok(())
+    }
+
+    fn status(&self) -> crate::execution::SleepStatus {
+        *self.state.lock().unwrap()
+    }
+
+    fn sleep(
+        &self,
+        level: crate::execution::SleepLevel,
+    ) -> Result<crate::execution::SleepOutcome> {
+        self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+        if let Some((entered_tx, release_rx)) = self.sleep_gate.lock().unwrap().as_ref() {
+            let _ = entered_tx.try_send(());
+            let _ = release_rx.recv();
+        }
+        if let Some(message) = self.fail_next_sleep.lock().unwrap().clone() {
+            return Err(Error::admission(AdmissionError::Capacity, message));
+        }
+        let mut status = self.state.lock().unwrap();
+        status.is_sleeping = true;
+        status.level = Some(level.as_u8());
+        status.reclaimed_bytes = 4u64 << 30;
+        Ok(crate::execution::SleepOutcome {
+            level: level.as_u8(),
+            reclaimed_bytes: 4u64 << 30,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+        })
+    }
+
+    fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+        self.wake_calls.fetch_add(1, Ordering::AcqRel);
+        let _ = self.entered_tx.try_send(());
+        let _ = self.release_rx.lock().unwrap().recv();
+        if let Some(message) = self.fail_next_wake.lock().unwrap().clone() {
+            return Err(Error::admission(AdmissionError::Capacity, message));
+        }
+        let mut status = self.state.lock().unwrap();
+        if !status.is_sleeping {
+            return Ok(crate::execution::WakeOutcome { restored_bytes: 0 });
+        }
+        *status = crate::execution::SleepStatus::default();
+        Ok(crate::execution::WakeOutcome {
+            restored_bytes: 4u64 << 30,
+        })
+    }
+}
+
+struct ControlledWakeHarness {
+    state: Arc<super::super::HttpState>,
+    model: Arc<ModelRuntime>,
+    mock: Arc<ControlledWakeMock>,
+    entered_rx: std::sync::mpsc::Receiver<()>,
+    release_tx: std::sync::mpsc::SyncSender<()>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    addr: std::net::SocketAddr,
+    serving: tokio::task::JoinHandle<()>,
+    worker_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ControlledWakeHarness {
+    async fn start(wake_on_request: bool) -> Self {
+        use super::super::{HttpState, ServingRuntime};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+        use tokio::sync::Semaphore;
+
+        let fixture = Fixture::new();
+        let (sender, _receiver) = mpsc::sync_channel(4);
+        let (admin_tx, admin_rx) = mpsc::sync_channel(4);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(8);
+        let (release_tx, release_rx) = mpsc::sync_channel(8);
+        let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
+            Arc::new(Mutex::new(None));
+        let sleep_state = Arc::new(Mutex::new(crate::execution::SleepStatus::default()));
+        let mock = Arc::new(ControlledWakeMock {
+            wake_calls: AtomicUsize::new(0),
+            sleep_calls: AtomicUsize::new(0),
+            entered_tx,
+            release_rx: Mutex::new(release_rx),
+            sleep_gate: Mutex::new(None),
+            fail_next_sleep: Mutex::new(None),
+            fail_next_wake: Mutex::new(None),
+            state: Mutex::new(crate::execution::SleepStatus::default()),
+        });
+        let controller_for_worker: Arc<dyn crate::execution::SleepController> = mock.clone();
+        let state_for_worker = sleep_state.clone();
+        let worker_handle = std::thread::spawn(move || {
+            while let Ok(command) = admin_rx.recv() {
+                match command {
+                    AdminCommand::CacheReset(reply) => {
+                        let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
+                    }
+                    AdminCommand::Sleep {
+                        level,
+                        timeout: _,
+                        reply,
+                    } => {
+                        let result = controller_for_worker.sleep(level).map(|outcome| {
+                            let status = controller_for_worker.status();
+                            *state_for_worker.lock().unwrap() = status;
+                            SleepReport {
+                                level: outcome.level,
+                                reclaimed_bytes: outcome.reclaimed_bytes,
+                                kept_mapped_bytes: outcome.kept_mapped_bytes,
+                                host_backup_bytes: outcome.host_backup_bytes,
+                                evicted_checkpoints: 0,
+                                evicted_pages: 0,
+                            }
+                        });
+                        let _ = reply.send(result);
+                    }
+                    AdminCommand::Wake(reply) => {
+                        let result = controller_for_worker.wake().map(|outcome| {
+                            let status = controller_for_worker.status();
+                            *state_for_worker.lock().unwrap() = status;
+                            WakeReport {
+                                restored_bytes: outcome.restored_bytes,
+                            }
+                        });
+                        let _ = reply.send(result);
+                    }
+                }
+            }
+        });
+
+        let grammar = crate::grammar::GrammarCompiler::new(
+            fixture.frontend.tokenizer(),
+            fixture.config.contract.vocabulary,
+            &fixture.config.eos_token_ids,
+            &[],
+        )
+        .unwrap();
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(
+                &fixture.config.contract,
+                &crate::model::testing::manifest(&fixture.config),
+            )
+            .unwrap(),
+        );
+        let model = Arc::new(ModelRuntime {
+            sender,
+            admin_tx,
+            kv_sender: mpsc::sync_channel(1).0,
+            kvlink_nvme_offload_dir: None,
+            #[cfg(feature = "runtime-core")]
+            lora_patcher: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            healthy: Arc::new(AtomicBool::new(true)),
+            sleep_controller,
+            sleep_state,
+            sleep_transitioning: Arc::new(AtomicBool::new(false)),
+            config: Arc::new(fixture.config),
+            diffusion_catalog: None,
+            event_capacity: 64,
+            capacity: Arc::new(Semaphore::new(4)),
+            thread: Mutex::new(None),
+            shutdown: Mutex::new(None),
+            finished: Arc::new((Mutex::new(false), Condvar::new())),
+            metrics: fixture.metrics,
+            input_store: None,
+        });
+        model.attach_sleep_controller(mock.clone());
+
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Text {
+                model: model.clone(),
+                grammar: Some(Arc::new(grammar)),
+            },
+            capabilities,
+            frontend: Arc::new(fixture.frontend),
+            images: None,
+            frontend_slots: Arc::new(Semaphore::new(4)),
+            ingress_slots: Arc::new(Semaphore::new(4)),
+            max_body_bytes: 65536,
+            frontend_capacity: 4,
+            ingress_capacity: 4,
+            run: crate::server::run_id(),
+            ids: Default::default(),
+            api_key: None,
+            videos: None,
+            voice_store: None,
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: "test-model".into(),
+            started: Instant::now(),
+            generated: Default::default(),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: shutdown_tx.clone(),
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+        });
+
+        let router = super::super::router(state.clone(), &[], 65536);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Self {
+            state,
+            model,
+            mock,
+            entered_rx,
+            release_tx,
+            shutdown_tx,
+            addr,
+            serving,
+            worker_handle: Some(worker_handle),
+        }
+    }
+
+    async fn send(&self, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let (head, body_part) = text.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(body_part).unwrap_or(serde_json::Value::Null);
+        (code, json)
+    }
+
+    async fn send_without_reading(&self, method: &str, path: &str, body: &str) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.serving.abort();
+        let _ = self.serving.await;
+        drop(self.state);
+        drop(self.model);
+        drop(self.release_tx);
+        if let Some(worker) = self.worker_handle.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_on_request_client_disconnect_mid_wake_restores_admission() {
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    let (sleep_code, sleep_body) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200, "{sleep_body}");
+    assert!(harness.model.sleep_status().is_sleeping);
+
+    // Trigger auto-wake and disconnect the initiating TCP client while native wake is in flight.
+    let initiating_stream = harness
+        .send_without_reading("POST", "/v1/chat/completions", req_body)
+        .await;
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("initiating request must enter native wake_up()");
+
+    drop(initiating_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // The detached wake task must retain admin_lock until native wake completes.
+    assert!(
+        harness.state.admin_lock.try_lock().is_err(),
+        "admin_lock must remain held while detached native wake is still running"
+    );
+
+    // Release native wake and wait for it to finish.
+    harness.release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (harness.model.sleep_status().is_sleeping
+        || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!harness.model.sleep_status().is_sleeping);
+    assert!(harness.state.admin_lock.try_lock().is_ok());
+
+    let (health_code, _) = harness.send("GET", "/health", "").await;
+    assert_eq!(health_code, 200);
+    let (status_code, status_body) = harness.send("GET", "/v1/sleep", "").await;
+    assert_eq!(status_code, 200);
+    assert_eq!(status_body["is_sleeping"], false);
+
+    // Subsequent inference request must pass admission instead of wedging with 503 "HTTP admission is paused".
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    let (next_code, next_body) = harness
+        .send("POST", "/v1/chat/completions", req_body)
+        .await;
+    // Empty messages passes admit_http and fails request validation with 400 (whereas wedged admission returns 503).
+    assert_eq!(
+        next_code, 400,
+        "subsequent request after mid-wake client disconnect must pass admission into validation, got {next_code}: {next_body}"
+    );
+    let permit = super::super::admit_generation(&harness.state)
+        .expect("admit_generation must grant an ingress permit after mid-wake disconnect");
+    drop(permit);
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 1);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_on_request_initiator_disconnect_preserves_waiter_and_coalesces_failure() {
+    use std::time::Duration;
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    // Part A: Initiator disconnects while a second caller is waiting; waiter succeeds on single wake.
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+
+    let initiator = harness
+        .send_without_reading("POST", "/v1/chat/completions", req_body)
+        .await;
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("initiator must enter native wake_up()");
+
+    let addr = harness.addr;
+    let waiter = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+            req_body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let (head, body_part) = text.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, body_part.to_owned())
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(initiator);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    harness.release_tx.send(()).unwrap();
+
+    let (waiter_code, waiter_body) = waiter.await.unwrap();
+    // Empty messages passes admit_http and fails validation with 400 rather than 503.
+    assert_eq!(
+        waiter_code, 400,
+        "coalesced waiter must pass admission when initiator disconnects mid-wake: {waiter_body}"
+    );
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 1);
+
+    // Part B: Failing wake delivers shared failure to all concurrent waiters without retrying.
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+    *harness.mock.fail_next_wake.lock().unwrap() =
+        Some("simulated CUDA OOM during wake".to_owned());
+
+    let state_a = harness.state.clone();
+    let state_b = harness.state.clone();
+    let state_c = harness.state.clone();
+    let caller_a = tokio::spawn(async move { super::super::admit_generation_with_wake(&state_a).await });
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("caller_a must enter failing wake_up()");
+
+    let caller_b = tokio::spawn(async move { super::super::admit_generation_with_wake(&state_b).await });
+    let caller_c = tokio::spawn(async move { super::super::admit_generation_with_wake(&state_c).await });
+    // Ensure caller_b and caller_c have both attached to the shared in-flight wake receiver.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Cancel the initiator mid-failing-wake too.
+    caller_a.abort();
+    let _ = caller_a.await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    harness.release_tx.send(()).unwrap();
+    let res_b = caller_b.await.unwrap();
+    let res_c = caller_c.await.unwrap();
+
+    let err_b = res_b.expect_err("caller_b must receive shared wake failure");
+    let err_c = res_c.expect_err("caller_c must receive shared wake failure");
+    assert_eq!(err_b.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_c.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(err_b.1.contains("simulated CUDA OOM during wake"), "{err_b:?}");
+    assert!(err_c.1.contains("simulated CUDA OOM during wake"), "{err_c:?}");
+    assert_eq!(
+        harness.mock.wake_calls.load(Ordering::Acquire),
+        2,
+        "concurrent waiters must share the failed wake outcome instead of triggering duplicate wakes"
+    );
+    assert!(harness.model.sleep_status().is_sleeping);
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // After the transient failure clears, a subsequent arrival starts a fresh wake and succeeds.
+    *harness.mock.fail_next_wake.lock().unwrap() = None;
+    let state_d = harness.state.clone();
+    let caller_d = tokio::spawn(async move { super::super::admit_generation_with_wake(&state_d).await });
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("fresh post-failure request must initiate a new wake");
+    harness.release_tx.send(()).unwrap();
+    let permit_d = caller_d
+        .await
+        .unwrap()
+        .expect("post-failure retry after OOM clears must succeed");
+    drop(permit_d);
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 3);
+    assert!(!harness.model.sleep_status().is_sleeping);
+
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_on_request_respects_operator_pause_and_shutdown_during_inflight_wake() {
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    // Part A: Explicit operator pause during an in-flight auto-wake must NOT be overridden.
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+
+    let initiator = harness
+        .send_without_reading("POST", "/v1/chat/completions", req_body)
+        .await;
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("initiator must enter wake_up()");
+
+    {
+        let mut accepting = harness.state.accepting.lock().unwrap();
+        harness
+            .state
+            .sleep_paused_admission
+            .store(false, Ordering::Release);
+        *accepting = false;
+    }
+    drop(initiator);
+    harness.release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while harness.model.sleep_status().is_sleeping && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!harness.model.sleep_status().is_sleeping);
+    let (paused_code, paused_body) = harness
+        .send("POST", "/v1/chat/completions", req_body)
+        .await;
+    assert_eq!(paused_code, 503, "{paused_body}");
+    assert!(
+        paused_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("paused"),
+        "{paused_body}"
+    );
+
+    // Part B: Explicit operator pause while auto-wake is queued on admin_lock must skip wake_up().
+    *harness.state.accepting.lock().unwrap() = true;
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+    let wake_calls_before = harness.mock.wake_calls.load(Ordering::Acquire);
+    let admin_hold = harness.state.admin_lock.clone().lock_owned().await;
+    let state_queued = harness.state.clone();
+    let queued =
+        tokio::spawn(async move { super::super::admit_generation_with_wake(&state_queued).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    {
+        let mut accepting = harness.state.accepting.lock().unwrap();
+        harness
+            .state
+            .sleep_paused_admission
+            .store(false, Ordering::Release);
+        *accepting = false;
+    }
+    drop(admin_hold);
+    let queued_err = tokio::time::timeout(Duration::from_secs(2), queued)
+        .await
+        .expect("queued auto-wake must finish after admin_lock release")
+        .unwrap()
+        .expect_err("explicit operator pause before wake_up() must reject with 503");
+    assert_eq!(queued_err.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(queued_err.1.contains("paused"), "{queued_err:?}");
+    assert_eq!(
+        harness.mock.wake_calls.load(Ordering::Acquire),
+        wake_calls_before,
+        "operator pause while waiting on admin_lock must prevent native wake_up()"
+    );
+
+    // Part C: Re-arm sleep_paused_admission and verify shutdown unblocks waiters immediately.
+    harness
+        .state
+        .sleep_paused_admission
+        .store(true, Ordering::Release);
+
+    let state_waiter = harness.state.clone();
+    let waiter =
+        tokio::spawn(async move { super::super::admit_generation_with_wake(&state_waiter).await });
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("waiter must enter wake_up()");
+
+    let _ = harness.shutdown_tx.send(true);
+    let err = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("shutdown must unblock waiter without waiting on blocked wake")
+        .unwrap()
+        .expect_err("waiter must return 503 on shutdown");
+    assert_eq!(err.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert!(err.1.contains("unavailable"), "{err:?}");
+
+    // Unblock the mock wake thread so worker thread joins cleanly.
+    let _ = harness.release_tx.send(());
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_wake_up_client_disconnect_mid_wake_restores_admission() {
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(false).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    let (sleep_code, _) = harness.send("POST", "/v1/sleep", r#"{"level":1}"#).await;
+    assert_eq!(sleep_code, 200);
+    assert!(harness.model.sleep_status().is_sleeping);
+
+    let wake_stream = harness.send_without_reading("POST", "/v1/wake_up", "{}").await;
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("POST /v1/wake_up must enter native wake_up()");
+
+    drop(wake_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        harness.state.admin_lock.try_lock().is_err(),
+        "admin_lock must remain held while detached manual wake is still running"
+    );
+
+    harness.release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (harness.model.sleep_status().is_sleeping
+        || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!harness.model.sleep_status().is_sleeping);
+
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    let (next_code, next_body) = harness
+        .send("POST", "/v1/chat/completions", req_body)
+        .await;
+    assert_eq!(
+        next_code, 400,
+        "subsequent request after mid-POST /v1/wake_up disconnect must pass admission into validation, got {next_code}: {next_body}"
+    );
+    let permit = super::super::admit_generation(&harness.state)
+        .expect("admit_generation must grant an ingress permit after mid-POST /v1/wake_up disconnect");
+    drop(permit);
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 1);
+
+    harness.shutdown().await;
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sleep_handler_client_disconnect_mid_drain_and_mid_sleep_preserve_admission() {
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let req_body = r#"{"model":"test-model","messages":[]}"#;
+
+    // Part A: Client disconnects while POST /v1/sleep is waiting on ingress drain.
+    // Admission must immediately roll back to accepting without wedging.
+    let active_permit = harness.state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let drain_sleep_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1,"timeout_seconds":30}"#)
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while *harness.state.accepting.lock().unwrap() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!*harness.state.accepting.lock().unwrap());
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    drop(drain_sleep_stream);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!*harness.state.accepting.lock().unwrap()
+        || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    assert!(!harness.model.sleep_status().is_sleeping);
+    assert_eq!(harness.mock.sleep_calls.load(Ordering::Acquire), 0);
+    drop(active_permit);
+
+    // Part B: Client disconnects mid-native-sleep while a --wake-on-request caller arrives.
+    // Detached sleep_handler must keep admin_lock held until native sleep completes so the
+    // arriving request queues cleanly and wakes the server afterwards without corrupting admission.
+    let (sleep_entered_tx, sleep_entered_rx) = std::sync::mpsc::sync_channel(4);
+    let (sleep_release_tx, sleep_release_rx) = std::sync::mpsc::sync_channel(4);
+    *harness.mock.sleep_gate.lock().unwrap() = Some((sleep_entered_tx, sleep_release_rx));
+
+    let sleep_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1}"#)
+        .await;
+    sleep_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("POST /v1/sleep must enter native sleep()");
+    drop(sleep_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        harness.state.admin_lock.try_lock().is_err(),
+        "admin_lock must remain held while detached native sleep is in flight"
+    );
+
+    // Concurrent auto-wake arrival must wait behind the detached sleep instead of restoring early.
+    let wake_state = harness.state.clone();
+    let wake_waiter =
+        tokio::spawn(async move { super::super::admit_generation_with_wake(&wake_state).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !*harness.state.accepting.lock().unwrap(),
+        "concurrent auto-wake must not reopen accepting while native sleep is in flight"
+    );
+    assert!(
+        harness.state.sleep_paused_admission.load(Ordering::Acquire),
+        "sleep_paused_admission must not be erased while native sleep is in flight"
+    );
+    assert_eq!(harness.mock.wake_calls.load(Ordering::Acquire), 0);
+
+    // Finish native sleep -> queued auto-wake now enters native wake_up() and restores admission.
+    sleep_release_tx.send(()).unwrap();
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("queued auto-wake must enter native wake_up() after detached sleep finishes");
+    harness.release_tx.send(()).unwrap();
+    let permit = tokio::time::timeout(Duration::from_secs(3), wake_waiter)
+        .await
+        .expect("queued auto-wake must complete")
+        .unwrap()
+        .expect("queued auto-wake must obtain ingress permit");
+    drop(permit);
+    assert!(!harness.model.sleep_status().is_sleeping);
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Part C: Client disconnects mid-native-sleep and native sleep fails; detached task must
+    // still restore sleep-paused admission so subsequent requests are not wedged with 503.
+    *harness.mock.fail_next_sleep.lock().unwrap() = Some("simulated sleep failure".to_owned());
+    let failing_sleep_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1}"#)
+        .await;
+    sleep_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("failing POST /v1/sleep must enter native sleep()");
+    drop(failing_sleep_stream);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    sleep_release_tx.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!*harness.state.accepting.lock().unwrap()
+        || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    assert!(!harness.model.sleep_status().is_sleeping);
+    let (code, body) = harness
+        .send("POST", "/v1/chat/completions", req_body)
+        .await;
+    assert_eq!(
+        code, 400,
+        "subsequent request after failed detached sleep must pass admission, got {code}: {body}"
+    );
+
+    *harness.mock.sleep_gate.lock().unwrap() = None;
+    drop(sleep_release_tx);
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restore_sleep_paused_admission_preserves_flag_while_sleep_transitioning() {
+    let harness = ControlledWakeHarness::start(true).await;
+    {
+        let mut accepting = harness.state.accepting.lock().unwrap();
+        *accepting = false;
+        harness
+            .state
+            .sleep_paused_admission
+            .store(true, Ordering::Release);
+    }
+    harness
+        .model
+        .sleep_transitioning
+        .store(true, Ordering::Release);
+
+    super::super::restore_sleep_paused_admission(&harness.state);
+    assert!(
+        !*harness.state.accepting.lock().unwrap(),
+        "accepting must remain false while sleep_transitioning is true"
+    );
+    assert!(
+        harness.state.sleep_paused_admission.load(Ordering::Acquire),
+        "sleep_paused_admission must not be cleared while sleep_transitioning is true"
+    );
+
+    harness
+        .model
+        .sleep_transitioning
+        .store(false, Ordering::Release);
+    super::super::restore_sleep_paused_admission(&harness.state);
+    assert!(*harness.state.accepting.lock().unwrap());
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_sampling_clamps_record_only_after_admission_and_once_per_request() {
+    use super::super::http;
+    use axum::{Extension, extract::State, http::StatusCode};
+
+    let clamp_counts = |state: &Arc<super::super::HttpState>| -> Vec<u64> {
+        let (model, _) = state.text_runtime().unwrap();
+        let rendered = model.metrics().render();
+        [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+        ]
+        .into_iter()
+        .map(|name| {
+            let prefix = format!(
+                "flare_sampling_parameter_clamped_total{{parameter=\"{name}\"}} "
+            );
+            rendered
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("missing metric {prefix} in:\n{rendered}"))
+                .parse::<u64>()
+                .unwrap()
+        })
+        .collect()
+    };
+
+    // 1. Post-preparation generate_for_output rejection (worker unavailable -> HTTP 503)
+    // must NOT increment flare_sampling_parameter_clamped_total.
+    {
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(Fixture::new(), sender, None, &[]);
+        drop(receiver);
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let body = serde_json::json!({
+            "model": "qwen-worker-phases",
+            "prompt": "a",
+            "max_tokens": 2,
+            "stream": false,
+            "temperature": 0.0,
+            "top_k": 1,
+        });
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let resp = http::generate(State(state.clone()), Extension(ingress), req).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+    }
+
+    // 2. Post-preparation await_admission rejection (non-streaming capacity -> HTTP 503)
+    // must NOT increment flare_sampling_parameter_clamped_total.
+    {
+        let (response, incoming, state) = http_generation_request_observed(
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "stream": false,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+            &[],
+        )
+        .await;
+        incoming[0].reject_admission(Error::admission(AdmissionError::Capacity, "full"));
+        let resp = response.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+    }
+
+    // 3. Admitted multi-choice request (n = 2) records each clamped parameter ONCE,
+    // and zero-limit completions (max_tokens: 0) leave counters unchanged.
+    {
+        let (response, incoming, state) = http_generation_request_observed(
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "n": 2,
+                "stream": false,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+            &[],
+        )
+        .await;
+        for req in &incoming {
+            req.notify_admission(Ok(()));
+            req.observe_token(1, 0);
+            req.emit_token(1);
+            req.emit(GenerationEvent::Finished {
+                prompt_tokens: req.prompt.tokens.len(),
+                generated_tokens: 1,
+                reused_prompt_tokens: 0,
+                reason: "length",
+                stop_sequence: None,
+                termination: crate::output::Termination::OutputLimit,
+            });
+        }
+        let resp = response.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0]);
+
+        // Follow-up zero-limit completion on the same server leaves counters untouched.
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let zero_body = serde_json::json!({
+            "model": "qwen-worker-phases",
+            "prompt": "a",
+            "max_tokens": 0,
+            "stream": false,
+            "temperature": 0.0,
+            "top_k": 1,
+        });
+        let zero_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(zero_body.to_string()))
+            .unwrap();
+        let zero_resp = http::generate(State(state.clone()), Extension(ingress), zero_req).await;
+        assert_eq!(zero_resp.status(), StatusCode::OK);
+        assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0]);
+    }
+
+    // 4. Streaming SSE (Completions and Chat) post-enqueue reject_admission must NOT
+    // increment flare_sampling_parameter_clamped_total even though HTTP 200 headers
+    // were sent before worker admission.
+    for (path, body) in [
+        (
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+        ),
+    ] {
+        let (response, incoming, state) =
+            http_generation_request_observed(path, body, &[]).await;
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+        incoming[0].reject_admission(Error::admission(AdmissionError::Capacity, "full"));
+        let _ = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        assert_eq!(clamp_counts(&state), vec![0; 7], "path={path}");
+    }
+
+    // 5. Streaming SSE pre-admission client disconnect leaves counters at zero.
+    {
+        let (response, _incoming, state) = http_generation_request_observed(
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+            &[],
+        )
+        .await;
+        let resp = response.await.unwrap();
+        drop(resp);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+    }
+
+    // 6. Admitted streaming SSE (multi-choice Completions n=2 and Chat) records
+    // each clamped parameter ONCE upon admission.
+    for (path, body) in [
+        (
+            "/v1/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "prompt": "a",
+                "max_tokens": 2,
+                "n": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "qwen-worker-phases",
+                "messages": [{"role": "user", "content": "a"}],
+                "max_tokens": 2,
+                "stream": true,
+                "temperature": 0.0,
+                "top_k": 1,
+            }),
+        ),
+    ] {
+        let (response, incoming, state) =
+            http_generation_request_observed(path, body, &[]).await;
+        let resp = response.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(clamp_counts(&state), vec![0; 7]);
+        for req in &incoming {
+            req.notify_admission(Ok(()));
+            req.observe_token(1, 0);
+            req.emit_token(1);
+            req.emit(GenerationEvent::Finished {
+                prompt_tokens: req.prompt.tokens.len(),
+                generated_tokens: 1,
+                reused_prompt_tokens: 0,
+                reason: "length",
+                stop_sequence: None,
+                termination: crate::output::Termination::OutputLimit,
+            });
+        }
+        let _ = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        assert_eq!(clamp_counts(&state), vec![1, 0, 1, 0, 0, 0, 0], "path={path}");
+    }
+}
+
+#[tokio::test]
+async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logprobs() {
+    use axum::{Extension, extract::State};
+    use serde_json::{Value, json};
+
+    // 1. Buffered Chat n = 3 with seed advancement, token observation, and sibling reuse.
+    let (response, incoming) = http_generation_request(
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "max_tokens": 4,
+            "n": 3,
+            "seed": 42,
+            "stream": false,
+            "return_token_ids": true,
+            "return_token_timestamps": true,
+        }),
+    )
+    .await;
+    assert_eq!(incoming.len(), 3);
+    let prompt_tokens = incoming[0].prompt.tokens.clone();
+    assert!(prompt_tokens.len() >= 2);
+    for (i, item) in incoming.iter().enumerate() {
+        assert_eq!(item.prompt.tokens, prompt_tokens);
+        assert_eq!(item.prompt.sampling.seed, 42 + i as u64);
+        assert!(!item.prompt.prompt_logprobs);
+        item.notify_admission(Ok(()));
+    }
+    let choice_tokens = [[1u32, 2], [2, 3], [3, 1]];
+    for (i, tokens) in choice_tokens.iter().enumerate() {
+        // Choice 0 was cold (0 cached); siblings 1 and 2 reused all prompt tokens.
+        let reused = if i == 0 { 0 } else { prompt_tokens.len() as u64 };
+        for &tok in tokens {
+            incoming[i].observe_token(tok, reused);
+            incoming[i].emit_token(tok);
+        }
+        incoming[i].emit_finished(GenerationEvent::Finished {
+            prompt_tokens: prompt_tokens.len(),
+            generated_tokens: tokens.len() as u32,
+            reused_prompt_tokens: reused,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        });
+    }
+    drop(incoming);
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["prompt_token_ids"], json!(prompt_tokens));
+    assert_eq!(body["reused_prompt_tokens"], 0);
+    assert_eq!(body["performance"]["reused_prompt_tokens"], 0);
+    assert!(body.get("timings").is_none());
+    assert_eq!(body["usage"]["prompt_tokens"], prompt_tokens.len());
+    assert_eq!(body["usage"]["completion_tokens"], 6);
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+    let choices = body["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 3);
+    for (i, (expected_text, expected_ids)) in
+        [("bc", [1u32, 2]), ("cd", [2, 3]), ("db", [3, 1])].iter().enumerate()
+    {
+        assert_eq!(choices[i]["index"], i);
+        assert_eq!(choices[i]["message"]["content"], *expected_text);
+        assert_eq!(choices[i]["finish_reason"], "stop");
+        assert_eq!(choices[i]["token_ids"], json!(expected_ids));
+        assert_eq!(
+            choices[i]["token_timestamps_ns"].as_array().unwrap().len(),
+            expected_ids.len()
+        );
+    }
+
+    // 2. Streaming Chat n = 2 with per-choice role headers, observed chunks, and continuous usage.
+    let (response, incoming) = http_generation_request(
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "max_tokens": 4,
+            "n": 2,
+            "stream": true,
+            "return_token_ids": true,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+        }),
+    )
+    .await;
+    assert_eq!(incoming.len(), 2);
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    for item in &incoming {
+        item.notify_admission(Ok(()));
+    }
+    let prompt_len = incoming[0].prompt.tokens.len();
+    incoming[0].observe_token(1, 0);
+    incoming[0].emit_token(1);
+    incoming[1].observe_token(2, prompt_len as u64);
+    incoming[1].emit_token(2);
+    incoming[0].emit_finished(GenerationEvent::Finished {
+        prompt_tokens: prompt_len,
+        generated_tokens: 1,
+        reused_prompt_tokens: 0,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    });
+    incoming[1].emit_finished(GenerationEvent::Finished {
+        prompt_tokens: prompt_len,
+        generated_tokens: 1,
+        reused_prompt_tokens: prompt_len as u64,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::Eos,
+    });
+    drop(incoming);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|line| *line != "[DONE]")
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["choices"][0]["index"], 0);
+    assert_eq!(
+        events[0]["choices"][0]["delta"],
+        json!({"role": "assistant", "content": ""})
+    );
+    assert_eq!(events[0]["prompt_token_ids"], json!(prompt_tokens));
+    let choice1_first_pos = events
+        .iter()
+        .position(|e| e["choices"].as_array().is_some_and(|c| !c.is_empty() && c[0]["index"] == 1))
+        .expect("choice 1 must emit SSE chunks");
+    assert_eq!(
+        events[choice1_first_pos]["choices"][0]["delta"],
+        json!({"role": "assistant", "content": ""}),
+        "choice 1 must emit its role header before content or observed chunks"
+    );
+    let observed_by_choice: Vec<(u64, u64)> = events
+        .iter()
+        .filter_map(|e| {
+            let c = e["choices"].as_array()?.first()?;
+            let id = c.get("token_ids")?.as_array()?.first()?.as_u64()?;
+            Some((c["index"].as_u64()?, id))
+        })
+        .collect();
+    assert_eq!(observed_by_choice, vec![(0, 1), (1, 2)]);
+    let finish_events: Vec<&Value> = events
+        .iter()
+        .filter(|e| {
+            e["choices"]
+                .as_array()
+                .and_then(|c| c.first())
+                .is_some_and(|c| c["finish_reason"].is_string())
+        })
+        .collect();
+    assert_eq!(finish_events.len(), 2);
+    assert!(
+        finish_events[0].get("reused_prompt_tokens").is_none(),
+        "intermediate choice finish must not attach terminal observation"
+    );
+    assert_eq!(finish_events[1]["reused_prompt_tokens"], 0);
+    let usage_chunk = events.last().unwrap();
+    assert_eq!(usage_chunk["choices"], json!([]));
+    assert_eq!(usage_chunk["usage"]["prompt_tokens"], prompt_len);
+    assert_eq!(usage_chunk["usage"]["completion_tokens"], 2);
+    assert_eq!(usage_chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+
+    // 3. Streaming Chat n = 2 pre-first-token failure emits no role chunks and cancels choice 1.
+    let (response, incoming) = http_generation_request(
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "max_tokens": 4,
+            "n": 2,
+            "stream": true,
+        }),
+    )
+    .await;
+    assert_eq!(incoming.len(), 2);
+    let c1_cancelled = incoming[1].cancelled.clone();
+    let response = response.await.unwrap();
+    incoming[0].notify_admission(Ok(()));
+    incoming[0].fail(Error::execution(ExecutionError::Worker, "prefill boom"));
+    drop(incoming);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("prefill boom"), "{text}");
+    assert!(!text.contains(r#""role":"assistant""#), "{text}");
+    assert!(!text.contains("[DONE]"), "{text}");
+    assert!(c1_cancelled.load(Ordering::Acquire));
+
+    // 4. Buffered Chat n = 2 with prompt_logprobs runs scoring only on choice 0.
+    let mut scored_fixture = Fixture::new();
+    let vocabulary = scored_fixture.frontend.tokenizer().get_vocab_size(true);
+    scored_fixture.config.contract.vocabulary = vocabulary;
+    scored_fixture.config.contract.input_vocabulary = vocabulary;
+    scored_fixture.config.max_top_logprobs = crate::execution::MAX_TOP_LOGPROBS;
+    let mut scored_graph = scored_fixture
+        .config
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.kind == crate::model::contract::GraphOperation::Prefill)
+        .unwrap()
+        .clone();
+    scored_graph.graph = "ScoredPrefill-1-1".into();
+    scored_graph.kind = crate::model::contract::GraphOperation::ScoredPrefill;
+    scored_graph
+        .inputs
+        .push(crate::model::contract::ValueBinding {
+            buffer: "prompt_target_tokens".into(),
+            source: crate::model::contract::ValueSource::PromptTargetToken,
+            indexing: crate::model::contract::InputIndexing::PackedToken,
+            value_offset: 0,
+            padding: -1,
+            tensor: String::new(),
+            parameter: String::new(),
+        });
+    scored_graph.outputs = vec![
+        crate::model::contract::OutputBinding {
+            buffer: "completion_records".into(),
+            kind: crate::model::contract::OutputKind::TextTokens,
+            rate_hz: 0,
+            default_variant: false,
+        },
+        crate::model::contract::OutputBinding {
+            buffer: "completion_logprobs".into(),
+            kind: crate::model::contract::OutputKind::Logprobs,
+            rate_hz: 0,
+            default_variant: false,
+        },
+        crate::model::contract::OutputBinding {
+            buffer: "prompt_logprobs".into(),
+            kind: crate::model::contract::OutputKind::PromptLogprobs,
+            rate_hz: 0,
+            default_variant: false,
+        },
+    ];
+    scored_fixture.config.contract.graphs.push(scored_graph);
+    let mut scored_manifest = crate::model::testing::manifest(&scored_fixture.config);
+    let prompt_cap = scored_fixture.config.limits.prefill_chunk_size;
+    let next_addr = scored_manifest
+        .buffers
+        .iter()
+        .map(|b| b.address + b.nbytes)
+        .max()
+        .unwrap()
+        .next_multiple_of(8);
+    let target_buf = scored_manifest
+        .buffers
+        .iter_mut()
+        .find(|b| b.name == "prompt_target_tokens")
+        .unwrap();
+    target_buf.dtype = crate::execution::Dtype::Int32;
+    target_buf.nbytes = prompt_cap * 4;
+    for graph in &mut scored_manifest.graphs {
+        if graph.kind == GraphKind::ScoredPrefill {
+            graph.token_capacity = prompt_cap;
+            if let Some(binding) = graph
+                .input_bindings
+                .iter_mut()
+                .find(|b| b.buffer_name == "prompt_target_tokens")
+            {
+                binding.nbytes = prompt_cap * 4;
+            }
+        }
+    }
+    let prompt_fields = crate::execution::PROMPT_FIELDS;
+    scored_manifest.buffers.push(crate::execution::BufferDescriptor {
+        name: "prompt_logprobs".into(),
+        address: next_addr,
+        nbytes: 2 * prompt_cap * prompt_fields * 4,
+        dtype: crate::execution::Dtype::Int32,
+        shape: vec![2, prompt_cap, prompt_fields],
+        strides: vec![prompt_cap * prompt_fields, prompt_fields, 1],
+    });
+    for (index, graph) in scored_manifest.graphs.iter_mut().enumerate() {
+        graph.handle = index + 1;
+    }
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for_manifest(scored_fixture, Some(scored_manifest), sender, None, &[]);
+    assert!(state.capabilities.prompt_logprobs);
+    let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({
+                "messages": [{"role": "user", "content": "ab"}],
+                "max_tokens": 2,
+                "n": 2,
+                "prompt_logprobs": 1,
+                "stream": false,
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = tokio::spawn(super::super::http::generate(
+        State(state.clone()),
+        Extension(ingress),
+        req,
+    ));
+    let incoming = tokio::task::spawn_blocking(move || {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .into_text()
+    })
+    .await
+    .unwrap();
+    assert_eq!(incoming.len(), 2);
+    assert!(incoming[0].prompt.prompt_logprobs);
+    assert!(
+        !incoming[1].prompt.prompt_logprobs,
+        "Chat siblings must omit prompt_logprobs so they reuse choice 0's scored checkpoint"
+    );
+    for (i, item) in incoming.iter().enumerate() {
+        item.notify_admission(Ok(()));
+        if i == 0 {
+            item.emit(GenerationEvent::PromptLogprobs {
+                start: 0,
+                tokens: item.prompt.tokens.clone(),
+                values: vec![None; item.prompt.tokens.len()],
+            });
+        }
+        item.emit_token(1 + i as u32);
+        item.emit_finished(GenerationEvent::Finished {
+            prompt_tokens: item.prompt.tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: if i == 0 { 0 } else { item.prompt.tokens.len() as u64 },
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        });
+    }
+    drop(incoming);
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body["prompt_logprobs"].as_array().unwrap().len(),
+        prompt_tokens.len()
+    );
+    assert_eq!(body["choices"].as_array().unwrap().len(), 2);
+    assert_eq!(body["choices"][0]["message"]["content"], "b");
+    assert_eq!(body["choices"][1]["message"]["content"], "c");
+}
+
+#[tokio::test]
+async fn chat_multi_choice_parallel_tool_limit_isolates_per_choice() {
+    use axum::{Extension, extract::State};
+    use crate::model::contract::{ToolParser, ToolParserKind};
+    use serde_json::{Value, json};
+
+    for stream in [false, true] {
+        let mut fixture = Fixture::reasoning();
+        fixture.config.contract.frontend.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let tok = |text: &str| fixture.frontend.tokenizer().token_to_id(text).unwrap();
+        let c0_samples = [
+            "</think>",
+            "<tool_call>",
+            "<function=lookup>",
+            "<parameter=n>",
+            "c",
+            "</parameter>",
+            "</function>",
+            "</tool_call>",
+            "<tool_call>",
+            "<function=lookup>",
+            "<parameter=n>",
+            "d",
+            "</parameter>",
+            "</function>",
+            "</tool_call>",
+        ]
+        .map(tok);
+        let c1_samples = ["</think>", "b", "<eos>"].map(tok);
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        let body = json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "max_tokens": 64,
+            "n": 2,
+            "stream": stream,
+            "add_generation_prompt": true,
+            "parallel_tool_calls": false,
+            "tools": [{"type": "function", "function": {
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {"n": {"type": "string"}}}
+            }}],
+        });
+        let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = tokio::spawn(async move {
+            let response = super::super::http::generate(
+                State(state.clone()),
+                Extension(ingress),
+                request,
+            )
+            .await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            (status, bytes)
+        });
+        let incoming = tokio::task::spawn_blocking(move || {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+                .into_text()
+        })
+        .await
+        .unwrap();
+        assert_eq!(incoming.len(), 2);
+        let c0_cancel = incoming[0].cancelled.clone();
+        let c1_cancel = incoming[1].cancelled.clone();
+        let prompt_len = incoming[0].prompt.tokens.len();
+        for item in &incoming {
+            item.notify_admission(Ok(()));
+        }
+        for &t in &c0_samples {
+            incoming[0].observe_token(t, 0);
+            incoming[0].emit_token(t);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !c0_cancel.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !c1_cancel.load(Ordering::Acquire),
+            "choice 0's tool-call limit must not cancel sibling choice 1 (stream={stream})"
+        );
+        incoming[0].emit_finished(GenerationEvent::Finished {
+            prompt_tokens: prompt_len,
+            generated_tokens: c0_samples.len() as u32,
+            reused_prompt_tokens: 0,
+            reason: "cancelled",
+            stop_sequence: None,
+            termination: crate::output::Termination::Cancelled,
+        });
+        for &t in &c1_samples[..2] {
+            incoming[1].emit_token(t);
+        }
+        incoming[1].emit_finished(GenerationEvent::Finished {
+            prompt_tokens: prompt_len,
+            generated_tokens: 3,
+            reused_prompt_tokens: prompt_len as u64,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::Eos,
+        });
+        drop(incoming);
+        let (status, bytes) = response.await.unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK);
+        if !stream {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+            assert_eq!(
+                body["choices"][0]["message"]["tool_calls"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(body["choices"][1]["finish_reason"], "stop");
+            assert_eq!(body["choices"][1]["message"]["content"], "b");
+        } else {
+            let text = std::str::from_utf8(&bytes).unwrap();
+            let chunks: Vec<Value> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter(|data| *data != "[DONE]")
+                .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                .collect();
+            let c0_finish = chunks
+                .iter()
+                .filter_map(|c| c["choices"].as_array())
+                .flatten()
+                .find(|ch| ch["index"] == 0 && !ch["finish_reason"].is_null())
+                .unwrap();
+            assert_eq!(c0_finish["finish_reason"], "tool_calls");
+            let c1_finish = chunks
+                .iter()
+                .filter_map(|c| c["choices"].as_array())
+                .flatten()
+                .find(|ch| ch["index"] == 1 && !ch["finish_reason"].is_null())
+                .unwrap();
+            assert_eq!(c1_finish["finish_reason"], "stop");
+            let c1_content: String = chunks
+                .iter()
+                .filter_map(|c| c["choices"].as_array())
+                .flatten()
+                .filter(|ch| ch["index"] == 1)
+                .filter_map(|ch| ch["delta"]["content"].as_str())
+                .collect();
+            assert_eq!(c1_content, "b");
+        }
+    }
+}
+
+#[test]
+fn intra_batch_fanout_reuses_prompt_checkpoint_across_anchor_budget_and_failure_modes() {
+    let run_until = |worker: &mut Worker<'_>,
+                     seq: &mut u64,
+                     max_steps: usize,
+                     stop_when: &dyn Fn(&Worker<'_>) -> bool| {
+        for _ in 0..max_steps {
+            if stop_when(worker) {
+                return;
+            }
+            let _ = worker.admit().unwrap();
+            if stop_when(worker) {
+                return;
+            }
+            let Some(step) = worker.plan().unwrap().0 else {
+                panic!("worker stalled before reaching target state");
+            };
+            *seq += 1;
+            worker.reserve_and_pack(&step, Fence(*seq)).unwrap();
+            let emits = matches!(step.kind, GraphKind::Decode | GraphKind::Resume)
+                || (step.kind.is_prefill()
+                    && step.lanes.iter().all(|lane| {
+                        let live = worker.scheduler.request(lane.request).unwrap();
+                        lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64
+                    }));
+            let frame = completion(worker, &step, *seq, emits.then_some(1));
+            worker.complete(step.kind, frame).unwrap();
+            worker.publish().unwrap();
+        }
+        assert!(stop_when(worker), "exceeded step ceiling");
+    };
+
+    // 1. Cold prompt n = 3: only leader admits first; after leader runs Init -> Prefill -> Snapshot,
+    //    both siblings admit directly into Restore with 100% prompt reuse (0 prefill tokens).
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![0u32; 24];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        let (c2, _g2) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1, c2])).unwrap();
+
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.pending.len(), 2);
+        assert!(worker.pending.iter().all(|r| {
+            matches!(r.blocked, Some(AdmissionBlock::GroupLeader(_)))
+                && !r.blocked.unwrap().is_resource_pressure()
+        }));
+
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 16, &|w| {
+            w.active.iter().flatten().count() == 3
+        });
+        assert!(worker.pending.is_empty());
+        let reused: Vec<u64> = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|a| w_reused(&worker, a.request))
+            .collect();
+        assert_eq!(reused.iter().filter(|&&r| r == 0).count(), 1);
+        assert_eq!(reused.iter().filter(|&&r| r == 24).count(), 2);
+        for active in worker.active.iter().flatten() {
+            let live = worker.scheduler.request(active.request).unwrap();
+            if live.reused_prompt_tokens() == 24 {
+                assert_eq!(live.phase, RequestPhase::Restore);
+            }
+        }
+    }
+
+    // 2. Thinking-model prompt (preserve_message_anchor = true, interior boundary < prompt_tokens)
+    //    on a cold server with checkpoint_extra_work_fraction = 0.0 and unmeasured Snapshot copy cost:
+    //    leader still captures prompt_tokens Endpoint and sibling restores at 100%.
+    {
+        let fixture = Fixture::new();
+        let manifest = crate::model::testing::manifest(&fixture.config);
+        let mut scheduler = RequestScheduler::new(
+            fixture.config.identity,
+            fixture.config.limits,
+            crate::model::scheduler_capabilities_with_manifest(&fixture.config, &manifest).unwrap(),
+        )
+        .unwrap();
+        scheduler.graph_durations(&manifest.graphs).unwrap();
+        scheduler
+            .configure_policy(crate::scheduler::PolicyConfig {
+                checkpoint_extra_work_fraction: 0.0,
+                ..Default::default()
+            })
+            .unwrap();
+        let (_admin_tx, admin_rx) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = Worker::new(
+            &fixture.config,
+            &fixture.frontend,
+            &fixture.stop,
+            &fixture.metrics,
+            scheduler,
+            receiver,
+            admin_rx,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+            4,
+        );
+        worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+
+        let prompt = vec![2u32; 24];
+        let (mut c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (mut c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        c0.prompt.message_boundaries = vec![12];
+        c0.prompt.preserve_message_anchor = true;
+        c1.prompt.message_boundaries = vec![12];
+        c1.prompt.preserve_message_anchor = true;
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 24, &|w| {
+            w.active.iter().flatten().count() == 2
+        });
+        let sibling_reused = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|a| w_reused(&worker, a.request))
+            .max()
+            .unwrap();
+        assert_eq!(
+            sibling_reused, 24,
+            "fanout leader must capture prompt_tokens even with preserve_message_anchor, fraction=0, and unmeasured copy_ns"
+        );
+    }
+
+    // 3. Warm GPU cache hit n = 3: all 3 choices admit in the very same admit() pass.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![3u32; 20];
+        let (warm, _gw) = fixture.incoming(prompt.clone(), 2);
+        sender.send(WorkerMessage::Text(vec![warm])).unwrap();
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 16, &|w| {
+            w.active.iter().flatten().any(|a| {
+                let live = w.scheduler.request(a.request).unwrap();
+                live.consumed_tokens >= 20 && live.phase != RequestPhase::Snapshot
+            })
+        });
+        let warm_handle = worker.active.iter().flatten().next().unwrap().request;
+        worker.scheduler.cancel(warm_handle).unwrap();
+        let _ = worker.clear_active_slot(warm_handle.slot as usize);
+
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        let (c2, _g2) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1, c2])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 3);
+        assert!(worker.pending.is_empty());
+        for active in worker.active.iter().flatten() {
+            let live = worker.scheduler.request(active.request).unwrap();
+            assert_eq!(live.phase, RequestPhase::Restore);
+            assert_eq!(live.reused_prompt_tokens(), 20);
+        }
+    }
+
+    // 4. snapshots == 0: no fan-out serialization; all 3 choices admit immediately.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.snapshots = 0;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![4u32; 20];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        let (c2, _g2) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1, c2])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 3);
+        assert!(worker.pending.is_empty());
+    }
+
+    // 5. max_active == 1: leader finishes and publishes prompt checkpoint; sibling then restores at 100%.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_active = 1;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![5u32; 20];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 1);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 2);
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 24, &|w| {
+            w.pending.is_empty() && w.active.iter().flatten().count() == 1
+        });
+        let sibling = worker.active.iter().flatten().next().unwrap();
+        let live = worker.scheduler.request(sibling.request).unwrap();
+        assert_eq!(live.phase, RequestPhase::Restore);
+        assert_eq!(live.reused_prompt_tokens(), 20);
+    }
+
+    // 6. Leader cancelled while active during prefill immediately releases siblings (no deadlock).
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![6u32; 20];
+        let (c0, g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.pending.len(), 1);
+        g0.cancelled.store(true, Ordering::Release);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(worker.pending.is_empty());
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+    }
+
+    // 7. snapshots == 1 with preserve_message_anchor == true: leader captures interior anchor,
+    //    skips prompt-end capture without hanging, and follower restores from the anchor.
+    {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.snapshots = 1;
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![7u32; 24];
+        let (mut c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (mut c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        c0.prompt.message_boundaries = vec![12];
+        c0.prompt.preserve_message_anchor = true;
+        c1.prompt.message_boundaries = vec![12];
+        c1.prompt.preserve_message_anchor = true;
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+
+        let mut seq = 0u64;
+        run_until(&mut worker, &mut seq, 24, &|w| {
+            w.active.iter().flatten().count() == 2
+        });
+        assert!(worker.pending.is_empty());
+        let max_reused = worker
+            .active
+            .iter()
+            .flatten()
+            .map(|a| w_reused(&worker, a.request))
+            .max()
+            .unwrap();
+        assert!(max_reused >= 12, "follower should reuse at least the interior anchor");
+    }
+
+    // 8. Individually cancelled follower while leader is still prefilling releases and is reaped
+    //    immediately on admit(), while remaining uncancelled sibling stays blocked behind leader.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![8u32; 24];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, g1) = fixture.incoming(prompt.clone(), 4);
+        let (c2, _g2) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1, c2])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.pending.len(), 2);
+
+        g1.cancelled.store(true, Ordering::Release);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(
+            worker.active.iter().flatten().count(),
+            1,
+            "leader remains active during prefill"
+        );
+        assert_eq!(
+            worker.pending.len(),
+            1,
+            "cancelled follower must be reaped immediately while uncancelled sibling stays blocked"
+        );
+        assert!(worker.pending[0].is_group_follower());
+    }
+
+    // 9. Leader entering park_with_tokens_and_mask clears fanout_leader and releases waiting
+    //    followers without requiring a prompt-end capture on the extended continuation prompt.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let prompt = vec![9u32; 20];
+        let (c0, _g0) = fixture.incoming(prompt.clone(), 4);
+        let (c1, _g1) = fixture.incoming(prompt.clone(), 4);
+        sender.send(WorkerMessage::Text(vec![c0, c1])).unwrap();
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.pending.len(), 1);
+        let leader_slot = worker
+            .active
+            .iter()
+            .position(Option::is_some)
+            .unwrap();
+        let mut extended = prompt.clone();
+        extended.push(1);
+        worker
+            .park_with_tokens_and_mask(leader_slot, extended, 1, 3, false, None)
+            .unwrap();
+        assert_eq!(worker.parked.len(), 1);
+        assert!(
+            worker.parked[0].0.fanout_leader.is_none(),
+            "extended-token parking must clear fanout_leader"
+        );
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        assert!(worker.pending.is_empty());
+        assert_eq!(worker.active.iter().flatten().count(), 2);
+    }
+
+    // 10. Hash-indexed fan-out grouping separates distinct prompts and distinct core_parameters,
+    //     while matching identical prompts with canonical -0.0 == +0.0 core_parameters.
+    {
+        let fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let p_a = vec![1u32; 16];
+        let mut p_b = vec![1u32; 16];
+        p_b[15] = 2;
+        let (mut a0, _ga0) = fixture.incoming(p_a.clone(), 2);
+        let (mut a1, _ga1) = fixture.incoming(p_a.clone(), 2);
+        let (mut a_diff_param, _gap) = fixture.incoming(p_a.clone(), 2);
+        let (b0, _gb0) = fixture.incoming(p_b, 2);
+        a0.prompt.core_parameters.insert("scale".into(), 0.0f32);
+        a1.prompt.core_parameters.insert("scale".into(), -0.0f32);
+        a_diff_param
+            .prompt
+            .core_parameters
+            .insert("scale".into(), 1.0f32);
+        let mut batch = vec![a0, a1, a_diff_param, b0];
+        worker.group_fanout_batch(&mut batch);
+        assert!(batch[0].fanout_leader.is_some());
+        assert!(batch[1].is_group_follower());
+        assert!(batch[2].fanout_leader.is_none() && !batch[2].is_group_follower());
+        assert!(batch[3].fanout_leader.is_none() && !batch[3].is_group_follower());
+        drop(sender);
+    }
+}
+
+#[test]
+fn prepare_request_rejects_multi_choice_chat() {
+    use serde_json::json;
+
+    let mut fixture = Fixture::new();
+    let vocabulary = fixture.frontend.tokenizer().get_vocab_size(true);
+    fixture.config.contract.vocabulary = vocabulary;
+    fixture.config.contract.input_vocabulary = vocabulary;
+    let grammar = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let body = json!({
+        "model": fixture.config.model_id,
+        "messages": [{"role": "user", "content": "ab"}],
+        "max_tokens": 4,
+        "n": 2,
+    });
+    let err = crate::server::prepare_request(
+        &fixture.frontend,
+        None,
+        &grammar,
+        &fixture.config,
+        body,
+    )
+    .err()
+    .expect("prepare_request must reject n > 1 instead of silently ignoring extra choices");
+    assert!(
+        err.to_string().contains("n must be 1"),
+        "unexpected error: {err}"
+    );
+    let single = json!({
+        "model": fixture.config.model_id,
+        "messages": [{"role": "user", "content": "ab"}],
+        "max_tokens": 4,
+        "n": 1,
+    });
+    assert!(
+        crate::server::prepare_request(
+            &fixture.frontend,
+            None,
+            &grammar,
+            &fixture.config,
+            single,
+        )
+        .is_ok()
+    );
+}
+
+fn w_reused(worker: &Worker<'_>, handle: RequestHandle) -> u64 {
+    worker.scheduler.request(handle).unwrap().reused_prompt_tokens()
+}
+
+#[test]
+fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
+    use crate::server::protocol::{Protocol, decode};
+    use serde_json::json;
+
+    // 1. Protocol decode parses cache_salt across all four generation protocols,
+    //    normalizing "" and null to None and rejecting non-string values.
+    let cases = [
+        (Protocol::Completions, json!({"prompt": "ab", "max_tokens": 2})),
+        (Protocol::Chat, json!({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 2})),
+        (Protocol::Messages, json!({"messages": [{"role": "user", "content": "ab"}], "max_tokens": 2})),
+        (Protocol::Responses, json!({"input": "ab", "max_output_tokens": 2})),
+    ];
+    for (protocol, base) in cases {
+        let mut with_salt = base.clone();
+        with_salt["cache_salt"] = json!("cold-run-1");
+        let decoded = decode(protocol, with_salt, false).unwrap();
+        assert_eq!(
+            decoded.request.options.cache_salt.as_deref(),
+            Some("cold-run-1"),
+            "{protocol:?}"
+        );
+
+        for absent in [json!(""), json!(null)] {
+            let mut body = base.clone();
+            body["cache_salt"] = absent;
+            let decoded = decode(protocol, body, false).unwrap();
+            assert_eq!(decoded.request.options.cache_salt, None, "{protocol:?}");
+        }
+
+        let mut bad = base.clone();
+        bad["cache_salt"] = json!(42);
+        assert!(decode(protocol, bad, false).is_err(), "{protocol:?}");
+    }
+
+    // 2. group_fanout_batch separates identical prompts with distinct cache_salt values
+    //    while matching identical salts and normalizing Some("") to None.
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 4;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let tokens = vec![1u32; 32];
+    let (mut s_a1, _g1) = fixture.incoming(tokens.clone(), 2);
+    let (mut s_a2, _g2) = fixture.incoming(tokens.clone(), 2);
+    let (mut s_b, _g3) = fixture.incoming(tokens.clone(), 2);
+    let (mut s_none, _g4) = fixture.incoming(tokens.clone(), 2);
+    let (mut s_empty, _g5) = fixture.incoming(tokens.clone(), 2);
+    s_a1.prompt.cache_salt = Some("salt-a".into());
+    s_a2.prompt.cache_salt = Some("salt-a".into());
+    s_b.prompt.cache_salt = Some("salt-b".into());
+    s_none.prompt.cache_salt = None;
+    s_empty.prompt.cache_salt = Some(String::new());
+    let mut batch = vec![s_a1, s_a2, s_b, s_none, s_empty];
+    worker.group_fanout_batch(&mut batch);
+    assert!(batch[0].fanout_leader.is_some());
+    assert!(batch[1].is_group_follower());
+    assert!(batch[2].fanout_leader.is_none() && !batch[2].is_group_follower());
+    assert!(batch[3].fanout_leader.is_some());
+    assert!(batch[4].is_group_follower());
+
+    // 3. GPU prefix cache reuse matches same salt and misses different or absent salt.
+    let page_tokens = fixture.config.contract.cache.page_tokens as usize;
+    let spec_publish = RequestSpec {
+        prompt: vec![1u32; page_tokens],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
+    };
+    let h1 = admit_with_checkpoint_accounting(
+        &mut worker.scheduler,
+        spec_publish,
+        &Default::default(),
+        Some("salt-a"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(w_reused(&worker, h1), 0);
+    let init = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&init, Fence(1)).unwrap();
+    worker
+        .scheduler
+        .complete(
+            Fence(1),
+            &completion(&worker, &init, 1, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    let prefill = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&prefill, Fence(2)).unwrap();
+    for out in worker
+        .scheduler
+        .complete(
+            Fence(2),
+            &completion(&worker, &prefill, 2, Some(2)).records,
+            Default::default(),
+        )
+        .unwrap()
+    {
+        worker.scheduler.published_output(out.request, Fence(2)).unwrap();
+    }
+    let snap = worker.scheduler.plan().unwrap();
+    worker.scheduler.commit(&snap, Fence(3)).unwrap();
+    worker
+        .scheduler
+        .complete(
+            Fence(3),
+            &completion(&worker, &snap, 3, None).records,
+            Default::default(),
+        )
+        .unwrap();
+    assert!(worker.scheduler.finish(h1).unwrap().is_some());
+
+    let probe = RequestSpec {
+        prompt: vec![1u32; page_tokens + 1],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 2,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
+    };
+    let plan_same = worker
+        .scheduler
+        .plan_admission_with_core_parameters_and_salt(&probe, &Default::default(), Some("salt-a"))
+        .unwrap();
+    assert_eq!(plan_same.resident_tokens(), page_tokens as u64);
+    let plan_other = worker
+        .scheduler
+        .plan_admission_with_core_parameters_and_salt(&probe, &Default::default(), Some("salt-b"))
+        .unwrap();
+    assert_eq!(plan_other.resident_tokens(), 0);
+    let plan_unsalted = worker
+        .scheduler
+        .plan_admission_with_core_parameters_and_salt(&probe, &Default::default(), None)
+        .unwrap();
+    assert_eq!(plan_unsalted.resident_tokens(), 0);
+
+    // 4. MemoryStore host-store publication and lookup stay isolated per cache_salt.
+    let store_fixture = Fixture::new();
+    let (store_tx, store_rx) = mpsc::channel();
+    let mut store_worker = prompt_capture_worker(&store_fixture, store_rx);
+    store_worker.attach_store(Some(Box::new(two_prompt_store(
+        store_fixture.config.identity,
+    ))));
+    let (mut salted_in, _salted_gen) = store_fixture.incoming(vec![7u32; 64], 2);
+    salted_in.prompt.cache_salt = Some("tenant-a".into());
+    store_tx.send(WorkerMessage::Text(vec![salted_in])).unwrap();
+    assert_eq!(store_worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut store_worker, GraphKind::Init, 1, None);
+    advance(&mut store_worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut store_worker, GraphKind::Snapshot, 3, None);
+    assert!(store_worker.service_store().unwrap());
+    assert!(store_worker.service_store().unwrap());
+
+    let lookup_hit = |worker: &mut Worker<'_>, salt: Option<&str>| {
+        let mut history = crate::cache::PrefixHistory::with_core_parameters_and_salt(
+            store_fixture.config.identity,
+            [],
+            salt,
+        );
+        history.append(&[7u32; 64], &[]).unwrap();
+        worker
+            .store
+            .as_mut()
+            .unwrap()
+            .lookup(&history, 0, 65)
+            .is_some_and(|hit| Some(hit.key) == history.key_at(64))
+    };
+    assert!(lookup_hit(&mut store_worker, Some("tenant-a")));
+    assert!(!lookup_hit(&mut store_worker, Some("tenant-b")));
+    assert!(!lookup_hit(&mut store_worker, None));
 }
 
 // Drive the real worker and scheduler with synthetic frame completions. The
@@ -12727,7 +19788,7 @@ fn check_live_swap_resume(extension: usize, cache_tail: bool, replace: bool, in_
     incoming.prompt.kvlink_tail_only = true;
     incoming.prompt.kvlink_tail_cache = cache_tail;
     incoming.prompt.kvlink_agent_id = Some("reader".into());
-    sender.send(vec![incoming]).unwrap();
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
 
     let endpoint = (64 + extension) as u64;
@@ -12919,7 +19980,7 @@ fn live_swap_resume_terminal_frame_finishes_once_without_readmission() {
         let (sender, receiver) = mpsc::channel();
         let mut worker = fixture.worker(receiver);
         let (incoming, mut output) = fixture.incoming(vec![0, 1], if eos { 8 } else { 2 });
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         advance(&mut worker, GraphKind::Init, 1, None);
         advance(&mut worker, GraphKind::Prefill, 2, Some(1));
@@ -12952,7 +20013,7 @@ fn live_swap_resume_cancel_and_rejected_restore_release_views() {
         let (sender, receiver) = mpsc::channel();
         let mut worker = fixture.worker(receiver);
         let (incoming, output) = fixture.incoming(vec![0; 64], 8);
-        sender.send(vec![incoming]).unwrap();
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         advance(&mut worker, GraphKind::Init, 1, None);
         advance(&mut worker, GraphKind::Prefill, 2, Some(1));

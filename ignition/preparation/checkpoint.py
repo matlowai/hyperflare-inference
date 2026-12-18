@@ -71,8 +71,7 @@ class IndexedCheckpoint:
 
     @property
     def index_path(self) -> Path | None:
-        path = self.snapshot / "model.safetensors.index.json"
-        return path if path.is_file() else None
+        return safetensors_index_path(self.snapshot)
 
     @property
     def metadata_path(self) -> Path:
@@ -181,35 +180,88 @@ def inspect_indexed_checkpoint(snapshot: str | Path) -> IndexedCheckpoint:
             from .csf_checkpoint import inspect_mxfp4_csf
 
             return inspect_mxfp4_csf(snapshot, description)
-    single = snapshot / "model.safetensors"
-    if not (snapshot / "model.safetensors.index.json").exists() and _file_size_or_none(single, remote) is not None:
-        shard, tensors = _read_header(single, "model.safetensors")
-        return IndexedCheckpoint(snapshot, MappingProxyType(tensors), (shard,))
-    index = _parse_json((snapshot / "model.safetensors.index.json").read_bytes(),
-                        "model.safetensors.index.json")
-    return _inspect_indexed_checkpoint(snapshot, index)
+    index_path = safetensors_index_path(snapshot)
+    if index_path is None:
+        single = safetensors_single_path(snapshot, remote)
+        if single is not None:
+            shard, tensors = _read_header(single, single.name)
+            return IndexedCheckpoint(snapshot, MappingProxyType(tensors), (shard,))
+        index_path = snapshot / "model.safetensors.index.json"
+    index = _parse_json(index_path.read_bytes(), index_path.name)
+    return _inspect_indexed_checkpoint(snapshot, index, source=index_path.name)
 
 
-def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoint:
+def parse_safetensors_index(
+    index: object,
+    source: str,
+    *,
+    require_shards: bool = False,
+    require_positive_total_size: bool = True,
+    require_tensor_names: bool = False,
+    shard_label: str = "indexed safetensors shard",
+) -> tuple[int | None, tuple[str, ...]]:
+    """Validate `model.safetensors.index.json` metadata and shard paths.
+
+    Returns `(declared_total_size, shard_names)` where `declared_total_size` is
+    `None` when `metadata` or `metadata.total_size` is omitted, and `shard_names`
+    is the sorted tuple of unique canonical relative `.safetensors` paths from
+    `weight_map`. When `require_shards` is False and `declared_total_size` is
+    present, an omitted or empty `weight_map` is accepted; any populated
+    `weight_map` is still validated.
+    """
     from ignition.declaration import validate_relative_path
 
+    if not isinstance(index, dict):
+        raise CheckpointError(f"{source}: expected a JSON object")
+    metadata = index.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise CheckpointError(f"{source} has invalid safetensors metadata")
+    declared_total_size: int | None = None
+    if isinstance(metadata, dict) and "total_size" in metadata:
+        declared = metadata["total_size"]
+        if type(declared) is not int or (require_positive_total_size and declared <= 0):
+            raise CheckpointError(f"{source}: index total_size is invalid: {declared!r}")
+        declared_total_size = declared
     weight_map = index.get("weight_map")
+    if not require_shards and declared_total_size is not None and (weight_map is None or weight_map == {}):
+        return declared_total_size, ()
     if not isinstance(weight_map, dict) or not weight_map:
-        raise CheckpointError("model.safetensors.index.json: missing weight_map")
-    shard_names = set()
+        raise CheckpointError(f"{source} has an invalid safetensors weight_map")
+    seen_shards: set[str] = set()
     for name, shard in weight_map.items():
-        if not name or not isinstance(shard, str):
-            raise CheckpointError(f"invalid indexed shard for {name}: {shard!r}")
-        if shard not in shard_names:
-            try:
-                validate_relative_path(shard, f"indexed shard for {name}")
-            except ValueError as error:
-                raise CheckpointError(f"invalid indexed shard for {name}: {shard!r}") from error
-            if not shard.endswith(".safetensors"):
-                raise CheckpointError(f"invalid indexed shard for {name}: {shard!r}")
-            shard_names.add(shard)
+        if require_tensor_names and (not isinstance(name, str) or not name):
+            raise CheckpointError(f"{source} has an invalid {shard_label} path for {name!r}: {shard!r}")
+        if not isinstance(shard, str):
+            raise CheckpointError(f"{source} has an invalid {shard_label} path: {shard!r}")
+        if shard in seen_shards:
+            continue
+        try:
+            validate_relative_path(shard, shard_label)
+        except ValueError as error:
+            raise CheckpointError(f"{source} has an invalid {shard_label} path: {shard!r}") from error
+        if not shard.endswith(".safetensors"):
+            raise CheckpointError(f"{source} has an invalid {shard_label} path: {shard!r}")
+        seen_shards.add(shard)
+    return declared_total_size, tuple(sorted(seen_shards))
+
+
+def _inspect_indexed_checkpoint(
+    snapshot: Path,
+    index: dict,
+    *,
+    source: str = "model.safetensors.index.json",
+) -> IndexedCheckpoint:
+    declared, shard_names = parse_safetensors_index(
+        index,
+        source,
+        require_shards=True,
+        require_positive_total_size=False,
+        require_tensor_names=True,
+        shard_label="indexed shard",
+    )
+    weight_map = index["weight_map"]
     tensors, shards = {}, []
-    for shard in sorted(shard_names):
+    for shard in shard_names:
         record, entries = _read_header(snapshot / shard, shard)
         for name in entries:
             if name in tensors:
@@ -222,13 +274,33 @@ def _inspect_indexed_checkpoint(snapshot: Path, index: dict) -> IndexedCheckpoin
     if missing:
         raise CheckpointError(f"indexed tensor missing from shards: {min(missing)}")
     total = sum(tensor.nbytes for tensor in tensors.values())
-    declared = index["metadata"].get("total_size") if isinstance(index.get("metadata"), dict) else None
-    if type(declared) is not int or declared < total:
+    if declared is not None and declared < total:
         raise CheckpointError(f"index total_size is invalid for tensor payload bytes: {total}")
     return IndexedCheckpoint(snapshot, MappingProxyType(tensors), tuple(shards))
 
 
 _UNSET = object()
+
+_SAFETENSORS_INDEX_NAMES = ("model.safetensors.index.json", "consolidated.safetensors.index.json")
+_SAFETENSORS_SINGLE_NAMES = ("model.safetensors", "consolidated.safetensors")
+
+
+def safetensors_index_path(directory: Path) -> Path | None:
+    """Return the preferred safetensors index path in `directory`, or None when absent."""
+    for name in _SAFETENSORS_INDEX_NAMES:
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def safetensors_single_path(directory: Path, remote=_UNSET) -> Path | None:
+    """Return the preferred single-file safetensors path in `directory`, or None when absent."""
+    for name in _SAFETENSORS_SINGLE_NAMES:
+        candidate = directory / name
+        if _file_size_or_none(candidate, remote) is not None:
+            return candidate
+    return None
 
 
 def _validate_overlay_arg(overlay: object) -> CheckpointOverlay:
@@ -254,9 +326,9 @@ def _file_size_or_none(path: Path, remote=_UNSET) -> int | None:
 
 
 def _has_safetensors_assets(directory: Path, remote=_UNSET) -> bool:
-    if (directory / "model.safetensors.index.json").is_file():
+    if safetensors_index_path(directory) is not None:
         return True
-    return _file_size_or_none(directory / "model.safetensors", remote) is not None
+    return safetensors_single_path(directory, remote) is not None
 
 
 def _read_manifest_json(manifest_path: Path) -> dict | None:
@@ -367,50 +439,64 @@ def _overlay_manifest_files(manifest: Mapping[str, object]) -> tuple[tuple[str, 
     return tuple(entries)
 
 
-def _validate_carrier_assets(assets: Path, *, check_shards: bool, remote=_UNSET) -> int:
+def _validate_carrier_assets(
+    assets: Path,
+    *,
+    check_shards: bool,
+    require_size: bool = True,
+    remote=_UNSET,
+) -> int:
     """Validate carrier safetensors metadata (and shards when `check_shards` is True) and return payload bytes."""
-    from ignition.declaration import validate_relative_path
-
-    index_path = assets / "model.safetensors.index.json"
-    single_path = assets / "model.safetensors"
-    if index_path.is_file():
+    index_path = safetensors_index_path(assets)
+    if index_path is not None:
         try:
             raw = index_path.read_bytes()
         except OSError as error:
             raise CheckpointError(f"{index_path} is unreadable: {error}") from error
         index = _parse_json(raw, str(index_path))
-        metadata = index.get("metadata")
-        carrier = metadata.get("total_size") if isinstance(metadata, dict) else None
-        if type(carrier) is not int or carrier <= 0:
-            raise CheckpointError(f"{assets} has an invalid safetensors total_size: {carrier!r}")
+        declared, shard_names = parse_safetensors_index(
+            index,
+            str(assets),
+            require_shards=check_shards,
+            shard_label="carrier shard",
+        )
         if check_shards:
-            weight_map = index.get("weight_map")
-            if not isinstance(weight_map, dict) or not weight_map:
-                raise CheckpointError(f"{assets} has an invalid safetensors weight_map")
-            seen_shards: set[str] = set()
-            for shard in weight_map.values():
-                if not isinstance(shard, str):
-                    raise CheckpointError(f"{assets} has an invalid carrier shard path: {shard!r}")
-                seen_shards.add(shard)
             missing = []
-            for shard in sorted(seen_shards):
-                try:
-                    validate_relative_path(shard, "carrier safetensors shard")
-                except ValueError as error:
-                    raise CheckpointError(f"{assets} has an invalid carrier shard path: {shard!r}") from error
-                if not shard.endswith(".safetensors"):
-                    raise CheckpointError(f"{assets} has an invalid carrier shard path: {shard!r}")
+            shard_total = 0
+            for shard in shard_names:
                 size = _file_size_or_none(assets / shard, remote)
                 if size is None or size <= 0:
                     missing.append(shard)
+                else:
+                    shard_total += size
             if missing:
                 raise CheckpointError(
                     f"{assets} lacks carrier tensor files named by its safetensors index: {', '.join(missing)}"
                 )
-        return carrier
-    carrier = _file_size_or_none(single_path, remote)
-    if carrier is not None:
-        if carrier <= 0:
+            return declared if declared is not None else shard_total
+        if declared is not None:
+            return declared
+        missing = []
+        shard_total = 0
+        for shard in shard_names:
+            size = _file_size_or_none(assets / shard, remote)
+            if size is None:
+                missing.append(shard)
+            elif size <= 0:
+                raise CheckpointError(f"{assets} has an empty carrier tensor file: {shard}")
+            else:
+                shard_total += size
+        if not missing:
+            return shard_total
+        if require_size:
+            raise CheckpointError(
+                f"{assets} lacks carrier tensor files named by its safetensors index: {', '.join(missing)}"
+            )
+        return 0
+    single_path = safetensors_single_path(assets, remote)
+    if single_path is not None:
+        carrier = _file_size_or_none(single_path, remote)
+        if carrier is None or carrier <= 0:
             raise CheckpointError(f"{assets} has an invalid safetensors file size: {carrier!r}")
         return carrier
     raise CheckpointError(f"{assets} has no safetensors index or weights file")
@@ -452,6 +538,7 @@ def check_overlay(
     *,
     manifest: Mapping[str, object] | None = None,
     complete: bool = True,
+    require_carrier_size: bool = False,
 ) -> tuple[Path, int]:
     """Validate an overlay snapshot in one manifest read and return `(assets_root, stored_bytes)`.
 
@@ -463,7 +550,8 @@ def check_overlay(
     `overlay.assets_subdir` (or `root` when empty). When `complete` is False
     (pre-download metadata validation), returns `(resolved, 0)` if `manifest` is
     not supplied and `overlay.manifest` is absent on disk, and validates carrier
-    metadata only when present without requiring shards or sidecars on disk.
+    metadata only when present without requiring shards or sidecars on disk
+    unless `require_carrier_size` is True and `metadata.total_size` is omitted.
     Raises `CheckpointError` on failure.
     """
     _validate_overlay_arg(overlay)
@@ -486,7 +574,13 @@ def check_overlay(
     if not complete:
         assets = resolved / overlay.assets_subdir if overlay.assets_subdir else resolved
         if _has_safetensors_assets(assets, remote):
-            return assets, _validate_carrier_assets(assets, check_shards=False, remote=remote) + sidecar_bytes
+            carrier_bytes = _validate_carrier_assets(
+                assets,
+                check_shards=False,
+                require_size=require_carrier_size,
+                remote=remote,
+            )
+            return assets, carrier_bytes + sidecar_bytes
         return assets, sidecar_bytes
     assets = _overlay_assets_root(resolved, overlay, remote)
     _validate_overlay_files(resolved, overlay, entries, remote)

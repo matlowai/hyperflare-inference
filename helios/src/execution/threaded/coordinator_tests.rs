@@ -9,7 +9,10 @@ use super::{
     ThreadedCoordinator, ThreadedRankEngine, Upload, VecDeque, WatchdogState,
     finish_startup_handshake, invalid, mpsc, run_peer_thread, thread,
 };
-use crate::execution::{CompletionRecord, ExecutionTiming, GraphKind, ReadinessIntervals};
+use crate::execution::{
+    BufferDescriptor, BufferReadback, CompletionRecord, Dtype, ExecutionTiming, GraphKind,
+    OutputReadback, ReadinessIntervals,
+};
 use crate::{Error, ExecutionError};
 use std::{
     sync::{
@@ -115,6 +118,7 @@ fn make_completion(
         prompt_logprobs: None,
         proposal_confidence: None,
         speculative_survival: None,
+        outputs: Vec::new(), video_outputs: Vec::new(),
     }
 }
 
@@ -131,6 +135,7 @@ fn readiness_with(pairs: &[[u64; 2]]) -> ReadinessIntervals {
 
 struct EngineTrace {
     submitted: Mutex<Vec<Fence>>,
+    migrated: Mutex<Vec<Vec<(crate::cache::PageId, crate::cache::PageId)>>>,
     poll_completions_sent: AtomicUsize,
     closed: AtomicBool,
     abandoned: Mutex<Option<String>>,
@@ -140,6 +145,7 @@ impl EngineTrace {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             submitted: Mutex::new(Vec::new()),
+            migrated: Mutex::new(Vec::new()),
             poll_completions_sent: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             abandoned: Mutex::new(None),
@@ -151,6 +157,7 @@ type ValidateHook = Box<dyn FnMut(usize, usize, Fence, bool) -> Result<Option<Fe
 type SubmitHook = Box<dyn FnMut(usize, Fence, usize, bool) -> Result<Option<Fence>> + Send>;
 type CompletionHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + Send>;
 type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
+type MigrateHook = Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
 
 struct FakeRankEngine {
     manifest: ExecutionManifest,
@@ -163,6 +170,7 @@ struct FakeRankEngine {
     on_submit: Option<SubmitHook>,
     on_complete: Option<CompletionHook>,
     on_close: Option<CloseHook>,
+    on_migrate: Option<MigrateHook>,
     extra_poll_results: VecDeque<Result<FrameCompletion>>,
     trace: Arc<EngineTrace>,
 }
@@ -181,6 +189,7 @@ impl FakeRankEngine {
             on_submit: None,
             on_complete: None,
             on_close: None,
+            on_migrate: None,
             extra_poll_results: VecDeque::new(),
             trace: Arc::clone(&trace),
         };
@@ -200,7 +209,7 @@ impl FakeRankEngine {
         if self
             .in_flight
             .iter()
-            .any(|&(_, graph, g)| g || !self.manifest.graphs[graph].kind.pipelines())
+            .any(|&(_, graph, g)| g || !self.manifest.graphs[graph].can_pipeline())
         {
             return false;
         }
@@ -219,6 +228,36 @@ impl ThreadedRankEngine for FakeRankEngine {
 
     fn can_submit(&self, grammar: bool) -> bool {
         self.default_can_submit(grammar)
+    }
+
+    fn can_submit_step(
+        &self,
+        graph: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        let Some(descriptor) = self.manifest.graphs.get(graph) else {
+            return false;
+        };
+        let (requires_empty_queue, blocks_following) =
+            super::protocol::effective_step_barriers(
+                descriptor,
+                requires_empty_queue,
+                blocks_following,
+            );
+        let pending_matches_predecessor = super::protocol::pending_matches_predecessor(
+            descriptor.kind,
+            self.in_flight
+                .iter()
+                .map(|&(_, g, is_barrier)| (is_barrier, self.manifest.graphs[g].kind)),
+        );
+        let must_be_empty = super::protocol::step_requires_empty_queue(
+            descriptor.kind,
+            requires_empty_queue,
+            blocks_following,
+            pending_matches_predecessor,
+        );
+        self.default_can_submit(must_be_empty)
     }
 
     fn next_fence(&self) -> Result<Fence> {
@@ -243,8 +282,27 @@ impl ThreadedRankEngine for FakeRankEngine {
         if let Some(hook) = self.on_validate.as_mut() {
             return hook(call_index, graph, fence, grammar);
         }
-        let barrier = grammar || !self.manifest.graphs[graph].kind.pipelines();
+        let barrier = grammar || !self.manifest.graphs[graph].can_pipeline();
         if !self.default_can_submit(barrier) {
+            return Ok(None);
+        }
+        Ok(Some(fence))
+    }
+
+    fn validate_submission_step(
+        &mut self,
+        graph: usize,
+        _uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
+        let fence = self.next_fence()?;
+        self.validate_calls += 1;
+        let call_index = self.validate_calls;
+        if let Some(hook) = self.on_validate.as_mut() {
+            return hook(call_index, graph, fence, requires_empty_queue || blocks_following);
+        }
+        if !self.can_submit_step(graph, requires_empty_queue, blocks_following) {
             return Ok(None);
         }
         Ok(Some(fence))
@@ -256,19 +314,30 @@ impl ThreadedRankEngine for FakeRankEngine {
         _uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        self.submit_step(graph, _uploads, grammar, grammar)
+    }
+
+    fn submit_step(
+        &mut self,
+        graph: usize,
+        _uploads: &[Upload<'_>],
+        _requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
+        let blocks_following = blocks_following || !self.manifest.graphs[graph].can_pipeline();
         if let Some(hook) = self.on_submit.as_mut() {
-            let outcome = hook(graph, fence, self.in_flight.len(), grammar)?;
+            let outcome = hook(graph, fence, self.in_flight.len(), blocks_following)?;
             let Some(submitted) = outcome else {
                 return Ok(None);
             };
             self.next_fence += 1;
-            self.in_flight.push_back((submitted, graph, grammar));
+            self.in_flight.push_back((submitted, graph, blocks_following));
             self.trace.submitted.lock().unwrap().push(submitted);
             return Ok(Some(submitted));
         }
         self.next_fence += 1;
-        self.in_flight.push_back((fence, graph, grammar));
+        self.in_flight.push_back((fence, graph, blocks_following));
         self.trace.submitted.lock().unwrap().push(fence);
         Ok(Some(fence))
     }
@@ -304,6 +373,17 @@ impl ThreadedRankEngine for FakeRankEngine {
     }
 
     fn finish_startup(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        if let Some(hook) = self.on_migrate.as_mut() {
+            hook(pairs)?;
+        }
+        self.trace.migrated.lock().unwrap().push(pairs.to_vec());
         Ok(())
     }
 
@@ -1325,4 +1405,506 @@ fn close_peers_preserves_shutdown_error_after_drained_reply_and_submit_catches_i
         assert!(local_trace.abandoned.lock().unwrap().is_some());
         assert!(peer2_trace.closed.load(Ordering::Acquire));
     }
+}
+
+#[test]
+fn threaded_coordinator_submit_step_chains_tail_chunks_behind_prefill_only() {
+    let mut manifest = test_manifest();
+    let mut prefill = manifest.graphs[0].clone();
+    prefill.name = "prefill".to_string();
+    prefill.kind = GraphKind::Prefill;
+    manifest.graphs.push(prefill); // index 3 = Prefill, index 2 = TerminalPrefill, index 0 = Decode
+
+    let release = Arc::new(AtomicU64::new(0));
+    let collective = Arc::new(TimedBarrier::new(2));
+    let make_engine = || {
+        let mut engine = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+        let barrier = Arc::clone(&collective);
+        engine.on_submit = Some(Box::new(move |_graph, fence, _pending, _grammar| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(Some(fence))
+        }));
+        engine
+    };
+
+    let mut coord = spawn_coordinator(make_engine(), vec![make_engine()], TEST_TIMEOUT);
+
+    // Non-feedback Prefill (graph 3) followed by chained TerminalPrefill (graph 2).
+    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), Some(Fence(1)));
+    assert_eq!(coord.outstanding(), 1);
+    assert!(coord.can_submit(false));
+    assert_eq!(
+        coord.submit_step(2, &[], false, true).unwrap(),
+        Some(Fence(2)),
+        "TerminalPrefill must chain behind non-feedback Prefill when requires_empty_queue=false"
+    );
+    assert_eq!(coord.outstanding(), 2);
+    assert!(!coord.can_submit(false));
+
+    // Completing fence 1 leaves TerminalPrefill (fence 2, blocks_following=true) in flight:
+    // nothing may submit until fence 2 finishes.
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert!(!coord.can_submit(false));
+    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), None);
+
+    release.store(2, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+
+    // Non-feedback Prefill (graph 3) followed by chained sampling Prefill tail (graph 3, blocks_following=true).
+    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), Some(Fence(3)));
+    assert_eq!(
+        coord.submit_step(3, &[], false, true).unwrap(),
+        Some(Fence(4)),
+        "sampling Prefill tail must chain behind non-feedback Prefill"
+    );
+    release.store(3, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(3));
+    assert!(!coord.can_submit(false));
+    assert_eq!(coord.submit_step(3, &[], false, false).unwrap(), None);
+    release.store(4, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(4));
+
+    // Neither TerminalPrefill (graph 2) nor sampling Prefill (graph 3, blocks_following=true)
+    // may chain behind Decode (graph 0), even when requires_empty_queue=false.
+    assert_eq!(coord.submit_step(0, &[], false, false).unwrap(), Some(Fence(5)));
+    assert_eq!(coord.submit_step(2, &[], false, true).unwrap(), None);
+    assert_eq!(coord.submit_step(3, &[], false, true).unwrap(), None);
+    release.store(5, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(5));
+    assert!(coord.close().drained);
+}
+
+#[test]
+fn copy_engine_gate_poisons_on_post_commit_local_submit_failure_and_undrained_close() {
+    use crate::offload::{CopyEngineGate, OffloadPriority, PeerGraphLeases};
+    use std::sync::atomic::AtomicBool;
+
+    let manifest = test_manifest();
+    let gate = Arc::new(CopyEngineGate::new());
+    let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), vec![true, true, true]);
+
+    let release = Arc::new(AtomicU64::new(0));
+    let peer_committed = Arc::new(TimedBarrier::new(2));
+    let peer_hold = Arc::new(TimedBarrier::new(2));
+
+    let mut local = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+    let pc_local = Arc::clone(&peer_committed);
+    local.on_submit = Some(Box::new(move |_graph, _fence, _pending, _grammar| {
+        // Wait until peer rank 1 has observed ring.commit(epoch) and entered its submit hook,
+        // proving the peer-copy graph is live on rank 1 before local_submit fails.
+        pc_local.wait(TEST_TIMEOUT);
+        Err(invalid("simulated post-commit local_submit failure"))
+    }));
+
+    let mut peer = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+    let pc_peer = Arc::clone(&peer_committed);
+    let ph_peer = Arc::clone(&peer_hold);
+    peer.on_submit = Some(Box::new(move |_graph, fence, _pending, _grammar| {
+        pc_peer.wait(TEST_TIMEOUT);
+        // Stay active on peer rank 1 while rank 0 unwinds local_submit failure.
+        ph_peer.wait(TEST_TIMEOUT);
+        Ok(Some(fence))
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+
+    // Spawn an offload worker that blocks at CopyEngineGate once rank 0 enters submit_step.
+    let g_off = Arc::clone(&gate);
+    let offload_entered = Arc::new(AtomicBool::new(false));
+    let off_flag = Arc::clone(&offload_entered);
+    let start_offload = Arc::new(TimedBarrier::new(2));
+    let so_worker = Arc::clone(&start_offload);
+    let offload_worker = std::thread::spawn(move || {
+        so_worker.wait(TEST_TIMEOUT);
+        match g_off.enter_offload_batch(OffloadPriority::Urgent) {
+            Ok(_lease) => {
+                off_flag.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    });
+
+    // Acquire a baseline peer-copy lease on fence 1 first so offload blocks deterministically
+    // before the post-commit failure on fence 2.
+    let g_seed = leases.enter(0).unwrap();
+    leases.track(Some(Fence(1)), g_seed);
+    start_offload.wait(TEST_TIMEOUT);
+    gate.wait_offload_waiting(1, TEST_TIMEOUT);
+    // Release fence 1 only after fence 2 enters submit_step, or let fence 2 hold the lease.
+    let err = leases
+        .with_submit_lease(
+            0,
+            &mut coord,
+            |coord| coord.submit_step(0, &[], false, false),
+            |coord| coord.is_poisoned(),
+        )
+        .expect_err("post-commit local_submit failure must return Err");
+    assert!(
+        err.to_string().contains("post-commit local_submit failure"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        gate.is_poisoned(),
+        "CopyEngineGate must be terminally poisoned before PeerGraphGuard drops on post-commit error"
+    );
+
+    // Waiting offload thread must abort with poisoned error while peer rank 1 is STILL
+    // inside its committed submit hook (before peer_hold releases!).
+    let offload_err = offload_worker
+        .join()
+        .unwrap()
+        .expect_err("waiting offload must fail with poisoned error while peer rank 1 is live");
+    assert!(
+        offload_err.to_string().contains("CopyEngineGate poisoned"),
+        "unexpected offload error: {offload_err}"
+    );
+    assert!(
+        !offload_entered.load(Ordering::Acquire),
+        "offload batch entered Copy Engine while committed peer rank 1 was live"
+    );
+
+    // Let peer rank 1 finish its committed submit hook, then close() (which returns !drained)
+    // and verify finish_shutdown keeps the gate poisoned.
+    peer_hold.wait(TEST_TIMEOUT);
+    release.store(1, Ordering::Release);
+    let shutdown = coord.close();
+    assert!(!shutdown.drained);
+    leases.finish_shutdown(&shutdown);
+    assert!(gate.is_poisoned());
+    assert!(gate.enter_offload_batch(OffloadPriority::Background).is_err());
+}
+
+#[test]
+fn undrained_coordinator_close_poisons_copy_engine_gate_instead_of_clearing() {
+    use crate::offload::{CopyEngineGate, OffloadPriority, PeerGraphLeases};
+
+    let manifest = test_manifest();
+    let gate = Arc::new(CopyEngineGate::new());
+    let mut leases = PeerGraphLeases::new(Some(Arc::clone(&gate)), vec![true, true, true]);
+
+    let release = Arc::new(AtomicU64::new(0));
+    let mut local = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+    local.on_close = Some(Box::new(|| Shutdown {
+        drained: false,
+        error: Some(invalid("simulated local close drain failure")),
+    }));
+    let peer = FakeRankEngine::new(manifest.clone(), Arc::clone(&release)).0;
+
+    let mut coord = spawn_coordinator(local, vec![peer], TEST_TIMEOUT);
+    let fence = leases
+        .with_submit_lease(
+            0,
+            &mut coord,
+            |coord| coord.submit_step(0, &[], false, false),
+            |coord| coord.is_poisoned(),
+        )
+        .unwrap()
+        .expect("step submitted");
+    assert_eq!(fence, Fence(1));
+
+    let g_off = Arc::clone(&gate);
+    let worker = std::thread::spawn(move || g_off.enter_offload_batch(OffloadPriority::Urgent).err());
+    gate.wait_offload_waiting(1, TEST_TIMEOUT);
+
+    release.store(1, Ordering::Release);
+    let shutdown = coord.close();
+    assert!(!shutdown.drained, "close must report undrained shutdown");
+    leases.finish_shutdown(&shutdown);
+
+    let err = worker
+        .join()
+        .unwrap()
+        .expect("waiting offload must fail with poisoned error on undrained close");
+    assert!(
+        err.to_string().contains("CopyEngineGate poisoned"),
+        "unexpected offload error: {err}"
+    );
+    assert!(gate.is_poisoned());
+}
+
+#[test]
+fn threaded_coordinator_migrate_kv_pages_runs_across_all_ranks_and_propagates_errors() {
+    use crate::cache::PageId;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let (local, local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (peer2, peer2_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+
+    let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+    let batch1 = vec![(PageId(0), PageId(16)), (PageId(1), PageId(17))];
+    let batch2 = vec![(PageId(16), PageId(2))];
+    coord.migrate_kv_pages(&batch1).unwrap();
+    coord.migrate_kv_pages(&batch2).unwrap();
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.migrated.lock().unwrap(), vec![batch1.clone(), batch2.clone()]);
+    }
+
+    // Cannot migrate while a frame is in flight, without poisoning the coordinator.
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    assert_err_contains(coord.migrate_kv_pages(&batch1), "frames are outstanding");
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert!(coord.close().drained);
+
+    // Peer migration failure poisons coordinator and surfaces the peer error cleanly.
+    let (local_err, _) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let (mut failing_peer, _) = FakeRankEngine::new(manifest, Arc::clone(&release));
+    failing_peer.on_migrate = Some(Box::new(|_| Err(invalid("peer rank 1 VMM copy failed"))));
+    let mut err_coord = spawn_coordinator(local_err, vec![failing_peer], TEST_TIMEOUT);
+    let err_coord_res = err_coord.migrate_kv_pages(&batch1);
+    assert_err_contains(err_coord_res, "peer rank 1 VMM copy failed");
+    assert!(!err_coord.close().drained);
+}
+
+#[test]
+fn threaded_coordinator_migrate_kv_pages_dispatches_peers_before_local_copy() {
+    use crate::cache::PageId;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let migration_barrier = Arc::new(TimedBarrier::new(3));
+    let make_engine = || {
+        let (mut engine, trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let barrier = Arc::clone(&migration_barrier);
+        engine.on_migrate = Some(Box::new(move |_| {
+            barrier.wait(TEST_TIMEOUT);
+            Ok(())
+        }));
+        (engine, trace)
+    };
+    let (local, local_trace) = make_engine();
+    let (peer1, peer1_trace) = make_engine();
+    let (peer2, peer2_trace) = make_engine();
+
+    let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+    let batch = vec![(PageId(0), PageId(16)), (PageId(1), PageId(17))];
+    // Passes only if publish_migration dispatches both peers before rank 0 runs local.migrate_kv_pages.
+    coord.migrate_kv_pages(&batch).unwrap();
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.migrated.lock().unwrap(), vec![batch.clone()]);
+    }
+    assert!(coord.close().drained);
+}
+
+fn readback_manifest() -> ExecutionManifest {
+    let mut manifest = test_manifest();
+    manifest.buffers.push(BufferDescriptor {
+        name: "image".into(),
+        address: 0x10_0000,
+        nbytes: 4 * 2 * 2 * 3,
+        dtype: Dtype::Uint8,
+        shape: vec![4, 2, 2, 3],
+        strides: vec![2 * 2 * 3, 2 * 3, 3, 1],
+    });
+    manifest.buffers.push(BufferDescriptor {
+        name: "sidecar".into(),
+        address: 0x20_0000,
+        nbytes: 4 * 2 * 4,
+        dtype: Dtype::Float32,
+        shape: vec![4, 2],
+        strides: vec![2, 1],
+    });
+    let mut decode = manifest.graphs[0].clone();
+    decode.name = "diffusion_decode".into();
+    decode.kind = GraphKind::DiffusionDecode;
+    decode.handle += 0x100;
+    decode.output_bindings = vec![
+        OutputReadback {
+            buffer_name: "image".into(),
+            rank_zero_only: false,
+        },
+        OutputReadback {
+            buffer_name: "sidecar".into(),
+            rank_zero_only: true,
+        },
+    ];
+    manifest.graphs.push(decode);
+    manifest
+}
+
+#[test]
+fn threaded_coordinator_publishes_rank_zero_outputs_after_peer_output_agreement() {
+    let manifest = readback_manifest();
+    let readback_graph = manifest.graphs.len() - 1;
+    let image = (0..48u8).map(|value| value.wrapping_mul(5)).collect::<Vec<_>>();
+    let sidecar = [0.25f32; 8]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect::<Vec<_>>();
+    let readback = |name: &str, dtype: Dtype, shape: &[usize], bytes: &[u8]| BufferReadback {
+        buffer_name: name.into(),
+        dtype,
+        shape: shape.to_vec(),
+        bytes: bytes.to_vec(),
+    };
+    let rank_zero_outputs = || {
+        vec![
+            readback("image", Dtype::Uint8, &[4, 2, 2, 3], &image),
+            readback("sidecar", Dtype::Float32, &[4, 2], &sidecar),
+        ]
+    };
+    let peer_outputs = || vec![readback("image", Dtype::Uint8, &[4, 2, 2, 3], &image)];
+    let with_outputs = |outputs: Vec<BufferReadback>| {
+        move |fence: Fence, graph: usize| -> Result<FrameCompletion> {
+            Ok(FrameCompletion {
+                outputs: outputs.clone(),
+                ..make_completion(fence, graph, 100, 42, 1, None)
+            })
+        }
+    };
+
+    // Every rank returns its copy of the all-rank image, and rank zero also returns the
+    // binding that peers skip. The published completion keeps rank zero's copies.
+    {
+        let release = Arc::new(AtomicU64::new(1));
+        let (mut local, _local_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer1, _peer1_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer2, _peer2_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.on_complete = Some(Box::new(with_outputs(rank_zero_outputs())));
+        peer1.on_complete = Some(Box::new(with_outputs(peer_outputs())));
+        peer2.on_complete = Some(Box::new(with_outputs(peer_outputs())));
+
+        let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+        assert_eq!(
+            coord.submit(readback_graph, &[], false).unwrap(),
+            Some(Fence(1))
+        );
+        let completion = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+        assert_eq!(completion.fence, Fence(1));
+        assert_eq!(completion.graph_index, readback_graph);
+        assert_eq!(completion.outputs, rank_zero_outputs());
+        assert!(completion.timing.gpu_ns[..3].iter().all(Option::is_some));
+        let shutdown = coord.close();
+        assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+    }
+
+    // A peer whose copy differs fails the frame before publication and poisons every rank.
+    {
+        let release = Arc::new(AtomicU64::new(1));
+        let (mut local, local_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer1, _peer1_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer2, _peer2_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.on_complete = Some(Box::new(with_outputs(rank_zero_outputs())));
+        peer1.on_complete = Some(Box::new(with_outputs(peer_outputs())));
+        let mut divergent = image.clone();
+        divergent[17] ^= 0x80;
+        peer2.on_complete = Some(Box::new(with_outputs(vec![readback(
+            "image",
+            Dtype::Uint8,
+            &[4, 2, 2, 3],
+            &divergent,
+        )])));
+
+        let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+        assert_eq!(
+            coord.submit(readback_graph, &[], false).unwrap(),
+            Some(Fence(1))
+        );
+        let err = poll_until(&mut coord, TEST_TIMEOUT)
+            .expect_err("expected output readback agreement rejection");
+        assert!(
+            err.to_string().contains(
+                "rank 2: output readback \"image\" differs between rank zero and the peer"
+            ),
+            "{err}"
+        );
+        // pop_completed_front removed the frame before agreement rejected it.
+        assert_eq!(coord.outstanding(), 0);
+        assert!(!coord.can_submit(false));
+        assert_err_contains(coord.poll(), "differs between rank zero and the peer");
+        let shutdown = coord.close();
+        assert!(!shutdown.drained);
+        assert!(!local_trace.closed.load(Ordering::Acquire));
+        assert!(local_trace.abandoned.lock().unwrap().is_some());
+        assert!(coord.peers.iter().all(|peer| peer.thread.is_none()));
+    }
+
+    // A peer that returns no copy of an all-rank binding fails the same way.
+    {
+        let release = Arc::new(AtomicU64::new(1));
+        let (mut local, _local_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (peer1, _peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let (mut peer2, _peer2_trace) =
+            FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        local.on_complete = Some(Box::new(with_outputs(rank_zero_outputs())));
+        peer2.on_complete = Some(Box::new(with_outputs(peer_outputs())));
+
+        let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+        assert_eq!(
+            coord.submit(readback_graph, &[], false).unwrap(),
+            Some(Fence(1))
+        );
+        let err = poll_until(&mut coord, TEST_TIMEOUT)
+            .expect_err("expected missing peer output rejection");
+        assert!(
+            err.to_string().contains(
+                "rank 1: peer output readback count differs from the graph bindings"
+            ),
+            "{err}"
+        );
+        assert!(!coord.close().drained);
+    }
+}
+
+#[test]
+fn disjoint_init_chains_behind_decode_and_commits_peers_before_rank_zero_launch() {
+    let mut manifest = test_manifest();
+    let mut init_graph = manifest.graphs[0].clone();
+    init_graph.name = "init".into();
+    init_graph.kind = crate::execution::GraphKind::Init;
+    let init_idx = manifest.graphs.len();
+    manifest.graphs.push(init_graph);
+
+    let release = Arc::new(AtomicU64::new(0));
+    let commit_barrier = Arc::new(TimedBarrier::new(3));
+    let make_engine = || {
+        let (mut engine, trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+        let barrier = Arc::clone(&commit_barrier);
+        engine.on_submit = Some(Box::new(move |graph, fence, in_flight, blocks| {
+            if graph == init_idx {
+                assert_eq!(in_flight, 1, "Init must chain behind in-flight Decode");
+                assert!(blocks, "Init must retain trailing blocks_following barrier");
+                barrier.wait(TEST_TIMEOUT);
+            }
+            Ok(Some(fence))
+        }));
+        (engine, trace)
+    };
+    let (local, local_trace) = make_engine();
+    let (peer1, peer1_trace) = make_engine();
+    let (peer2, peer2_trace) = make_engine();
+
+    let mut coord = spawn_coordinator(local, vec![peer1, peer2], TEST_TIMEOUT);
+    // Frame 1: non-blocking Decode.
+    assert_eq!(
+        coord.submit_step(0, &[], false, false).unwrap(),
+        Some(Fence(1))
+    );
+    // Frame 2: disjoint-slot Init chains directly behind Decode; passes only if both peers
+    // receive Commit and enter on_submit before rank 0 launches local Init.
+    assert!(coord.can_submit_step(init_idx, false, true));
+    assert_eq!(
+        coord.submit_step(init_idx, &[], false, true).unwrap(),
+        Some(Fence(2))
+    );
+    assert!(!coord.can_submit_step(0, false, false));
+
+    release.store(2, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(2));
+    for trace in [&local_trace, &peer1_trace, &peer2_trace] {
+        assert_eq!(*trace.submitted.lock().unwrap(), vec![Fence(1), Fence(2)]);
+    }
+    assert!(coord.close().drained);
 }

@@ -64,6 +64,11 @@ def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, comma
         if hosts is None:
             hosts = subparser.add_argument_group("multi-host tensor parallelism")
         hosts.add_argument(
+            "--checkpoint-token-file", type=Path, metavar="PATH",
+            help="private file holding the shared multi-host preparation token"
+                 " (overrides [preparation] checkpoint_token_file)",
+        )
+        hosts.add_argument(
             "--transfer-streams", type=int, choices=range(1, 65), metavar="N",
             help="checkpoint and export fabric TCP streams per peer, 1..64 (default: 8)",
         )
@@ -123,6 +128,10 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                            help=argparse.SUPPRESS)
     exporting.add_argument("--_lcm-atom-dir", dest="lcm_atom_dir", type=Path,
                            help=argparse.SUPPRESS)
+    exporting.add_argument("--_rendezvous-fd", dest="rendezvous_fd", type=int,
+                           help=argparse.SUPPRESS)
+    exporting.add_argument("--_session-parent-pid", dest="session_parent_pid", type=int,
+                           help=argparse.SUPPRESS)
     _add_preparation_base_arguments(exporting, command="export", recipes=recipes, prog=prog,
                                     recipe=recipe, checkpoint=checkpoint)
 
@@ -165,6 +174,13 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     joining.add_argument("--rank", type=int, required=True, metavar="R", help="this host's rank, 1 through N-1")
     joining.add_argument("--ranks", type=int, required=True, choices=range(2, 17), metavar="N", help="tensor-parallel ranks")
     joining.add_argument("--gpu", type=int, default=0, metavar="INDEX", help="this host's GPU (default: 0)")
+    joining.add_argument(
+        "--checkpoint-token-file", type=Path, metavar="PATH",
+        help="private file holding the shared multi-host preparation token"
+             " (overrides [preparation] checkpoint_token_file)",
+    )
+    joining.add_argument("--_session-parent-pid", dest="session_parent_pid", type=int,
+                         help=argparse.SUPPRESS)
     keys = command("keygen", publishing.keygen, "create an encrypted production signing key and public profile")
     keys.add_argument("--directory", required=True, type=Path, help="new private directory; must not exist")
     keys.add_argument("--name", required=True, help="publisher display name")
@@ -238,6 +254,11 @@ def _parser_option_arities(subparser: argparse.ArgumentParser) -> dict[str, Opti
         for flag in action.option_strings:
             arities[flag] = arity
     return arities
+
+
+def export_option_arities() -> dict[str, OptionArity]:
+    """Return option arities declared on the base `ignition export` subcommand."""
+    return _parser_option_arities(_subcommand_parser(_parser(), "export"))
 
 
 def _all_recipe_option_arities(recipes: Sequence, *, include_multi_host: bool) -> dict[str, OptionArity]:

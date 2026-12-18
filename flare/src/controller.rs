@@ -10,12 +10,14 @@ use crate::{
     application::{
         AuthorizedModel, ModelStore, Source, TrustAcceptance, TrustOptions, TrustReview,
     },
+    catalog::{CatalogEntry, PublishedBuild},
     hub::{HubOrigin, HubRevision, HubRevisionKey, InstalledHubCore, RevisionClient, update_notice},
     settings::{Settings, RuntimeIdentity},
 };
 pub use crate::settings::RuntimeSettings;
 pub use crate::hub::ModelUpdateNotice;
 use flare_helios::{
+    Error as HeliosError, ExecutionError,
     core::{cache::Entry, progress::{AcquisitionPhase, AcquisitionProgress}},
     runtime_core::NativeModel,
     server::{LoadedSession, ServingSession},
@@ -84,7 +86,7 @@ pub struct ModelMetadata {
     pub license: String,
     pub quantization: String,
     pub hardware: String,
-    pub build_target_match: Option<bool>,
+    pub published_build: PublishedBuild,
     pub revision: String,
     pub revision_commit: String,
     pub revision_updated_at: String,
@@ -108,6 +110,34 @@ pub struct ModelView {
     pub metadata: ModelMetadata,
     pub update: Option<ModelUpdateNotice>,
     pub installed_updated_at: String,
+}
+
+impl From<CatalogEntry> for ModelView {
+    fn from(entry: CatalogEntry) -> Self {
+        Self {
+            id: format!("hub:{}", entry.id),
+            name: entry.id.split_once('/').map_or(entry.id.as_str(), |(_, name)| name).into(),
+            source: entry.id,
+            metadata: ModelMetadata {
+                author: entry.author,
+                task: entry.task,
+                license: entry.license,
+                quantization: entry.quantization,
+                hardware: entry.hardware,
+                published_build: entry.published_build,
+                revision: entry.revision,
+                revision_commit: entry.revision_commit,
+                revision_updated_at: entry.revision_updated_at,
+                base_model: entry.base_model,
+                context_tokens: entry.context_tokens,
+                parameter_count: entry.parameter_count,
+                revision_bytes: entry.revision_bytes,
+                ..Default::default()
+            },
+            flags: 16,
+            ..Default::default()
+        }
+    }
 }
 
 const MODEL_SELECTED: u32 = 64;
@@ -772,6 +802,11 @@ impl Shared {
                             .is_some_and(AcquisitionProgress::is_cancelled)
                 })
     }
+    fn load_progress(&self, operation: u64) -> Result<(StartupProgress, StartupObservation), String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let control = inner.operations.get(&operation).ok_or("Model load has ended")?;
+        Ok(StartupProgress::observed_with_cancel(control.cancel.clone()))
+    }
     fn id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
@@ -1017,13 +1052,20 @@ impl Controller {
             if live.is_none() {
                 self.shared.dashboard.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
+            let cancelling = view.state == SessionState::Loading
+                && inner.operations.get(&view.current_operation)
+                    .is_some_and(|op| op.cancel.load(Ordering::Acquire));
+            if cancelling {
+                view.current_operation = 0;
+                view.detail = "Cancelling model load…".into();
+            }
             (view, live, inner.startup.clone())
         };
         if let Some(update) = startup.and_then(|s| s.snapshot()) {
             view.stage = update.stage.as_str().into();
             view.stage_completed = update.completed;
             view.stage_total = update.total;
-            if !update.detail.is_empty() {
+            if view.current_operation != 0 && !update.detail.is_empty() {
                 view.detail = update.detail;
             }
         }
@@ -1200,6 +1242,7 @@ struct Worker {
     persistent: Persistent,
     sources: HashMap<String, Source>,
     catalog: Vec<ModelView>,
+    recommendation_check: Option<JoinHandle<(i32, Option<CatalogEntry>)>>,
     pending: Option<PendingReview>,
     pending_key: Option<PublisherKeyRequest>,
     active: Option<Arc<ActiveSession>>,
@@ -1361,6 +1404,7 @@ impl Worker {
             persistent,
             sources: HashMap::new(),
             catalog: Vec::new(),
+            recommendation_check: None,
             pending: None,
             pending_key: None,
             active: None,
@@ -1393,6 +1437,7 @@ impl Worker {
     fn run(&mut self, receiver: mpsc::Receiver<Envelope>) {
         while !self.shared.closing.load(Ordering::Acquire) {
             self.collect_downloads();
+            self.collect_recommendation();
             self.collect_update_checks();
             if self
                 .pending_key
@@ -1508,6 +1553,7 @@ impl Worker {
                 });
                 if gpu_changed {
                     self.catalog.clear();
+                    self.check_recommendation();
                 }
                 Ok(())
             }
@@ -1524,36 +1570,14 @@ impl Worker {
             Command::Discover(query) => {
                 self.shared.update(|s| s.view.catalog_loading = true);
                 let hardware = crate::hardware::desktop_platform(self.settings.runtime.gpu).ok();
-                let result = crate::catalog::search_for_hardware(&query, hardware.as_deref())
-                    .map_err(|e| e.to_string());
+                let result = crate::catalog::search_with_recommendation(
+                    &query,
+                    hardware.as_deref(),
+                    Some(recommendations::PREPARED_REPOSITORY),
+                ).map_err(|e| e.to_string());
                 self.shared.update(|s| s.view.catalog_loading = false);
                 let entries = result?;
-                self.catalog = entries
-                    .into_iter()
-                    .map(|entry| ModelView {
-                        id: format!("hub:{}", entry.id),
-                        name: entry.id.split_once('/').map_or(entry.id.as_str(), |(_, name)| name).into(),
-                        source: entry.id,
-                        metadata: ModelMetadata {
-                            author: entry.author,
-                            task: entry.task,
-                            license: entry.license,
-                            quantization: entry.quantization,
-                            hardware: entry.hardware,
-                            build_target_match: entry.build_target_match,
-                            revision: entry.revision,
-                            revision_commit: entry.revision_commit,
-                            revision_updated_at: entry.revision_updated_at,
-                            base_model: entry.base_model,
-                            context_tokens: entry.context_tokens,
-                            parameter_count: entry.parameter_count,
-                            revision_bytes: entry.revision_bytes,
-                            ..Default::default()
-                        },
-                        flags: 16,
-                        ..ModelView::default()
-                    })
-                    .collect();
+                self.catalog = entries.into_iter().map(ModelView::from).collect();
                 self.refresh()
             }
             Command::OpenModel(path) => {
@@ -1838,7 +1862,7 @@ fn catalog_with_library(
     models: &[ModelView],
     active: Option<&str>,
 ) -> Vec<ModelView> {
-    catalog
+    let mut results: Vec<_> = catalog
         .iter()
         .map(|candidate| {
             let installed = entries
@@ -1872,11 +1896,36 @@ fn catalog_with_library(
                 result.metadata.context_tokens = local.metadata.context_tokens;
                 result.metadata.hardware = local.metadata.hardware.clone();
                 result.metadata.rank_count = local.metadata.rank_count;
+                result.metadata.published_build = PublishedBuild::Unknown;
                 result.flags |= 1;
             }
             result
         })
-        .collect()
+        .collect();
+    // Preserve Hub popularity order within each group.
+    results.sort_by_key(|model| match model.metadata.published_build {
+        PublishedBuild::SingleGpu => 0,
+        PublishedBuild::Unknown if model.flags & 1 != 0 => 0,
+        PublishedBuild::Unknown => 1,
+        PublishedBuild::Unavailable(_) => 2,
+    });
+    results
+}
+
+fn apply_settings_to_server_config(settings: &Settings, config: &mut serde_json::Value) {
+    config["thinking_token_budget"] = serde_json::json!(settings.thinking_token_budget);
+    if let Some(fraction) = settings.scheduler_checkpoint_extra_work_fraction {
+        config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
+    }
+    if let Some(idle) = settings.sleep_on_idle {
+        config["sleep_on_idle_seconds"] = idle.as_secs().into();
+        config["sleep_on_idle_level"] = settings.sleep_on_idle_level.to_string().into();
+        config["sleep_on_idle_from_config"] = true.into();
+    }
+    if settings.sleep_on_idle.is_some() || settings.wake_on_request {
+        config["wake_on_request"] = settings.wake_on_request.into();
+        config["wake_on_request_from_config"] = true.into();
+    }
 }
 
 #[cfg(test)]
@@ -1978,6 +2027,28 @@ mod tests {
     }
 
     #[test]
+    fn discovery_groups_single_gpu_builds_before_unknown_and_unavailable_builds() {
+        let catalog = [
+            PublishedBuild::Unknown,
+            PublishedBuild::Unavailable("Other platform"),
+            PublishedBuild::SingleGpu,
+            PublishedBuild::Unknown,
+            PublishedBuild::SingleGpu,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, published_build)| ModelView {
+            id: index.to_string(),
+            metadata: ModelMetadata { published_build, ..Default::default() },
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+        let results = catalog_with_library(&catalog, &[], &[], None);
+        let ids: Vec<_> = results.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["2", "4", "0", "3", "1"]);
+    }
+
+    #[test]
     fn discovery_uses_acquisition_provenance_and_preserves_the_local_choice() {
         let repository = "publisher/Model-FLARE";
         let entries: Vec<_> = ["older", "selected", "unreadable"]
@@ -2018,7 +2089,14 @@ mod tests {
                 id: format!("hub:{source}"),
                 name: source.into(),
                 source: source.into(),
-                metadata: ModelMetadata { context_tokens: Some(1048576), hardware: "GB202".into(), build_target_match: Some(false), revision: "gb202".into(), revision_updated_at: "2026-11-05T18:06:29Z".into(), ..Default::default() },
+                metadata: ModelMetadata {
+                    context_tokens: Some(1048576),
+                    hardware: "GB202".into(),
+                    published_build: PublishedBuild::Unavailable("Other platform"),
+                    revision: "gb202".into(),
+                    revision_updated_at: "2026-11-05T18:06:29Z".into(),
+                    ..Default::default()
+                },
                 flags: 16,
                 ..Default::default()
             })
@@ -2028,7 +2106,8 @@ mod tests {
         assert_eq!(matched[0].id, "local:local-model@selected");
         assert_eq!(matched[0].metadata.context_tokens, Some(262144));
         assert_eq!(matched[0].metadata.hardware, "GB10");
-        assert_eq!(matched[0].metadata.build_target_match, Some(false));
+        assert_eq!(matched[0].metadata.published_build, PublishedBuild::Unknown);
+        assert_eq!(matched[1].metadata.published_build, PublishedBuild::Unavailable("Other platform"));
         assert_eq!(matched[0].metadata.rank_count, Some(1));
         assert_eq!(matched[0].metadata.revision, "gb202");
         assert_eq!(matched[0].metadata.revision_updated_at, "2026-11-05T18:06:29Z");
@@ -2262,6 +2341,36 @@ mod tests {
         assert_eq!(sample.stage_completed, 24);
         assert_eq!(sample.stage_total, Some(100));
         phase.finish("Model data loaded");
+        close(&controller);
+    }
+
+    #[test]
+    fn cancelling_a_load_signals_only_its_startup_workers() {
+        let directory = tempfile::tempdir().unwrap();
+        let controller = Controller::new(Some(configuration(directory.path()))).unwrap();
+        wait_for(&controller, |s| !s.busy && directory.path().join("models").exists());
+        let id = controller.shared.id();
+        let other = controller.shared.id();
+        controller.shared.update(|s| {
+            s.operations.insert(id, Operation::new());
+            s.operations.insert(other, Operation::new());
+            s.view.state = SessionState::Loading;
+            s.view.current_operation = id;
+        });
+        let (progress, observation) = controller.shared.load_progress(id).unwrap();
+        controller.shared.update(|s| s.startup = Some(observation));
+        let phase = progress.phase("Load weights", Some(100));
+        phase.advance_bytes(24);
+        progress.check_cancelled().unwrap();
+        controller.cancel(controller.snapshot().current_operation).unwrap();
+        assert!(matches!(
+            progress.check_cancelled(),
+            Err(HeliosError::Execution(ExecutionError::LoadCancelled))
+        ));
+        let view = controller.snapshot();
+        assert_eq!(view.detail, "Cancelling model load…");
+        assert_eq!(view.current_operation, 0);
+        assert!(!controller.shared.cancelled(other));
         close(&controller);
     }
 
@@ -2575,7 +2684,48 @@ impl Worker {
                     .unwrap_or_default();
             }
         });
+        self.check_recommendation();
         Ok(())
+    }
+
+    fn check_recommendation(&mut self) {
+        if !self.sources.is_empty() || !self.catalog.is_empty() || self.settings.hub.offline
+            || self.recommendation_check.is_some() || self.shared.closing.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let gpu = self.settings.runtime.gpu;
+        let shared = self.shared.clone();
+        self.recommendation_check = thread::Builder::new()
+            .name("flare-recommendation".into())
+            .spawn(move || {
+                let entry = crate::hardware::desktop_platform(gpu).ok().and_then(|platform| {
+                    crate::catalog::recommendation(
+                        recommendations::PREPARED_REPOSITORY, &platform, &shared.closing,
+                    )
+                });
+                (gpu, entry)
+            })
+            .ok();
+    }
+
+    fn collect_recommendation(&mut self) {
+        let Some(check) = self.recommendation_check.take_if(|check| check.is_finished()) else {
+            return;
+        };
+        let Ok((gpu, entry)) = check.join() else { return; };
+        if gpu != self.settings.runtime.gpu {
+            self.check_recommendation();
+            return;
+        }
+        // A library change or a full Discover search takes precedence over the
+        // background lookup that started with an empty library.
+        if self.sources.is_empty() && self.catalog.is_empty() {
+            if let Some(entry) = entry {
+                self.catalog.push(ModelView::from(entry));
+                self.shared.update(|s| s.view.models = recommendations::catalog(&self.catalog));
+            }
+        }
     }
 
     fn attach_hub_metadata(&self, models: &mut [ModelView]) {
@@ -2770,6 +2920,10 @@ impl Worker {
             self.settings.runtime.gpu,
             load_options,
         ));
+        if self.shared.cancelled(operation) {
+            self.state(self.idle_state(), "Model activation cancelled");
+            return Ok(());
+        }
         let review = store
             .review_trust(
                 &source,
@@ -2814,7 +2968,7 @@ impl Worker {
                     .into(),
             );
         }
-        let (progress, observation) = StartupProgress::observed();
+        let (progress, observation) = self.shared.load_progress(operation)?;
         self.shared.update(|s| {
             s.startup = Some(observation.clone());
             s.view.state = SessionState::Loading;
@@ -2824,9 +2978,17 @@ impl Worker {
             fingerprint: review.disclosure.fingerprint.clone(),
             namespace: review.disclosure.namespace.clone(),
         };
-        let authorized = review
-            .accept(&consent, self.settings.runtime.verify_weights, true, Some(&progress))
-            .map_err(|e| e.to_string())?;
+        let authorized = match review.accept(
+            &consent, self.settings.runtime.verify_weights, true, Some(&progress),
+        ) {
+            Ok(authorized) => authorized,
+            Err(error) if matches!(error.downcast_ref::<HeliosError>(),
+                Some(HeliosError::Execution(ExecutionError::LoadCancelled))) => {
+                self.state(self.idle_state(), "Model activation cancelled");
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         if self.shared.cancelled(operation) {
             self.state(self.idle_state(), "Model activation cancelled");
             return Ok(());
@@ -2910,9 +3072,13 @@ impl Worker {
         // establish memory safety. The owned session retains resources through drain.
         let owner = match unsafe { NativeModel::load(core, &[cuda_ordinal], &options, &progress) } {
             Ok(owner) => owner,
+            Err(HeliosError::Execution(ExecutionError::LoadCancelled)) => {
+                lease.drained = true;
+                self.state(SessionState::Idle, "Model activation cancelled");
+                return Ok(());
+            }
             Err(error) => {
-                // The loader does not return drain evidence. Keep the core
-                // lease on this error path as well as during unwinding.
+                // Only a cancelled load confirms cleanup. Retain the lease on other errors.
                 self.state(
                     SessionState::RestartRequired,
                     "Model resource loading failed without drain confirmation",
@@ -2922,10 +3088,7 @@ impl Worker {
         };
         let phase = progress.phase("Load tokenizer", None);
         let mut config = owner.server_config().clone();
-        config["thinking_token_budget"] = serde_json::json!(self.settings.thinking_token_budget);
-        if let Some(fraction) = self.settings.scheduler_checkpoint_extra_work_fraction {
-            config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
-        }
+        apply_settings_to_server_config(&self.settings, &mut config);
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -2935,11 +3098,23 @@ impl Worker {
         };
         loaded.server_config_mut().bind = self.settings.runtime.bind()?;
         loaded.server_config_mut().api_key = self.settings.api_key.clone();
+        loaded.server_config_mut().video_dir = Some(self.settings.video_directory.clone());
+        loaded.server_config_mut().audio_voices_dir =
+            Some(self.settings.audio_voices_directory.clone());
         phase.finish("Tokenizer loaded");
         loaded
             .server_config_mut()
             .served_names
             .push("flare-local".into());
+        if self.shared.cancelled(operation) {
+            if let Err(error) = loaded.cancel_load() {
+                self.shared.require_restart(error.to_string());
+                return Err(error.to_string());
+            }
+            lease.drained = true;
+            self.state(SessionState::Idle, "Model activation cancelled");
+            return Ok(());
+        }
         let phase = progress.phase("Start server", None);
         let session = match loaded.start() {
             Ok(session) => session,
@@ -3308,6 +3483,9 @@ impl Worker {
         if let Some(scan) = self.update_scan.take() {
             let _ = scan.worker.join();
         }
+        if let Some(check) = self.recommendation_check.take() {
+            let _ = check.join();
+        }
         while !self.shared.preview.is_closed() {
             thread::sleep(Duration::from_millis(5));
         }
@@ -3519,7 +3697,7 @@ mod runtime_settings_tests {
         assert_eq!(desired.gpu, 0);
         desired.gpu = 1;
         assert!(!desired.verify_weights);assert!(!desired.prefix_cache_disk_enabled);
-        assert_eq!(desired.kv_cache_limit, "context");
+        assert_eq!(desired.kv_cache_limit, "auto");
         desired.kv_cache_limit = "memory".into();
         desired.host="0.0.0.0".into();desired.port=9001;desired.memory_limit="0.8".into();
         let operation=app.submit(Command::SetRuntimeSettings(desired.clone())).unwrap();
@@ -3889,5 +4067,84 @@ mod download_root_workflow_tests {
         assert!(!fallback_called);
         assert!(unavailable.devices.is_empty());
         assert_eq!(unavailable.host_ram, Some(expected_ram));
+    }
+
+    #[test]
+    fn desktop_server_config_preserves_explicit_wake_on_request_opt_out_with_sleep_on_idle() {
+        use crate::configuration::Configuration;
+        use flare_helios::runtime_core::policy::{SettingSource, resolve_sleep_wake};
+
+        let resolve_from_config = |config: &serde_json::Value, is_diffusion: bool| {
+            let sleep = config
+                .get("sleep_on_idle_seconds")
+                .and_then(|v| v.as_u64())
+                .map(Duration::from_secs);
+            let sleep_src = if sleep.is_none() {
+                SettingSource::Default
+            } else if config
+                .get("sleep_on_idle_from_config")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                SettingSource::Config
+            } else {
+                SettingSource::Cli
+            };
+            let wake = config.get("wake_on_request").and_then(|v| v.as_bool());
+            let wake_src = if wake.is_none() {
+                SettingSource::Default
+            } else if config
+                .get("wake_on_request_from_config")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                SettingSource::Config
+            } else {
+                SettingSource::Cli
+            };
+            resolve_sleep_wake(sleep, sleep_src, wake, wake_src, is_diffusion).unwrap()
+        };
+
+        // Explicit opt-out: `[server] sleep_on_idle = "5m"` + `wake_on_request = false`.
+        let opt_out_cfg =
+            Configuration::parse("[server]\nsleep_on_idle = '5m'\nwake_on_request = false\n")
+                .unwrap();
+        let opt_out_settings =
+            Settings::resolve(opt_out_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        let mut opt_out_json = serde_json::json!({});
+        apply_settings_to_server_config(&opt_out_settings, &mut opt_out_json);
+        assert_eq!(opt_out_json["sleep_on_idle_seconds"], 300);
+        assert_eq!(opt_out_json["wake_on_request"], false);
+        assert_eq!(opt_out_json["wake_on_request_from_config"], true);
+        let plan = resolve_from_config(&opt_out_json, false);
+        assert_eq!(plan.sleep_on_idle, Some(Duration::from_secs(300)));
+        assert!(!plan.wake_on_request);
+
+        // Omitted `wake_on_request` alongside `sleep_on_idle = "5m"` enables wake on text cores
+        // and warns/ignores on diffusion cores without failing startup.
+        let coupled_cfg = Configuration::parse("[server]\nsleep_on_idle = '5m'\n").unwrap();
+        let coupled_settings =
+            Settings::resolve(coupled_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        let mut coupled_json = serde_json::json!({});
+        apply_settings_to_server_config(&coupled_settings, &mut coupled_json);
+        let text_plan = resolve_from_config(&coupled_json, false);
+        assert_eq!(text_plan.sleep_on_idle, Some(Duration::from_secs(300)));
+        assert!(text_plan.wake_on_request);
+        let diff_plan = resolve_from_config(&coupled_json, true);
+        assert_eq!(diff_plan.sleep_on_idle, None);
+        assert!(!diff_plan.wake_on_request);
+        assert!(diff_plan.warning.is_some());
+
+        // Empty config leaves both keys unset.
+        let empty_settings = Settings::resolve(
+            Configuration::parse("").unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut empty_json = serde_json::json!({});
+        apply_settings_to_server_config(&empty_settings, &mut empty_json);
+        assert!(empty_json.get("sleep_on_idle_seconds").is_none());
+        assert!(empty_json.get("wake_on_request").is_none());
     }
 }

@@ -78,7 +78,12 @@ def server(tmp_path, name, drafts=5, flags=()):
     devices = ",".join(str(rank) for rank in range(len(os.environ["CUDA_VISIBLE_DEVICES"].split(","))))
     args = [str(ROOT / "flare-cli/target/release/flare"), "run",
             os.environ["FLARE_OFFLOAD_TEST_CORE"], "--gpus", devices,
-            "--host", "127.0.0.1", "--port", str(port), "--mtp-draft-tokens", str(drafts), *flags]
+            "--host", "127.0.0.1", "--port", str(port)]
+    if drafts is not None:
+        args.extend(("--mtp-draft-tokens", str(drafts)))
+    args.extend(flags)
+    if memory_limit := os.environ.get("FLARE_TEST_MEMORY_LIMIT"):
+        args.extend(("--memory-limit", memory_limit))
     if publisher := os.environ.get("FLARE_TEST_PUBLISHER_KEYS"):
         args.extend(("--publisher-keys", publisher))
     if trust_store := os.environ.get("FLARE_TEST_TRUST_STORE"):

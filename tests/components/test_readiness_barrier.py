@@ -23,11 +23,18 @@ def test_readiness_wait_single_rank_and_no_barrier_register_no_handle():
     timings = _fake_timings(2)
     wait_none = PreparedReadinessWait(timings, 0)
     assert wait_none.handle == 0
-    assert wait_none.input.shape == BARRIER_SHAPE and wait_none.input.dtype == BARRIER_DTYPE
+    assert wait_none.input is None and wait_none.output is None
+    none_in, none_out = wait_none.operands(torch.zeros(1))
+    assert none_in.shape == (1,) and none_out.shape == (1,)
+    assert none_in.dtype == BARRIER_DTYPE and none_out.dtype == BARRIER_DTYPE
 
     single_barrier = SimpleNamespace(single=True)
     wait_single = PreparedReadinessWait(timings, 1, barrier=single_barrier)
     assert wait_single.handle == 0
+    assert wait_single.input is None and wait_single.output is None
+    # Dummy operands are shared on the export-scoped timings instance.
+    single_in, single_out = wait_single.operands(torch.zeros(1))
+    assert single_in is none_in and single_out is none_out
 
     with pytest.raises(ValueError, match="outside its timestamp buffer"):
         PreparedReadinessWait(timings, 2)

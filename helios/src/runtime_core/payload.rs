@@ -164,8 +164,44 @@ pub(super) struct DeviceLoadPlan {
 }
 
 impl DeviceLoadPlan {
+    #[cfg(test)]
+    pub(super) fn empty() -> Self {
+        Self {
+            chunks: Vec::new(),
+            plan: IoPlan {
+                chunk_bytes: MIN_CHUNK,
+                scratch_chunk_bytes: MIN_CHUNK,
+                readers: 1,
+                slots: 1,
+                per_rank_budget: MIN_CHUNK,
+            },
+        }
+    }
+
     pub(super) fn planned_bytes(&self) -> u64 {
         planned_bytes(&self.chunks)
+    }
+
+    /// Replace every chunk's container handle with a deduplicated direct-I/O handle so retaining
+    /// the reload plan across serving never keeps buffered startup descriptors open.
+    pub(super) fn rebind_to_direct(&mut self) -> Result<()> {
+        let mut reopened: std::collections::HashMap<usize, Arc<File>> =
+            std::collections::HashMap::new();
+        for chunk in &mut self.chunks {
+            let key = Arc::as_ptr(&chunk.file) as usize;
+            let direct = match reopened.get(&key) {
+                Some(file) => Arc::clone(file),
+                None => {
+                    let file = Arc::new(crate::os::direct_reopen(&chunk.file).map_err(|error| {
+                        invalid(format!("open core payload for direct reload: {error}"))
+                    })?);
+                    reopened.insert(key, Arc::clone(&file));
+                    file
+                }
+            };
+            chunk.file = direct;
+        }
+        Ok(())
     }
 }
 
@@ -1683,6 +1719,7 @@ pub(super) unsafe fn load_mapped_host_chunks(
                                 }
                             }
                             let result = (|| -> Result<()> {
+                                phase.check_cancelled()?;
                                 let key = Arc::as_ptr(&chunk.file) as usize;
                                 if !matches!(direct, Some((cached, _)) if cached == key) {
                                     direct = None;
@@ -1829,6 +1866,43 @@ pub(super) unsafe fn load_device_plan(
     device_plan: &DeviceLoadPlan,
     peer_intervals: &[(u64, u64)],
 ) -> Result<HashSet<String>> {
+    unsafe {
+        load_device_plan_inner(
+            &owner.driver,
+            path,
+            Some(core),
+            phase,
+            device_plan,
+            peer_intervals,
+        )
+    }
+}
+
+/// Reload pre-collected `Device` payload chunks during level-2 VMM wake without re-scanning
+/// peer-pointer tables.
+///
+/// # Safety
+/// Every target device allocation in `device_plan` must be backed and unused by graph execution,
+/// and the owning CUDA context must be current on the calling thread.
+pub(super) unsafe fn load_device_plan_direct(
+    driver: &Driver,
+    path: &Path,
+    device_plan: &DeviceLoadPlan,
+) -> Result<()> {
+    let phase = crate::startup::StartupProgress::silent().phase("Wake reload", None);
+    let _ = unsafe { load_device_plan_inner(driver, path, None, &phase, device_plan, &[])? };
+    Ok(())
+}
+
+unsafe fn load_device_plan_inner(
+    driver: &Driver,
+    path: &Path,
+    core: Option<&Core>,
+    phase: &Phase,
+    device_plan: &DeviceLoadPlan,
+    peer_intervals: &[(u64, u64)],
+) -> Result<HashSet<String>> {
+    phase.check_cancelled()?;
     let chunks = &device_plan.chunks;
     let plan = device_plan.plan;
     if chunks.is_empty() {
@@ -1837,9 +1911,8 @@ pub(super) unsafe fn load_device_plan(
     let peer_flagged: Vec<AtomicBool> = if peer_intervals.is_empty() {
         Vec::new()
     } else {
-        (0..core.allocations.len())
-            .map(|_| AtomicBool::new(false))
-            .collect()
+        let count = core.map_or(0, |c| c.allocations.len());
+        (0..count).map(|_| AtomicBool::new(false)).collect()
     };
     let chunk_size = chunks
         .iter()
@@ -1849,7 +1922,7 @@ pub(super) unsafe fn load_device_plan(
     let count = device_staging_slots(plan, chunks.len(), chunk_size);
     let readers = plan.readers.min(count).max(1);
     // SAFETY: The owning context is current throughout loading and cleanup.
-    let staging = unsafe { Staging::new(&owner.driver, count, chunk_size)? };
+    let staging = unsafe { Staging::new(driver, count, chunk_size)? };
     let buffers: Vec<_> = staging
         .buffers
         .iter()
@@ -1880,6 +1953,7 @@ pub(super) unsafe fn load_device_plan(
                         };
                         let chunk = &chunks[index];
                         let result = (|| -> Result<()> {
+                            phase.check_cancelled()?;
                             let key = Arc::as_ptr(&chunk.file) as usize;
                             if !matches!(direct, Some((cached, _)) if cached == key) {
                                 direct = None;
@@ -1931,6 +2005,7 @@ pub(super) unsafe fn load_device_plan(
         let mut inflight = VecDeque::new();
         let mut completed = 0;
         while completed < chunks.len() {
+            phase.check_cancelled()?;
             let read = match finished.try_recv() {
                 Ok(read) => Some(read),
                 Err(mpsc::TryRecvError::Empty) if !inflight.is_empty() => None,
@@ -1951,18 +2026,18 @@ pub(super) unsafe fn load_device_plan(
                         // SAFETY: This slot remains unavailable to readers until its
                         // event has completed; the owner retains the destination.
                         unsafe {
-                            owner.driver.check(
+                            driver.check(
                                 "cuMemcpyHtoDAsync_v2",
-                                (owner.driver.upload_async)(
+                                (driver.upload_async)(
                                     *destination,
                                     staging.buffers[slot].byte_add(chunk.read_range().1),
                                     chunk.nbytes,
                                     staging.stream,
                                 ),
                             )?;
-                            owner.driver.check(
+                            driver.check(
                                 "cuEventRecord",
-                                (owner.driver.event_record)(staging.events[slot], staging.stream),
+                                (driver.event_record)(staging.events[slot], staging.stream),
                             )?;
                         }
                         inflight.push_back((slot, index));
@@ -1982,9 +2057,9 @@ pub(super) unsafe fn load_device_plan(
                                     continue;
                                 }
                                 if *record_count == 1 && field.inner_count == 1 {
-                                    owner.driver.check(
+                                    driver.check(
                                         "cuMemcpyHtoDAsync_v2",
-                                        (owner.driver.upload_async)(
+                                        (driver.upload_async)(
                                             field.destination_base,
                                             staging.buffers[slot]
                                                 .byte_add(skip + field.source_offset),
@@ -2003,9 +2078,9 @@ pub(super) unsafe fn load_device_plan(
                                         field.nbytes,
                                         *record_count,
                                     );
-                                    owner.driver.check(
+                                    driver.check(
                                         "cuMemcpy2DAsync_v2",
-                                        (owner.driver.upload_2d_async)(&copy, staging.stream),
+                                        (driver.upload_2d_async)(&copy, staging.stream),
                                     )?;
                                 } else {
                                     for record in 0..*record_count {
@@ -2021,16 +2096,16 @@ pub(super) unsafe fn load_device_plan(
                                             field.nbytes,
                                             field.inner_count,
                                         );
-                                        owner.driver.check(
+                                        driver.check(
                                             "cuMemcpy2DAsync_v2",
-                                            (owner.driver.upload_2d_async)(&copy, staging.stream),
+                                            (driver.upload_2d_async)(&copy, staging.stream),
                                         )?;
                                     }
                                 }
                             }
-                            owner.driver.check(
+                            driver.check(
                                 "cuEventRecord",
-                                (owner.driver.event_record)(staging.events[slot], staging.stream),
+                                (driver.event_record)(staging.events[slot], staging.stream),
                             )?;
                         }
                         inflight.push_back((slot, index));
@@ -2043,9 +2118,9 @@ pub(super) unsafe fn load_device_plan(
                 let (slot, index) = inflight.pop_front().unwrap();
                 // SAFETY: Each event follows the upload that owns this slot.
                 unsafe {
-                    owner.driver.check(
+                    driver.check(
                         "cuEventSynchronize",
-                        (owner.driver.event_sync)(staging.events[slot]),
+                        (driver.event_sync)(staging.events[slot]),
                     )?;
                 }
                 (slot, index)
@@ -2061,9 +2136,11 @@ pub(super) unsafe fn load_device_plan(
         Ok(())
     })?;
     let mut peer_tables = HashSet::new();
-    for (alloc_index, flag) in peer_flagged.into_iter().enumerate() {
-        if flag.into_inner() {
-            peer_tables.insert(core.allocations[alloc_index].name.clone());
+    if let Some(core) = core {
+        for (alloc_index, flag) in peer_flagged.into_iter().enumerate() {
+            if flag.into_inner() {
+                peer_tables.insert(core.allocations[alloc_index].name.clone());
+            }
         }
     }
     Ok(peer_tables)
@@ -4018,6 +4095,54 @@ mod tests {
             let expected = &data[file_off as usize..file_off as usize + len];
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn cancelled_startup_leaves_pending_weight_chunks_untouched() {
+        let path = std::env::temp_dir().join(format!("helios-cancel-weights-{}", std::process::id()));
+        let _guard = TempFileGuard(vec![path.clone()]);
+        std::fs::write(&path, vec![0x41; 2 * BLOCK]).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        let mut dest = AlignedBuffer::new(2 * BLOCK).unwrap();
+        dest.fill(0x55);
+        let base = dest.address as u64;
+        let end = base + BLOCK as u64;
+        let chunks = [
+            test_mapped_host_chunk(file.clone(), 0, base, BLOCK),
+            test_mapped_host_chunk(file, BLOCK as u64, end, BLOCK),
+        ];
+        let gate = RegistrationGate::new(vec![end, end + BLOCK as u64]);
+        gate.advance();
+        let requested = Arc::new(AtomicBool::new(false));
+        let (progress, _) = StartupProgress::observed_with_cancel(requested.clone());
+        let (background, _) = progress.background();
+        let phase = background.phase("Load weights", Some((2 * BLOCK) as u64));
+        let stop_workers = AtomicBool::new(false);
+        thread::scope(|scope| {
+            // SAFETY: The destination stays allocated and unread until the loader joins.
+            let worker = scope.spawn(|| unsafe {
+                load_mapped_host_chunks(
+                    &chunks, &path, &phase, 2, 1, &stop_workers, Some(&gate), &[], 1,
+                )
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while phase.completed() == 0
+                && !worker.is_finished()
+                && std::time::Instant::now() < deadline
+            {
+                thread::yield_now();
+            }
+            requested.store(true, Ordering::Release);
+            gate.advance();
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(crate::Error::Execution(crate::ExecutionError::LoadCancelled))
+            ));
+        });
+        assert_eq!(phase.completed(), BLOCK as u64);
+        let bytes = unsafe { dest.as_slice() };
+        assert_eq!(&bytes[..BLOCK], &[0x41; BLOCK]);
+        assert_eq!(&bytes[BLOCK..], &[0x55; BLOCK]);
     }
 
     #[test]

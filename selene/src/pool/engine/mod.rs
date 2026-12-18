@@ -160,6 +160,7 @@ pub(crate) struct Engine {
     drain_started: Option<Instant>,
     pub(crate) closing: bool,
     filler: Option<hostfill::HostFiller>,
+    meta_worker: Option<hostfill::MetaWorker>,
     /// The registered slots windows of a session without shared memory pass through.
     pub(crate) net: Option<Arc<Staging>>,
     pub(crate) net_events: Arc<net::Events>,
@@ -204,6 +205,7 @@ impl Engine {
             drain_started: None,
             closing: false,
             filler: None,
+            meta_worker: None,
             net: None,
             attachment: None,
             net_events,
@@ -593,6 +595,7 @@ impl Engine {
         self.collect_net();
         self.collect_ranks();
         self.collect_outbound_fills();
+        self.collect_meta_results();
         for (owner, result, active_elapsed) in poll_jobs(&self.copier, &mut self.jobs) {
             if let Owner::Claim { claim, window } = owner {
                 self.requester.note_claim_job_replied(
@@ -767,7 +770,27 @@ impl Engine {
                         None => {}
                     }
                 }
-                RankEvent::Attached | RankEvent::Detached => {}
+                RankEvent::Attached => {}
+                RankEvent::Detached => {
+                    self.abort_gathering_exports();
+                    self.abort_gathering_puts();
+                }
+                RankEvent::PackedReply {
+                    rank,
+                    query,
+                    result,
+                } => {
+                    let owner = self.ranks.as_ref().and_then(|r| r.query_owner(query));
+                    match owner {
+                        Some(XferOwner::Export(id)) => {
+                            self.on_export_packed_reply(id, rank, query, result)
+                        }
+                        Some(XferOwner::Put(id)) => {
+                            self.on_put_packed_reply(id, rank, query, result)
+                        }
+                        _ => {}
+                    }
+                }
                 RankEvent::Lost { rank, reason } => self.rank_lost(
                     rank,
                     &format!("the link to rank {rank} failed ({reason}); the pool is off"),
@@ -793,6 +816,8 @@ impl Engine {
     /// A peer rank's link failed: whatever it was doing, nothing can show it stopped.
     fn rank_lost(&mut self, rank: usize, message: &str) {
         eprintln!("warning: {message}");
+        self.abort_gathering_exports();
+        self.abort_gathering_puts();
         let open = self
             .ranks
             .as_ref()
@@ -842,6 +867,35 @@ impl Engine {
             filler.collect(&mut done);
         }
         done
+    }
+
+    pub(crate) fn submit_meta_job(&mut self, job: hostfill::MetaJob) -> bool {
+        if self.meta_worker.is_none() {
+            match hostfill::MetaWorker::start(self.shared.wake.clone()) {
+                Ok(worker) => self.meta_worker = Some(worker),
+                Err(_) => return false,
+            }
+        }
+        self.meta_worker
+            .as_ref()
+            .is_some_and(|worker| worker.submit(job))
+    }
+
+    fn collect_meta_results(&mut self) {
+        let mut done = Vec::new();
+        if let Some(worker) = &self.meta_worker {
+            worker.collect(&mut done);
+        }
+        for item in done {
+            match item.owner {
+                hostfill::MetaOwner::Put(id) => {
+                    self.on_put_meta_done(id, item.query, item.result);
+                }
+                hostfill::MetaOwner::Export(id) => {
+                    self.on_export_meta_done(id, item.query, item.result);
+                }
+            }
+        }
     }
 
     pub(crate) fn goodbye(&mut self) {

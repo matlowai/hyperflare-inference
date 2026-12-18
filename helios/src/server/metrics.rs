@@ -50,6 +50,54 @@ use crate::{
     scheduler::SchedulerStats,
 };
 
+/// A text generation has one terminal outcome, even when its reader and worker race.
+#[derive(Clone, Copy)]
+pub(super) enum FinishReason {
+    Stop,
+    Length,
+    StopSequence,
+    ToolCalls,
+    ProtocolStop,
+    Abort,
+    Error,
+}
+
+impl FinishReason {
+    const LABELS: [(Self, &'static str); 7] = [
+        (Self::Stop, "stop"),
+        (Self::Length, "length"),
+        (Self::StopSequence, "stop_sequence"),
+        (Self::ToolCalls, "tool_calls"),
+        (Self::ProtocolStop, "protocol_stop"),
+        (Self::Abort, "abort"),
+        (Self::Error, "error"),
+    ];
+}
+
+impl From<crate::output::Termination> for FinishReason {
+    fn from(termination: crate::output::Termination) -> Self {
+        use crate::output::Termination;
+        match termination {
+            Termination::Eos => Self::Stop,
+            Termination::OutputLimit => Self::Length,
+            Termination::UserStop => Self::StopSequence,
+            Termination::ProtocolStop => Self::ProtocolStop,
+            Termination::Cancelled => Self::Abort,
+            Termination::ExecutionError => Self::Error,
+        }
+    }
+}
+
+/// Stays with the continuation across failed admission attempts, including
+/// temporary removal from the queue to check available resources.
+pub(super) struct SwappedRequest<'a>(&'a AtomicU64);
+
+impl Drop for SwappedRequest<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 struct RoundMetrics {
     rounds: AtomicU64,
@@ -98,12 +146,22 @@ pub struct Snapshot {
     pub replay_gpu_ns: u64,
     /// Sum of exposed embedding readiness delay measured by instrumented graphs.
     pub replay_readiness_wait_ns: u64,
+    /// Sum of exposed asynchronous grammar delivery readiness delay measured on GPU.
+    pub grammar_readiness_wait_ns: u64,
     /// Completed graphs with prepared readiness timing outputs.
     pub replay_readiness_samples: u64,
     /// Tokens covered by checkpoints returned from GPU prefix lookups.
     pub reused_tokens: u64,
     /// KV pages owned by immutable checkpoints.
     pub cached_pages: u64,
+    /// KV pages owned by immutable checkpoints with at least one active pin.
+    pub cached_pages_pinned: u64,
+    /// KV pages owned by unpinned immutable checkpoints (descendants, unready fences, or pending GPU reads can still delay reclamation).
+    pub cached_pages_idle: u64,
+    /// Distinct KV pages currently held by active requests (private pages, active inbound restore destination pages, and deduplicated shared prefix pages; excludes `reserved_kv_pages`).
+    pub request_kv_pages: u64,
+    /// KV pages reserved for active requests' upcoming prefill, decode, and draft writes (not yet held by a request and not in `cached_pages`).
+    pub reserved_kv_pages: u64,
     /// KV pages reusable after completed GPU fences.
     pub free_pages: u64,
     /// Pages in the per-rank KV pool.
@@ -213,10 +271,12 @@ pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
     pub prefill_plot: std::sync::OnceLock<Box<super::dashboard::PrefillPlot>>,
     total_pages: u64,
+    device_pages: u64,
     page_tokens: u64,
     decode_weight_bytes: u64,
     pub engram: Vec<std::sync::Arc<crate::engram::Stats>>,
     pub persistent_worker: Option<crate::execution::PersistentWorkerReader>,
+    pub async_transfer_health: Vec<crate::execution::AsyncTransferHealth>,
     #[cfg(feature = "runtime-core")]
     pub async_transfers:
         std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,
@@ -226,16 +286,20 @@ pub(super) struct Metrics {
     draft_rounds: AtomicU64,
     verification_drafts: AtomicU64,
     verification_rounds: AtomicU64,
+    speculative_draft_tokens: u64,
+    swapped_requests: AtomicU64,
+    pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
-    pub http_requests: [AtomicU64; 5],
+    pub http_requests: [AtomicU64; 9],
     pub completed: AtomicU64,
     pub reasoning_budget_cuts: AtomicU64,
     pub cancelled: AtomicU64,
     pub failed: AtomicU64,
     replay_gpu_ns: AtomicU64,
     replay_readiness_wait_ns: AtomicU64,
+    grammar_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
-    launches: [AtomicU64; 9],
+    launches: [AtomicU64; 13],
     sampling_launches: [AtomicU64; 5],
     speculative: Vec<Vec<RoundMetrics>>,
     draft_sources: Vec<[AtomicU64; 2]>,
@@ -259,11 +323,21 @@ pub(super) struct Metrics {
     free_slots: AtomicU64,
     retiring_slots: AtomicU64,
     free_pages: AtomicU64,
+    free_device_pages: AtomicU64,
+    free_host_pages: AtomicU64,
+    device_pages_demoted: AtomicU64,
+    device_pages_promoted: AtomicU64,
     free_snapshots: AtomicU64,
     snapshot_capacity: AtomicU64,
     snapshot_backing_pages: AtomicU64,
     cached_checkpoints: AtomicU64,
-    cached_pages: AtomicU64,
+    /// Packed `(cached_pages << 32) | cached_pages_pinned` so `cached`, `pinned`,
+    /// and derived `idle = cached - pinned` are always read consistently in one load.
+    cached_pages_packed: AtomicU64,
+    /// Packed `(request_kv_pages << 32) | reserved_kv_pages` so `request_kv_pages`,
+    /// `request_kv_tokens`, `reserved_kv_pages`, and `kv_cache_usage_ratio` are
+    /// always read consistently in one load.
+    request_and_reserved_pages: AtomicU64,
     pub pending: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
@@ -300,6 +374,7 @@ pub(super) struct Metrics {
     host_dropped: [AtomicU64; 8],
     decode: std::sync::Mutex<flare_selene::codec_copy::DecodeStats>,
     codec_state: std::sync::OnceLock<crate::offload::KvCompression>,
+    pub(super) copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     host_refusal_drops: [AtomicU64; 5],
     pub(super) host_reoffer_calls: AtomicU64,
     pub(super) host_reoffer_present: AtomicU64,
@@ -322,12 +397,14 @@ pub(super) struct Metrics {
     host_pool_inbound_rates: [AtomicU64; 4],
     host_inbound_waiting: AtomicU64,
     learned_draft_steps: AtomicU64,
+    pub sampling_clamps: super::request::clamps::SamplingClampCounts,
 }
 
 impl Metrics {
     pub fn new(total_pages: u32, page_tokens: usize, decode_weight_bytes: u64, token_capacity: usize) -> Self {
         Self {
             total_pages: total_pages as u64,
+            device_pages: total_pages as u64,
             page_tokens: page_tokens as u64,
             decode_weight_bytes,
             speculative: (0..=crate::execution::REQUEST_LANES)
@@ -336,6 +413,48 @@ impl Metrics {
             draft_sources: (0..token_capacity.saturating_sub(1)).map(|_| Default::default()).collect(),
             ..Self::default()
         }
+    }
+
+    pub(super) fn with_speculation(
+        mut self,
+        config: &crate::model::ModelConfig,
+        graphs: &[crate::execution::GraphDescriptor],
+    ) -> Self {
+        // Proposal depth is independent of verification width and completion storage.
+        if config.has_learned_drafts() {
+            self.speculative_draft_tokens = graphs
+                .iter()
+                .filter(|g| g.kind == GraphKind::Speculative)
+                .filter(|g| {
+                    config
+                        .speculative_fixed_width
+                        .is_none_or(|w| w == g.token_capacity)
+                })
+                .map(|g| g.draft_tokens)
+                .max()
+                .unwrap_or(0) as u64;
+        }
+        self
+    }
+
+    pub(super) fn swap_request(&self) -> SwappedRequest<'_> {
+        self.swapped_requests.fetch_add(1, Ordering::Relaxed);
+        SwappedRequest(&self.swapped_requests)
+    }
+
+    pub(super) fn finish_request(&self, reason: FinishReason) {
+        let total = match reason {
+            FinishReason::Abort => &self.cancelled,
+            FinishReason::Error => &self.failed,
+            _ => &self.completed,
+        };
+        total.fetch_add(1, Ordering::Relaxed);
+        self.finished[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn with_device_pages(mut self, device_pages: u32) -> Self {
+        self.device_pages = (device_pages as u64).min(self.total_pages);
+        self
     }
 
     pub fn progress(&self, prefill: u64, generated: usize, accepted: u64, rounds: u64,
@@ -360,7 +479,21 @@ impl Metrics {
             .map(crate::execution::PersistentWorkerReader::snapshot)
     }
 
+    fn load_cached_pages(&self) -> (u64, u64, u64) {
+        let packed = self.cached_pages_packed.load(Ordering::Relaxed);
+        let cached = packed >> 32;
+        let pinned = (packed & 0xffff_ffff).min(cached);
+        (cached, pinned, cached - pinned)
+    }
+
+    fn load_request_and_reserved_pages(&self) -> (u64, u64) {
+        let packed = self.request_and_reserved_pages.load(Ordering::Relaxed);
+        (packed >> 32, packed & 0xffff_ffff)
+    }
+
     pub fn snapshot(&self, learned_drafter: bool) -> Snapshot {
+        let (cached_pages, cached_pages_pinned, cached_pages_idle) = self.load_cached_pages();
+        let (request_kv_pages, reserved_kv_pages) = self.load_request_and_reserved_pages();
         let mut snapshot = Snapshot {
             draft_steps: if learned_drafter { self.learned_draft_steps.load(Ordering::Relaxed) } else { 0 },
             prefill_tokens: self.prefill_tokens.load(Ordering::Relaxed),
@@ -376,9 +509,14 @@ impl Metrics {
             failed: self.failed.load(Ordering::Relaxed),
             replay_gpu_ns: self.replay_gpu_ns.load(Ordering::Relaxed),
             replay_readiness_wait_ns: self.replay_readiness_wait_ns.load(Ordering::Relaxed),
+            grammar_readiness_wait_ns: self.grammar_readiness_wait_ns.load(Ordering::Relaxed),
             replay_readiness_samples: self.replay_readiness_samples.load(Ordering::Relaxed),
             reused_tokens: self.reused_tokens.load(Ordering::Relaxed),
-            cached_pages: self.cached_pages.load(Ordering::Relaxed),
+            cached_pages,
+            cached_pages_pinned,
+            cached_pages_idle,
+            request_kv_pages,
+            reserved_kv_pages,
             free_pages: self.free_pages.load(Ordering::Relaxed),
             total_pages: self.total_pages,
             page_tokens: self.page_tokens,
@@ -407,10 +545,23 @@ impl Metrics {
             plot.record(completed_at_ns, raw, prefill);
         }
         if let Some(intervals) = timing.readiness {
-            self.replay_readiness_wait_ns.fetch_add(intervals.wait_ns(), Ordering::Relaxed);
+            self.replay_readiness_wait_ns
+                .fetch_add(intervals.wait_ns(), Ordering::Relaxed);
             self.replay_readiness_samples.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(grammar_wait) = timing.grammar_wait_ns {
+            self.grammar_readiness_wait_ns
+                .fetch_add(grammar_wait, Ordering::Relaxed);
+            if timing.readiness.is_none() {
+                self.replay_readiness_samples.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
+
+    pub const HTTP_REQUEST_IMAGES_GENERATIONS: usize = 5;
+    pub const HTTP_REQUEST_IMAGES_EDITS: usize = 6;
+    pub const HTTP_REQUEST_TOKENIZE: usize = 7;
+    pub const HTTP_REQUEST_VIDEOS: usize = 8;
 
     pub fn launched(&self, kind: GraphKind) {
         let index = match kind {
@@ -423,6 +574,10 @@ impl Metrics {
             GraphKind::Snapshot => 6,
             GraphKind::Speculative => 7,
             GraphKind::Mixed => 8,
+            GraphKind::DiffusionEncode => 9,
+            GraphKind::DiffusionDenoise => 10,
+            GraphKind::DiffusionDecode => 11,
+            GraphKind::AudioEncode => 12,
         };
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {
@@ -479,6 +634,12 @@ impl Metrics {
         }
     }
 
+    pub fn diffusion_scheduler(&self, active: usize, free: usize, retiring: usize) {
+        self.active_requests.store(active as u64, Ordering::Relaxed);
+        self.free_slots.store(free as u64, Ordering::Relaxed);
+        self.retiring_slots.store(retiring as u64, Ordering::Relaxed);
+    }
+
     pub fn scheduler(&self, stats: SchedulerStats) {
         if stats.host_lookups != 0 || stats.host_hits != 0 {
             for (target, value) in [
@@ -512,6 +673,10 @@ impl Metrics {
             (&self.free_slots, stats.free_slots as u64),
             (&self.retiring_slots, stats.retiring_slots as u64),
             (&self.free_pages, stats.free_pages as u64),
+            (&self.free_device_pages, stats.free_device_pages as u64),
+            (&self.free_host_pages, stats.free_host_pages as u64),
+            (&self.device_pages_demoted, stats.device_pages_demoted),
+            (&self.device_pages_promoted, stats.device_pages_promoted),
             (&self.free_snapshots, stats.free_snapshots as u64),
             (&self.snapshot_capacity, stats.snapshot_capacity as u64),
             (
@@ -519,7 +684,30 @@ impl Metrics {
                 stats.snapshot_backing_pages as u64,
             ),
             (&self.cached_checkpoints, stats.cached_checkpoints as u64),
-            (&self.cached_pages, stats.cached_pages as u64),
+            (
+                &self.cached_pages_packed,
+                {
+                    debug_assert!(
+                        stats.cached_pages <= u32::MAX as usize
+                            && stats.cached_pages_pinned <= stats.cached_pages
+                    );
+                    let cached = (stats.cached_pages as u64).min(u32::MAX as u64);
+                    let pinned = (stats.cached_pages_pinned as u64).min(cached);
+                    (cached << 32) | pinned
+                },
+            ),
+            (
+                &self.request_and_reserved_pages,
+                {
+                    debug_assert!(
+                        stats.request_kv_pages <= u32::MAX as usize
+                            && stats.reserved_kv_pages <= u32::MAX as usize
+                    );
+                    let req = (stats.request_kv_pages as u64).min(u32::MAX as u64);
+                    let res = (stats.reserved_kv_pages as u64).min(u32::MAX as u64);
+                    (req << 32) | res
+                },
+            ),
         ] {
             target.store(value, Ordering::Relaxed);
         }
@@ -902,6 +1090,18 @@ impl Metrics {
         ] {
             let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {}", counter.load(Ordering::Relaxed));
         }
+        let gate_stats = self
+            .copy_gate
+            .as_deref()
+            .map(crate::offload::CopyEngineGate::stats)
+            .unwrap_or_default();
+        for (name, kind, value) in [
+            ("host_cache_background_gate_wait_nanoseconds_total", "counter", gate_stats.background_wait_ns),
+            ("host_cache_background_gate_quanta_total", "counter", gate_stats.background_quanta),
+            ("host_cache_background_batch_bytes", "gauge", gate_stats.background_batch_bytes),
+        ] {
+            let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {value}");
+        }
         for (name, labels, counters) in [
             (
                 "host_cache_retry_abandoned_total",
@@ -993,6 +1193,7 @@ impl Metrics {
         for (name, help, count) in [
             ("replay_gpu_nanoseconds_total", "Sum of maximum rank-local CUDA durations of completed graphs, including readiness waits.", &self.replay_gpu_ns),
             ("replay_readiness_wait_nanoseconds_total", "Exposed embedding readiness delay measured across ranks; includes RAM and disk delivery.", &self.replay_readiness_wait_ns),
+            ("grammar_readiness_wait_nanoseconds_total", "Exposed asynchronous grammar mask readiness delay measured on GPU before logit masking.", &self.grammar_readiness_wait_ns),
             ("replay_readiness_samples_total", "Completed graphs with prepared readiness timing outputs.", &self.replay_readiness_samples),
         ] {
             let _ = writeln!(text, "# HELP flare_{name} {help}\n# TYPE flare_{name} counter\nflare_{name} {}",
@@ -1005,6 +1206,10 @@ impl Metrics {
             "messages",
             "responses",
             "count_tokens",
+            "images_generations",
+            "images_edits",
+            "tokenize",
+            "videos",
         ]
         .into_iter()
         .zip(&self.http_requests)
@@ -1015,6 +1220,7 @@ impl Metrics {
                 count.load(Ordering::Relaxed)
             );
         }
+        self.sampling_clamps.render(&mut text);
 
         crate::engram::Stats::render_all(&self.engram, &mut text);
         if let Some(worker) = self.persistent_worker_snapshot() {
@@ -1083,6 +1289,13 @@ impl Metrics {
                 }
             }
         }
+        metric(
+            &mut text,
+            "speculative_draft_tokens",
+            "gauge",
+            "Maximum draft tokens per request in the selected speculative graphs, or zero when disabled.",
+            self.speculative_draft_tokens,
+        );
         text.push_str("# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and proposal source; accepted counts are clipped at EOS/output budget.\n# TYPE flare_speculative_drafts_total counter\n");
         for (index, outcomes) in self.draft_sources.iter().enumerate() {
             let depth = index + 1;
@@ -1093,6 +1306,14 @@ impl Metrics {
                     "flare_speculative_drafts_total{{depth=\"{depth}\",source=\"mtp\",outcome=\"{outcome}\"}} {value}"
                 );
             }
+        }
+        text.push_str("# HELP flare_requests_finished_total Terminal text generations by finish reason.\n# TYPE flare_requests_finished_total counter\n");
+        for (reason, label) in FinishReason::LABELS {
+            let value = self.finished[reason as usize].load(Ordering::Relaxed);
+            let _ = writeln!(
+                text,
+                "flare_requests_finished_total{{finish_reason=\"{label}\"}} {value}"
+            );
         }
         for (name, help, value) in [
             (
@@ -1192,8 +1413,18 @@ impl Metrics {
             ),
             (
                 "preemptions_total",
-                "Requests that yielded their KV pages under pressure and were readmitted.",
+                "KV page preemptions initiated, including repeat preemptions of a request.",
                 &self.preemptions,
+            ),
+            (
+                "device_kv_pages_demoted_total",
+                "Idle checkpoint KV pages migrated from device memory (VRAM) to host-backed CUDA VMM.",
+                &self.device_pages_demoted,
+            ),
+            (
+                "device_kv_pages_promoted_total",
+                "Prefix-hit checkpoint KV pages promoted from host-backed CUDA VMM back into device memory (VRAM).",
+                &self.device_pages_promoted,
             ),
             (
                 "host_cache_lookups_total",
@@ -1292,6 +1523,10 @@ impl Metrics {
             "snapshot",
             "speculative",
             "mixed",
+            "diffusion_encode",
+            "diffusion_denoise",
+            "diffusion_decode",
+            "audio_encode",
         ]
         .into_iter()
         .zip(&self.launches)
@@ -1314,6 +1549,11 @@ impl Metrics {
                 &self.active_requests,
             ),
             (
+                "swapped_requests",
+                "Requests waiting for readmission after KV page preemption.",
+                &self.swapped_requests,
+            ),
+            (
                 "free_request_slots",
                 "Request slots available for admission.",
                 &self.free_slots,
@@ -1327,6 +1567,16 @@ impl Metrics {
                 "free_kv_pages",
                 "KV pages reusable after completed GPU fences.",
                 &self.free_pages,
+            ),
+            (
+                "free_device_kv_pages",
+                "Free KV pages in the device-VRAM tier [0..device_pages) reusable after completed GPU fences.",
+                &self.free_device_pages,
+            ),
+            (
+                "free_host_kv_pages",
+                "Free KV pages in the host-extended tier [device_pages..total_pages) (unpinned planes in host VMM; pin_in_device planes remain in VRAM) reusable after completed GPU fences.",
+                &self.free_host_pages,
             ),
             (
                 "snapshot_capacity",
@@ -1347,11 +1597,6 @@ impl Metrics {
                 "cached_checkpoints",
                 "GPU-ready immutable checkpoints.",
                 &self.cached_checkpoints,
-            ),
-            (
-                "cached_kv_pages",
-                "Pages owned by immutable checkpoints.",
-                &self.cached_pages,
             ),
             (
                 "pending_requests",
@@ -1462,11 +1707,22 @@ impl Metrics {
                 );
             }
         }
+        let (cached_pages, cached_pages_pinned, cached_pages_idle) = self.load_cached_pages();
         for (name, help, value) in [
             (
                 "total_kv_pages",
                 "Total pages in the per-rank KV pool before checkpoint retention.",
                 self.total_pages,
+            ),
+            (
+                "device_kv_pages",
+                "Cluster-wide minimum device-VRAM KV page boundary in the per-rank KV pool (pages in [0..device_pages) with all planes in VRAM on every rank).",
+                self.device_pages,
+            ),
+            (
+                "host_kv_pages",
+                "KV pages in the host-extended tier [device_pages..total_pages) (unpinned planes backed by host VMM on at least one rank; pin_in_device planes remain in VRAM).",
+                self.total_pages.saturating_sub(self.device_pages),
             ),
             (
                 "kv_page_tokens",
@@ -1491,20 +1747,74 @@ impl Metrics {
                     .saturating_mul(self.page_tokens),
             ),
             (
+                "cached_kv_pages",
+                "Pages owned by immutable checkpoints.",
+                cached_pages,
+            ),
+            (
+                "cached_kv_pages_pinned",
+                "Pages owned by immutable checkpoints with at least one pin.",
+                cached_pages_pinned,
+            ),
+            (
+                "cached_kv_pages_idle",
+                "Pages owned by immutable checkpoints with zero pins.",
+                cached_pages_idle,
+            ),
+            (
                 "cached_kv_tokens",
                 "Logical token capacity of pages owned by immutable checkpoints.",
-                self.cached_pages
-                    .load(Ordering::Relaxed)
-                    .saturating_mul(self.page_tokens),
+                cached_pages.saturating_mul(self.page_tokens),
             ),
         ] {
             metric(&mut text, name, "gauge", help, value);
         }
+        // Load once so request_kv_pages, request_kv_tokens, reserved_kv_pages,
+        // and kv_cache_usage_ratio agree atomically within one scrape.
+        let (request_kv_pages, reserved_kv_pages) = self.load_request_and_reserved_pages();
+        for (name, help, value) in [
+            (
+                "request_kv_pages",
+                "Distinct KV pages currently held by active requests (private pages, active inbound restore destination pages, and deduplicated shared prefix pages; excludes reserved pages).",
+                request_kv_pages,
+            ),
+            (
+                "request_kv_tokens",
+                "Logical token capacity of KV pages currently held by active requests (flare_request_kv_pages * page_tokens).",
+                request_kv_pages.saturating_mul(self.page_tokens),
+            ),
+            (
+                "reserved_kv_pages",
+                "KV pages reserved for active requests' upcoming prefill, decode, and draft writes (not yet held by a request and not in flare_cached_kv_pages).",
+                reserved_kv_pages,
+            ),
+        ] {
+            metric(&mut text, name, "gauge", help, value);
+        }
+        let kv_usage_ratio = if self.total_pages == 0 {
+            0.0
+        } else {
+            (request_kv_pages.saturating_add(reserved_kv_pages) as f64 / self.total_pages as f64)
+                .clamp(0.0, 1.0)
+        };
+        metric(
+            &mut text,
+            "kv_cache_usage_ratio",
+            "gauge",
+            "Fraction of total KV pool pages held or reserved by active requests ((flare_request_kv_pages + flare_reserved_kv_pages) / flare_total_kv_pages).",
+            kv_usage_ratio,
+        );
         text
     }
 }
 
-pub(super) fn metric(text: &mut String, name: &str, kind: &str, help: &str, value: u64) {
+pub(super) fn metric(
+    text: &mut String,
+    name: &str,
+    kind: &str,
+    help: &str,
+    value: impl std::fmt::Display,
+) {
     let _ = writeln!(
         text,
         "# HELP flare_{name} {help}\n# TYPE flare_{name} {kind}\nflare_{name} {value}"
@@ -1690,6 +2000,9 @@ mod tests {
             "flare_checkpoint_extra_work_nanoseconds_total 800\n",
             "flare_checkpoint_anchor_reservations 1\n",
             "flare_host_cache_copyout_headroom_deferrals_total 9\n",
+            "flare_host_cache_background_gate_wait_nanoseconds_total 0\n",
+            "flare_host_cache_background_gate_quanta_total 0\n",
+            "flare_host_cache_background_batch_bytes 0\n",
         ] {
             assert!(text.contains(expected), "missing {expected}");
         }
@@ -1788,6 +2101,44 @@ mod tests {
     }
 
     #[test]
+    fn engram_gather_breakdown_renders_with_unlabeled_replay_readiness_wait() {
+        let mut metrics = Metrics::new(0, 0, 0, 16);
+        let mut timing = crate::execution::ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(12_000);
+        let bytes = [1000u64, 3000, 3100]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect::<Vec<_>>();
+        timing.readiness = Some(crate::execution::ReadinessIntervals::decode(&bytes).unwrap());
+        metrics.replay_completed(0, timing, 0);
+
+        let store_a = std::sync::Arc::new(crate::engram::Stats::default());
+        store_a.record_gather_breakdown_for_test([2, 5, 1, 3], [1_000, 4_000, 15_000]);
+        let store_b = std::sync::Arc::new(crate::engram::Stats::default());
+        store_b.record_gather_breakdown_for_test([1, 4, 2, 1], [500, 3_500, 25_000]);
+        metrics.engram = vec![store_a, store_b];
+
+        let text = metrics.render();
+        assert!(text.contains("flare_replay_readiness_wait_nanoseconds_total 2000\n"));
+        assert!(!text.contains("flare_replay_readiness_wait_nanoseconds_total{"));
+        assert!(text.contains("flare_engram_gathers_total 19\n"));
+        assert!(text.contains("flare_engram_gather_nanoseconds_total 49000\n"));
+        assert!(
+            text.contains("flare_engram_gather_source_nanoseconds_total{source=\"ram\"} 1500\n")
+        );
+        assert!(
+            text.contains("flare_engram_gather_source_nanoseconds_total{source=\"cache\"} 7500\n")
+        );
+        assert!(
+            text.contains("flare_engram_gather_source_nanoseconds_total{source=\"disk\"} 40000\n")
+        );
+        assert!(text.contains("flare_engram_gather_outcomes_total{outcome=\"ram\"} 3\n"));
+        assert!(text.contains("flare_engram_gather_outcomes_total{outcome=\"cache\"} 9\n"));
+        assert!(text.contains("flare_engram_gather_outcomes_total{outcome=\"disk\"} 3\n"));
+        assert!(text.contains("flare_engram_gather_outcomes_total{outcome=\"mixed\"} 4\n"));
+    }
+
+    #[test]
     fn speculative_metrics_preserve_depth_and_clipped_progress() {
         let metrics = Metrics::new(0, 0, 0, 16);
         let mut records = vec![CompletionRecord::default(); 4];
@@ -1843,6 +2194,10 @@ mod tests {
         metrics.scheduler(SchedulerStats {
             active_requests: 2,
             free_pages: 10,
+            free_device_pages: 4,
+            free_host_pages: 6,
+            device_pages_demoted: 12,
+            device_pages_promoted: 8,
             cached_pages: 3,
             ..SchedulerStats::default()
         });
@@ -1921,13 +2276,83 @@ mod tests {
     }
 
     #[test]
+    fn sampling_clamp_counters_render_one_series_per_parameter_per_server() {
+        use crate::server::request::clamps::{SamplingClamps, SamplingParameter};
+        let series = |text: &str, parameter: SamplingParameter| {
+            text.lines()
+                .find(|line| {
+                    line.starts_with(&format!(
+                        "flare_sampling_parameter_clamped_total{{parameter=\"{}\"}}",
+                        parameter.name()
+                    ))
+                })
+                .unwrap_or_else(|| panic!("missing {parameter:?} in scrape"))
+                .to_owned()
+        };
+        let metrics = Metrics::new(0, 0, 0, 16);
+        let fresh = metrics.render();
+        assert!(fresh.contains("# HELP flare_sampling_parameter_clamped_total "));
+        assert!(fresh.contains("\n# TYPE flare_sampling_parameter_clamped_total counter\n"));
+        for parameter in SamplingParameter::ALL {
+            assert_eq!(
+                series(&fresh, parameter),
+                format!(
+                    "flare_sampling_parameter_clamped_total{{parameter=\"{}\"}} 0",
+                    parameter.name()
+                )
+            );
+        }
+        assert_eq!(
+            fresh
+                .lines()
+                .filter(|line| line.starts_with("flare_sampling_parameter_clamped_total{"))
+                .count(),
+            SamplingParameter::ALL.len()
+        );
+
+        let mut clamps = SamplingClamps::default();
+        clamps.insert(SamplingParameter::Temperature);
+        clamps.insert(SamplingParameter::TopK);
+        metrics.sampling_clamps.record(clamps);
+        metrics.sampling_clamps.record(clamps);
+        metrics.sampling_clamps.record(SamplingClamps::default());
+        let scrape = metrics.render();
+        for (parameter, count) in [
+            (SamplingParameter::Temperature, 2),
+            (SamplingParameter::TopK, 2),
+            (SamplingParameter::TopP, 0),
+            (SamplingParameter::MinP, 0),
+            (SamplingParameter::RepetitionPenalty, 0),
+            (SamplingParameter::PresencePenalty, 0),
+            (SamplingParameter::FrequencyPenalty, 0),
+        ] {
+            assert_eq!(
+                series(&scrape, parameter),
+                format!(
+                    "flare_sampling_parameter_clamped_total{{parameter=\"{}\"}} {count}",
+                    parameter.name()
+                )
+            );
+        }
+        let other = Metrics::new(0, 0, 0, 16);
+        assert_eq!(
+            series(&other.render(), SamplingParameter::Temperature),
+            "flare_sampling_parameter_clamped_total{parameter=\"temperature\"} 0"
+        );
+    }
+
+    #[test]
     fn counters_expose_fixed_names_without_request_payloads() {
-        let metrics = Metrics::new(100, 128, 0, 16);
+        let metrics = Metrics::new(100, 128, 0, 16).with_device_pages(40);
         metrics.scheduler(SchedulerStats {
             cache_lookups: 5,
             cache_hits: 2,
             reused_tokens: 192,
             free_pages: 10,
+            free_device_pages: 4,
+            free_host_pages: 6,
+            device_pages_demoted: 12,
+            device_pages_promoted: 8,
             cached_pages: 3,
             host_lookups: 4,
             host_hits: 1,
@@ -1970,9 +2395,13 @@ mod tests {
         let text = metrics.render();
         for (name, value) in [
             ("total_kv_pages", 100),
+            ("device_kv_pages", 40),
+            ("host_kv_pages", 60),
             ("kv_page_tokens", 128),
             ("total_kv_tokens", 12800),
             ("free_kv_pages", 10),
+            ("free_device_kv_pages", 4),
+            ("free_host_kv_pages", 6),
             ("free_kv_tokens", 1280),
             ("cached_kv_pages", 3),
             ("cached_kv_tokens", 384),
@@ -1992,6 +2421,8 @@ mod tests {
             "non-pooled store must omit pool inbound rate gauges"
         );
         assert!(text.contains("flare_host_cache_lookups_total 4\n"));
+        assert!(text.contains("flare_device_kv_pages_demoted_total 12\n"));
+        assert!(text.contains("flare_device_kv_pages_promoted_total 8\n"));
         assert!(text.contains("flare_host_cache_hits_total 1\n"));
         assert!(text.contains("flare_host_cache_reused_tokens_total 640\n"));
         assert!(text.contains("flare_host_cache_inbound_waiting 1\n"));
@@ -2078,8 +2509,16 @@ mod tests {
             text.lines()
                 .filter(|line| line.starts_with("flare_graph_launches_total{"))
                 .count(),
-            9
+            13
         );
+        assert!(text.contains("flare_http_requests_total{api=\"images_generations\"} 0\n"));
+        assert!(text.contains("flare_http_requests_total{api=\"images_edits\"} 0\n"));
+        assert!(text.contains("flare_http_requests_total{api=\"tokenize\"} 0\n"));
+        assert!(text.contains("flare_http_requests_total{api=\"videos\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_encode\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_denoise\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_decode\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"audio_encode\"} 0\n"));
     }
     #[test]
     fn persistent_worker_prometheus_metrics_render_only_when_present() {
@@ -2214,4 +2653,133 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_gate_metrics_render_live_stats_when_attached() {
+    let gate = std::sync::Arc::new(
+        crate::offload::CopyEngineGate::with_background_batch_bytes(Some(8 << 20)).unwrap(),
+    );
+    let mut metrics = Metrics::new(0, 0, 0, 16);
+    metrics.copy_gate = Some(gate.clone());
+    let initial = metrics.render();
+    assert!(initial.contains("flare_host_cache_background_batch_bytes 8388608\n"));
+    assert!(initial.contains("flare_host_cache_background_gate_quanta_total 0\n"));
+    assert!(initial.contains("flare_host_cache_background_gate_wait_nanoseconds_total 0\n"));
+
+    let peer = gate.enter_peer_graph().unwrap();
+    let bg = gate.clone();
+    let waiter = std::thread::spawn(move || {
+        let _lease = bg
+            .enter_offload_batch(crate::offload::OffloadPriority::Background)
+            .unwrap();
+    });
+    gate.wait_offload_waiting(1, std::time::Duration::from_secs(2));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    drop(peer);
+    waiter.join().unwrap();
+
+    let after = metrics.render();
+    assert!(after.contains("flare_host_cache_background_batch_bytes 8388608\n"));
+    assert!(after.contains("flare_host_cache_background_gate_quanta_total 1\n"));
+    let wait_line = after
+        .lines()
+        .find(|line| line.starts_with("flare_host_cache_background_gate_wait_nanoseconds_total "))
+        .expect("missing wait metric");
+    let wait_ns: u64 = wait_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(wait_ns > 0);
+}
+
+#[cfg(test)]
+#[test]
+fn kv_cache_usage_ratio_and_pinned_idle_gauges_handle_zero_and_active_load() {
+    let metrics = Metrics::new(100, 128, 0, 16);
+    metrics.scheduler(SchedulerStats {
+        active_requests: 2,
+        free_pages: 70,
+        cached_pages: 25,
+        cached_pages_pinned: 6,
+        request_kv_pages: 7,
+        reserved_kv_pages: 2,
+        ..SchedulerStats::default()
+    });
+    let snap = metrics.snapshot(false);
+    assert_eq!(snap.cached_pages, 25);
+    assert_eq!(snap.cached_pages_pinned, 6);
+    assert_eq!(snap.cached_pages_idle, 19);
+    assert_eq!(snap.request_kv_pages, 7);
+    assert_eq!(snap.reserved_kv_pages, 2);
+    let json = snap.json(false);
+    assert_eq!(json["cached_pages_pinned"], 6);
+    assert_eq!(json["cached_pages_idle"], 19);
+    assert_eq!(json["request_kv_pages"], 7);
+    assert_eq!(json["reserved_kv_pages"], 2);
+
+    let text = metrics.render();
+    for line in [
+        "flare_cached_kv_pages 25",
+        "flare_cached_kv_pages_pinned 6",
+        "flare_cached_kv_pages_idle 19",
+        "flare_request_kv_pages 7",
+        "flare_request_kv_tokens 896",
+        "flare_reserved_kv_pages 2",
+        "flare_kv_cache_usage_ratio 0.09",
+    ] {
+        assert!(text.lines().any(|value| value == line), "missing {line}");
+    }
+
+    // Idle with cached prefix pages reports 0 usage ratio (vLLM semantics).
+    metrics.scheduler(SchedulerStats {
+        active_requests: 0,
+        free_pages: 75,
+        cached_pages: 25,
+        cached_pages_pinned: 0,
+        request_kv_pages: 0,
+        reserved_kv_pages: 0,
+        ..SchedulerStats::default()
+    });
+    let idle_text = metrics.render();
+    for line in [
+        "flare_request_kv_pages 0",
+        "flare_request_kv_tokens 0",
+        "flare_reserved_kv_pages 0",
+        "flare_kv_cache_usage_ratio 0",
+    ] {
+        assert!(idle_text.lines().any(|value| value == line), "missing {line}");
+    }
+
+    // Zero total_pages never produces NaN or Inf.
+    let zero_metrics = Metrics::new(0, 128, 0, 16);
+    zero_metrics.scheduler(SchedulerStats {
+        request_kv_pages: 4,
+        reserved_kv_pages: 2,
+        ..SchedulerStats::default()
+    });
+    assert!(
+        zero_metrics
+            .render()
+            .lines()
+            .any(|line| line == "flare_kv_cache_usage_ratio 0")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn grammar_readiness_wait_renders_separately_from_embedding_readiness_wait() {
+    let metrics = Metrics::new(0, 0, 0, 8);
+    let raw: Vec<u8> = [100u64, 115, 120]
+        .into_iter()
+        .flat_map(u64::to_ne_bytes)
+        .collect();
+    let readiness = crate::execution::ReadinessIntervals::decode(&raw).unwrap();
+    let timing = crate::execution::ExecutionTiming {
+        readiness: Some(readiness),
+        grammar_wait_ns: Some(42),
+        ..Default::default()
+    };
+    metrics.replay_completed(1_000, timing, 0);
+    let rendered = metrics.render();
+    assert!(rendered.contains("flare_replay_readiness_wait_nanoseconds_total 15\n"));
+    assert!(rendered.contains("flare_grammar_readiness_wait_nanoseconds_total 42\n"));
 }

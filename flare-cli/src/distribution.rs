@@ -17,6 +17,7 @@ use crate::{
 };
 use flare_helios::core::cache::{self as core_cache, Entry, Root};
 use flare_helios::{
+    execution::roce_fabric::Selection,
     runtime_core::{self, AuthorizedCore, CoreFormat, NativeResources, Publisher},
     startup::{Phase, StartupProgress},
 };
@@ -121,10 +122,10 @@ fn membership(socket: TcpStream) -> Result<flare_helios::execution::RankStream, 
     socket.set_write_timeout(None)?;
     Ok(socket.into())
 }
-fn endpoint() -> Result<(TcpListener, Endpoint), Failure> {
+fn endpoint(roce: &Selection) -> Result<(TcpListener, Endpoint), Failure> {
     let listener = TcpListener::bind("0.0.0.0:0")?;
     let endpoint = Endpoint {
-        record: fabric::discover()?,
+        record: fabric::discover(roce)?,
         port: listener.local_addr()?.port(),
     };
     Ok((listener, endpoint))
@@ -231,13 +232,18 @@ fn negotiate_cluster_deployment(
     Ok((reopened, Some(chosen)))
 }
 
+fn effective_initial_shape(args: &Run, core: &AuthorizedCore) -> crate::cluster::Shape {
+    let explicit = args.roce_ring || args.roce_chain || args.roce_proxy || args.roce_hairpin;
+    if !explicit && runtime_core::core_requires_closed_ring_proxy(core) {
+        crate::cluster::Shape::Ring
+    } else {
+        crate::cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
+    }
+}
+
 fn validate_serving_roce(args: &Run, core: &AuthorizedCore, world: usize) -> Result<(), Failure> {
     if !args.stage_only {
-        let shape = crate::cluster::Shape::from_flags(
-            args.roce_ring,
-            args.roce_chain,
-            args.roce_proxy,
-        );
+        let shape = effective_initial_shape(args, core);
         shape
             .validate_serving_world(world)
             .map_err(|e| e.to_string())?;
@@ -249,6 +255,8 @@ fn validate_serving_roce(args: &Run, core: &AuthorizedCore, world: usize) -> Res
 }
 
 /// Join serving ranks using a complete source or independently staged local cores.
+/// Returns the negotiated core, cluster membership, and effective RoCE shape (explicit or inferred
+/// from rendezvous RDMA endpoints).
 pub fn root(
     core: AuthorizedCore,
     publisher: &Publisher,
@@ -256,7 +264,7 @@ pub fn root(
     args: &Run,
     progress: &StartupProgress,
     local_capability: runtime_core::RankCapability,
-) -> Result<(AuthorizedCore, Membership), Failure> {
+) -> Result<(AuthorizedCore, Membership, crate::cluster::Shape), Failure> {
     let (world, _) =
         runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
     if !(2..=16).contains(&world) {
@@ -268,18 +276,19 @@ pub fn root(
         .as_deref()
         .ok_or("multi-host serving requires --rendezvous HOST:PORT")?;
     let listener = TcpListener::bind(address)?;
-    root_on(
+    root_on_with_shape(
         core,
         publisher,
         primary,
         args,
         progress,
         listener,
-        endpoint()?,
+        endpoint(&args.serving.roce)?,
         local_capability,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn root_on(
     core: AuthorizedCore,
@@ -291,6 +300,60 @@ fn root_on(
     network: (TcpListener, Endpoint),
     local_capability: runtime_core::RankCapability,
 ) -> Result<(AuthorizedCore, Membership), Failure> {
+    let (core, membership, _) = root_on_with_shape(
+        core,
+        publisher,
+        primary,
+        args,
+        progress,
+        listener,
+        network,
+        local_capability,
+    )?;
+    Ok((core, membership))
+}
+
+fn resolve_distribution_shape(
+    records: &[Vec<u8>],
+    args: &Run,
+    requires_closed_ring_proxy: bool,
+    fallback_shape: crate::cluster::Shape,
+) -> Result<crate::cluster::Shape, Failure> {
+    let explicit_shape =
+        args.roce_ring || args.roce_chain || args.roce_proxy || args.roce_hairpin;
+    if explicit_shape || args.stage_only {
+        return Ok(fallback_shape);
+    }
+    let links = crate::cluster::Links::from_switch_only(args.serving.roce_switch_only);
+    let decoded: Result<Vec<_>, _> = records
+        .iter()
+        .map(|record| flare_helios::execution::roce_fabric::decode(record))
+        .collect();
+    match decoded {
+        Ok(all_eps) if all_eps.iter().all(|eps| !eps.is_empty()) => {
+            flare_helios::execution::roce_fabric::infer_shape(
+                &all_eps,
+                links,
+                requires_closed_ring_proxy,
+                None,
+            )
+            .map_err(|e| e.to_string().into())
+        }
+        _ => Ok(fallback_shape),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn root_on_with_shape(
+    core: AuthorizedCore,
+    publisher: &Publisher,
+    primary: &Path,
+    args: &Run,
+    progress: &StartupProgress,
+    listener: TcpListener,
+    network: (TcpListener, Endpoint),
+    local_capability: runtime_core::RankCapability,
+) -> Result<(AuthorizedCore, Membership, crate::cluster::Shape), Failure> {
     let (world, _) =
         runtime_core::core_cluster(&core).ok_or("distribution requires a multi-host core")?;
     if !(2..=16).contains(&world) {
@@ -407,16 +470,20 @@ fn root_on(
         let source = Source::start(files, specifications.clone(), streams)?;
         (Some(source), specifications)
     };
+    let endpoint_records: Vec<Vec<u8>> = endpoints.iter().map(|e| e.record.clone()).collect();
+    let resolved_shape = resolve_distribution_shape(
+        &endpoint_records,
+        args,
+        runtime_core::core_requires_closed_ring_proxy(&core),
+        effective_initial_shape(args, &core),
+    )?;
+    let (plan_ring, plan_chain, _, plan_hairpin) = resolved_shape.to_flags();
     let topology = Topology::plan_shape(
-        &endpoints
-            .iter()
-            .map(|e| e.record.clone())
-            .collect::<Vec<_>>(),
+        &endpoint_records,
         &endpoints.iter().map(|e| e.port).collect::<Vec<_>>(),
-        args.roce_ring,
-        args.roce_chain,
-        crate::cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
-            .is_hairpin(),
+        plan_ring,
+        plan_chain,
+        plan_hairpin,
         args.serving.roce_switch_only,
     )?;
     let relay = source
@@ -516,6 +583,7 @@ fn root_on(
                 .map(membership)
                 .collect::<Result<_, _>>()?,
         ),
+        resolved_shape,
     ))
 }
 fn expect(socket: &mut TcpStream, expected: &str) -> Result<(), Failure> {
@@ -570,7 +638,8 @@ fn select_plan_deployment(args: &Run, plan_deployment_id: &str) -> Result<(), Fa
 
 pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, Failure> {
     let local_capability = probe_local_rank_capability();
-    peer_on(args, progress, endpoint()?, local_capability)
+    let network = endpoint(&args.serving.roce)?;
+    peer_on(args, progress, network, local_capability)
 }
 
 fn peer_on(
@@ -797,16 +866,24 @@ fn verify_plan_metadata(
 }
 
 /// Re-validate a freshly received rank, including its stored payload bytes.
-fn verify_plan(
+fn verify_plan_with_evidence(
     path: &Path,
     plan: &Plan,
     rank: usize,
     phase: Option<&Phase>,
-) -> Result<runtime_core::VerifiedCore, Failure> {
+    preverified: &core_cache::VerifiedStagedPayloads,
+) -> Result<
+    (
+        runtime_core::VerifiedCore,
+        core_cache::VerifiedStagedPayloads,
+    ),
+    Failure,
+> {
     let core = verify_plan_metadata(path, plan, rank)?;
-    core.verify_stored_data_with_progress(phase)
+    let evidence = core
+        .verify_stored_data_with_preverified(phase, preverified)
         .map_err(|e| e.to_string())?;
-    Ok(core)
+    Ok((core, evidence))
 }
 
 /// Bytes a full verification reads for this rank, for progress reporting.
@@ -821,24 +898,87 @@ const VERIFIED_MARKER: &str = ".flare-verified.json";
 
 /// What a completed full verification covered, so a warm launch can check that the immutable
 /// entry has not deviated instead of hashing every payload again.
-#[derive(Serialize, Deserialize)]
-struct VerifiedMarker {
-    version: u32,
-    envelope: String,
-    export: String,
-    rank: usize,
-    primary_sha256: String,
-    files: Vec<VerifiedFile>,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct VerifiedMarker {
+    pub version: u32,
+    pub envelope: String,
+    pub export: String,
+    pub rank: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tensor_parallel: Option<u32>,
+    #[serde(default)]
+    pub complete: bool,
+    pub primary_sha256: String,
+    pub files: Vec<VerifiedFile>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct VerifiedFile {
-    name: String,
-    size: u64,
-    modified_ns: u128,
-    changed_ns: u128,
-    inode: u64,
-    device: u64,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct VerifiedFile {
+    pub name: String,
+    pub size: u64,
+    pub modified_ns: u128,
+    pub changed_ns: u128,
+    pub inode: u64,
+    pub device: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranges: Option<Vec<(u64, u64)>>,
+}
+
+/// Sort and coalesce non-empty `(offset, len)` byte ranges into sorted, strictly disjoint
+/// `(start, end)` half-open intervals. Returns `None` on endpoint overflow.
+pub(crate) fn coalesce_intervals(ranges: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
+    let mut merged: Vec<(u64, u64)> = ranges.iter().copied().filter(|(_, n)| *n > 0).collect();
+    merged.sort_unstable_by_key(|&(start, _)| start);
+    let mut coalesced: Vec<(u64, u64)> = Vec::with_capacity(merged.len());
+    for (start, len) in merged {
+        let end = start.checked_add(len)?;
+        if let Some((_, last_end)) = coalesced.last_mut()
+            && start <= *last_end
+        {
+            *last_end = (*last_end).max(end);
+        } else {
+            coalesced.push((start, end));
+        }
+    }
+    Some(coalesced)
+}
+
+/// Coalesce overlapping or adjacent `(offset, len)` byte ranges into sorted disjoint `(offset, len)`
+/// pairs, returning `None` on endpoint overflow.
+pub(crate) fn coalesce_ranges(ranges: &[(u64, u64)]) -> Option<Vec<(u64, u64)>> {
+    let intervals = coalesce_intervals(ranges)?;
+    Some(
+        intervals
+            .into_iter()
+            .map(|(start, end)| (start, end - start))
+            .collect(),
+    )
+}
+
+/// Return `true` when every requested byte range `(offset, nbytes)` is fully covered by the
+/// byte ranges recorded during verification.
+pub(crate) fn ranges_cover(covered: &[(u64, u64)], needed: &[(u64, u64)]) -> bool {
+    let Some(coalesced) = coalesce_intervals(covered) else {
+        return false;
+    };
+    intervals_cover(&coalesced, needed)
+}
+
+/// Return `true` when pre-coalesced, sorted, disjoint `(cov_start, cov_end)` intervals cover every
+/// requested `(offset, nbytes)` range in `O(R log C)` time with checked endpoint arithmetic.
+pub(crate) fn intervals_cover(coalesced: &[(u64, u64)], needed: &[(u64, u64)]) -> bool {
+    needed.iter().all(|&(offset, nbytes)| {
+        if nbytes == 0 {
+            return true;
+        }
+        let Some(need_end) = offset.checked_add(nbytes) else {
+            return false;
+        };
+        let idx = coalesced.partition_point(|&(cov_start, _)| cov_start <= offset);
+        idx > 0 && need_end <= coalesced[idx - 1].1
+    })
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -920,20 +1060,169 @@ fn entry_file_name(plan: &Plan, file: &FileSpec) -> String {
     }
 }
 
-/// Record the state a successful full verification covered. The marker is written beside the
-/// immutable entry and binds the signed envelope, the primary digest, and every file's identity.
+/// Bounded maximum serialized size of a verification marker, enforced symmetrically by both the
+/// writer and reader. Exceeds `MAX_FRAME` (16 MiB) with margin so every supported serving `Plan`
+/// round-trips cleanly after range coalescing without silently missing on reload.
+pub(crate) const MAX_VERIFIED_MARKER_BYTES: u64 = 24 * 1024 * 1024;
+pub(crate) const RANK_SLICE_MARKER: &str = ".flare-rank-slice";
+
+/// Return a unique metadata-only temporary filename inside `dir` bearing `METADATA_TEMP_PREFIX`
+/// so concurrent `Root::collect()` tolerates its atomic rename without sacrificing blob reachability.
+pub(crate) fn metadata_temp_path(dir: &Path, tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(
+        "{}{tag}.{}.{seq}.tmp",
+        core_cache::METADATA_TEMP_PREFIX,
+        std::process::id()
+    ))
+}
+
+/// Atomically write a small read-only metadata file inside `dir` using a `METADATA_TEMP_PREFIX`
+/// temporary file so concurrent `Root::collect()` never aborts on the rename.
+pub(crate) fn write_metadata_file_atomic(
+    dir: &Path,
+    file_name: &str,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    let tmp = metadata_temp_path(dir, file_name);
+    if let Err(err) = fs::write(&tmp, contents) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        let seal = fs::metadata(&tmp).and_then(|meta| {
+            let mut perms = meta.permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&tmp, perms)
+        });
+        if let Err(err) = seal {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    if let Err(err) = fs::rename(&tmp, dir.join(file_name)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Filename for an independent per-rank peer verification marker stored beside a complete
+/// installation. Isolating peer verification evidence per `(rank, deployment_id)` keeps entry
+/// completeness intact, avoids read-modify-write races between concurrent peers, and allows
+/// fresh `ctime` updates after sibling hardlinks without relaxing other ranks' verification.
+pub(crate) fn peer_rank_marker_name(rank: usize, deployment_id: Option<&str>) -> String {
+    match deployment_id.filter(|id| !id.is_empty()) {
+        Some(dep) => {
+            let digest = ring::digest::digest(&ring::digest::SHA256, dep.as_bytes());
+            let prefix = hex_bytes(&digest.as_ref()[..8]);
+            format!(".flare-verified-rank-{rank}-{prefix}.json")
+        }
+        None => format!(".flare-verified-rank-{rank}.json"),
+    }
+}
+
+/// Atomically write the pre-commit rank-slice sentinel inside an exclusively-leased staging
+/// directory (single-writer) before `Staging::commit()` fsyncs, seals, and renames the tree into
+/// `models/`.
+pub(crate) fn write_rank_slice_marker(dir: &Path, rank: usize) -> std::io::Result<()> {
+    write_metadata_file_atomic(dir, RANK_SLICE_MARKER, format!("rank={rank}\n").as_bytes())
+}
+
+pub(crate) type VerifiedFileRanges = (String, Option<Vec<(u64, u64)>>);
+
+/// Read a bounded regular file without following symlinks or blocking on non-regular files (such
+/// as FIFOs). Fails closed if the path is not a regular file or exceeds `max_bytes`.
+pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let sym = fs::symlink_metadata(path)?;
+    if !sym.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "verified marker is not a regular file",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "verified marker is not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "verified marker exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Record the state a successful full verification covered into `.flare-verified.json`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_verified_marker_for(
     root: &Path,
     envelope: [u8; 32],
     export: &str,
     rank: usize,
-    file_names: &[String],
+    deployment_id: Option<&str>,
+    tensor_parallel: Option<u32>,
+    complete: bool,
+    file_ranges: &[VerifiedFileRanges],
+) -> Result<(), Failure> {
+    write_verified_marker_at(
+        root,
+        VERIFIED_MARKER,
+        envelope,
+        export,
+        rank,
+        deployment_id,
+        tensor_parallel,
+        complete,
+        file_ranges,
+    )
+}
+
+/// Record the state a successful full verification covered into `file_name` inside `root`.
+/// Coalesces per-file byte ranges and enforces `MAX_VERIFIED_MARKER_BYTES` before writing so the
+/// writer never publishes a marker that readers reject.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_verified_marker_at(
+    root: &Path,
+    file_name: &str,
+    envelope: [u8; 32],
+    export: &str,
+    rank: usize,
+    deployment_id: Option<&str>,
+    tensor_parallel: Option<u32>,
+    complete: bool,
+    file_ranges: &[VerifiedFileRanges],
 ) -> Result<(), Failure> {
     let primary_sha256 = hex_bytes(&sha256_file(&root.join("model.safetensors"))?);
-    let mut files = Vec::with_capacity(file_names.len());
-    for name in file_names {
+    let mut files = Vec::with_capacity(file_ranges.len());
+    for (name, ranges) in file_ranges {
         let metadata = fs::metadata(root.join(name)).map_err(|e| e.to_string())?;
         let (inode, device) = inode_device(&metadata);
+        let coalesced = match ranges {
+            Some(raw) => Some(
+                coalesce_ranges(raw)
+                    .ok_or_else(|| Failure::from("verified marker range overflows u64"))?,
+            ),
+            None => None,
+        };
         files.push(VerifiedFile {
             name: name.clone(),
             size: metadata.len(),
@@ -941,6 +1230,7 @@ pub(crate) fn write_verified_marker_for(
             changed_ns: changed_ns(&metadata),
             inode,
             device,
+            ranges: coalesced,
         });
     }
     files.sort_by(|a, b| a.name.cmp(&b.name));
@@ -949,42 +1239,159 @@ pub(crate) fn write_verified_marker_for(
         envelope: hex_bytes(&envelope),
         export: export.to_owned(),
         rank,
+        deployment_id: deployment_id.map(str::to_owned),
+        tensor_parallel,
+        complete,
         primary_sha256,
         files,
     };
-    let temporary = root.join(format!("{VERIFIED_MARKER}.tmp"));
-    fs::write(
-        &temporary,
-        serde_json::to_vec(&marker).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    let marker_path = root.join(VERIFIED_MARKER);
-    fs::rename(&temporary, &marker_path).map_err(|e| e.to_string())?;
-    // Published entries are sealed read-only; the marker matches that immutability. Replacing
-    // it later only needs write permission on the directory, which stays writable.
-    #[cfg(unix)]
-    {
-        let mut permissions = fs::metadata(&marker_path)
-            .map_err(|e| e.to_string())?
-            .permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&marker_path, permissions).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    persist_verified_marker_at(root, file_name, &marker)
 }
 
-fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Failure> {
-    let names: Vec<String> = plan
+fn persist_verified_marker_at(
+    root: &Path,
+    file_name: &str,
+    marker: &VerifiedMarker,
+) -> Result<(), Failure> {
+    let payload = serde_json::to_vec(marker).map_err(|e| e.to_string())?;
+    if payload.len() as u64 > MAX_VERIFIED_MARKER_BYTES {
+        return Err(format!(
+            "verified marker {file_name} ({} bytes) exceeds maximum size ({MAX_VERIFIED_MARKER_BYTES} bytes)",
+            payload.len()
+        )
+        .into());
+    }
+    write_metadata_file_atomic(root, file_name, &payload).map_err(|e| e.to_string().into())
+}
+
+fn write_verified_marker(
+    root: &Path,
+    plan: &Plan,
+    rank: usize,
+    deployment_id: Option<&str>,
+) -> Result<(), Failure> {
+    let file_ranges: Vec<VerifiedFileRanges> = plan
         .files
         .iter()
-        .map(|file| entry_file_name(plan, file))
+        .map(|file| (entry_file_name(plan, file), Some(file.ranges.clone())))
         .collect();
-    write_verified_marker_for(root, plan.expected_envelope, &plan.export, rank, &names)
+    let effective_deployment = deployment_id
+        .filter(|id| !id.is_empty())
+        .or_else(|| (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str()));
+    let complete = plan_is_complete(plan, rank);
+    // When verifying a peer rank against a complete installation (no `.flare-rank-slice` sentinel,
+    // whether installed via `install_core` without `.flare-verified.json` or published complete by
+    // Orbit), persist an independent per-rank verification record instead of writing or mutating
+    // the entry-wide `.flare-verified.json`. This preserves canonical discoverability for rank 0,
+    // eliminates concurrent peer read-modify-write races, and records fresh `ctime` evidence for
+    // the files/ranges actually reverified after sibling hardlinks.
+    if !complete && !root.join(RANK_SLICE_MARKER).is_file() {
+        let marker_name = peer_rank_marker_name(rank, effective_deployment);
+        return write_verified_marker_at(
+            root,
+            &marker_name,
+            plan.expected_envelope,
+            &plan.export,
+            rank,
+            effective_deployment,
+            (plan.tensor_parallel > 0).then_some(plan.tensor_parallel),
+            false,
+            &file_ranges,
+        );
+    }
+    write_verified_marker_at(
+        root,
+        VERIFIED_MARKER,
+        plan.expected_envelope,
+        &plan.export,
+        rank,
+        effective_deployment,
+        (plan.tensor_parallel > 0).then_some(plan.tensor_parallel),
+        complete,
+        &file_ranges,
+    )
 }
 
-/// True when the entry still matches the state its last full verification covered.
-fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
-    let Ok(bytes) = fs::read(root.join(VERIFIED_MARKER)) else {
+/// True when `receive_rank` verified the entire deployment (TP == 1, rank 0, and every planned
+/// file transferred whole). Shared between pre-commit `.flare-rank-slice` stamping and
+/// `.flare-verified.json` marker creation.
+fn plan_is_complete(plan: &Plan, rank: usize) -> bool {
+    rank == 0
+        && plan.tensor_parallel == 1
+        && !plan.files.is_empty()
+        && plan
+            .files
+            .iter()
+            .all(|file| ranges_cover(&file.ranges, &[(0, file.size)]))
+}
+
+/// Confirm every file recorded in `marker` still matches its on-disk size, inode, device,
+/// modification time, and sealed read-only mode. Intentionally ignores `ctime` (`changed_ns`)
+/// because linking or unlinking sibling cache entries sharing a deduplicated `blobs/` inode bumps
+/// `ctime` without altering file bytes.
+pub(crate) fn verified_marker_files_match_disk(root: &Path, marker: &VerifiedMarker) -> bool {
+    if marker.files.is_empty() {
+        return false;
+    }
+    for expected in &marker.files {
+        let Ok(metadata) = fs::symlink_metadata(root.join(&expected.name)) else {
+            return false;
+        };
+        if !metadata.file_type().is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if (metadata.permissions().mode() & 0o222) != 0 {
+                return false;
+            }
+        }
+        let (inode, device) = inode_device(&metadata);
+        if metadata.len() != expected.size
+            || modified_ns(&metadata) != expected.modified_ns
+            || inode != expected.inode
+            || device != expected.device
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when the entry still matches the exact deployment, rank, file identities, and byte
+/// ranges its last full verification covered (either via the entry-wide `.flare-verified.json` or,
+/// for peer ranks on a complete installation, via the independent per-rank verification record).
+fn verified_marker_matches(
+    root: &Path,
+    plan: &Plan,
+    rank: usize,
+    verified_deployment_id: Option<&str>,
+) -> bool {
+    if verified_marker_file_matches(root, VERIFIED_MARKER, plan, rank, verified_deployment_id) {
+        return true;
+    }
+    if rank > 0 {
+        let expected_deployment = verified_deployment_id
+            .filter(|id| !id.is_empty())
+            .or_else(|| (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str()));
+        let peer_marker = peer_rank_marker_name(rank, expected_deployment);
+        if verified_marker_file_matches(root, &peer_marker, plan, rank, verified_deployment_id) {
+            return true;
+        }
+    }
+    false
+}
+
+fn verified_marker_file_matches(
+    root: &Path,
+    marker_file: &str,
+    plan: &Plan,
+    rank: usize,
+    verified_deployment_id: Option<&str>,
+) -> bool {
+    let Ok(bytes) = read_regular_file_bounded(&root.join(marker_file), MAX_VERIFIED_MARKER_BYTES)
+    else {
         return false;
     };
     let Ok(marker) = serde_json::from_slice::<VerifiedMarker>(&bytes) else {
@@ -993,8 +1400,52 @@ fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
     if marker.version != 2
         || marker.envelope != hex_bytes(&plan.expected_envelope)
         || marker.export != plan.export
-        || marker.rank != rank
-        || marker.files.len() != plan.files.len()
+        || (!marker.complete && marker.rank != rank)
+        || marker.files.len() < plan.files.len()
+    {
+        return false;
+    }
+    let expected_deployment = verified_deployment_id
+        .filter(|id| !id.is_empty())
+        .or_else(|| (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str()));
+    if let Some(dep) = expected_deployment {
+        if marker.deployment_id.as_deref() != Some(dep) {
+            return false;
+        }
+    } else if plan.tensor_parallel > 0 {
+        if marker.tensor_parallel != Some(plan.tensor_parallel) {
+            return false;
+        }
+        let primary_path = root.join("model.safetensors");
+        if flare_helios::core::reader::declared_format(&primary_path)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(flare_helios::core::container::PAYLOAD_FORMAT)
+        {
+            let Ok(doc) = flare_helios::runtime_core::unverified_metadata(
+                &primary_path,
+                flare_helios::runtime_core::InspectionOptions::default(),
+                None,
+            ) else {
+                return false;
+            };
+            let Some(deployments) = doc["deployments"].as_array() else {
+                return false;
+            };
+            let matching_tp = deployments
+                .iter()
+                .filter(|d| d["tensor_parallel"].as_u64() == Some(plan.tensor_parallel as u64))
+                .count();
+            if matching_tp > 1 {
+                return false;
+            }
+        }
+    }
+    if plan.tensor_parallel > 0
+        && marker
+            .tensor_parallel
+            .is_some_and(|tp| tp != plan.tensor_parallel)
     {
         return false;
     }
@@ -1006,7 +1457,7 @@ fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
         .iter()
         .map(|file| (file.name.as_str(), file))
         .collect();
-    if by_name.len() != plan.files.len() {
+    if by_name.len() != marker.files.len() {
         return false;
     }
     for file in &plan.files {
@@ -1014,9 +1465,18 @@ fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
         let Some(expected) = by_name.get(name.as_str()) else {
             return false;
         };
-        let Ok(metadata) = fs::metadata(root.join(&expected.name)) else {
+        let Some(recorded_ranges) = expected.ranges.as_deref() else {
             return false;
         };
+        if !ranges_cover(recorded_ranges, &file.ranges) {
+            return false;
+        }
+        let Ok(metadata) = fs::symlink_metadata(root.join(&expected.name)) else {
+            return false;
+        };
+        if !metadata.file_type().is_file() {
+            return false;
+        }
         let (inode, device) = inode_device(&metadata);
         if metadata.len() != expected.size
             || modified_ns(&metadata) != expected.modified_ns
@@ -1046,12 +1506,132 @@ fn receiver_candidate(platform: &str, tensor_parallel: u32) -> Result<String, Fa
         .ok_or("receiver naming requires a tensor-parallel size".into())
 }
 
+/// True when `entry` holds every regular file requested by `plan` at its exact logical length.
+fn entry_has_all_plan_files(entry: &Entry, plan: &Plan) -> bool {
+    let dir = entry.directory();
+    !plan.files.is_empty()
+        && plan.files.iter().all(|file| {
+            let relative = entry_file_name(plan, file);
+            flare_helios::core::container::validate_relative_path(&relative).is_ok()
+                && fs::symlink_metadata(dir.join(relative))
+                    .is_ok_and(|meta| meta.file_type().is_file() && meta.len() == file.size)
+        })
+}
+
+/// True when `dir` is either an unmarked complete installation or a sparse rank slice stamped
+/// specifically for `rank`. Foreign `.flare-rank-slice` entries and corrupt/non-regular sentinels
+/// are rejected in O(1) before metadata or stored-data verification.
+fn entry_rank_slice_allows(dir: &Path, rank: usize) -> bool {
+    let sentinel = dir.join(RANK_SLICE_MARKER);
+    match fs::symlink_metadata(&sentinel) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.file_type().is_file() => {
+            let Ok(bytes) = read_regular_file_bounded(&sentinel, 64) else {
+                return false;
+            };
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|s| s.trim().strip_prefix("rank="))
+                .and_then(|r| r.parse::<usize>().ok())
+                == Some(rank)
+        }
+        _ => false,
+    }
+}
+
+/// Resolve and verify an already-published entry in `root` for `rank`.
+///
+/// Checks rank-scoped source refs (`<export>-rank<rank>`, `orbit:<dir>`), complete-core refs
+/// staged by `flare orbit push` (`<export>-complete`), and canonical envelope-matching entries
+/// under `models/<model-key>/` in priority order. Every candidate retains a shared cache lease
+/// while inspected and re-authenticates signed metadata plus either a matching verification
+/// marker or full stored-data verification.
+fn resolve_warm_rank_entry(
+    root: &Root,
+    plan: &Plan,
+    rank: usize,
+    progress: &StartupProgress,
+) -> Result<Option<(Entry, bool)>, Failure> {
+    let mut seen = std::collections::HashSet::new();
+    let mut verified = |entry: &Entry| {
+        if !seen.insert((entry.model().to_owned(), entry.id().to_owned()))
+            || !entry_rank_slice_allows(entry.directory(), rank)
+            || !entry_has_all_plan_files(entry, plan)
+        {
+            return false;
+        }
+        let dir = entry.directory();
+        let Ok(core) = verify_plan_metadata(&dir.join("model.safetensors"), plan, rank) else {
+            return false;
+        };
+        let deployment = core.deployment_id();
+        if verified_marker_matches(dir, plan, rank, deployment) {
+            return true;
+        }
+        let phase = progress.phase("Verify cached rank core", Some(plan_bytes(plan)));
+        if core.verify_stored_data_with_progress(Some(&phase)).is_err() {
+            phase.finish("mismatch");
+            return false;
+        }
+        // A read-only cache can still serve verified bytes without a fast-path marker.
+        let _ = write_verified_marker(dir, plan, rank, deployment);
+        phase.finish(format!("rank {rank}"));
+        true
+    };
+
+    // Resolve one lease at a time. A valid rank ref must not depend on unrelated versions.
+    let selectors = [
+        Some(format!("{}-rank{rank}", plan.export)),
+        (!plan.directory.is_empty()).then(|| format!("orbit:{}", plan.directory)),
+        Some(format!("{}-complete", plan.export)),
+    ];
+    for (index, selector) in selectors.into_iter().flatten().enumerate() {
+        if let Some((record, entry)) = root
+            .resolve_source_ref_record(&selector)
+            .map_err(|e| e.to_string())?
+            && (plan.expected_envelope == [0; 32]
+                || record.expected_envelope().is_none_or(|env| env == plan.expected_envelope))
+            && verified(&entry)
+        {
+            return Ok(Some((entry, index != 0)));
+        }
+    }
+    if plan.expected_envelope != [0; 32]
+        && let Ok(model_key) = core_cache::model_key(&plan.model)
+    {
+        for entry in root
+            .entries_matching_envelope(&model_key, plan.expected_envelope)
+            .map_err(|e| e.to_string())?
+        {
+            if verified(&entry) {
+                // A bare rank ref would make an unmarked complete installation look sparse.
+                let safe_to_tag = entry.directory().join(VERIFIED_MARKER).is_file()
+                    || entry.directory().join(RANK_SLICE_MARKER).is_file()
+                    || root.source_refs().ok().is_some_and(|refs| {
+                        refs.iter().any(|r| {
+                            r.model() == entry.model()
+                                && r.entry() == entry.id()
+                                && r.selector().ends_with("-complete")
+                        })
+                    });
+                return Ok(Some((entry, safe_to_tag)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Receive, verify, and publish one sparse rank core inside the model cache transaction.
 ///
-/// Warm reuse resolves `<export>-rank<rank>` and re-validates the selected rank before use.
-/// A miss stages an owned tree, receives the sparse ranges, flattens them to the canonical entry
-/// root, verifies the selected rank, commits the entry, records the source reference, and selects
-/// the entry only after publication. The returned `Entry` lease must be retained through serving.
+/// Warm reuse resolves rank-scoped refs (`<export>-rank<rank>`, `orbit:<dir>`), complete Orbit
+/// pre-staged entries (`<export>-complete`), and canonical envelope-matching entries under
+/// `models/<model-key>/`, re-validating signed metadata and verification markers before use.
+/// A miss stages directly inside a [`core_cache::Staging`] tree: it fetches the primary file
+/// first, authenticates signed metadata, pre-stages verified companions by hardlink from the
+/// shared `helios::core::cache` `blobs/` store, fetches only the remaining uncached companions
+/// over CX7, verifies stored data, deduplicates newly fetched companions into `blobs/`, commits
+/// the entry, records the source reference, and selects the entry only after publication. The
+/// returned `Entry` lease must be retained through serving.
 fn receive_rank(
     model_root: &Path,
     plan: &Plan,
@@ -1060,57 +1640,11 @@ fn receive_rank(
     rank: usize,
 ) -> Result<Entry, Failure> {
     let root = Root::open(model_root).map_err(|e| e.to_string())?;
-    // Warm reuse keys on the distributed source identity and this rank, never on a claim of full
-    // core readiness: a sparse rank slice is not a complete core.
     let selector = format!("{}-rank{rank}", plan.export);
-    let (entry, _path) = match root
-        .resolve_source_ref(&selector)
-        .map_err(|e| e.to_string())?
-    {
-        Some((_revision, entry)) => {
-            let path = entry.directory().join("model.safetensors");
-            let phase = progress.phase("Verify cached rank core", Some(plan_bytes(plan)));
-            let root = entry.directory();
-            // The signed envelope is re-authenticated on every launch; it is cheap metadata.
-            // A verified marker records the exact state a full payload verification covered, so
-            // only an absent or stale marker hashes every payload again.
-            let cached = verified_marker_matches(root, plan, rank);
-            let valid = path.is_file()
-                && match verify_plan_metadata(&path, plan, rank) {
-                    Ok(core) => {
-                        if cached {
-                            true
-                        } else {
-                            let verified =
-                                core.verify_stored_data_with_progress(Some(&phase)).is_ok();
-                            // A read-only or full cache still serves a verified rank; the
-                            // marker only decides whether the next launch skips hashing.
-                            if verified {
-                                let _ = write_verified_marker(root, plan, rank);
-                            }
-                            verified
-                        }
-                    }
-                    Err(_) => false,
-                };
-            phase.finish(if valid {
-                if cached {
-                    format!("rank {rank} cached")
-                } else {
-                    format!("rank {rank}")
-                }
-            } else {
-                "mismatch".to_owned()
-            });
-            if valid {
-                (Some(entry), path)
-            } else {
-                (None, PathBuf::new())
-            }
+    if let Some((entry, publish_rank_ref)) = resolve_warm_rank_entry(&root, plan, rank, progress)? {
+        if publish_rank_ref {
+            let _ = root.publish_source_ref(&selector, &plan.export, &entry, plan.expected_envelope);
         }
-        None => (None, PathBuf::new()),
-    };
-    if let Some(entry) = entry {
         // Warm reuse is a successful acquisition: it moves the selected default like a fresh
         // download, under the same atomic last-writer-wins ref semantics.
         root.publish_entry(&entry).map_err(|e| e.to_string())?;
@@ -1123,62 +1657,63 @@ fn receive_rank(
         if plan.model.is_empty() || plan.tensor_parallel == 0 {
             return Err("rank plan lacks verified model/deployment identity".into());
         }
+        if plan.files.is_empty() || plan.files[0].name != plan.primary {
+            return Err("rank plan lacks a primary file".into());
+        }
         let model = core_cache::model_key(&plan.model).map_err(|e| e.to_string())?;
         let candidate = receiver_candidate(&plan.platform, plan.tensor_parallel)?;
         let staging = root
             .stage_named(&model, &candidate)
             .map_err(|e| e.to_string())?;
-        {
+        let (verified_payloads, verified_deployment) = {
             let phase = progress.phase("Receive rank core over CX7", None);
-            let staging_dir = staging.directory().to_path_buf();
-            let received = receive_files(&staging_dir, &plan, &relay).and_then(|()| {
-                // Cache readers resolve model.safetensors and companions at the entry root, not
-                // under a transport directory; flatten the received sparse files in place.
-                let nested = staging_dir.join("cores").join(&plan.directory);
-                for file in &plan.files {
-                    let source = nested.join(&file.name);
-                    let destination = if file.name == plan.primary {
-                        staging_dir.join("model.safetensors")
-                    } else {
-                        staging_dir.join(&file.name)
-                    };
-                    if let Some(parent) = destination.parent() {
-                        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                    }
-                    fs::rename(&source, &destination).map_err(|e| e.to_string())?;
+            let received = receive_rank_into_staging(&root, &staging, plan, relay, rank).and_then(
+                |prestaged_verified| {
+                    let path = staging.directory().join("model.safetensors");
+                    let verify = progress.phase("Verify rank core", Some(plan_bytes(plan)));
+                    let (core, evidence) = verify_plan_with_evidence(
+                        &path,
+                        plan,
+                        rank,
+                        Some(&verify),
+                        &prestaged_verified,
+                    )?;
+                    let verified_deployment = core.deployment_id().map(str::to_owned);
+                    verify.finish(format!("rank {rank} verified"));
+                    Ok((evidence, verified_deployment))
+                },
+            );
+            let result = match received {
+                Ok(result) => result,
+                Err(error) => {
+                    staging.abort();
+                    return Err(error);
                 }
-                let _ = fs::remove_dir_all(staging_dir.join("cores"));
-                let _ = fs::remove_dir_all(staging_dir.join("blobs"));
-                let path = staging_dir.join("model.safetensors");
-                let verify = progress.phase("Verify rank core", Some(plan_bytes(plan)));
-                verify_plan(&path, plan, rank, Some(&verify))?;
-                verify.finish(format!("rank {rank} verified"));
-                if NativeResources::core_format(&path).map_err(|e| e.to_string())?
-                    == CoreFormat::Payload
-                {
-                    let report = root
-                        .deduplicate_staged_companions(&staging, &path)
-                        .map_err(|e| e.to_string())?;
-                    if report.skipped > 0 {
-                        eprintln!(
-                            "Warning: skipped shared blob deduplication for {} companion(s) on received rank {rank}",
-                            report.skipped
-                        );
-                    }
-                }
-                Ok(())
-            });
-            if let Err(error) = received {
-                staging.abort();
-                return Err(error);
-            }
+            };
             phase.finish(format!("rank {rank} verified"));
+            result
+        };
+        if let Err(error) = root.deduplicate_staged_payloads_verified(&staging, &verified_payloads)
+        {
+            staging.abort();
+            return Err(error.to_string().into());
+        }
+        if !plan_is_complete(plan, rank)
+            && let Err(error) = write_rank_slice_marker(staging.directory(), rank)
+        {
+            staging.abort();
+            return Err(error.to_string().into());
         }
         let entry = staging.commit().map_err(|e| e.to_string())?;
         // Publication seals every file read-only, which changes its status time, so the marker
         // is recorded against the committed entry. It only enables the next launch's fast path;
         // never fail a verified rank because its cache cannot record one.
-        let _ = write_verified_marker(entry.directory(), plan, rank);
+        let _ = write_verified_marker(
+            entry.directory(),
+            plan,
+            rank,
+            verified_deployment.as_deref(),
+        );
         if let Err(error) =
             root.publish_source_ref(&selector, &plan.export, &entry, plan.expected_envelope)
         {
@@ -1199,24 +1734,191 @@ fn receive_rank(
     }
 }
 
-fn receive_files(cache: &Path, plan: &Plan, relay: &Relay) -> Result<(), Failure> {
-    if plan
-        .files
-        .iter()
-        .map(|file| {
-            cache::have(
-                cache,
-                "core",
-                &format!("{}/{}", plan.directory, file.name),
-                file.size,
+fn fetch_file_into_staging(
+    staging: &core_cache::Staging,
+    sockets: &[Mutex<TcpStream>],
+    channels: &Channels,
+    streams: usize,
+    file_index: usize,
+    relative: &str,
+    file: &FileSpec,
+) -> Result<(), Failure> {
+    let write_result = staging.write_atomic(relative, |temp| {
+        cache::write_ranges_parallel(
+            temp,
+            &file.name,
+            file.size,
+            &file.ranges,
+            None,
+            streams,
+            |stream, ranges| {
+                let result = (|| -> Result<Payload<'_>, Failure> {
+                    let mut socket = sockets[stream].lock().unwrap();
+                    write(
+                        &mut socket,
+                        &Request {
+                            file: file_index,
+                            ranges: ranges.to_vec(),
+                        },
+                    )?;
+                    let mut bytes = [0; 8];
+                    socket.read_exact(&mut bytes)?;
+                    let remaining = u64::from_le_bytes(bytes);
+                    if remaining != cache::range_bytes(ranges) {
+                        return Err("core range length differs".into());
+                    }
+                    Ok(Payload {
+                        socket: socket.try_clone()?,
+                        remaining,
+                        channels,
+                    })
+                })();
+                if result.is_err() {
+                    channels.stop();
+                }
+                result
+            },
+        )
+        .map_err(|err| flare_helios::Error::from(err.to_string()))
+    });
+    write_result
+        .map(|_| ())
+        .map_err(|err| Failure::from(err.to_string()))
+}
+
+/// Authenticate `primary_path` against `plan` without opening companion files, so mismatched
+/// envelopes, publishers, deployments, or cluster identities fail fast before transferring
+/// companion payloads or touching `blobs/`.
+fn authenticate_staged_primary(primary_path: &Path, plan: &Plan, rank: usize) -> Result<(), Failure> {
+    let format = flare_helios::core::reader::declared_format(primary_path)
+        .map_err(|e| Failure::from(e.to_string()))?;
+    match format.as_deref() {
+        Some(flare_helios::core::container::PAYLOAD_FORMAT) => {
+            let metadata = flare_helios::core::reader::Metadata::open(primary_path)
+                .map_err(|e| Failure::from(e.to_string()))?;
+            if flare_helios::core::protection::sha256(&metadata.envelope) != plan.expected_envelope
+            {
+                return Err("received rank signed envelope differs from rank zero's core".into());
+            }
+            let catalog = flare_helios::core::protection::verify_metadata(
+                &metadata,
+                std::slice::from_ref(&plan.publisher),
+                flare_helios::core::protection::Selection::Catalog,
             )
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .all(Option::is_some)
-    {
-        return Ok(());
+            .map_err(|e| Failure::from(e.to_string()))?;
+            if catalog.core().model_identity != plan.model {
+                return Err("received rank differs from the planned verified identity".into());
+            }
+            let rank_id =
+                u32::try_from(rank).map_err(|_| "rank id exceeds the core rank domain")?;
+            let mut matched = false;
+            for index in 0..catalog.deployment_count() {
+                let Ok(verified_dep) = catalog.verify_deployment(index, Some(rank_id)) else {
+                    continue;
+                };
+                let Some(dep) = verified_dep.deployment() else {
+                    continue;
+                };
+                if !plan.deployment_id.is_empty() && dep.deployment_id != plan.deployment_id {
+                    continue;
+                }
+                let cluster_ok = dep.cluster.as_ref().is_some_and(|cluster| {
+                    cluster.world as usize == plan.topology.links.len()
+                        && cluster.export_id == plan.export
+                });
+                if dep.tensor_parallel == plan.tensor_parallel && cluster_ok {
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                return Err("received rank differs from the planned verified identity".into());
+            }
+            Ok(())
+        }
+        Some("flare" | "flare-snapshot") => flare_helios::runtime_core::authenticate_legacy_envelope(
+            primary_path,
+            Some(plan.expected_envelope),
+            &plan.publisher,
+        )
+        .map(|_| ())
+        .map_err(|e| match e {
+            flare_helios::runtime_core::LegacyEnvelopeAuthError::StaleOrCorrupt(reason)
+            | flare_helios::runtime_core::LegacyEnvelopeAuthError::PublisherMismatch(reason) => {
+                Failure::from(reason)
+            }
+        }),
+        _ => Err("received rank primary is not a recognized signed core format".into()),
     }
+}
+
+/// Receive one rank's files directly into `staging` using a single channel session:
+///
+/// 1. Fetch `plan.files[0]` (`model.safetensors`) atomically into `staging`.
+/// 2. Authenticate signed metadata immediately so tampered or mismatched plans fail fast before
+///    transferring companion weights.
+/// 3. Pre-stage verified whole-file companions directly from `root`'s `blobs/` store by hardlink.
+/// 4. Fetch only the remaining uncached companions over the already-open channels.
+fn receive_rank_into_staging(
+    root: &Root,
+    staging: &core_cache::Staging,
+    plan: &Plan,
+    relay: &Relay,
+    rank: usize,
+) -> Result<core_cache::VerifiedStagedPayloads, Failure> {
+    let (channels, sockets) = open_rank_channels(plan, relay)?;
+    let result = (|| -> Result<core_cache::VerifiedStagedPayloads, Failure> {
+        // 1. Primary first: tiny for directory payload cores and carries signed metadata.
+        fetch_file_into_staging(
+            staging,
+            &sockets,
+            &channels,
+            plan.streams,
+            0,
+            "model.safetensors",
+            &plan.files[0],
+        )?;
+        // 2. Fail fast on signed envelope, publisher, model, TP, deployment, or cluster mismatch.
+        let primary_path = staging.directory().join("model.safetensors");
+        authenticate_staged_primary(&primary_path, plan, rank)?;
+
+        // 3. Pre-stage verified whole-file companions directly from helios::core::cache `blobs/`.
+        let eligible_companions: std::collections::BTreeMap<String, u64> = plan
+            .files
+            .iter()
+            .skip(1)
+            .filter(|file| cache::is_whole_file(file.size, &file.ranges))
+            .map(|file| (file.name.clone(), file.size))
+            .collect();
+        let prestaged = root
+            .prestage_cached_companions(staging, &eligible_companions)
+            .map_err(|e| Failure::from(e.to_string()))?;
+
+        // 4. Transfer only companions not satisfied by the verified blob store.
+        for (index, file) in plan.files.iter().enumerate().skip(1) {
+            if prestaged.files.contains(&file.name) {
+                continue;
+            }
+            fetch_file_into_staging(
+                staging,
+                &sockets,
+                &channels,
+                plan.streams,
+                index,
+                &file.name,
+                file,
+            )?;
+        }
+        Ok(prestaged.verified)
+    })();
+    channels.stop();
+    result
+}
+
+fn open_rank_channels(
+    plan: &Plan,
+    relay: &Relay,
+) -> Result<(Channels, Vec<Mutex<TcpStream>>), Failure> {
     let channels = Channels::default();
     let sockets = (0..plan.streams)
         .map(|i| {
@@ -1226,51 +1928,7 @@ fn receive_files(cache: &Path, plan: &Plan, relay: &Relay) -> Result<(), Failure
             Ok(Mutex::new(socket))
         })
         .collect::<Result<Vec<_>, Failure>>()?;
-    let result = (|| -> Result<(), Failure> {
-        for (index, file) in plan.files.iter().enumerate() {
-            let name = format!("{}/{}", plan.directory, file.name);
-            if cache::have(&cache, "core", &name, file.size)?.is_some() {
-                continue;
-            }
-            cache::store_parallel(
-                &cache,
-                &name,
-                file.size,
-                &file.ranges,
-                plan.streams,
-                |stream, ranges| {
-                    let result = (|| -> Result<Payload<'_>, Failure> {
-                        let mut socket = sockets[stream].lock().unwrap();
-                        write(
-                            &mut socket,
-                            &Request {
-                                file: index,
-                                ranges: ranges.to_vec(),
-                            },
-                        )?;
-                        let mut bytes = [0; 8];
-                        socket.read_exact(&mut bytes)?;
-                        let remaining = u64::from_le_bytes(bytes);
-                        if remaining != cache::range_bytes(ranges) {
-                            return Err("core range length differs".into());
-                        }
-                        Ok(Payload {
-                            socket: socket.try_clone()?,
-                            remaining,
-                            channels: &channels,
-                        })
-                    })();
-                    if result.is_err() {
-                        channels.stop();
-                    }
-                    result
-                },
-            )?;
-        }
-        Ok(())
-    })();
-    channels.stop();
-    result
+    Ok((channels, sockets))
 }
 
 #[derive(Default)]
@@ -1625,6 +2283,50 @@ fn copy_source_ranges(
 }
 
 #[cfg(test)]
+pub(crate) fn test_write_peer_bootstrap_marker(
+    entry_dir: &Path,
+    envelope: [u8; 32],
+    export: &str,
+    primary_name: &str,
+    rank: usize,
+    tensor_parallel: u32,
+    deployment_id: Option<&str>,
+    files: &[(String, u64, Vec<(u64, u64)>)],
+) -> Result<(), Failure> {
+    let plan = Plan {
+        version: VERSION,
+        rank,
+        export: export.to_owned(),
+        primary: primary_name.to_owned(),
+        directory: format!("{export}-rank{rank}"),
+        files: files
+            .iter()
+            .map(|(name, size, ranges)| FileSpec {
+                name: name.clone(),
+                size: *size,
+                ranges: ranges.clone(),
+            })
+            .collect(),
+        model: "owner/orbit-test".to_owned(),
+        platform: "sm120".to_owned(),
+        tensor_parallel,
+        deployment_id: deployment_id.unwrap_or_default().to_owned(),
+        expected_envelope: envelope,
+        publisher: Publisher {
+            name: "Fixture".into(),
+            namespace: "local-development".into(),
+            development: true,
+            public_key: [0; 32],
+        },
+        topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false).unwrap(),
+        streams: 1,
+        stage_only: false,
+        prestaged: false,
+    };
+    write_verified_marker(entry_dir, &plan, rank, deployment_id)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1909,7 +2611,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_rank_distribution_reuses_channels_across_files_and_cached_launches() {
+    fn sparse_rank_distribution_reuses_channels_across_files() {
         for (world, ring) in [(2, false), (4, false), (4, true)] {
             let temporary = tempfile::tempdir().unwrap();
             let bytes = (0..3)
@@ -1988,23 +2690,24 @@ mod tests {
                             stage_only: true,
                             prestaged: false,
                         };
-                        receive_files(temporary.path(), &plan, &relays[rank]).unwrap();
-                        receive_files(temporary.path(), &plan, &relays[rank]).unwrap();
-                        for (index, file) in plan.files.iter().enumerate() {
-                            let stored = fs::read(
-                                temporary
-                                    .path()
-                                    .join("cores")
-                                    .join(&plan.directory)
-                                    .join(&file.name),
-                            )
+                        let root = Root::open(temporary.path().join("cache")).unwrap();
+                        let staging = root
+                            .stage_named("fixture", &format!("rank{rank}"))
                             .unwrap();
+                        let (channels, sockets) = open_rank_channels(&plan, &relays[rank]).unwrap();
+                        for (index, file) in plan.files.iter().enumerate() {
+                            let relative = entry_file_name(&plan, file);
+                            fetch_file_into_staging(
+                                &staging, &sockets, &channels, plan.streams, index, &relative, file,
+                            ).unwrap();
+                            let stored = fs::read(staging.directory().join(&relative)).unwrap();
                             for &(offset, length) in &file.ranges {
                                 let range = offset as usize..(offset + length) as usize;
                                 assert_eq!(stored[range.clone()], bytes[index][range]);
                             }
                             assert!(stored[255..4096].iter().all(|&b| b == 0));
                         }
+                        staging.abort();
                     });
                 }
             });
@@ -2060,10 +2763,13 @@ mod tests {
             envelope,
             "exp-order",
             1,
+            Some("sm120-tp2-a"),
+            Some(2),
+            false,
             &[
-                "weights/b.safetensors".into(),
-                "model.safetensors".into(),
-                "weights/a.safetensors".into(),
+                ("weights/b.safetensors".into(), Some(vec![(0, 11)])),
+                ("model.safetensors".into(), Some(vec![(0, 13)])),
+                ("weights/a.safetensors".into(), Some(vec![(0, 11)])),
             ],
         )
         .unwrap();
@@ -2108,11 +2814,156 @@ mod tests {
             stage_only: false,
             prestaged: false,
         };
-        assert!(verified_marker_matches(root, &plan, 1));
+        assert!(verified_marker_matches(root, &plan, 1, Some("sm120-tp2-a")));
 
-        // Mutating one companion invalidates the marker.
+        // A marker verified for deployment A must not satisfy deployment B, even
+        // with identical export, envelope, rank, file identities, and primary SHA-256.
+        assert!(!verified_marker_matches(
+            root,
+            &plan,
+            1,
+            Some("sm120-tp2-b")
+        ));
+
+        // A marker covering only partial primary ranges must not satisfy a plan
+        // requesting uncovered byte ranges, and an older marker missing deployment/ranges must
+        // miss so receive_rank re-verifies stored data.
+        write_verified_marker_for(
+            root,
+            envelope,
+            "exp-order",
+            1,
+            Some("sm120-tp2-a"),
+            Some(2),
+            false,
+            &[
+                ("model.safetensors".into(), Some(vec![(0, 6)])),
+                ("weights/a.safetensors".into(), Some(vec![(0, 11)])),
+                ("weights/b.safetensors".into(), Some(vec![(0, 11)])),
+            ],
+        )
+        .unwrap();
+        assert!(!verified_marker_matches(
+            root,
+            &plan,
+            1,
+            Some("sm120-tp2-a")
+        ));
+        let mut legacy_doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(VERIFIED_MARKER)).unwrap()).unwrap();
+        legacy_doc.as_object_mut().unwrap().remove("deployment_id");
+        for f in legacy_doc["files"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("ranges");
+        }
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(root.join(VERIFIED_MARKER))
+                .unwrap()
+                .permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(root.join(VERIFIED_MARKER), perms).unwrap();
+        }
+        fs::write(
+            root.join(VERIFIED_MARKER),
+            serde_json::to_vec(&legacy_doc).unwrap(),
+        )
+        .unwrap();
+        assert!(!verified_marker_matches(
+            root,
+            &plan,
+            1,
+            Some("sm120-tp2-a")
+        ));
+
+        // Restore full marker, then confirm mutating one companion invalidates the marker.
+        write_verified_marker_for(
+            root,
+            envelope,
+            "exp-order",
+            1,
+            Some("sm120-tp2-a"),
+            Some(2),
+            false,
+            &[
+                ("weights/b.safetensors".into(), Some(vec![(0, 11)])),
+                ("model.safetensors".into(), Some(vec![(0, 13)])),
+                ("weights/a.safetensors".into(), Some(vec![(0, 11)])),
+            ],
+        )
+        .unwrap();
+        // Seal entry files read-only as published cache entries are. Peer verification for
+        // deployment B writes an independent rank-1 marker while preserving complete marker A;
+        // unverified B rank 0 must still NOT match.
+        #[cfg(unix)]
+        for rel in [
+            "model.safetensors",
+            "weights/a.safetensors",
+            "weights/b.safetensors",
+        ] {
+            let path = root.join(rel);
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+        write_verified_marker_for(
+            root,
+            envelope,
+            "exp-order",
+            0,
+            Some("sm120-tp2-a"),
+            Some(2),
+            true,
+            &[
+                ("model.safetensors".into(), Some(vec![(0, 13)])),
+                ("weights/a.safetensors".into(), Some(vec![(0, 11)])),
+                ("weights/b.safetensors".into(), Some(vec![(0, 11)])),
+            ],
+        )
+        .unwrap();
+        write_verified_marker(root, &plan, 1, Some("sm120-tp2-b")).unwrap();
+        let preserved: VerifiedMarker =
+            serde_json::from_slice(&fs::read(root.join(VERIFIED_MARKER)).unwrap()).unwrap();
+        assert!(preserved.complete);
+        assert_eq!(preserved.rank, 0);
+        assert_eq!(preserved.deployment_id.as_deref(), Some("sm120-tp2-a"));
+        let peer_b: VerifiedMarker = serde_json::from_slice(
+            &fs::read(root.join(peer_rank_marker_name(1, Some("sm120-tp2-b")))).unwrap(),
+        )
+        .unwrap();
+        assert!(!peer_b.complete);
+        assert_eq!(peer_b.rank, 1);
+        assert_eq!(peer_b.deployment_id.as_deref(), Some("sm120-tp2-b"));
+        assert!(verified_marker_matches(root, &plan, 1, Some("sm120-tp2-a")));
+        assert!(verified_marker_matches(root, &plan, 1, Some("sm120-tp2-b")));
+        assert!(!verified_marker_matches(
+            root,
+            &plan,
+            0,
+            Some("sm120-tp2-b")
+        ));
+
+        #[cfg(unix)]
+        {
+            let path = root.join("weights/a.safetensors");
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            fs::set_permissions(&path, perms).unwrap();
+        }
         fs::write(root.join("weights/a.safetensors"), b"companion-a-mutated").unwrap();
-        assert!(!verified_marker_matches(root, &plan, 1));
+        assert!(!verified_marker_matches(
+            root,
+            &plan,
+            1,
+            Some("sm120-tp2-a")
+        ));
+        assert!(!verified_marker_matches(
+            root,
+            &plan,
+            1,
+            Some("sm120-tp2-b")
+        ));
     }
 
     #[test]
@@ -2393,6 +3244,1318 @@ mod tests {
         assert_eq!(kept.deployment_id(), Some(dep_id.as_str()));
         assert!(selected.is_none());
     }
+
+    #[test]
+    fn ranges_cover_handles_large_disjoint_sets_and_overflow() {
+        let count: u64 = 20_000;
+        let covered: Vec<(u64, u64)> = (0..count).map(|i| (i * 100, 50)).collect();
+        let needed_ordered: Vec<(u64, u64)> = (0..count).map(|i| (i * 100 + 5, 40)).collect();
+        let needed_reversed: Vec<(u64, u64)> = needed_ordered.iter().copied().rev().collect();
+        assert!(ranges_cover(&covered, &needed_ordered));
+        assert!(ranges_cover(&covered, &needed_reversed));
+        // Crossing any gap must fail.
+        assert!(!ranges_cover(&covered, &[(500 * 100 + 40, 20)]));
+        // Overflow in covered or needed endpoint arithmetic must fail closed.
+        assert!(!ranges_cover(&[(u64::MAX - 5, 10)], &[(u64::MAX - 5, 1)]));
+        assert!(!ranges_cover(&[(0, u64::MAX)], &[(u64::MAX - 5, 10)]));
+    }
+
+    #[test]
+    fn marker_and_sentinel_renames_never_abort_concurrent_collect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open(dir.path()).unwrap();
+        let model = core_cache::model_key("owner/gc-marker-race").unwrap();
+        let staging_pub = root.stage_named(&model, "v1").unwrap();
+        fs::write(staging_pub.directory().join("model.safetensors"), b"primary-bytes").unwrap();
+        fs::write(staging_pub.directory().join("weights.safetensors"), b"weight-bytes").unwrap();
+        let published = staging_pub.commit().unwrap();
+
+        let staging_live = root.stage_named(&model, "v2-staging").unwrap();
+        fs::write(staging_live.directory().join("model.safetensors"), b"staging-bytes").unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let root_bg = root.clone();
+        let collector = thread::spawn(move || {
+            let mut runs = 0usize;
+            while !stop_bg.load(Ordering::Relaxed) || runs < 10 {
+                let report = root_bg.collect().expect("concurrent collect must never fail on marker renames");
+                assert_eq!(report.objects, 0);
+                runs += 1;
+            }
+            runs
+        });
+
+        let envelope = [0x42u8; 32];
+        let files = vec![
+            ("model.safetensors".to_owned(), Some(vec![(0, 13)])),
+            ("weights.safetensors".to_owned(), Some(vec![(0, 12)])),
+        ];
+        for i in 0..80usize {
+            write_rank_slice_marker(staging_live.directory(), (i % 4) + 1).unwrap();
+            write_verified_marker_for(
+                published.directory(),
+                envelope,
+                "exp-gc",
+                0,
+                Some("sm120-tp2"),
+                Some(2),
+                true,
+                &files,
+            )
+            .unwrap();
+            let peer_name = peer_rank_marker_name((i % 2) + 1, Some("sm120-tp2"));
+            write_verified_marker_at(
+                published.directory(),
+                &peer_name,
+                envelope,
+                "exp-gc",
+                (i % 2) + 1,
+                Some("sm120-tp2"),
+                Some(2),
+                false,
+                &files,
+            )
+            .unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let runs = collector.join().unwrap();
+        assert!(runs >= 10);
+        drop(staging_live);
+        drop(published);
+    }
+
+    #[test]
+    fn complete_marker_sibling_hardlink_ctime_refreshes_peer_marker_and_hits_on_second_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("weights")).unwrap();
+        fs::write(root.join("model.safetensors"), b"primary-bytes").unwrap();
+        fs::write(root.join("weights/rank-1.safetensors"), b"rank1-bytes").unwrap();
+        fs::write(root.join("weights/rank-2.safetensors"), b"rank2-bytes").unwrap();
+        #[cfg(unix)]
+        for rel in [
+            "model.safetensors",
+            "weights/rank-1.safetensors",
+            "weights/rank-2.safetensors",
+        ] {
+            let mut perms = fs::metadata(root.join(rel)).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(root.join(rel), perms).unwrap();
+        }
+        let envelope = [0x51u8; 32];
+        write_verified_marker_for(
+            root,
+            envelope,
+            "exp-ctime-complete",
+            0,
+            Some("sm120-tp4"),
+            Some(4),
+            true,
+            &[
+                ("model.safetensors".into(), Some(vec![(0, 13)])),
+                ("weights/rank-1.safetensors".into(), Some(vec![(0, 11)])),
+                ("weights/rank-2.safetensors".into(), Some(vec![(0, 11)])),
+            ],
+        )
+        .unwrap();
+
+        let make_plan = |rank: usize, weight: &str| Plan {
+            version: VERSION,
+            rank,
+            export: "exp-ctime-complete".into(),
+            primary: "model.safetensors".into(),
+            directory: format!("exp-ctime-complete-rank{rank}"),
+            files: vec![
+                FileSpec {
+                    name: "model.safetensors".into(),
+                    size: 13,
+                    ranges: vec![(0, 13)],
+                },
+                FileSpec {
+                    name: weight.into(),
+                    size: 11,
+                    ranges: vec![(0, 11)],
+                },
+            ],
+            model: "owner/ctime".into(),
+            platform: "sm120".into(),
+            tensor_parallel: 4,
+            deployment_id: "sm120-tp4".into(),
+            expected_envelope: envelope,
+            publisher: Publisher {
+                name: "Fixture".into(),
+                namespace: "local-development".into(),
+                development: true,
+                public_key: [0; 32],
+            },
+            topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false)
+                .unwrap(),
+            streams: 1,
+            stage_only: false,
+            prestaged: false,
+        };
+        let plan_r1 = make_plan(1, "weights/rank-1.safetensors");
+        let plan_r2 = make_plan(2, "weights/rank-2.safetensors");
+        assert!(verified_marker_matches(root, &plan_r1, 1, Some("sm120-tp4")));
+        assert!(verified_marker_matches(root, &plan_r2, 2, Some("sm120-tp4")));
+
+        // Simulate sibling hardlinks bumping ctime on both companions (as deduplication does).
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let sibling_dir = tempfile::tempdir().unwrap();
+        fs::hard_link(
+            root.join("weights/rank-1.safetensors"),
+            sibling_dir.path().join("sib-1"),
+        )
+        .unwrap();
+        fs::hard_link(
+            root.join("weights/rank-2.safetensors"),
+            sibling_dir.path().join("sib-2"),
+        )
+        .unwrap();
+
+        // First launch after ctime bump misses for both ranks.
+        assert!(!verified_marker_matches(root, &plan_r1, 1, Some("sm120-tp4")));
+        assert!(!verified_marker_matches(root, &plan_r2, 2, Some("sm120-tp4")));
+
+        // Re-verifying rank 1 writes fresh ctime evidence for rank 1 only, keeping rank 2 strict
+        // and preserving the complete `.flare-verified.json` intact.
+        write_verified_marker(root, &plan_r1, 1, Some("sm120-tp4")).unwrap();
+        assert!(
+            verified_marker_matches(root, &plan_r1, 1, Some("sm120-tp4")),
+            "second peer launch for rank 1 must hit after fresh peer marker write"
+        );
+        assert!(
+            !verified_marker_matches(root, &plan_r2, 2, Some("sm120-tp4")),
+            "unverified rank 2 must still miss until rank 2 itself is reverified"
+        );
+    }
+
+    #[test]
+    fn verified_marker_round_trips_above_four_mib_and_writer_enforces_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("model.safetensors"), b"primary-bytes").unwrap();
+        File::create(root.join("weights.safetensors")).unwrap().set_len(2 * 1024 * 1024).unwrap();
+        let envelope = [0x63u8; 32];
+
+        // Build ~320,000 disjoint 1-byte ranges (~5+ MiB serialized JSON, well above the old 4 MiB cap
+        // and within MAX_VERIFIED_MARKER_BYTES).
+        let many_ranges: Vec<(u64, u64)> = (0..450_000u64).map(|i| (i * 4, 1)).collect();
+        write_verified_marker_at(
+            root,
+            VERIFIED_MARKER,
+            envelope,
+            "exp-large-marker",
+            1,
+            Some("sm120-tp2"),
+            Some(2),
+            false,
+            &[
+                ("model.safetensors".into(), Some(vec![(0, 13)])),
+                ("weights.safetensors".into(), Some(many_ranges.clone())),
+            ],
+        )
+        .unwrap();
+        let raw_len = fs::metadata(root.join(VERIFIED_MARKER)).unwrap().len();
+        assert!(
+            raw_len > 4 * 1024 * 1024,
+            "marker must exceed old 4 MiB cap (got {raw_len} bytes)"
+        );
+        let read_back =
+            read_regular_file_bounded(&root.join(VERIFIED_MARKER), MAX_VERIFIED_MARKER_BYTES)
+                .expect("reader must accept bounded >4 MiB marker written by writer");
+        let parsed: VerifiedMarker = serde_json::from_slice(&read_back).unwrap();
+        let wfile = parsed
+            .files
+            .iter()
+            .find(|f| f.name == "weights.safetensors")
+            .unwrap();
+        assert!(ranges_cover(
+            wfile.ranges.as_deref().unwrap(),
+            &[(0, 1), (449_999 * 4, 1)]
+        ));
+
+        // Writer must reject a marker whose serialized payload exceeds MAX_VERIFIED_MARKER_BYTES
+        // without publishing an unreadable file.
+        let oversized = VerifiedMarker {
+            version: 2,
+            envelope: hex_bytes(&envelope),
+            export: "x".repeat((MAX_VERIFIED_MARKER_BYTES as usize) + 1024),
+            rank: 1,
+            deployment_id: None,
+            tensor_parallel: Some(2),
+            complete: false,
+            primary_sha256: hex_bytes(&[0u8; 32]),
+            files: Vec::new(),
+        };
+        let err = persist_verified_marker_at(root, ".flare-oversized.json", &oversized)
+            .expect_err("writer must fail closed above MAX_VERIFIED_MARKER_BYTES");
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
+        assert!(!root.join(".flare-oversized.json").exists());
+    }
+
+    #[test]
+    fn concurrent_peer_verifications_preserve_all_recorded_ranks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        fs::write(root.join("model.safetensors"), b"primary-bytes").unwrap();
+        fs::write(root.join("weights.safetensors"), b"weights-bytes").unwrap();
+        let envelope = [0x77u8; 32];
+        let make_plan = |rank: usize, dep: &str| Plan {
+            version: VERSION,
+            rank,
+            export: "exp-concurrent-ranks".into(),
+            primary: "model.safetensors".into(),
+            directory: format!("exp-concurrent-ranks-rank{rank}"),
+            files: vec![
+                FileSpec {
+                    name: "model.safetensors".into(),
+                    size: 13,
+                    ranges: vec![(0, 13)],
+                },
+                FileSpec {
+                    name: "weights.safetensors".into(),
+                    size: 13,
+                    ranges: vec![(0, 13)],
+                },
+            ],
+            model: "owner/concurrent".into(),
+            platform: "sm120".into(),
+            tensor_parallel: 2,
+            deployment_id: dep.into(),
+            expected_envelope: envelope,
+            publisher: Publisher {
+                name: "Fixture".into(),
+                namespace: "local-development".into(),
+                development: true,
+                public_key: [0; 32],
+            },
+            topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false)
+                .unwrap(),
+            streams: 1,
+            stage_only: false,
+            prestaged: false,
+        };
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let pairs = [
+            (1usize, "sm120-tp2-a"),
+            (1usize, "sm120-tp2-b"),
+            (2usize, "sm120-tp2-a"),
+        ];
+        let handles: Vec<_> = pairs
+            .iter()
+            .map(|&(rank, dep)| {
+                let root = root.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                let plan = make_plan(rank, dep);
+                let dep = dep.to_owned();
+                thread::spawn(move || {
+                    b.wait();
+                    for _ in 0..20 {
+                        write_verified_marker(&root, &plan, rank, Some(&dep)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        // No entry-wide incomplete `.flare-verified.json` was written, and ALL 3 peer markers survive.
+        assert!(!root.join(VERIFIED_MARKER).exists());
+        for &(rank, dep) in &pairs {
+            let plan = make_plan(rank, dep);
+            assert!(
+                verified_marker_matches(&root, &plan, rank, Some(dep)),
+                "concurrent peer verification ({dep}, rank {rank}) must survive"
+            );
+        }
+    }
+
+    fn run_receive_rank_with_handles(
+        handles: Vec<Arc<File>>,
+        specs: &[FileSpec],
+        mut plan: Plan,
+        model_root: &Path,
+    ) -> Result<Entry, Failure> {
+        let source = Source::start(vec![Vec::new(), handles], vec![Vec::new(), specs.to_vec()], 1)?;
+        let network: Vec<TcpListener> = (0..2)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let ports: Vec<u16> = network
+            .iter()
+            .map(|l| l.local_addr().unwrap().port())
+            .collect();
+        let topology =
+            Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &ports, false)?;
+        let relays: Vec<Relay> = network
+            .into_iter()
+            .enumerate()
+            .map(|(rank, listener)| {
+                Relay::start(
+                    rank,
+                    1,
+                    topology.clone(),
+                    listener,
+                    if rank == 0 { source.port } else { 0 },
+                )
+                .unwrap()
+            })
+            .collect();
+        plan.topology = topology;
+        let rank = plan.rank;
+        let result = receive_rank(
+            model_root,
+            &plan,
+            &relays[1],
+            &StartupProgress::silent(),
+            rank,
+        );
+        let mut finish = Ok(());
+        for relay in relays {
+            finish = finish.and_then(|()| relay.finish());
+        }
+        let source_finish = source.finish();
+        let entry = result?;
+        finish?;
+        source_finish?;
+        Ok(entry)
+    }
+
+    fn rank_closure_files(
+        core_dir: &Path,
+        publisher: &Publisher,
+        tp: u32,
+        rank: usize,
+    ) -> (Vec<PathBuf>, Vec<FileSpec>, [u8; 32], String) {
+        let verified = runtime_core::VerifiedCore::open_tensor_parallel(
+            core_dir,
+            std::slice::from_ref(publisher),
+            tp,
+            None,
+        )
+        .unwrap();
+        let authorized = verified.authorize(&publisher.namespace, false).unwrap();
+        let envelope = authorized.envelope_digest();
+        let dep_id = authorized.deployment_id().unwrap_or_default().to_owned();
+        let ranges = runtime_core::rank_ranges(&authorized, rank).unwrap();
+        let mut paths = Vec::new();
+        let mut specs = Vec::new();
+        for range in ranges {
+            let name = if range.filename.is_empty() {
+                "model.safetensors".to_owned()
+            } else {
+                range.filename
+            };
+            let path = core_dir.join(&name);
+            let size = range.file.metadata().unwrap().len();
+            paths.push(path);
+            specs.push(FileSpec {
+                name,
+                size,
+                ranges: range.ranges,
+            });
+        }
+        (paths, specs, envelope, dep_id)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orbit_push_complete_core_is_reused_by_peer_serving_with_zero_transfer_and_no_copy() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let (files, _, base_plan) = cache_tests::fixture_tps(temp.path(), "orbit-complete", &[2]);
+        let core_dir = files[0].parent().unwrap();
+
+        // Simulate `flare orbit push CORE --to node1` (single-node complete push):
+        // publishes complete entry into helios::core::cache::Root with `<export>-complete` ref
+        // and complete `.flare-verified.json` marker (no `<export>-rank1` ref yet).
+        let root = Root::open(&model_root).unwrap();
+        let model_key = core_cache::model_key(&base_plan.model).unwrap();
+        let staging = root.stage_named(&model_key, "orbit-complete-v1").unwrap();
+        let mut marker_files = Vec::new();
+        for path in &files {
+            let rel = path.strip_prefix(core_dir).unwrap();
+            let rel_str = rel.to_string_lossy().into_owned();
+            let dst = staging.directory().join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(path, &dst).unwrap();
+            let len = fs::metadata(&dst).unwrap().len();
+            marker_files.push((rel_str, Some(vec![(0, len)])));
+        }
+        let verified_complete = runtime_core::VerifiedCore::open_tensor_parallel(
+            &staging.directory().join("model.safetensors"),
+            std::slice::from_ref(&base_plan.publisher),
+            2,
+            None,
+        )
+        .unwrap();
+        let evidence = verified_complete
+            .verify_stored_data_with_evidence(None)
+            .unwrap();
+        let complete_dep = verified_complete.deployment_id().map(str::to_owned);
+        root.deduplicate_staged_payloads_verified(&staging, &evidence)
+            .unwrap();
+        let pushed_entry = staging.commit().unwrap();
+        write_verified_marker_for(
+            pushed_entry.directory(),
+            base_plan.expected_envelope,
+            &base_plan.export,
+            0,
+            complete_dep.as_deref(),
+            Some(2),
+            true,
+            &marker_files,
+        )
+        .unwrap();
+        root.publish_source_ref(
+            &format!("{}-complete", base_plan.export),
+            &base_plan.export,
+            &pushed_entry,
+            base_plan.expected_envelope,
+        )
+        .unwrap();
+        let pushed_id = pushed_entry.id().to_owned();
+        let pushed_weight_meta =
+            fs::metadata(pushed_entry.directory().join("weights/tp2/rank1.safetensors")).unwrap();
+
+        // Build rank-1 serving plan with intentionally empty (0-byte) source handles so ANY
+        // attempt to transfer bytes over CX7 would fail immediately.
+        let (_, rank1_specs, envelope, dep_id) =
+            rank_closure_files(core_dir, &base_plan.publisher, 2, 1);
+        let empty_handles: Vec<Arc<File>> = (0..rank1_specs.len())
+            .map(|_| Arc::new(tempfile::tempfile().unwrap()))
+            .collect();
+        let mut peer_plan = base_plan.clone();
+        peer_plan.rank = 1;
+        peer_plan.deployment_id = dep_id;
+        peer_plan.expected_envelope = envelope;
+        peer_plan.files = rank1_specs.clone();
+
+        // Peer serving must reuse the complete Orbit-staged entry directly with zero transfer,
+        // zero duplicate version directories, and identical blob inode.
+        let served = run_receive_rank_with_handles(
+            empty_handles,
+            &rank1_specs,
+            peer_plan.clone(),
+            &model_root,
+        )
+        .unwrap();
+        assert_eq!(served.id(), pushed_id);
+        assert_eq!(root.versions(&model_key).unwrap(), vec![pushed_id.clone()]);
+        let served_meta =
+            fs::metadata(served.directory().join("weights/tp2/rank1.safetensors")).unwrap();
+        assert_eq!(
+            (served_meta.dev(), served_meta.ino()),
+            (pushed_weight_meta.dev(), pushed_weight_meta.ino())
+        );
+        // Complete marker remains intact while the node also holds a valid lease.
+        let complete_marker: VerifiedMarker = serde_json::from_slice(
+            &fs::read(served.directory().join(VERIFIED_MARKER)).unwrap(),
+        )
+        .unwrap();
+        assert!(complete_marker.complete);
+        assert!(root.evict(&model_key, &pushed_id).is_err());
+
+        // A valid direct ref must not scan unrelated, malformed sibling versions.
+        let sibling = served.directory().parent().unwrap().join("bad version");
+        fs::create_dir(&sibling).unwrap();
+        assert!(root.versions(&model_key).is_err());
+        let empty_handles_2: Vec<Arc<File>> = (0..rank1_specs.len())
+            .map(|_| Arc::new(tempfile::tempfile().unwrap()))
+            .collect();
+        let served_2 = run_receive_rank_with_handles(
+            empty_handles_2,
+            &rank1_specs,
+            peer_plan,
+            &model_root,
+        )
+        .unwrap();
+        assert_eq!(served_2.id(), pushed_id);
+        fs::remove_dir(sibling).unwrap();
+        drop(served_2);
+        drop(served);
+        drop(pushed_entry);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_installed_core_is_reused_by_peer_serving_without_breaking_canonical_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let (files, _, base_plan) = cache_tests::fixture_tps(temp.path(), "canon-peer", &[2]);
+        let core_dir = files[0].parent().unwrap();
+
+        // Install via helios::core::cache::Root::install_core (no Orbit refs, no .flare-verified.json).
+        let root = Root::open(&model_root).unwrap();
+        let model_key = core_cache::model_key(&base_plan.model).unwrap();
+        let metadata = flare_helios::core::reader::Metadata::open(core_dir).unwrap();
+        let selection = flare_helios::core::protection::Selection::Deployment {
+            deployment: 0,
+            rank: None,
+        };
+        let verified = flare_helios::core::protection::verify_metadata(
+            &metadata,
+            std::slice::from_ref(&base_plan.publisher),
+            selection,
+        )
+        .unwrap();
+        let source = core_cache::CoreSource::new(metadata, verified).unwrap();
+        let installed = root
+            .install_core(source, &model_key, "gb202-tp2-canonical")
+            .unwrap();
+        let installed_id = installed.id().to_owned();
+
+        // Peer serving with 0-byte source handles proves zero CX7 bytes transferred.
+        let (_, rank1_specs, envelope, dep_id) =
+            rank_closure_files(core_dir, &base_plan.publisher, 2, 1);
+        let mut peer_plan = base_plan.clone();
+        peer_plan.rank = 1;
+        peer_plan.deployment_id = dep_id.clone();
+        peer_plan.expected_envelope = envelope;
+        peer_plan.files = rank1_specs.clone();
+
+        let empty_handles: Vec<Arc<File>> = (0..rank1_specs.len())
+            .map(|_| Arc::new(tempfile::tempfile().unwrap()))
+            .collect();
+        let served = run_receive_rank_with_handles(
+            empty_handles,
+            &rank1_specs,
+            peer_plan.clone(),
+            &model_root,
+        )
+        .unwrap();
+        assert_eq!(served.id(), installed_id);
+        assert_eq!(root.versions(&model_key).unwrap(), vec![installed_id.clone()]);
+        // Must NOT write an incomplete entry-wide `.flare-verified.json` or bare rank ref onto
+        // an unmarked canonical installation; writes independent per-rank marker instead.
+        assert!(!served.directory().join(VERIFIED_MARKER).exists());
+        assert!(
+            served
+                .directory()
+                .join(peer_rank_marker_name(1, Some(&dep_id)))
+                .is_file()
+        );
+        assert!(
+            root.read_source_ref(&format!("{}-rank1", peer_plan.export))
+                .unwrap()
+                .is_none()
+        );
+        assert!(verified_marker_matches(
+            served.directory(),
+            &peer_plan,
+            1,
+            Some(&dep_id)
+        ));
+
+        // Second launch hits the per-rank marker with zero transfer.
+        let empty_handles_2: Vec<Arc<File>> = (0..rank1_specs.len())
+            .map(|_| Arc::new(tempfile::tempfile().unwrap()))
+            .collect();
+        let served_2 = run_receive_rank_with_handles(
+            empty_handles_2,
+            &rank1_specs,
+            peer_plan,
+            &model_root,
+        )
+        .unwrap();
+        assert_eq!(served_2.id(), installed_id);
+        drop(served_2);
+        drop(served);
+        drop(installed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_serving_prestages_shared_blobs_across_envelopes_with_zero_weight_transfer() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let a_dir = temp.path().join("build-a");
+        let b_dir = temp.path().join("build-b");
+        let (files_a, _, plan_a) = cache_tests::fixture_tps(&a_dir, "export-prestage-a", &[2]);
+        let (files_b, _, plan_b) = cache_tests::fixture_tps(&b_dir, "export-prestage-b", &[2]);
+        assert_ne!(plan_a.expected_envelope, plan_b.expected_envelope);
+
+        // Seed blobs/ by receiving build A's rank 1 into model_root.
+        let core_a = files_a[0].parent().unwrap();
+        let (paths_a, specs_a, env_a, dep_a) =
+            rank_closure_files(core_a, &plan_a.publisher, 2, 1);
+        let handles_a: Vec<Arc<File>> = paths_a
+            .iter()
+            .map(|p| Arc::new(File::open(p).unwrap()))
+            .collect();
+        let mut receive_a = plan_a.clone();
+        receive_a.rank = 1;
+        receive_a.expected_envelope = env_a;
+        receive_a.deployment_id = dep_a;
+        receive_a.files = specs_a.clone();
+        let entry_a =
+            run_receive_rank_with_handles(handles_a, &specs_a, receive_a, &model_root).unwrap();
+        let weight_a_meta =
+            fs::metadata(entry_a.directory().join("weights/tp2/rank1.safetensors")).unwrap();
+        let shared_a_meta =
+            fs::metadata(entry_a.directory().join("weights/tp2/shared-rank0.safetensors")).unwrap();
+
+        // Build B has a different signed envelope, so warm entry lookup misses.
+        // Replace build B's weight companion handles on the sender with 0-byte tempfiles while
+        // keeping only primary + graph handles real. Any CX7 read of either weight companion
+        // immediately fails the transfer!
+        let core_b = files_b[0].parent().unwrap();
+        let (paths_b, specs_b, env_b, dep_b) =
+            rank_closure_files(core_b, &plan_b.publisher, 2, 1);
+        let handles_b: Vec<Arc<File>> = paths_b
+            .iter()
+            .zip(&specs_b)
+            .map(|(path, spec)| {
+                if spec.name.starts_with("weights/") {
+                    Arc::new(tempfile::tempfile().unwrap())
+                } else {
+                    Arc::new(File::open(path).unwrap())
+                }
+            })
+            .collect();
+        let mut receive_b = plan_b.clone();
+        receive_b.rank = 1;
+        receive_b.expected_envelope = env_b;
+        receive_b.deployment_id = dep_b;
+        receive_b.files = specs_b.clone();
+
+        let entry_b =
+            run_receive_rank_with_handles(handles_b, &specs_b, receive_b, &model_root).unwrap();
+        assert_ne!(entry_b.id(), entry_a.id());
+        let weight_b_meta =
+            fs::metadata(entry_b.directory().join("weights/tp2/rank1.safetensors")).unwrap();
+        let shared_b_meta =
+            fs::metadata(entry_b.directory().join("weights/tp2/shared-rank0.safetensors")).unwrap();
+        assert_eq!(
+            (weight_b_meta.dev(), weight_b_meta.ino()),
+            (weight_a_meta.dev(), weight_a_meta.ino()),
+            "rank1 weights must be hardlinked from shared blobs/ with zero duplicate copy"
+        );
+        assert_eq!(
+            (shared_b_meta.dev(), shared_b_meta.ino()),
+            (shared_a_meta.dev(), shared_a_meta.ino()),
+            "shared weights must be hardlinked from shared blobs/ with zero duplicate copy"
+        );
+        assert!(weight_b_meta.nlink() >= 3);
+        assert!(shared_b_meta.nlink() >= 3);
+        // No core_cache.rs `cores/` staging residue inside the committed entry.
+        assert!(!entry_b.directory().join("cores").exists());
+        assert!(!entry_b.directory().join("blobs").exists());
+        drop(entry_b);
+        drop(entry_a);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_serving_survives_corrupt_and_partial_blobs_and_concurrent_collect_and_readers() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::sync::atomic::AtomicBool;
+
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let a_dir = temp.path().join("seed");
+        let b_dir = temp.path().join("recover");
+        let (files_a, _, plan_a) = cache_tests::fixture_tps(&a_dir, "export-edge-a", &[2]);
+        let (files_b, _, plan_b) = cache_tests::fixture_tps(&b_dir, "export-edge-b", &[2]);
+
+        let core_a = files_a[0].parent().unwrap();
+        let (paths_a, specs_a, env_a, dep_a) =
+            rank_closure_files(core_a, &plan_a.publisher, 2, 1);
+        let handles_a: Vec<Arc<File>> = paths_a
+            .iter()
+            .map(|p| Arc::new(File::open(p).unwrap()))
+            .collect();
+        let mut receive_a = plan_a.clone();
+        receive_a.rank = 1;
+        receive_a.expected_envelope = env_a;
+        receive_a.deployment_id = dep_a;
+        receive_a.files = specs_a.clone();
+        let entry_a =
+            run_receive_rank_with_handles(handles_a, &specs_a, receive_a, &model_root).unwrap();
+
+        // Corrupt rank1 blob (bit flip) and truncate shared blob (partial write) inside blobs/.
+        let meta_a = flare_helios::core::reader::Metadata::open(
+            &entry_a.directory().join("model.safetensors"),
+        )
+        .unwrap();
+        let find_blob = |rel: &str| -> PathBuf {
+            let loc = meta_a
+                .locations
+                .locations
+                .iter()
+                .find(|l| l.file == rel)
+                .unwrap();
+            let id = flare_helios::core::PayloadId::from_bytes(
+                loc.payload_id.as_slice().try_into().unwrap(),
+            );
+            model_root.join("blobs").join(id.file_name())
+        };
+        let rank1_blob = find_blob("weights/tp2/rank1.safetensors");
+        let shared_blob = find_blob("weights/tp2/shared-rank0.safetensors");
+
+        // Replace rank1_blob with bit-flipped copy (unlinked first so entry_a's reader stays intact).
+        let mut flipped = fs::read(&rank1_blob).unwrap();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0xff;
+        fs::remove_file(&rank1_blob).unwrap();
+        fs::write(&rank1_blob, &flipped).unwrap();
+        fs::set_permissions(&rank1_blob, fs::Permissions::from_mode(0o444)).unwrap();
+        let corrupt_rank1_ino = fs::metadata(&rank1_blob).unwrap().ino();
+
+        // Replace shared_blob with truncated partial bytes.
+        let partial = fs::read(&shared_blob).unwrap();
+        fs::remove_file(&shared_blob).unwrap();
+        fs::write(&shared_blob, &partial[..partial.len() / 2]).unwrap();
+        let partial_shared_ino = fs::metadata(&shared_blob).unwrap().ino();
+
+        // Keep concurrent Root::collect() AND a live reader on entry_a running while build B
+        // recovers cleanly over CX7 from both damaged blobs.
+        let stop = Arc::new(AtomicBool::new(false));
+        let gc_stop = Arc::clone(&stop);
+        let gc_root_path = model_root.clone();
+        let gc = thread::spawn(move || {
+            let root = Root::open(&gc_root_path).unwrap();
+            let mut runs = 0usize;
+            while !gc_stop.load(Ordering::Acquire) {
+                root.collect()
+                    .expect("concurrent collect must never fail during peer recovery");
+                runs += 1;
+            }
+            runs
+        });
+
+        let core_b = files_b[0].parent().unwrap();
+        let (paths_b, specs_b, env_b, dep_b) =
+            rank_closure_files(core_b, &plan_b.publisher, 2, 1);
+        let handles_b: Vec<Arc<File>> = paths_b
+            .iter()
+            .map(|p| Arc::new(File::open(p).unwrap()))
+            .collect();
+        let mut receive_b = plan_b.clone();
+        receive_b.rank = 1;
+        receive_b.expected_envelope = env_b;
+        receive_b.deployment_id = dep_b;
+        receive_b.files = specs_b.clone();
+
+        let entry_b =
+            run_receive_rank_with_handles(handles_b, &specs_b, receive_b, &model_root).unwrap();
+        stop.store(true, Ordering::Release);
+        assert!(gc.join().unwrap() > 0);
+
+        // Recovered files match clean source bytes and NEVER share inodes with damaged blobs.
+        let b_rank1 = entry_b.directory().join("weights/tp2/rank1.safetensors");
+        let b_shared = entry_b.directory().join("weights/tp2/shared-rank0.safetensors");
+        assert_eq!(
+            fs::read(&b_rank1).unwrap(),
+            fs::read(core_b.join("weights/tp2/rank1.safetensors")).unwrap()
+        );
+        assert_eq!(
+            fs::read(&b_shared).unwrap(),
+            fs::read(core_b.join("weights/tp2/shared-rank0.safetensors")).unwrap()
+        );
+        assert_ne!(fs::metadata(&b_rank1).unwrap().ino(), corrupt_rank1_ino);
+        assert_ne!(fs::metadata(&b_shared).unwrap().ino(), partial_shared_ino);
+        // No staging trees leaked.
+        assert_eq!(
+            fs::read_dir(model_root.join("staging/trees")).unwrap().count(),
+            0
+        );
+        drop(entry_b);
+        drop(entry_a);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_serving_fails_fast_on_mismatched_primary_without_transferring_companions() {
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let (files, _, base_plan) = cache_tests::fixture_tps(temp.path(), "fail-fast-prim", &[2]);
+        let core_dir = files[0].parent().unwrap();
+        let (paths, specs, _, dep_id) =
+            rank_closure_files(core_dir, &base_plan.publisher, 2, 1);
+
+        // Provide real primary handle and 0-byte companion handles; if primary verification fails
+        // fast as required, companion handles are never read and error mentions signed envelope.
+        let handles: Vec<Arc<File>> = paths
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                if idx == 0 {
+                    Arc::new(File::open(p).unwrap())
+                } else {
+                    Arc::new(tempfile::tempfile().unwrap())
+                }
+            })
+            .collect();
+        let mut wrong_plan = base_plan.clone();
+        wrong_plan.rank = 1;
+        wrong_plan.deployment_id = dep_id;
+        wrong_plan.expected_envelope = [0x99u8; 32];
+        wrong_plan.files = specs.clone();
+
+        let err = run_receive_rank_with_handles(handles, &specs, wrong_plan, &model_root)
+            .err()
+            .expect("mismatched primary envelope must fail fast")
+            .to_string();
+        assert!(err.contains("signed envelope"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read_dir(model_root.join("staging/trees")).unwrap().count(),
+            0,
+            "failed staging tree must be removed cleanly"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orbit_rank_ref_and_concurrent_peer_receivers_share_blobs_safely() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::Barrier;
+
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let a_dir = temp.path().join("orbit-pushed");
+        let (files_a, _, plan_a) = cache_tests::fixture_tps(&a_dir, "orbit-dir-ref", &[2]);
+        let core_a = files_a[0].parent().unwrap();
+        let (paths_a, specs_a, env_a, dep_a) =
+            rank_closure_files(core_a, &plan_a.publisher, 2, 1);
+
+        // Publish an Orbit rank-1 entry with ONLY `orbit:<directory>` ref (no `<export>-rank1`),
+        // then prove peer serving resolves `orbit:<directory>` with zero CX7 bytes transferred.
+        let root = Root::open(&model_root).unwrap();
+        let model_key = core_cache::model_key(&plan_a.model).unwrap();
+        let staging = root.stage_named(&model_key, "orbit-rank1-only").unwrap();
+        for (path, spec) in paths_a.iter().zip(&specs_a) {
+            let dst = staging.directory().join(&spec.name);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(path, &dst).unwrap();
+        }
+        let verified = runtime_core::VerifiedCore::open_tensor_parallel(
+            &staging.directory().join("model.safetensors"),
+            std::slice::from_ref(&plan_a.publisher),
+            2,
+            Some(1),
+        )
+        .unwrap();
+        let evidence = verified.verify_stored_data_with_evidence(None).unwrap();
+        root.deduplicate_staged_payloads_verified(&staging, &evidence)
+            .unwrap();
+        write_rank_slice_marker(staging.directory(), 1).unwrap();
+        let orbit_entry = staging.commit().unwrap();
+        let orbit_id = orbit_entry.id().to_owned();
+        let orbit_dir_name = format!("{}-{}-rank1", plan_a.export, specs_a[0].size);
+        root.publish_source_ref(
+            &format!("orbit:{orbit_dir_name}"),
+            &plan_a.export,
+            &orbit_entry,
+            env_a,
+        )
+        .unwrap();
+
+        let mut peer_plan = plan_a.clone();
+        peer_plan.rank = 1;
+        peer_plan.directory = orbit_dir_name;
+        peer_plan.deployment_id = dep_a;
+        peer_plan.expected_envelope = env_a;
+        peer_plan.files = specs_a.clone();
+
+        let empty_handles: Vec<Arc<File>> = (0..specs_a.len())
+            .map(|_| Arc::new(tempfile::tempfile().unwrap()))
+            .collect();
+        let reused = run_receive_rank_with_handles(
+            empty_handles,
+            &specs_a,
+            peer_plan.clone(),
+            &model_root,
+        )
+        .unwrap();
+        assert_eq!(reused.id(), orbit_id);
+        assert!(
+            root.read_source_ref(&format!("{}-rank1", peer_plan.export))
+                .unwrap()
+                .is_some()
+        );
+
+        // Concurrent peer receivers for distinct new envelopes sharing the exact same weight
+        // blobs must all reuse the blobs with zero weight transfer and identical (dev, ino).
+        let seed_meta =
+            fs::metadata(orbit_entry.directory().join("weights/tp2/rank1.safetensors")).unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let concurrent_entries: Vec<Entry> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..3usize)
+                .map(|idx| {
+                    let temp_root = temp.path().join(format!("conc-build-{idx}"));
+                    let model_root = model_root.clone();
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        let (files, _, mut plan) = cache_tests::fixture_tps(
+                            &temp_root,
+                            &format!("export-conc-{idx}"),
+                            &[2],
+                        );
+                        let core_dir = files[0].parent().unwrap();
+                        let (paths, specs, env, dep) =
+                            rank_closure_files(core_dir, &plan.publisher, 2, 1);
+                        let file_handles: Vec<Arc<File>> = paths
+                            .iter()
+                            .zip(&specs)
+                            .map(|(path, spec)| {
+                                if spec.name.starts_with("weights/") {
+                                    Arc::new(tempfile::tempfile().unwrap())
+                                } else {
+                                    Arc::new(File::open(path).unwrap())
+                                }
+                            })
+                            .collect();
+                        plan.rank = 1;
+                        plan.expected_envelope = env;
+                        plan.deployment_id = dep;
+                        plan.files = specs.clone();
+                        barrier.wait();
+                        run_receive_rank_with_handles(file_handles, &specs, plan, &model_root)
+                            .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for entry in &concurrent_entries {
+            let meta =
+                fs::metadata(entry.directory().join("weights/tp2/rank1.safetensors")).unwrap();
+            assert_eq!(
+                (meta.dev(), meta.ino()),
+                (seed_meta.dev(), seed_meta.ino()),
+                "concurrent receiver must share the pre-staged blob inode"
+            );
+        }
+        drop(concurrent_entries);
+        drop(reused);
+        drop(orbit_entry);
+    }
+
+    #[test]
+    fn authenticate_staged_primary_rejects_mismatched_identities_and_accepts_valid_cores() {
+        let temp = tempfile::tempdir().unwrap();
+        let (files, _, base_plan) = cache_tests::fixture_tps(temp.path(), "auth-primary", &[2]);
+        let core_dir = files[0].parent().unwrap();
+        let (paths, specs, env, dep) =
+            rank_closure_files(core_dir, &base_plan.publisher, 2, 1);
+        let primary = &paths[0];
+
+        let mut valid_plan = base_plan.clone();
+        valid_plan.rank = 1;
+        valid_plan.expected_envelope = env;
+        valid_plan.deployment_id = dep.clone();
+        valid_plan.files = specs;
+        authenticate_staged_primary(primary, &valid_plan, 1)
+            .expect("valid signed payload primary must pass");
+
+        // 1. Envelope digest mismatch
+        let mut wrong_env = valid_plan.clone();
+        wrong_env.expected_envelope[0] ^= 0xFF;
+        let err = authenticate_staged_primary(primary, &wrong_env, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("signed envelope"), "unexpected: {err}");
+
+        // 2. Publisher mismatch
+        let mut wrong_pub = valid_plan.clone();
+        wrong_pub.publisher.public_key[0] ^= 0x01;
+        assert!(authenticate_staged_primary(primary, &wrong_pub, 1).is_err());
+
+        // 3. Model identity mismatch
+        let mut wrong_model = valid_plan.clone();
+        wrong_model.model = "owner/other-model".to_owned();
+        let err = authenticate_staged_primary(primary, &wrong_model, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("planned verified identity"), "unexpected: {err}");
+
+        // 4. Tensor-parallel mismatch
+        let mut wrong_tp = valid_plan.clone();
+        wrong_tp.tensor_parallel = 4;
+        assert!(authenticate_staged_primary(primary, &wrong_tp, 1).is_err());
+
+        // 5. Deployment ID mismatch
+        let mut wrong_dep = valid_plan.clone();
+        wrong_dep.deployment_id = "dep-mismatch".to_owned();
+        assert!(authenticate_staged_primary(primary, &wrong_dep, 1).is_err());
+
+        // 6. Cluster world size mismatch
+        let mut wrong_world = valid_plan.clone();
+        wrong_world.topology.links.pop();
+        assert!(authenticate_staged_primary(primary, &wrong_world, 1).is_err());
+
+        // 7. Cluster export_id mismatch
+        let mut wrong_export = valid_plan.clone();
+        wrong_export.export = "different-export-id".to_owned();
+        assert!(authenticate_staged_primary(primary, &wrong_export, 1).is_err());
+
+        // 8. Unrecognized format file
+        let junk = temp.path().join("junk.safetensors");
+        fs::write(&junk, b"not-a-safetensors-header").unwrap();
+        assert!(authenticate_staged_primary(&junk, &valid_plan, 1).is_err());
+
+        // 9. Legacy format rejection arms (wrong envelope and wrong publisher)
+        let legacy_primary = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../helios/tests/fixtures/legacy-custom/model.safetensors");
+        if legacy_primary.is_file() {
+            let mut legacy_bad_env = valid_plan.clone();
+            legacy_bad_env.expected_envelope = [0x42u8; 32];
+            assert!(authenticate_staged_primary(&legacy_primary, &legacy_bad_env, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn entry_has_all_plan_files_rejects_path_traversal_and_absolute_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let root = Root::open(&model_root).unwrap();
+        let staging = root.stage_named("traversal-model", "v1").unwrap();
+        fs::write(staging.directory().join("model.safetensors"), b"primary").unwrap();
+        let entry = staging.commit().unwrap();
+
+        // Create a real file outside entry.directory() so symlink_metadata would succeed without
+        // relative-path validation.
+        let outside = entry.directory().parent().unwrap().join("outside.safetensors");
+        fs::write(&outside, b"escape").unwrap();
+
+        let (_, _, mut plan) = cache_tests::fixture_tps(temp.path(), "trav-test", &[2]);
+        plan.primary = "model.safetensors".to_owned();
+        plan.files = vec![
+            FileSpec {
+                name: "model.safetensors".to_owned(),
+                size: 7,
+                ranges: vec![(0, 7)],
+            },
+            FileSpec {
+                name: "../outside.safetensors".to_owned(),
+                size: 6,
+                ranges: vec![(0, 6)],
+            },
+        ];
+        assert!(
+            !entry_has_all_plan_files(&entry, &plan),
+            "parent traversal path must be rejected"
+        );
+
+        plan.files[1].name = outside.to_string_lossy().into_owned();
+        assert!(
+            !entry_has_all_plan_files(&entry, &plan),
+            "absolute path must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_warm_rank_entry_tags_complete_entry_despite_corrupt_unrelated_source_ref() {
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let (files, _, base_plan) =
+            cache_tests::fixture_tps(temp.path(), "complete-corrupt-src", &[2]);
+        let core_dir = files[0].parent().unwrap();
+        let (paths, specs, env, dep) =
+            rank_closure_files(core_dir, &base_plan.publisher, 2, 1);
+
+        let root = Root::open(&model_root).unwrap();
+        let model_key = core_cache::model_key(&base_plan.model).unwrap();
+        let staging = root.stage_named(&model_key, "complete-entry").unwrap();
+        for (path, spec) in paths.iter().zip(&specs) {
+            let dst = staging.directory().join(&spec.name);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(path, &dst).unwrap();
+        }
+        let entry = staging.commit().unwrap();
+        // Publish a `-complete` ref under a different export selector so resolution hits the
+        // `entries_matching_envelope` branch and evaluates `safe_to_tag`.
+        root.publish_source_ref("other-export-complete", "other-export", &entry, env)
+            .unwrap();
+
+        // Inject a corrupt unrelated file into sources/.
+        let corrupt = model_root
+            .join("sources")
+            .join(flare_helios::core::PayloadId::of(b"unrelated-corrupt").to_string());
+        fs::write(&corrupt, b"{broken-json").unwrap();
+
+        let mut plan = base_plan.clone();
+        plan.rank = 1;
+        plan.directory = String::new();
+        plan.deployment_id = dep;
+        plan.expected_envelope = env;
+        plan.files = specs;
+        let progress = StartupProgress::silent();
+        let (resolved, safe_to_tag) = resolve_warm_rank_entry(&root, &plan, 1, &progress)
+            .unwrap()
+            .expect("envelope-matching entry must resolve");
+        assert_eq!(resolved.id(), entry.id());
+        assert!(
+            safe_to_tag,
+            "corrupt unrelated source ref must not suppress -complete safe_to_tag detection"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_receive_rank_skips_malformed_sibling_and_corrupt_ref_and_transfers_cleanly() {
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let (files, _, base_plan) =
+            cache_tests::fixture_tps(temp.path(), "cold-malformed-sibling", &[2]);
+        let core_dir = files[0].parent().unwrap();
+        let (paths, specs, env, dep) =
+            rank_closure_files(core_dir, &base_plan.publisher, 2, 1);
+
+        // Pre-seed malformed sibling directory under models/<model-key>/ and corrupt refs/<model-key>.
+        let root = Root::open(&model_root).unwrap();
+        let model_key = core_cache::model_key(&base_plan.model).unwrap();
+        fs::create_dir_all(model_root.join("models").join(&model_key).join(".bad sibling"))
+            .unwrap();
+        fs::write(model_root.join("refs").join(&model_key), b"").unwrap();
+
+        let handles: Vec<Arc<File>> = paths
+            .iter()
+            .map(|p| Arc::new(File::open(p).unwrap()))
+            .collect();
+        let mut plan = base_plan.clone();
+        plan.rank = 1;
+        plan.directory = String::new();
+        plan.deployment_id = dep;
+        plan.expected_envelope = env;
+        plan.files = specs.clone();
+
+        let entry = run_receive_rank_with_handles(handles, &specs, plan, &model_root)
+            .expect("malformed sibling and corrupt ref must not abort cold receive_rank");
+        assert!(entry.directory().join("model.safetensors").is_file());
+        drop(entry);
+        drop(root);
+    }
+
+    #[test]
+    fn resolve_warm_rank_entry_skips_foreign_rank_slice_without_verifying_or_clobbering_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let model_root = temp.path().join("flare-cache");
+        let (files, _, base_plan) =
+            cache_tests::fixture_tps(temp.path(), "foreign-rank-slice", &[2]);
+        let core_dir = files[0].parent().unwrap();
+        let (paths_r0, specs_r0, env, dep) =
+            rank_closure_files(core_dir, &base_plan.publisher, 2, 0);
+        let (paths_r1, specs_r1, _, _) =
+            rank_closure_files(core_dir, &base_plan.publisher, 2, 1);
+
+        // Publish a complete copy stamped as a rank-0 sparse slice with rank-0's verified marker.
+        // Because all files have exact valid content and logical lengths for rank 1 as well,
+        // without the RANK_SLICE_MARKER guard rank 1 would verify it and clobber .flare-verified.json.
+        let root = Root::open(&model_root).unwrap();
+        let model_key = core_cache::model_key(&base_plan.model).unwrap();
+        let staging = root.stage(&model_key, "rank0-slice").unwrap();
+        for path in paths_r0.iter().chain(paths_r1.iter()) {
+            let rel = path.strip_prefix(core_dir).unwrap();
+            let dst = staging.directory().join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            if !dst.exists() {
+                fs::copy(path, &dst).unwrap();
+            }
+        }
+        let mut plan_r0 = base_plan.clone();
+        plan_r0.rank = 0;
+        plan_r0.directory = String::new();
+        plan_r0.deployment_id = dep.clone();
+        plan_r0.expected_envelope = env;
+        plan_r0.files = specs_r0;
+        write_rank_slice_marker(staging.directory(), 0).unwrap();
+        write_verified_marker(staging.directory(), &plan_r0, 0, Some(dep.as_str())).unwrap();
+        let entry = staging.commit().unwrap();
+        let orig_marker = fs::read(entry.directory().join(VERIFIED_MARKER)).unwrap();
+
+        // Direct helper checks: allow rank 0, reject foreign rank 1, corrupt sentinel, and symlink.
+        assert!(entry_rank_slice_allows(entry.directory(), 0));
+        assert!(!entry_rank_slice_allows(entry.directory(), 1));
+        let scratch = temp.path().join("sentinel-checks");
+        fs::create_dir_all(&scratch).unwrap();
+        assert!(entry_rank_slice_allows(&scratch, 1));
+        fs::write(scratch.join(RANK_SLICE_MARKER), b"corrupt
+").unwrap();
+        assert!(!entry_rank_slice_allows(&scratch, 1));
+        #[cfg(unix)]
+        {
+            let target = temp.path().join("rank1-target");
+            fs::write(&target, b"rank=1
+").unwrap();
+            fs::remove_file(scratch.join(RANK_SLICE_MARKER)).unwrap();
+            std::os::unix::fs::symlink(&target, scratch.join(RANK_SLICE_MARKER)).unwrap();
+            assert!(!entry_rank_slice_allows(&scratch, 1));
+        }
+
+        // Rank 1 lookup must skip the foreign rank-0 slice without verifying or clobbering its marker.
+        let mut plan_r1 = base_plan.clone();
+        plan_r1.rank = 1;
+        plan_r1.directory = String::new();
+        plan_r1.deployment_id = dep;
+        plan_r1.expected_envelope = env;
+        plan_r1.files = specs_r1;
+        let progress = StartupProgress::silent();
+        let resolved = resolve_warm_rank_entry(&root, &plan_r1, 1, &progress).unwrap();
+        assert!(
+            resolved.is_none(),
+            "foreign .flare-rank-slice entry must be skipped before verification"
+        );
+        assert_eq!(
+            fs::read(entry.directory().join(VERIFIED_MARKER)).unwrap(),
+            orig_marker,
+            "foreign rank lookup must not clobber rank 0's .flare-verified.json"
+        );
+        // Rank 0 itself still resolves its own slice cleanly.
+        let (resolved_r0, _) = resolve_warm_rank_entry(&root, &plan_r0, 0, &progress)
+            .unwrap()
+            .expect("matching rank-0 slice must still resolve for rank 0");
+        assert_eq!(resolved_r0.id(), entry.id());
+    }
+
+    #[test]
+    fn resolve_distribution_shape_propagates_rdma_infer_errors_instead_of_falling_back_to_mesh() {
+        // Two-rank fabric where each rank has 2 RDMA devices (serving_rails == 2), IPv4 reaches
+        // every peer on rail 0 (10.0.0.0/24), but rail 1 is on disjoint subnets so 2-rail RDMA
+        // planning fails. Distribution must fail fast rather than silently falling back to Mesh.
+        let r0 = b"r0d0 10.0.0.1/24 25g:4:4\nr0d1 10.0.1.1/24 25g:4:4\n".to_vec();
+        let r1 = b"r1d0 10.0.0.2/24 25g:4:4\nr1d1 10.0.2.2/24 25g:4:4\n".to_vec();
+        let args = crate::cli::Run::orbit_defaults();
+        let err = resolve_distribution_shape(
+            &[r0, r1],
+            &args,
+            false,
+            crate::cluster::Shape::Mesh,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.is_empty());
+
+        // Non-RDMA / empty records still use the fallback shape.
+        let fallback = resolve_distribution_shape(
+            &[Vec::new(), Vec::new()],
+            &args,
+            false,
+            crate::cluster::Shape::Mesh,
+        )
+        .unwrap();
+        assert_eq!(fallback, crate::cluster::Shape::Mesh);
+    }
+
 }
 
 #[cfg(test)]

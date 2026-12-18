@@ -578,6 +578,8 @@ struct Pending {
     invalidated: bool,
     /// Rank zero's committed header (carrying packed v4 metadata when compressed).
     header: Option<Box<Header>>,
+    /// Shard-wide packed summary merged across rank zero and every peer rank.
+    shard_packed: crate::shared::packed::ShardPacked,
     /// A store's record file, removed from the ranks that wrote it when another rank failed.
     path: Option<PathBuf>,
     /// The store a cleanup unlink belongs to, with the failure it reports.
@@ -597,6 +599,8 @@ pub struct Sharded {
     peers: Vec<Link>,
     pending: HashMap<(Kind, JobId), Pending>,
     events: Vec<TransportEvent>,
+    /// Shard-wide packed format summaries for completed stores, taken by `DiskStore`.
+    completed_shard_packed: HashMap<JobId, crate::shared::packed::ShardPacked>,
     next_internal: u64,
     closed: bool,
     /// A job this transport accepted can no longer be accounted for. No event
@@ -611,6 +615,7 @@ impl Sharded {
             peers,
             pending: HashMap::new(),
             events: Vec::new(),
+            completed_shard_packed: HashMap::new(),
             next_internal: INTERNAL_JOBS,
             closed: false,
             poison: None,
@@ -645,6 +650,7 @@ impl Sharded {
                 results,
                 invalidated: false,
                 header: None,
+                shard_packed: crate::shared::packed::ShardPacked::default(),
                 path,
                 cleanup: None,
                 max_active: Duration::ZERO,
@@ -661,6 +667,7 @@ impl Sharded {
         rank: usize,
         result: Result<u64>,
         header: Option<Box<Header>>,
+        shard_packed: crate::shared::packed::ShardPacked,
         excluded_wait: Duration,
     ) {
         if self.poison.is_some() {
@@ -678,6 +685,16 @@ impl Sharded {
         }
         if pending.results[rank].is_none() {
             pending.invalidated |= invalidated;
+            if pending_kind == Kind::Stored && result.is_ok() {
+                if rank == 0
+                    && let Some(local_header) = pending.header.as_deref()
+                {
+                    pending
+                        .shard_packed
+                        .merge(&crate::shared::packed::ShardPacked::from_header(local_header));
+                }
+                pending.shard_packed.merge(&shard_packed);
+            }
             if pending_kind == Kind::Fetched && result.is_ok() {
                 let rank_active = pending.started.elapsed().saturating_sub(excluded_wait);
                 pending.max_active = pending.max_active.max(rank_active);
@@ -697,9 +714,10 @@ impl Sharded {
         id: JobId,
         rank: usize,
         result: Result<u64>,
+        shard_packed: crate::shared::packed::ShardPacked,
         excluded_wait: Duration,
     ) {
-        self.record_with_header(kind, id, rank, result, None, excluded_wait);
+        self.record_with_header(kind, id, rank, result, None, shard_packed, excluded_wait);
     }
 
     fn finish(&mut self, id: JobId, pending: Pending) {
@@ -740,11 +758,17 @@ impl Sharded {
                 Duration::ZERO
             };
             let event = match pending.kind {
-                Kind::Stored => TransportEvent::Stored {
-                    id,
-                    result,
-                    header: pending.header,
-                },
+                Kind::Stored => {
+                    if result.is_ok() && pending.shard_packed.packed {
+                        self.completed_shard_packed
+                            .insert(id, pending.shard_packed);
+                    }
+                    TransportEvent::Stored {
+                        id,
+                        result,
+                        header: pending.header,
+                    }
+                }
                 kind => kind.event(id, result, excluded_wait),
             };
             self.events.push(event);
@@ -797,6 +821,7 @@ impl Sharded {
             results,
             invalidated: false,
             header: None,
+            shard_packed: crate::shared::packed::ShardPacked::default(),
             path: None,
             cleanup: Some((store, error)),
             max_active: Duration::ZERO,
@@ -819,7 +844,15 @@ impl Sharded {
                 TransportEvent::Stored { header, .. } => header,
                 _ => None,
             };
-            self.record_with_header(kind, id, 0, result, header, excluded_wait);
+            self.record_with_header(
+                kind,
+                id,
+                0,
+                result,
+                header,
+                crate::shared::packed::ShardPacked::default(),
+                excluded_wait,
+            );
         }
     }
 
@@ -830,9 +863,9 @@ impl Sharded {
                 let received = self.peers[index].receive();
                 match received {
                     Ok(None) => break,
-                    Ok(Some((EVENT, payload))) => match decode_event_with_wait(&payload) {
-                        Ok((kind, id, result, excluded_wait)) => {
-                            self.record(kind, id, rank, result, excluded_wait)
+                    Ok(Some((EVENT, payload))) => match decode_event_full(&payload) {
+                        Ok((kind, id, result, excluded_wait, shard_packed)) => {
+                            self.record(kind, id, rank, result, shard_packed, excluded_wait)
                         }
                         Err(error) => {
                             self.peers[index].fail(error);
@@ -894,15 +927,73 @@ impl Sharded {
     }
 }
 
-fn encode_event(kind: Kind, id: JobId, result: &Result<u64>) -> Vec<u8> {
-    encode_event_with_wait(kind, id, result, Duration::ZERO)
+const MAX_SHARD_PROFILES: usize = 64;
+
+fn encode_profile_list(writer: &mut Writer, profiles: &[[u8; 32]]) {
+    let count = profiles.len().min(MAX_SHARD_PROFILES);
+    writer.u8(count as u8);
+    for profile in &profiles[..count] {
+        writer.bytes(profile);
+    }
 }
 
+fn decode_profile_list(reader: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
+    let count = reader.u8()? as usize;
+    if count > MAX_SHARD_PROFILES {
+        return Err(invalid("prefix record profile list exceeds its limit"));
+    }
+    let mut profiles = Vec::with_capacity(count);
+    for _ in 0..count {
+        let bytes: [u8; 32] = reader.take(32)?.try_into().unwrap();
+        profiles.push(bytes);
+    }
+    profiles.sort_unstable();
+    profiles.dedup();
+    Ok(profiles)
+}
+
+fn encode_shard_packed(writer: &mut Writer, packed: &crate::shared::packed::ShardPacked) {
+    writer.u8(u8::from(packed.packed));
+    if packed.packed {
+        encode_profile_list(writer, &packed.page_profiles);
+        encode_profile_list(writer, &packed.row_profiles);
+    }
+}
+
+fn decode_shard_packed(reader: &mut Reader<'_>) -> Result<crate::shared::packed::ShardPacked> {
+    let packed = reader.u8()? != 0;
+    if !packed {
+        return Ok(crate::shared::packed::ShardPacked::default());
+    }
+    let page_profiles = decode_profile_list(reader)?;
+    let row_profiles = decode_profile_list(reader)?;
+    Ok(crate::shared::packed::ShardPacked {
+        packed: true,
+        page_profiles,
+        row_profiles,
+    })
+}
+
+fn encode_event(kind: Kind, id: JobId, result: &Result<u64>) -> Vec<u8> {
+    encode_event_full(kind, id, result, Duration::ZERO, None)
+}
+
+#[cfg(test)]
 fn encode_event_with_wait(
     kind: Kind,
     id: JobId,
     result: &Result<u64>,
     excluded_wait: Duration,
+) -> Vec<u8> {
+    encode_event_full(kind, id, result, excluded_wait, None)
+}
+
+fn encode_event_full(
+    kind: Kind,
+    id: JobId,
+    result: &Result<u64>,
+    excluded_wait: Duration,
+    shard_packed: Option<&crate::shared::packed::ShardPacked>,
 ) -> Vec<u8> {
     let mut writer = Writer::new(EVENT);
     writer.u8(kind.code()).u64(id.0);
@@ -912,6 +1003,11 @@ fn encode_event_with_wait(
             if kind == Kind::Fetched && !excluded_wait.is_zero() {
                 let nanos = u64::try_from(excluded_wait.as_nanos()).unwrap_or(u64::MAX);
                 writer.u64(nanos);
+            } else if kind == Kind::Stored
+                && let Some(packed) = shard_packed.filter(|p| p.packed)
+            {
+                encode_profile_list(&mut writer, &packed.page_profiles);
+                encode_profile_list(&mut writer, &packed.row_profiles);
             }
         }
         Err(error) => {
@@ -930,20 +1026,43 @@ fn encode_event_with_wait(
 
 #[cfg(test)]
 fn decode_event(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>)> {
-    let (kind, id, result, _) = decode_event_with_wait(payload)?;
+    let (kind, id, result, _, _) = decode_event_full(payload)?;
     Ok((kind, id, result))
 }
 
+#[cfg(test)]
 fn decode_event_with_wait(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>, Duration)> {
+    let (kind, id, result, excluded_wait, _) = decode_event_full(payload)?;
+    Ok((kind, id, result, excluded_wait))
+}
+
+fn decode_event_full(
+    payload: &[u8],
+) -> Result<(
+    Kind,
+    JobId,
+    Result<u64>,
+    Duration,
+    crate::shared::packed::ShardPacked,
+)> {
     let mut reader = Reader(payload);
     let kind = Kind::decode(reader.u8()?)?;
     let id = JobId(reader.u64()?);
     let mut excluded_wait = Duration::ZERO;
+    let mut shard_packed = crate::shared::packed::ShardPacked::default();
     let result = match reader.u8()? {
         1 => {
             let value = reader.u64()?;
             if kind == Kind::Fetched && !reader.0.is_empty() {
                 excluded_wait = Duration::from_nanos(reader.u64()?);
+            } else if kind == Kind::Stored && !reader.0.is_empty() {
+                let page_profiles = decode_profile_list(&mut reader)?;
+                let row_profiles = decode_profile_list(&mut reader)?;
+                shard_packed = crate::shared::packed::ShardPacked {
+                    packed: true,
+                    page_profiles,
+                    row_profiles,
+                };
             }
             Ok(value)
         }
@@ -956,7 +1075,7 @@ fn decode_event_with_wait(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>, D
         _ => return Err(invalid("invalid prefix record event result")),
     };
     reader.end()?;
-    Ok((kind, id, result, excluded_wait))
+    Ok((kind, id, result, excluded_wait, shard_packed))
 }
 
 impl DiskTransport for Sharded {
@@ -968,8 +1087,16 @@ impl DiskTransport for Sharded {
         self.local.codec_receive_profiles()
     }
 
+    fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
         self.local.decode_counters()
+    }
+
+    fn take_shard_packed(&mut self, id: JobId) -> Option<crate::shared::packed::ShardPacked> {
+        self.completed_shard_packed.remove(&id)
     }
 
     fn store_empty(
@@ -1087,6 +1214,7 @@ impl DiskTransport for Sharded {
         if let Some(error) = &self.poison {
             events.clear();
             self.events.clear();
+            self.completed_shard_packed.clear();
             return Err(error.clone());
         }
         if !self.closed {
@@ -1098,6 +1226,7 @@ impl DiskTransport for Sharded {
             // Nothing completed here can be trusted to describe the peer's state.
             events.clear();
             self.events.clear();
+            self.completed_shard_packed.clear();
             return Err(error.clone());
         }
         events.append(&mut self.events);
@@ -1129,9 +1258,9 @@ impl DiskTransport for Sharded {
                 let done = match self.peers[index].receive() {
                     Ok(Some((EVENT, payload))) => {
                         progressed = true;
-                        match decode_event_with_wait(&payload) {
-                            Ok((kind, id, result, excluded_wait)) => {
-                                self.record(kind, id, rank, result, excluded_wait);
+                        match decode_event_full(&payload) {
+                            Ok((kind, id, result, excluded_wait, shard_packed)) => {
+                                self.record(kind, id, rank, result, shard_packed, excluded_wait);
                                 None
                             }
                             Err(error) => Some(Err(self.peers[index].fail(error))),
@@ -1362,8 +1491,24 @@ impl Peer {
         self.staged.poll(&mut events)?;
         for event in &events {
             let (kind, id, result, excluded_wait) = Kind::of(event);
-            self.link
-                .send(&encode_event_with_wait(kind, id, &result, excluded_wait))?;
+            let shard_packed = match event {
+                TransportEvent::Stored {
+                    result: Ok(_),
+                    header: Some(header),
+                    ..
+                } => {
+                    let summary = crate::shared::packed::ShardPacked::from_header(header);
+                    summary.packed.then_some(summary)
+                }
+                _ => None,
+            };
+            self.link.send(&encode_event_full(
+                kind,
+                id,
+                &result,
+                excluded_wait,
+                shard_packed.as_ref(),
+            ))?;
         }
         Ok(())
     }
@@ -1450,6 +1595,14 @@ pub fn serve(mut peer: Peer) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 // Joining the ranks before serving
 
+/// What a peer rank reports per scanned record during startup agreement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerSummary {
+    pub shape: [u8; 16],
+    pub row: bool,
+    pub packed: crate::shared::packed::ShardPacked,
+}
+
 /// What a rank's scan holds, as the agreement compares it.
 pub fn summary(scanned: &[Scanned]) -> Result<Vec<u8>> {
     let mut writer = Writer::new(SUMMARY);
@@ -1459,6 +1612,10 @@ pub fn summary(scanned: &[Scanned]) -> Result<Vec<u8>> {
             .key(&record.header.key)
             .bytes(&shape(&record.header)?)
             .u8(record.row as u8);
+        encode_shard_packed(
+            &mut writer,
+            &crate::shared::packed::ShardPacked::from_header(&record.header),
+        );
     }
     Ok(writer.finish())
 }
@@ -1492,14 +1649,16 @@ fn shape(header: &Header) -> Result<[u8; 16]> {
     Ok(hash.finalize().into())
 }
 
-pub fn decode_summary(payload: &[u8]) -> Result<HashMap<PrefixKey, ([u8; 16], bool)>> {
+pub fn decode_summary(payload: &[u8]) -> Result<HashMap<PrefixKey, PeerSummary>> {
     let mut reader = Reader(payload);
-    let count = reader.count(41)?;
+    let count = reader.count(42)?;
     let mut records = HashMap::with_capacity(count);
     for _ in 0..count {
         let key = reader.key()?;
         let shape: [u8; 16] = reader.take(16)?.try_into().unwrap();
-        records.insert(key, (shape, reader.u8()? != 0));
+        let row = reader.u8()? != 0;
+        let packed = decode_shard_packed(&mut reader)?;
+        records.insert(key, PeerSummary { shape, row, packed });
     }
     reader.end()?;
     Ok(records)
@@ -1507,23 +1666,42 @@ pub fn decode_summary(payload: &[u8]) -> Result<HashMap<PrefixKey, ([u8; 16], bo
 
 /// The records every rank holds with equal headers, each with its row when every rank has it,
 /// closed under parents: a record whose parent is not agreed is dropped too.
+#[cfg(test)]
 pub fn agree(
     scanned: &[Scanned],
-    peers: &[HashMap<PrefixKey, ([u8; 16], bool)>],
+    peers: &[HashMap<PrefixKey, PeerSummary>],
 ) -> Result<HashMap<PrefixKey, bool>> {
+    Ok(agree_with_packed(scanned, peers)?.0)
+}
+
+/// Like [`agree`], and also returns the shard-wide packed summary merged across all ranks for
+/// each surviving agreed key that is packed on at least one rank.
+pub fn agree_with_packed(
+    scanned: &[Scanned],
+    peers: &[HashMap<PrefixKey, PeerSummary>],
+) -> Result<(
+    HashMap<PrefixKey, bool>,
+    HashMap<PrefixKey, crate::shared::packed::ShardPacked>,
+)> {
     let mut agreed = HashMap::new();
+    let mut shard_packed = HashMap::new();
     for record in scanned {
         let shape = shape(&record.header)?;
         let mut row = record.row;
+        let mut merged = crate::shared::packed::ShardPacked::from_header(&record.header);
         let everywhere = peers.iter().all(|peer| match peer.get(&record.header.key) {
-            Some((peer_shape, peer_row)) if *peer_shape == shape => {
-                row &= peer_row;
+            Some(peer_summary) if peer_summary.shape == shape => {
+                row &= peer_summary.row;
+                merged.merge(&peer_summary.packed);
                 true
             }
             _ => false,
         });
         if everywhere {
             agreed.insert(record.header.key, row);
+            if merged.packed {
+                shard_packed.insert(record.header.key, merged);
+            }
         }
     }
     let parents: HashMap<PrefixKey, Option<PrefixKey>> = scanned
@@ -1554,7 +1732,8 @@ pub fn agree(
             .map(|(key, _)| *key)
             .collect();
         if dead_leaves.is_empty() {
-            return Ok(agreed);
+            shard_packed.retain(|key, _| agreed.contains_key(key));
+            return Ok((agreed, shard_packed));
         }
         for key in dead_leaves {
             agreed.remove(&key);

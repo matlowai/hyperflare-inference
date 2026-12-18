@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{gpu_codec::GpuRankCodec, *};
+use super::{
+    gpu_codec::{GpuRankCodec, PreparedGpuDecodeBatch, PreparedGpuDecodeUnit},
+    *,
+};
+use super::super::OffloadPriority;
 use crate::cuda::PinnedHost;
 use flare_selene::{
     codec_copy::{DecodeCounters, DecodeStats, Window},
@@ -17,9 +21,9 @@ use flare_selene::{
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
-pub(super) type SharedGpuCodecs = Arc<Mutex<HashMap<(usize, usize), Arc<Mutex<GpuRankCodec>>>>>;
+pub(crate) type SharedGpuCodecs = Arc<Mutex<HashMap<(usize, usize), Weak<Mutex<GpuRankCodec>>>>>;
 
 fn cpu_pool() -> flare_selene::Result<&'static rayon::ThreadPool> {
     flare_selene::shared::codec::cpu_pool()
@@ -112,11 +116,11 @@ impl RankCodec {
                 };
                 let codec = if let Some(shared) = shared_gpu {
                     let mut map = shared.lock().unwrap();
-                    if let Some(existing) = map.get(&(context, rank)) {
-                        existing.clone()
+                    if let Some(existing) = map.get(&(context, rank)).and_then(Weak::upgrade) {
+                        existing
                     } else {
                         let created = make_codec()?;
-                        map.insert((context, rank), created.clone());
+                        map.insert((context, rank), Arc::downgrade(&created));
                         created
                     }
                 } else {
@@ -130,6 +134,10 @@ impl RankCodec {
             }
             KvCompression::Cpu | KvCompression::Off => None,
         };
+
+        // Initialize the shared CPU KV-codec rayon pool while the opening thread still
+        // holds the full process cpuset, before flare-model narrows to high-capacity CPUs.
+        let _ = cpu_pool().map_err(|e| invalid(e.to_string()))?;
 
         Ok(Self {
             counters,
@@ -252,54 +260,65 @@ impl RankCodec {
                 };
                 if batch_cap > 1 && job.pages.len() > 1 {
                     let mut page_offset = 0usize;
-                    if copy_gate.is_some() {
-                        // With CopyEngineGate attached, acquire and yield per batch and drop
-                        // the gate lease immediately after D2H sync before CPU slab emission
-                        // and literal hashing so peer-copy graphs never wait on host memcpy.
-                        for chunk in job.pages.chunks(batch_cap) {
-                            let mut units = Vec::with_capacity(chunk.len());
-                            let mut spans_per_page = Vec::with_capacity(chunk.len());
-                            for (i, (page, _)) in chunk.iter().enumerate() {
-                                spans_per_page.push(device_spans(
-                                    geometry,
-                                    layout,
-                                    false,
-                                    u64::from(page.0),
-                                )?);
-                                units.push(PackedUnit {
-                                    kind: Kind::Page as i32,
-                                    logical_index: first + (page_offset + i) as u64,
-                                    stored_rank: rank as u32,
-                                    ..Default::default()
-                                });
-                            }
-                            page_offset += chunk.len();
-                            let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
-                                copy_gate,
-                                &gpu.codec,
-                                |guard, ce| {
-                                    let start = Instant::now();
-                                    let res = guard.encode_pages_batch_with_release(
-                                        page_plan,
-                                        &units,
-                                        &self.gpu_profile,
-                                        &spans_per_page,
-                                        stream,
-                                        event,
-                                        || {
-                                            ce.take();
-                                        },
-                                        |unit, bytes| capture.push_slice(unit, bytes),
-                                    );
-                                    Ok((
-                                        sync_on_err(stream, res).map_err(decode_error)?,
-                                        start.elapsed(),
-                                    ))
-                                },
-                            )?;
-                            stats.transform_ns += elapsed.as_nanos() as u64;
-                            stored += stored_len;
-                        }
+                    if let Some(gate) = copy_gate {
+                        // With CopyEngineGate attached, pace background D2H captures in
+                        // configured quanta (default 4 MiB, or one whole page when a single
+                        // page exceeds the configured quantum). Under normal load, drop the
+                        // gate lease immediately after D2H sync before CPU slab emission;
+                        // under urgent backpressure, reuse the wave lease across consecutive
+                        // chunks until the duty-cycle deadline expires or an urgent restore
+                        // arrives, always acquiring CopyEngineGate before the codec mutex
+                        // and releasing the codec mutex between chunks so foreground restores
+                        // can claim GPU decode without waiting out the full wave.
+                        let gated_batch_cap =
+                            gated_gpu_page_batch_cap(batch_cap, page_bytes, Some(gate.gate()));
+                        run_gated_gpu_codec_wave(
+                            gate,
+                            &gpu.codec,
+                            job.pages.chunks(gated_batch_cap),
+                            |chunk| {
+                                let mut units = Vec::with_capacity(chunk.len());
+                                let mut spans_per_page = Vec::with_capacity(chunk.len());
+                                for (i, (page, _)) in chunk.iter().enumerate() {
+                                    spans_per_page.push(device_spans(
+                                        geometry,
+                                        layout,
+                                        false,
+                                        u64::from(page.0),
+                                    )?);
+                                    units.push(PackedUnit {
+                                        kind: Kind::Page as i32,
+                                        logical_index: first + (page_offset + i) as u64,
+                                        stored_rank: rank as u32,
+                                        ..Default::default()
+                                    });
+                                }
+                                page_offset += chunk.len();
+                                Ok((units, spans_per_page))
+                            },
+                            |(units, spans_per_page), guard, ce, has_more| {
+                                let start = Instant::now();
+                                let res = guard.encode_pages_batch_with_release(
+                                    page_plan,
+                                    &units,
+                                    &self.gpu_profile,
+                                    &spans_per_page,
+                                    stream,
+                                    event,
+                                    || {
+                                        crate::offload::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                                            ce,
+                                            has_more,
+                                        );
+                                    },
+                                    |unit, bytes| capture.push_slice(unit, bytes),
+                                );
+                                let stored_len = sync_on_err(stream, res).map_err(decode_error)?;
+                                stats.transform_ns += start.elapsed().as_nanos() as u64;
+                                stored += stored_len;
+                                Ok(())
+                            },
+                        )?;
                     } else {
                         // Without CopyEngineGate, pipeline up to 4 batches per lock acquisition
                         // so host slab copies overlap with GPU encoding while bounding mutex
@@ -366,6 +385,7 @@ impl RankCodec {
                         };
                         let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
                             copy_gate,
+                            OffloadPriority::Background,
                             &gpu.codec,
                             |guard, ce| {
                                 let start = Instant::now();
@@ -405,8 +425,11 @@ impl RankCodec {
                         stored_rank: rank as u32,
                         ..Default::default()
                     };
-                    let (stored_len, elapsed) =
-                        with_gpu_codec_releasing_gate(copy_gate, &gpu.codec, |guard, ce| {
+                    let (stored_len, elapsed) = with_gpu_codec_releasing_gate(
+                        copy_gate,
+                        OffloadPriority::Background,
+                        &gpu.codec,
+                        |guard, ce| {
                             let start = Instant::now();
                             let res = guard.encode_from_device_with_release(
                                 &self.cpu.gpu_row,
@@ -662,16 +685,25 @@ impl RankCodec {
             } else {
                 &self.cpu.gpu_page
             };
-            let gpu_elapsed = try_with_gpu_codec_locked(
+            let gpu_elapsed = try_with_gpu_codec_staged(
                 copy_gate,
+                OffloadPriority::Urgent,
                 &self.gpu.as_ref().unwrap().codec,
-                |guard| {
+                || {
+                    PreparedGpuDecodeUnit::prepare(plan, chunks, u.stored_crc)
+                        .map_err(decode_error)
+                },
+                |guard, prepared| {
+                    guard
+                        .stage_decode_unit(plan, prepared, chunks)
+                        .map_err(decode_error)
+                },
+                |guard, prepared| {
                     let start = Instant::now();
-                    let res = guard.decode_to_device(
+                    let res = guard.execute_staged_decode_unit(
                         plan,
-                        chunks,
+                        prepared,
                         spans,
-                        u.stored_crc,
                         u.original_crc,
                         stream,
                         event,
@@ -679,8 +711,7 @@ impl RankCodec {
                     sync_on_err(stream, res).map_err(decode_error)?;
                     Ok(start.elapsed())
                 },
-            )
-            .transpose()?;
+            )?;
             if let Some(elapsed) = gpu_elapsed {
                 stats.transform_ns += elapsed.as_nanos() as u64;
             } else {
@@ -764,20 +795,33 @@ impl RankCodec {
                 PageRunKind::GpuBatch => {
                     let slice = &pages[run.start..run.end];
                     let run_stored: u64 = slice.iter().map(|(u, _, _, _)| u.stored_length).sum();
-                    let gpu_elapsed = try_with_gpu_codec_locked(
+                    let gpu_elapsed = try_with_gpu_codec_staged(
                         copy_gate,
+                        OffloadPriority::Urgent,
                         &self.gpu.as_ref().unwrap().codec,
-                        |guard| {
-                            let start = Instant::now();
+                        || {
                             let packets: Vec<(&[&[u8]], u32, u32)> = slice
                                 .iter()
                                 .map(|(u, _, ch, _)| (ch.as_slice(), u.stored_crc, u.original_crc))
                                 .collect();
+                            let prepared =
+                                PreparedGpuDecodeBatch::prepare(&self.cpu.gpu_page, &packets)
+                                    .map_err(decode_error)?;
+                            Ok((packets, prepared))
+                        },
+                        |guard, (packets, prepared)| {
+                            guard
+                                .stage_decode_pages_batch(&self.cpu.gpu_page, prepared, packets)
+                                .map_err(decode_error)
+                        },
+                        |guard, (packets, prepared)| {
+                            let start = Instant::now();
                             let run_spans: Vec<Vec<DeviceSpan>> =
                                 slice.iter().map(|(_, _, _, sp)| sp.clone()).collect();
-                            let res = guard.decode_pages_batch_to_device(
+                            let res = guard.execute_staged_decode_pages_batch(
                                 &self.cpu.gpu_page,
-                                &packets,
+                                prepared,
+                                packets,
                                 &run_spans,
                                 stream,
                                 event,
@@ -785,8 +829,7 @@ impl RankCodec {
                             sync_on_err(stream, res).map_err(decode_error)?;
                             Ok(start.elapsed())
                         },
-                    )
-                    .transpose()?;
+                    )?;
                     if let Some(elapsed) = gpu_elapsed {
                         stats.transform_ns += elapsed.as_nanos() as u64;
                     } else {
@@ -936,16 +979,19 @@ fn partition_restore_pages_by(
     runs
 }
 
-/// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex
-/// (preserving lock order) and exposes the gate lease to `f` so capture paths can release
-/// `CopyEngineGate` immediately after D2H sync while still holding the codec mutex for CPU
-/// slab emission out of pinned staging memory.
+/// Acquires `CopyEngineGate::enter_offload_batch` at `priority` before locking the GPU
+/// codec mutex (preserving lock order) and exposes the gate lease to `f` so capture paths
+/// can release `CopyEngineGate` immediately after D2H sync while still holding the codec
+/// mutex for CPU slab emission out of pinned staging memory.
 fn with_gpu_codec_releasing_gate<T, R>(
     copy_gate: Option<&TimedGate<'_>>,
+    priority: OffloadPriority,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T, &mut Option<crate::offload::copy_gate::OffloadBatchGuard<'_>>) -> Result<R>,
 ) -> Result<R> {
-    let mut ce = copy_gate.map(TimedGate::enter_offload_batch);
+    let mut ce = copy_gate
+        .map(|gate| gate.enter_offload_batch(priority))
+        .transpose()?;
     let mut guard = codec.lock().unwrap();
     f(&mut guard, &mut ce)
 }
@@ -957,24 +1003,92 @@ fn with_gpu_codec_locked<T, R>(
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    with_gpu_codec_releasing_gate(copy_gate, codec, |guard, _ce| f(guard))
+    with_gpu_codec_releasing_gate(copy_gate, OffloadPriority::Background, codec, |guard, _ce| {
+        f(guard)
+    })
 }
 
-/// Non-blockingly acquires the GPU codec mutex and an immediate `CopyEngineGate` offload
-/// batch lease. Returns `None` without waiting or consuming a gate wave token when another
-/// thread holds the codec mutex or a peer-copy graph blocks the gate, allowing foreground
-/// restores to fall back immediately to CPU decoding without deadlock.
-fn try_with_gpu_codec_locked<T, R>(
-    copy_gate: Option<&TimedGate<'_>>,
+/// Runs `chunks` of gated GPU-codec background D2H captures, acquiring `CopyEngineGate`
+/// before `codec.lock()` (preserving lock order) while building per-chunk descriptors and
+/// releasing `codec` between every chunk so concurrent foreground restores can claim GPU
+/// decode without waiting out an urgent multi-chunk wave.
+fn run_gated_gpu_codec_wave<T, C, P>(
+    gate: &TimedGate<'_>,
     codec: &Mutex<T>,
-    f: impl FnOnce(&mut T) -> Result<R>,
-) -> Option<Result<R>> {
-    let mut guard = codec.try_lock().ok()?;
+    mut chunks: impl ExactSizeIterator<Item = C>,
+    mut prepare: impl FnMut(C) -> Result<P>,
+    mut run_chunk: impl FnMut(
+        P,
+        &mut T,
+        &mut Option<crate::offload::copy_gate::OffloadBatchGuard<'_>>,
+        bool,
+    ) -> Result<()>,
+) -> Result<()> {
+    while chunks.len() > 0 {
+        let mut ce = Some(gate.enter_offload_batch(OffloadPriority::Background)?);
+        while let Some(chunk) = chunks.next() {
+            let has_more = chunks.len() > 0;
+            let prepared = prepare(chunk)?;
+            {
+                let mut guard = codec.lock().unwrap();
+                run_chunk(prepared, &mut guard, &mut ce, has_more)?;
+            }
+            if let Some(lease) = &ce
+                && has_more
+                && lease.should_continue_wave()
+            {
+                lease.record_continued_quantum();
+                continue;
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Runs CPU packet validation (`prepare`) outside both locks, stages into pinned host
+/// buffers (`stage`) under `codec.try_lock()` without holding `CopyEngineGate`, and
+/// acquires an immediate `CopyEngineGate` offload lease strictly around GPU H2D/kernel
+/// execution (`execute`). Returns `Ok(None)` without waiting, running `prepare`, or
+/// burning a wave token when another thread already holds the codec mutex or a
+/// peer-copy graph blocks entry, allowing foreground restores to fall back immediately
+/// to CPU decoding without duplicate CRC32 work or deadlock.
+fn try_with_gpu_codec_staged<T, P, R>(
+    copy_gate: Option<&TimedGate<'_>>,
+    priority: OffloadPriority,
+    codec: &Mutex<T>,
+    prepare: impl FnOnce() -> Result<P>,
+    stage: impl FnOnce(&mut T, &P) -> Result<()>,
+    execute: impl FnOnce(&mut T, &P) -> Result<R>,
+) -> Result<Option<R>> {
+    if let Some(gate) = copy_gate
+        && gate.would_wait_offload(priority)?
+    {
+        return Ok(None);
+    }
+    // Bail before CPU CRC32 and header parsing when another thread already holds the
+    // codec mutex, dropping the probe guard immediately so `prepare` runs unlocked.
+    if codec.try_lock().is_err() {
+        return Ok(None);
+    }
+    let prepared = prepare()?;
+    // A concurrent capture thread can claim `codec.lock()` in `with_gpu_codec_releasing_gate`
+    // while `prepare` ran unlocked; bail to CPU fallback rather than blocking.
+    let Ok(mut guard) = codec.try_lock() else {
+        return Ok(None);
+    };
+    stage(&mut guard, &prepared)?;
+    // Lock-order invariant: `with_gpu_codec_releasing_gate` acquires `CopyEngineGate` before
+    // `codec.lock()`, so this acquisition while holding `guard` MUST remain non-blocking
+    // (`try_enter_offload_batch`) to prevent an ABBA deadlock.
     let _ce = match copy_gate {
-        Some(gate) => Some(gate.try_enter_offload_batch()?),
+        Some(gate) => match gate.try_enter_offload_batch(priority)? {
+            Some(ce) => Some(ce),
+            None => return Ok(None),
+        },
         None => None,
     };
-    Some(f(&mut guard))
+    execute(&mut guard, &prepared).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1131,6 +1245,15 @@ fn zero_span_gaps(buf: &mut [u8], spans: &[DeviceSpan]) {
     buf.fill(0);
 }
 
+fn gated_gpu_page_batch_cap(
+    batch_cap: usize,
+    page_bytes: usize,
+    copy_gate: Option<&super::super::CopyEngineGate>,
+) -> usize {
+    let limit = copy_batch_limit_for_gate(Direction::Out, copy_gate);
+    batch_cap.min((limit / page_bytes.max(1)).max(1))
+}
+
 fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     stream: &Stream,
     event: &Event,
@@ -1139,7 +1262,8 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     batch: &[(usize, S)],
     host: u64,
 ) -> Result<()> {
-    let mut copies = GatedCopies::new(stream, event, copy_gate);
+    let max_batch = copy_batch_limit_for_gate(direction, copy_gate.map(TimedGate::gate));
+    let mut copies = GatedCopies::new(stream, event, copy_gate, direction);
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();
@@ -1164,9 +1288,9 @@ fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     for (slot_start, spans) in batch {
         let base = host + *slot_start as u64;
         for p in spans.as_ref() {
-            for start in (0..p.length).step_by(BATCH_BYTES) {
-                let n = (p.length - start).min(BATCH_BYTES);
-                if !lens.is_empty() && (lens.len() >= BATCH_ENTRIES || queued + n > BATCH_BYTES) {
+            for start in (0..p.length).step_by(max_batch) {
+                let n = (p.length - start).min(max_batch);
+                if !lens.is_empty() && (lens.len() >= BATCH_ENTRIES || queued + n > max_batch) {
                     flush(&mut dsts, &mut srcs, &mut lens, &mut queued)?;
                 }
                 let dev = p.device + start as u64;
@@ -1660,6 +1784,26 @@ mod tests {
     }
 
     #[test]
+    fn gated_gpu_page_batch_cap_scales_with_quantum_and_keeps_whole_page_granularity() {
+        let default_gate = crate::offload::CopyEngineGate::new();
+        let wide_gate =
+            crate::offload::CopyEngineGate::with_background_batch_bytes(Some(16 << 20)).unwrap();
+        let small_gate =
+            crate::offload::CopyEngineGate::with_background_batch_bytes(Some(1 << 20)).unwrap();
+
+        // 1 MiB pages under default 4 MiB vs 16 MiB override respect batch_cap ceiling.
+        assert_eq!(gated_gpu_page_batch_cap(32, 1 << 20, Some(&default_gate)), 4);
+        assert_eq!(gated_gpu_page_batch_cap(32, 1 << 20, Some(&wide_gate)), 16);
+        assert_eq!(gated_gpu_page_batch_cap(8, 1 << 20, Some(&wide_gate)), 8);
+
+        // Whole-page granularity: when a single GPU-codec page exceeds the configured
+        // byte quantum (e.g., 6 MiB page > 4 MiB default, or 2 MiB page > 1 MiB override),
+        // the wave copies one whole page rather than splitting below page granularity.
+        assert_eq!(gated_gpu_page_batch_cap(32, 6 << 20, Some(&default_gate)), 1);
+        assert_eq!(gated_gpu_page_batch_cap(32, 2 << 20, Some(&small_gate)), 1);
+    }
+
+    #[test]
     fn device_spans_rejects_null_state_slot_zero() {
         let geometry = CacheGeometry {
             placement: KvCompression::Cpu,
@@ -1798,21 +1942,37 @@ mod tests {
             "background capture blocked on CopyEngineGate must not hold gpu.codec mutex"
         );
 
-        // While PeerGraphGuard is held, foreground try_with_gpu_codec_locked must return None
-        // immediately (without blocking on CopyEngineGate) so CPU decode runs in parallel.
+        // While PeerGraphGuard is held, foreground try_with_gpu_codec_staged must return Ok(None)
+        // immediately (without blocking on CopyEngineGate or running prepare/stage) so CPU decode runs in parallel.
         let foreground_gate = TimedGate::new(&gate);
         let try_start = Instant::now();
+        let prepare_ran = std::cell::Cell::new(false);
         assert!(
-            try_with_gpu_codec_locked(Some(&foreground_gate), &codec_mutex, |count| {
-                *count += 1;
-                Ok(())
-            })
+            try_with_gpu_codec_staged(
+                Some(&foreground_gate),
+                crate::offload::OffloadPriority::Urgent,
+                &codec_mutex,
+                || {
+                    prepare_ran.set(true);
+                    Ok(())
+                },
+                |_count, ()| Ok(()),
+                |count, ()| {
+                    *count += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
             .is_none(),
-            "foreground try_with_gpu_codec_locked must fall back immediately while peer graph holds gate"
+            "foreground try_with_gpu_codec_staged must fall back immediately while peer graph holds gate"
+        );
+        assert!(
+            !prepare_ran.get(),
+            "foreground fallback while peer graph holds gate must skip prepare"
         );
         assert!(
             try_start.elapsed() < Duration::from_millis(50),
-            "try_with_gpu_codec_locked blocked behind PeerGraphGuard"
+            "try_with_gpu_codec_staged blocked behind PeerGraphGuard"
         );
 
         drop(peer_guard);
@@ -1824,29 +1984,116 @@ mod tests {
         assert!(finished.load(Ordering::Acquire));
         assert_eq!(*codec_mutex.lock().unwrap(), 1);
 
-        // Contended codec.try_lock() returns None without blocking or touching CopyEngineGate.
+        // Contended codec.try_lock() returns Ok(None) immediately without running prepare,
+        // blocking, or touching CopyEngineGate.
         let held = codec_mutex.lock().unwrap();
+        let prepare_ran_contended = std::cell::Cell::new(false);
         assert!(
-            try_with_gpu_codec_locked(Some(&foreground_gate), &codec_mutex, |count| {
-                *count += 1;
-                Ok(())
-            })
+            try_with_gpu_codec_staged(
+                Some(&foreground_gate),
+                crate::offload::OffloadPriority::Urgent,
+                &codec_mutex,
+                || {
+                    prepare_ran_contended.set(true);
+                    Ok(())
+                },
+                |_count, ()| Ok(()),
+                |count, ()| {
+                    *count += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
             .is_none()
+        );
+        assert!(
+            !prepare_ran_contended.get(),
+            "contended codec mutex must bail before running CPU CRC32/header prepare"
         );
         let peer_after_contention = gate.enter_peer_graph().unwrap();
         drop(peer_after_contention);
         drop(held);
 
-        // Uncontended foreground try-lock succeeds through the same helper.
+        // Uncontended foreground staged path succeeds through the same helper.
         assert_eq!(
-            try_with_gpu_codec_locked(Some(&foreground_gate), &codec_mutex, |count| {
-                *count += 1;
-                Ok(*count)
-            })
-            .transpose()
+            try_with_gpu_codec_staged(
+                Some(&foreground_gate),
+                crate::offload::OffloadPriority::Urgent,
+                &codec_mutex,
+                || Ok(10usize),
+                |count, _| {
+                    *count += 1;
+                    Ok(())
+                },
+                |count, &v| Ok(*count + v),
+            )
             .unwrap(),
-            Some(2)
+            Some(12)
         );
+    }
+
+    #[test]
+    fn try_with_gpu_codec_staged_keeps_prepare_and_stage_outside_copy_gate() {
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let codec_mutex = Arc::new(Mutex::new(0usize));
+        let timed_gate = TimedGate::new(&gate);
+
+        let res = try_with_gpu_codec_staged(
+            Some(&timed_gate),
+            crate::offload::OffloadPriority::Urgent,
+            &codec_mutex,
+            || {
+                // Neither codec mutex nor CopyEngineGate is held during CPU CRC32/header prep.
+                assert!(codec_mutex.try_lock().is_ok());
+                let peer = gate.enter_peer_graph().unwrap();
+                drop(peer);
+                Ok(42usize)
+            },
+            |count, &prepared| {
+                // Codec mutex is held during h_pinned staging, but CopyEngineGate is NOT held.
+                assert_eq!(prepared, 42);
+                *count += 1;
+                let peer = gate.enter_peer_graph().unwrap();
+                drop(peer);
+                Ok(())
+            },
+            |count, &prepared| {
+                // CopyEngineGate IS held during CUDA H2D/kernel execution.
+                assert_eq!(*count, 1);
+                assert!(
+                    gate.try_enter_offload_batch(crate::offload::OffloadPriority::Urgent)
+                        .unwrap()
+                        .is_some(),
+                    "concurrent offload batches remain allowed during execute"
+                );
+                Ok(prepared + *count)
+            },
+        )
+        .unwrap();
+        assert_eq!(res, Some(43));
+
+        // If a peer graph enters while staging is in progress, execute is skipped cleanly
+        // (returning Ok(None)) so the caller falls back to CPU decode without blocking.
+        let executed = std::cell::Cell::new(false);
+        let mut peer_during_stage = None;
+        let fallback = try_with_gpu_codec_staged(
+            Some(&timed_gate),
+            crate::offload::OffloadPriority::Urgent,
+            &codec_mutex,
+            || Ok(()),
+            |_count, ()| {
+                peer_during_stage = Some(gate.enter_peer_graph().unwrap());
+                Ok(())
+            },
+            |_count, ()| {
+                executed.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(fallback.is_none());
+        assert!(!executed.get());
+        drop(peer_during_stage);
     }
 
     #[test]
@@ -1870,17 +2117,22 @@ mod tests {
         let capture = std::thread::spawn(move || {
             let timed_gate = TimedGate::new(&g);
             for batch in 0..2 {
-                with_gpu_codec_releasing_gate(Some(&timed_gate), &m, |count, ce| {
-                    bs.fetch_add(1, Ordering::Release);
-                    *count += 1;
-                    // Simulated D2H sync completed: release CopyEngineGate before CPU slab memcpy.
-                    ce.take();
-                    if batch == 0 {
-                        ee.wait();
-                        er.wait();
-                    }
-                    Ok(())
-                })
+                with_gpu_codec_releasing_gate(
+                    Some(&timed_gate),
+                    crate::offload::OffloadPriority::Background,
+                    &m,
+                    |count, ce| {
+                        bs.fetch_add(1, Ordering::Release);
+                        *count += 1;
+                        // Simulated D2H sync completed: release CopyEngineGate before CPU slab memcpy.
+                        ce.take();
+                        if batch == 0 {
+                            ee.wait();
+                            er.wait();
+                        }
+                        Ok(())
+                    },
+                )
                 .unwrap();
             }
         });
@@ -1916,11 +2168,156 @@ mod tests {
 
         // Error before ce.take() still releases CopyEngineGate cleanly on return.
         let timed_gate = TimedGate::new(&gate);
-        let err = with_gpu_codec_releasing_gate(Some(&timed_gate), &codec_mutex, |_count, ce| {
-            assert!(ce.is_some());
-            Err::<(), _>(invalid("simulated D2H failure"))
-        });
+        let err = with_gpu_codec_releasing_gate(
+            Some(&timed_gate),
+            crate::offload::OffloadPriority::Background,
+            &codec_mutex,
+            |_count, ce| {
+                assert!(ce.is_some());
+                Err::<(), _>(invalid("simulated D2H failure"))
+            },
+        );
         assert!(err.is_err());
+        let _peer_after_err = gate.enter_peer_graph().unwrap();
+    }
+
+    #[test]
+    fn run_gated_gpu_codec_wave_carries_urgent_lease_and_releases_codec_between_chunks() {
+        use std::sync::{Arc, Barrier, Mutex, atomic::{AtomicUsize, Ordering}};
+
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let codec_mutex = Arc::new(Mutex::new(0usize));
+        let chunks = [10usize, 20, 30];
+
+        // 1. Non-urgent mode: releases gate after each chunk's D2H sync and re-acquires per chunk.
+        let timed = TimedGate::new(&gate);
+        let mut saw_lease_count = 0usize;
+        run_gated_gpu_codec_wave(
+            &timed,
+            &codec_mutex,
+            chunks.iter().copied(),
+            |chunk| {
+                assert!(
+                    codec_mutex.try_lock().is_ok(),
+                    "codec mutex must be unlocked during per-chunk descriptor preparation"
+                );
+                Ok(chunk)
+            },
+            |chunk, count, ce, has_more| {
+                assert!(ce.is_some());
+                saw_lease_count += 1;
+                *count += chunk;
+                crate::offload::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                    ce, has_more,
+                );
+                assert!(
+                    ce.is_none(),
+                    "non-urgent capture must drop CopyEngineGate before CPU slab emission"
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(saw_lease_count, 3);
+        assert_eq!(*codec_mutex.lock().unwrap(), 60);
+        assert_eq!(gate.stats().background_quanta, 3);
+
+        // 2. Urgent wave: retains one CopyEngineGate lease across consecutive chunks while
+        //    releasing `gpu.codec` between chunks so concurrent restores can claim it, and
+        //    accounts each continued chunk in `background_quanta`.
+        gate.set_background_urgent(true);
+        gate.set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
+        let peer_started = Arc::new(Barrier::new(2));
+        let wave_chunks_run = Arc::new(AtomicUsize::new(0));
+        let peer_blocked_during_wave = Arc::new(AtomicUsize::new(0));
+        let g = Arc::clone(&gate);
+        let m = Arc::clone(&codec_mutex);
+        let ps = Arc::clone(&peer_started);
+        let wc = Arc::clone(&wave_chunks_run);
+        let pb = Arc::clone(&peer_blocked_during_wave);
+        let worker = std::thread::spawn(move || {
+            let timed = TimedGate::new(&g);
+            run_gated_gpu_codec_wave(
+                &timed,
+                &m,
+                [1usize, 2, 3].into_iter(),
+                |chunk| {
+                    assert!(
+                        m.try_lock().is_ok(),
+                        "codec mutex must be released between chunks inside an urgent wave"
+                    );
+                    Ok(chunk)
+                },
+                |chunk, count, ce, has_more| {
+                    *count += chunk;
+                    let idx = wc.fetch_add(1, Ordering::AcqRel);
+                    if idx == 0 {
+                        // Signal the peer thread once chunk 0 holds the urgent lease.
+                        ps.wait();
+                    }
+                    if idx == 1 {
+                        // Give peer thread a brief window to queue; lease stays held across chunk 1
+                        // because the urgent wave deadline has not expired and no urgent restore waits.
+                        assert!(ce.as_ref().is_some_and(|l| l.should_continue_wave()));
+                        pb.fetch_add(1, Ordering::AcqRel);
+                    }
+                    crate::offload::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                        ce, has_more,
+                    );
+                    if has_more {
+                        assert!(
+                            ce.is_some(),
+                            "urgent wave should retain CopyEngineGate across non-final chunk {idx}"
+                        );
+                    } else {
+                        assert!(ce.is_none(), "final chunk must drop CopyEngineGate");
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        });
+        peer_started.wait();
+        // Peer graph enters only after the urgent wave finishes all 3 chunks and drops its lease.
+        let _peer = gate.enter_peer_graph().unwrap();
+        assert_eq!(wave_chunks_run.load(Ordering::Acquire), 3);
+        assert_eq!(peer_blocked_during_wave.load(Ordering::Acquire), 1);
+        worker.join().unwrap();
+        assert_eq!(*codec_mutex.lock().unwrap(), 66);
+        // 3 non-urgent + 1 initial urgent lease + 2 continued urgent quanta = 6 total.
+        assert_eq!(gate.stats().background_quanta, 6);
+        drop(_peer);
+
+        // 3. Arriving urgent demotion mid-wave stops continuation on the next D2H boundary,
+        //    and errors release both codec and gate cleanly.
+        gate.set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
+        let timed = TimedGate::new(&gate);
+        let mut chunks_seen = 0usize;
+        let err = run_gated_gpu_codec_wave(
+            &timed,
+            &codec_mutex,
+            [1usize, 2, 3].into_iter(),
+            Ok,
+            |chunk, _count, ce, has_more| {
+                chunks_seen += 1;
+                if chunk == 1 {
+                    gate.set_background_urgent(false);
+                }
+                crate::offload::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                    ce, has_more,
+                );
+                if chunk == 1 {
+                    assert!(ce.is_none(), "demotion must release CopyEngineGate after chunk 1");
+                }
+                if chunk == 2 {
+                    return Err(invalid("simulated mid-wave GPU codec error"));
+                }
+                Ok(())
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(chunks_seen, 2);
+        assert!(codec_mutex.try_lock().is_ok());
         let _peer_after_err = gate.enter_peer_graph().unwrap();
     }
 }

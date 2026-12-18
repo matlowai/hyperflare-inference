@@ -158,3 +158,66 @@ fn the_tiers_beneath_a_pooled_store_receive_every_pool_hook() {
         Err(ExportRefusal::NotFound)
     ));
 }
+
+#[test]
+fn tiers_forwards_can_retry_slabs_to_memory_store() {
+    use crate::memory::MemoryStore;
+    use crate::slab::SlabPool;
+    use crate::testing::TestHistory as PrefixHistory;
+    use crate::vocab::History;
+    use crate::{CheckpointId, PageId, StateSlotId, StoreEvent, StoreOutcome};
+    use std::time::{Duration, Instant};
+
+    let identity = [1u8; 32];
+    let pt = 16u64;
+    let page = 4096u64;
+    let row = 4096u64;
+    let geom = [crate::testing::geometry(pt, &[("kv", page)], row)];
+    let (copier, _gpu) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
+    let pool = SlabPool::new(page, 6, 0).unwrap();
+    let mut store = MemoryStore::new(identity, pool, copier).unwrap();
+
+    let make_cp = |salt: u32, pages_count: u64, slot: u32| -> PublishedCheckpoint {
+        let mut h = PrefixHistory::new(identity);
+        let toks: Vec<u32> = (0..(pages_count * pt) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(salt))
+            .collect();
+        h.append(&toks, &[]).unwrap();
+        PublishedCheckpoint {
+            capture_role: crate::CaptureRole::Endpoint,
+            id: CheckpointId::new(u64::from(slot)),
+            key: h.key_at(pages_count * pt).unwrap(),
+            ancestors: Vec::new(),
+            bucket: h.bucket_at(pages_count * pt).unwrap(),
+            chain_pages: (0..pages_count as u32).map(PageId).collect(),
+            tail_pages: pages_count as usize,
+            slot: StateSlotId(slot),
+            prefill_saved_ns: 0,
+        }
+    };
+
+    let existing = make_cp(1, 2, 1); // 3 slots
+    assert_eq!(store.store(&existing).unwrap(), StoreOutcome::Queued);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stored = false;
+    while Instant::now() < deadline && !stored {
+        let mut events = Vec::new();
+        store.poll(&mut events).unwrap();
+        stored = events.iter().any(
+            |e| matches!(e, StoreEvent::Stored { key, result: Ok(_), .. } if *key == existing.key),
+        );
+        std::thread::yield_now();
+    }
+    assert!(stored);
+    store.pin_record(&existing.key).unwrap();
+
+    let mut tiers = Tiers::new(Some(Box::new(store) as Box<dyn TierStore>));
+    let unfit = make_cp(2, 3, 2); // 4 slots > 3 free
+    let fit = make_cp(3, 2, 3); // 3 slots <= 3 free
+    assert!(!tiers.can_retry_slabs(&unfit));
+    assert!(tiers.can_retry_slabs(&fit));
+    tiers.close().unwrap();
+
+    let empty = Tiers::new(None);
+    assert!(empty.can_retry_slabs(&unfit));
+}

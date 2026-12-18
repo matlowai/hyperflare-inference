@@ -10,28 +10,52 @@ use crate::{
     cache::ConditioningEvent,
     frontend::{
         Frontend, RenderedPrompt,
-        images::{ImageProcessor, ImageDescription},
+        images::{ImageDescription, ImageProcessor, patch_merge::ResolvedEnvelope},
     },
-    model::{PreparedInput, PromptData},
+    model::{PreparedInput, PromptData, contract::ImageTokenLayout},
 };
+
+fn resolve_layout_envelope(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    image_tokens: Option<&ImageTokenLayout>,
+) -> Result<Option<(ResolvedEnvelope, bool)>> {
+    if let Some(layout) = image_tokens
+        && let Some(span) = layout.span.as_ref()
+    {
+        if layout.feature_token == span.start_token
+            || layout.feature_token == span.end_token
+            || span.start_token == span.end_token
+        {
+            return Err("bracketed image envelope token IDs must be distinct".into());
+        }
+        return Ok(Some((
+            ResolvedEnvelope {
+                image_id: layout.feature_token,
+                start_id: span.start_token,
+                end_id: span.end_token,
+            },
+            true,
+        )));
+    }
+    processor
+        .map(|processor| Ok((processor.resolve_envelope(frontend)?, false)))
+        .transpose()
+}
 
 pub(crate) fn prepare_input(
     frontend: &Frontend,
     processor: Option<&ImageProcessor>,
     rendered: &RenderedPrompt,
     images: &[ImageDescription],
+    image_tokens: Option<&ImageTokenLayout>,
 ) -> Result<PreparedInput> {
+    let resolved = resolve_layout_envelope(frontend, processor, image_tokens)?;
     if images.is_empty() {
-        if let Some(processor) = processor {
-            let empty = crate::frontend::images::ProcessedImages {
-                pixel_values: vec![],
-                geometry: vec![],
-                position_ids: vec![],
-                interpolation_indices: vec![],
-                interpolation_weights: vec![],
-                cu_seqlens: vec![0],
-            };
-            processor.expand_prompt(frontend, &rendered.token_ids, &empty)?;
+        if let Some((envelope, _)) = resolved
+            && rendered.token_ids.contains(&envelope.image_id)
+        {
+            return Err("image placeholder count does not match input images".into());
         }
         return Ok(PreparedInput {
             tokens: rendered.token_ids.clone(),
@@ -45,45 +69,59 @@ pub(crate) fn prepare_input(
         });
     }
     let processor = processor.ok_or("image processing is unavailable")?;
+    let (envelope, atomic_spans) = resolved.expect("some processor yields resolved envelope");
     let processed = processor.describe_inputs(images)?;
-    let expanded = processor.expand_prompt(frontend, &rendered.token_ids, &processed)?;
-    let mut conditioning = Vec::new();
-    let mut image = 0;
-    let mut feature = 0;
-    let mut indices = Vec::with_capacity(expanded.token_ids.len());
-    for (position, kind) in expanded.mm_token_type_ids.iter().enumerate() {
-        if *kind == 0 {
+    let placeholders = rendered
+        .token_ids
+        .iter()
+        .filter(|id| **id == envelope.image_id)
+        .count();
+    if placeholders != images.len() {
+        return Err("image placeholder count does not match input images".into());
+    }
+    let extra: usize = processed.geometry.iter().map(|g| g.tokens + 1).sum();
+    let total = rendered.token_ids.len() + extra;
+    let mut tokens = Vec::with_capacity(total);
+    let mut indices = Vec::with_capacity(total);
+    let mut conditioning = Vec::with_capacity(images.len());
+    let mut token_expansions = Vec::with_capacity(images.len());
+    let mut spans = Vec::with_capacity(if atomic_spans { images.len() } else { 0 });
+    let mut image = 0usize;
+    let mut feature = 0i32;
+    for (source_index, &id) in rendered.token_ids.iter().enumerate() {
+        if id != envelope.image_id {
+            tokens.push(id);
             indices.push(-1);
             continue;
         }
-        if position == 0 || expanded.mm_token_type_ids[position - 1] == 0 {
-            let source = images.get(image).ok_or("unexpected image token span")?;
-            conditioning.push(ConditioningEvent {
-                position: position as u64,
-                identity: source.identity,
-            });
-            image += 1;
+        let count = processed.geometry[image].tokens;
+        if count == 0 {
+            return Err("processed image has no prompt features".into());
         }
-        indices.push(feature);
-        feature += 1;
+        let start_pos = tokens.len();
+        tokens.push(envelope.start_id);
+        indices.push(-1);
+        tokens.extend(std::iter::repeat_n(envelope.image_id, count));
+        indices.extend(feature..feature + count as i32);
+        tokens.push(envelope.end_id);
+        indices.push(-1);
+        if atomic_spans {
+            spans.push(start_pos..start_pos + count + 2);
+        }
+        conditioning.push(ConditioningEvent {
+            position: (if atomic_spans { start_pos } else { start_pos + 1 }) as u64,
+            identity: images[image].identity,
+        });
+        token_expansions.push((source_index, count + 1));
+        feature += count as i32;
+        image += 1;
     }
-    if image != images.len()
-        || feature as usize != processed.geometry.iter().map(|g| g.tokens).sum::<usize>()
-    {
-        return Err("image token spans do not match processed images".into());
-    }
-    let image_token = expanded.token_ids[expanded.mm_token_type_ids.iter().position(|kind| *kind == 1)
-        .ok_or("processed image has no prompt features")?];
-    let token_expansions = rendered.token_ids.iter().enumerate()
-        .filter(|(_, token)| **token == image_token)
-        .zip(&processed.geometry)
-        .map(|((index, _), geometry)| (index, geometry.tokens + 1))
-        .collect();
     Ok(PreparedInput {
         token_expansions,
-        tokens: expanded.token_ids,
+        tokens,
         data: PromptData {
             vision_token_indices: indices,
+            spans,
             ..Default::default()
         },
         conditioning,
@@ -152,7 +190,7 @@ mod tests {
             RgbImage::new(672, 672, vec![255; 672 * 672 * 3]).unwrap(),
         ];
         let images = images.iter().map(|image| processor.describe_image(image).unwrap()).collect::<Vec<_>>();
-        let prepared = prepare_input(&frontend, Some(&processor), &rendered, &images).unwrap();
+        let prepared = prepare_input(&frontend, Some(&processor), &rendered, &images, None).unwrap();
         assert_eq!(
             prepared.tokens.iter().filter(|id| **id == 200025).count(),
             580
@@ -176,6 +214,6 @@ mod tests {
             assert_eq!(prepared.tokens[p + count], end);
             assert!(prepared.tokens[p..p + count].iter().all(|id| *id == 200025));
         }
-        assert!(prepare_input(&frontend, Some(&processor), &rendered, &[]).is_err());
+        assert!(prepare_input(&frontend, Some(&processor), &rendered, &[], None).is_err());
     }
 }

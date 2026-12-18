@@ -118,6 +118,7 @@ impl Location {
 
 pub struct Namespace {
     pub directory: Option<PathBuf>,
+    directory_fd: Option<Arc<File>>,
     pub descriptor: Descriptor,
     pub tree: Tree<Location>,
     pub disk: Option<DiskThread>,
@@ -143,7 +144,11 @@ impl Namespace {
     }
     fn temporary(&self, id: u64) -> Option<Arc<DiskExtent>> {
         let directory = self.directory.as_ref()?;
-        let extent = Arc::new(DiskExtent::new(directory.join(format!(".write-{id}.tmp"))));
+        let directory_fd = self.directory_fd.as_ref()?.clone();
+        let extent = Arc::new(DiskExtent::new_pinned(
+            directory.join(format!(".write-{id}.tmp")),
+            directory_fd,
+        ));
         extent.retire();
         Some(extent)
     }
@@ -471,7 +476,10 @@ fn finish_record(
 ) -> Option<(DiskJob, Job)> {
     let metadata = put.metadata.clone()?;
     let temporary = put.temporary.clone()?;
-    let final_extent = Arc::new(DiskExtent::new(path));
+    let final_extent = Arc::new(DiskExtent::new_pinned(
+        path,
+        temporary.directory.clone(),
+    ));
     let task = DiskJob::write_record(
         JobId(job),
         temporary.path.clone(),
@@ -685,12 +693,21 @@ fn put_ref(sessions: &HashMap<u64, Session>, connection: u64, transfer: u64) -> 
 
 impl Store {
     pub fn open(config: Config) -> Result<Self> {
-        Self::open_with_direct_probe(config, disk::probe_direct_io)
+        Self::open_with_hooks(config, |dir, _| disk::probe_direct_io_in_dir(dir), |_| {})
     }
 
+    #[cfg(test)]
     fn open_with_direct_probe(
         config: Config,
-        probe_direct: impl FnOnce(&Path) -> Result<()>,
+        probe_direct: impl FnOnce(&std::fs::File, &Path) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_with_hooks(config, probe_direct, |_| {})
+    }
+
+    fn open_with_hooks(
+        config: Config,
+        probe_direct: impl FnOnce(&std::fs::File, &Path) -> Result<()>,
+        after_bind: impl FnOnce(&Path),
     ) -> Result<Self> {
         config.validate()?;
         let memory = usize::try_from(config.memory)
@@ -722,12 +739,20 @@ impl Store {
                     .map_err(|error| step_error("lock the root", root, invalid(error.to_string())))
             })
             .transpose()?;
-        if let Some(root) = &config.root {
-            probe_direct(root).map_err(|error| step_error("probe direct I/O", root, error))?;
-        }
         let recovered = match (&config.root, &lock) {
-            (Some(root), Some(_)) => disk::recover(root, &config.name)
-                .map_err(|error| step_error("recover", root, error))?,
+            (Some(root), Some(lock)) => {
+                let pinned = lock.directory_file();
+                disk::verify_pinned_root(root, pinned)
+                    .map_err(|error| step_error("verify root", root, error))?;
+                disk::check_pool_name_at(pinned, root, &config.name)
+                    .map_err(|error| step_error("check pool name in", root, error))?;
+                probe_direct(pinned, root)
+                    .map_err(|error| step_error("probe direct I/O", root, error))?;
+                disk::verify_pinned_root(root, pinned)
+                    .map_err(|error| step_error("verify root", root, error))?;
+                disk::recover_pinned(pinned, root, &config.name)
+                    .map_err(|error| step_error("recover", root, error))?
+            }
             _ => Vec::new(),
         };
         let local = Local::open(&config.region_name()?, memory, staging).map_err(|error| {
@@ -836,6 +861,16 @@ impl Store {
             let node = tree.node_mut(&key).unwrap();
             node.last_used = modified;
         }
+        if let (Some(root), Some(lock)) = (&store.config.root, &store._lock) {
+            let pinned = lock.directory_file();
+            disk::verify_pinned_root(root, pinned)
+                .map_err(|error| step_error("verify root", root, error))?;
+            disk::bind_pool_name_at(pinned, root, &store.config.name)
+                .map_err(|error| step_error("bind pool name in", root, error))?;
+            after_bind(root);
+            disk::verify_pinned_root(root, pinned)
+                .map_err(|error| step_error("verify root", root, error))?;
+        }
         Ok(store)
     }
 
@@ -915,6 +950,15 @@ impl Store {
             .root
             .as_ref()
             .map(|root| root.join(descriptor.name()));
+        let directory_fd = if directory.is_some() {
+            let lock = self._lock.as_ref().expect("a disk namespace has a root lock");
+            Some(Arc::new(flare_eos::dirfd_open_dir(
+                lock.directory_file(),
+                &descriptor.name(),
+            )?))
+        } else {
+            None
+        };
         let (disk, reads) = if directory.is_some() {
             (
                 Some(Self::disk_thread(&self.config, &self.wakeup, "manager-write")?),
@@ -927,6 +971,7 @@ impl Store {
         tree.max_age = self.config.max_age;
         Ok(Namespace {
             directory,
+            directory_fd,
             tree,
             descriptor,
             disk,
@@ -938,7 +983,16 @@ impl Store {
         })
     }
 
-    pub fn register_namespace(&mut self, descriptor: Descriptor) -> Result<NamespaceId> {
+    fn cleanup_created_namespace_dir(&self, name: &str) {
+        if let Some(lock) = &self._lock {
+            let _ = disk::remove_empty_dir_at(lock.directory_file(), name);
+        }
+    }
+
+    fn prepare_namespace(
+        &self,
+        descriptor: Descriptor,
+    ) -> Result<(NamespaceId, Option<(Namespace, Option<String>)>)> {
         descriptor.validate()?;
         let id = descriptor.namespace_id();
         if let Some(stored) = self.namespaces.get(&id) {
@@ -948,13 +1002,33 @@ impl Store {
                     "namespace descriptor mismatch",
                 ));
             }
-            return Ok(id);
+            return Ok((id, None));
         }
-        if let Some(root) = &self.config.root {
-            fs::create_dir_all(root.join(descriptor.name()))?;
+        let dir_name = descriptor.name();
+        let mut created_dir: Option<String> = None;
+        if let Some(lock) = &self._lock {
+            if disk::ensure_namespace_dir_at(lock.directory_file(), &dir_name)? {
+                created_dir = Some(dir_name);
+            }
+        } else {
+            debug_assert!(self.config.root.is_none());
         }
-        let namespace = self.new_namespace(descriptor)?;
-        self.namespaces.insert(id, namespace);
+        match self.new_namespace(descriptor) {
+            Ok(ns) => Ok((id, Some((ns, created_dir)))),
+            Err(error) => {
+                if let Some(name) = created_dir {
+                    self.cleanup_created_namespace_dir(&name);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn register_namespace(&mut self, descriptor: Descriptor) -> Result<NamespaceId> {
+        let (id, prepared) = self.prepare_namespace(descriptor)?;
+        if let Some((namespace, _)) = prepared {
+            self.namespaces.insert(id, namespace);
+        }
         Ok(id)
     }
 
@@ -972,8 +1046,29 @@ impl Store {
         process_nonce: Option<[u8; 16]>,
         descriptor: Descriptor,
     ) -> Result<()> {
-        let id = self.register_namespace(descriptor)?;
-        self.local.accept(connection, pid, process_nonce)?;
+        // 1. Validate holder identity and prepare namespace resources BEFORE writing `holders`.
+        //    No on-disk `holders` write or `prior` mutation happens until namespace setup succeeds,
+        //    eliminating any rollback write on `holders`.
+        let prepared_accept = self.local.prepare_accept(connection, pid, process_nonce)?;
+        let (id, prepared_ns) = self.prepare_namespace(descriptor)?;
+
+        // 2. Single durable commit point for `holders`: if persistence fails, drop the unstaged
+        //    namespace and remove any newly created empty directory without touching `holders`.
+        if let Err(error) = self.local.persist_prepared_accept(&prepared_accept) {
+            if let Some((namespace, created_dir)) = prepared_ns {
+                drop(namespace);
+                if let Some(name) = created_dir {
+                    self.cleanup_created_namespace_dir(&name);
+                }
+            }
+            return Err(error);
+        }
+
+        // 3. Infallible in-memory commit: publish namespace, commit holders/prior, register session.
+        if let Some((namespace, _)) = prepared_ns {
+            self.namespaces.insert(id, namespace);
+        }
+        self.local.commit_accept(prepared_accept);
         self.sessions.insert(
             connection,
             Session {
@@ -984,6 +1079,35 @@ impl Store {
             },
         );
         Ok(())
+    }
+
+    /// Upgrades an already-open non-shared store connection to a recorded shared-memory
+    /// holder without disturbing in-flight transfers on that connection.
+    pub fn register_holder(
+        &mut self,
+        connection: u64,
+        pid: u32,
+        process_nonce: Option<[u8; 16]>,
+    ) -> Result<()> {
+        let Some(session) = self.sessions.get(&connection) else {
+            return Err(invalid("unknown store connection"));
+        };
+        if session.closed {
+            return Err(invalid("store connection is closed"));
+        }
+        self.local.accept(connection, pid, process_nonce)?;
+        if let Some(session) = self.sessions.get_mut(&connection) {
+            session.pid = pid;
+        }
+        Ok(())
+    }
+
+    pub fn settle_prior_holder(
+        &mut self,
+        pid: u32,
+        process_nonce: Option<[u8; 16]>,
+    ) -> Result<()> {
+        self.local.settle_prior_holder(pid, process_nonce)
     }
 
     /// The arena and staging mappings, for the data channels.
@@ -1039,7 +1163,7 @@ impl Store {
                 })
             {
                 // A dirty replacement may still have its predecessor's file at this name.
-                if let Err(error) = fs::remove_file(&prior_disk.path)
+                if let Err(error) = prior_disk.unlink()
                     && error.kind() != io::ErrorKind::NotFound
                 {
                     self.metrics.nvme_errors += 1;
@@ -2668,6 +2792,15 @@ impl Store {
                     return progressed;
                 }
             };
+            if header != get.records[get.next_meta].header {
+                self.fail_get(
+                    connection,
+                    transfer,
+                    proto::Reason::Io as u8,
+                    invalid("checkpoint header changed after recovery"),
+                );
+                return progressed;
+            }
             let sum_count = if header.packed.is_some() {
                 0
             } else {
@@ -4217,6 +4350,7 @@ impl Store {
                     ..
                 } => {
                     let path = self.namespaces[&namespace].path(key);
+                    let directory_fd = self.namespaces[&namespace].directory_fd.clone();
                     // Removal keeps a record whose write is in flight (the keep predicate),
                     // so the record is still in the tree when its completion arrives.
                     let node = self
@@ -4243,8 +4377,9 @@ impl Store {
                             .or_default();
                         action.0 += 1;
                         action.1 += completion.bytes;
-                        if let Some(path) = path {
-                            node.location.disk = Some(Arc::new(DiskExtent::new(path)));
+                        if let Some((path, directory)) = path.zip(directory_fd) {
+                            node.location.disk =
+                                Some(Arc::new(DiskExtent::new_pinned(path, directory)));
                         }
                         node.location.retry = Instant::now();
                     } else {
@@ -5452,10 +5587,32 @@ pub enum StoreCommand {
         descriptor: Descriptor,
         reply: Reply<Result<()>>,
     },
+    RegisterHolder {
+        connection: u64,
+        pid: u32,
+        process_nonce: Option<[u8; 16]>,
+        reply: Reply<Result<()>>,
+    },
+    SettlePriorHolder {
+        pid: u32,
+        process_nonce: Option<[u8; 16]>,
+        reply: Reply<Result<()>>,
+    },
     Catalog {
         descriptor: Descriptor,
         events: tokio::sync::mpsc::UnboundedSender<proto::CatalogEvent>,
         reply: Reply<Result<Vec<EntryData>>>,
+    },
+    UnwatchCatalog {
+        namespace: NamespaceId,
+    },
+    #[cfg(test)]
+    CatalogCount {
+        reply: Reply<usize>,
+    },
+    #[cfg(test)]
+    HeldForPreviousRun {
+        reply: Reply<bool>,
     },
     PutBegin {
         connection: u64,
@@ -5605,12 +5762,40 @@ impl Store {
                 let result = self.hello(connection, pid, process_nonce, descriptor);
                 let _ = reply.send(result);
             }
+            StoreCommand::RegisterHolder {
+                connection,
+                pid,
+                process_nonce,
+                reply,
+            } => {
+                let result = self.register_holder(connection, pid, process_nonce);
+                let _ = reply.send(result);
+            }
+            StoreCommand::SettlePriorHolder {
+                pid,
+                process_nonce,
+                reply,
+            } => {
+                let result = self.settle_prior_holder(pid, process_nonce);
+                let _ = reply.send(result);
+            }
             StoreCommand::Catalog {
                 descriptor,
                 events,
                 reply,
             } => {
                 let _ = reply.send(self.catalog(descriptor, events));
+            }
+            StoreCommand::UnwatchCatalog { namespace } => {
+                self.catalogs.remove(&namespace);
+            }
+            #[cfg(test)]
+            StoreCommand::CatalogCount { reply } => {
+                let _ = reply.send(self.catalogs.len());
+            }
+            #[cfg(test)]
+            StoreCommand::HeldForPreviousRun { reply } => {
+                let _ = reply.send(self.local.held_for_previous_run());
             }
             StoreCommand::PutBegin {
                 connection,
@@ -6036,7 +6221,7 @@ mod tests {
         // Opening a store with a root sets up io_uring on this thread just before the regions
         // are checked, which used to interrupt the reservation and recreate them.
         for _ in 0..30 {
-            let again = Store::open(config()).unwrap();
+            let again = reopen_store(config());
             assert_eq!(again.local.regions_generation(), generation);
             drop(again);
         }
@@ -6261,6 +6446,182 @@ mod tests {
         store.tick();
         assert!(!store.namespaces[&id].tree.contains(&key));
         assert_eq!(store.metrics.expired, [0, 2]);
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn recovered_extents_stay_in_their_scanned_directory_after_a_child_swap() {
+        let (store, base, directory) = store_with_root("recovery-child-swap", 64 * 1024);
+        let config = store.config.clone();
+        drop(store);
+        let value = descriptor();
+        let records = config.root.as_ref().unwrap().join(value.name());
+        fs::create_dir_all(&records).unwrap();
+        let key = page_key(1);
+        let mut header = crate::record::new_header(&value, key, None, [0; 16], 1).unwrap();
+        let mut bytes = vec![0; header.length(true) as usize];
+        let page_hash = flare_selene::shared::record::checksum(
+            &bytes[header.page_segment as usize..header.row_segment as usize],
+        );
+        header.row_checksum =
+            flare_selene::shared::record::checksum(&bytes[header.row_segment as usize..]);
+        bytes[..4096].copy_from_slice(&header.encode().unwrap());
+        bytes[4096..4104].copy_from_slice(&page_hash.to_le_bytes());
+        let file_name = record::file_name(&key);
+        fs::write(records.join(&file_name), bytes).unwrap();
+
+        let store = Store::open(config.clone()).unwrap();
+        let id = store.namespace_id().unwrap();
+        let extent = store.namespaces[&id].tree[&key]
+            .location
+            .disk
+            .as_ref()
+            .unwrap()
+            .clone();
+        let moved = config.root.as_ref().unwrap().join("moved-namespace");
+        fs::rename(&records, &moved).unwrap();
+        fs::create_dir(&records).unwrap();
+        fs::write(records.join(&file_name), b"decoy").unwrap();
+
+        let metadata = Header::read_metadata(extent.reader().unwrap()).unwrap();
+        assert_eq!(Header::decode(&metadata).unwrap(), header);
+        extent.retire();
+        drop(extent);
+        drop(store);
+        assert!(!moved.join(&file_name).exists());
+        assert_eq!(fs::read(records.join(&file_name)).unwrap(), b"decoy");
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn evicting_dirty_replacement_unlinks_retired_predecessor_in_scanned_directory() {
+        let (store, base, directory) = store_with_root("evict-retired-child-swap", 64 * 1024);
+        let config = store.config.clone();
+        drop(store);
+        let value = descriptor();
+        let records = config.root.as_ref().unwrap().join(value.name());
+        fs::create_dir_all(&records).unwrap();
+        let key = page_key(1);
+        let mut header = crate::record::new_header(&value, key, None, [0; 16], 1).unwrap();
+        let mut bytes = vec![0; header.length(true) as usize];
+        let page_hash = flare_selene::shared::record::checksum(
+            &bytes[header.page_segment as usize..header.row_segment as usize],
+        );
+        header.row_checksum =
+            flare_selene::shared::record::checksum(&bytes[header.row_segment as usize..]);
+        bytes[..4096].copy_from_slice(&header.encode().unwrap());
+        bytes[4096..4104].copy_from_slice(&page_hash.to_le_bytes());
+        let file_name = record::file_name(&key);
+        fs::write(records.join(&file_name), bytes).unwrap();
+
+        let mut store = Store::open(config.clone()).unwrap();
+        let id = store.namespace_id().unwrap();
+        let prior_disk = store
+            .namespaces
+            .get_mut(&id)
+            .unwrap()
+            .tree
+            .node_mut(&key)
+            .unwrap()
+            .location
+            .disk
+            .take()
+            .unwrap();
+        let now = Instant::now();
+        store.retired_records.push((
+            id,
+            key,
+            Location {
+                header,
+                memory: None,
+                disk: Some(prior_disk),
+                durable: true,
+                invalidated: false,
+                writing: false,
+                job: None,
+                retry: now,
+                admitted: now,
+                bytes: 0,
+            },
+        ));
+
+        let moved = config.root.as_ref().unwrap().join("moved-namespace");
+        fs::rename(&records, &moved).unwrap();
+        fs::create_dir(&records).unwrap();
+        fs::write(records.join(&file_name), b"decoy").unwrap();
+
+        assert_eq!(store.evict_accounted(id, key), 1);
+        assert!(!moved.join(&file_name).exists());
+        assert_eq!(fs::read(records.join(&file_name)).unwrap(), b"decoy");
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn get_metadata_must_match_the_indexed_checkpoint_header() {
+        let (store, base, directory) = store_with_root("get-header-match", 64 * 1024);
+        let config = store.config.clone();
+        drop(store);
+        let value = descriptor();
+        let records = config.root.as_ref().unwrap().join(value.name());
+        fs::create_dir_all(&records).unwrap();
+        let key = page_key(1);
+        let mut header = crate::record::new_header(&value, key, None, [0; 16], 1).unwrap();
+        let mut bytes = vec![0; header.length(true) as usize];
+        let page_hash = flare_selene::shared::record::checksum(
+            &bytes[header.page_segment as usize..header.row_segment as usize],
+        );
+        header.row_checksum =
+            flare_selene::shared::record::checksum(&bytes[header.row_segment as usize..]);
+        bytes[..4096].copy_from_slice(&header.encode().unwrap());
+        bytes[4096..4104].copy_from_slice(&page_hash.to_le_bytes());
+        fs::write(records.join(record::file_name(&key)), bytes).unwrap();
+
+        let mut store = Store::open(config).unwrap();
+        let id = store.namespace_id().unwrap();
+        let session_descriptor = store.namespaces[&id].descriptor.clone();
+        store
+            .hello(1, std::process::id(), None, session_descriptor)
+            .unwrap();
+        let (events, mut receiver) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            1,
+            GetRequest {
+                namespace: id,
+                keys: vec![key],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+            },
+            events,
+        );
+        store.dispatch();
+        let replacement =
+            crate::record::new_header(&value, page_key(2), None, [0; 16], 2).unwrap();
+        let mut metadata = replacement.encode().unwrap().to_vec();
+        metadata.extend_from_slice(&[0; 16]);
+        get_in(&mut store).records[0].meta = Some(metadata);
+        assert!(!store.send_get_meta(1, 1));
+        store.flush_outboxes();
+        let mut refused = false;
+        while let Ok(answer) = receiver.try_recv() {
+            match answer.unwrap() {
+                GetAnswer::Meta { .. } => panic!("mismatched metadata reached the client"),
+                GetAnswer::Refused(refusal) => {
+                    assert_eq!(refusal.reason, proto::Reason::Io as u8);
+                    assert!(refusal.detail.contains("header changed"));
+                    refused = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(refused);
+        assert!(get_in(&mut store).terminal);
         drop(store);
         let _ = fs::remove_dir_all(base);
         let _ = fs::remove_dir_all(directory);
@@ -8222,7 +8583,7 @@ mod tests {
         );
         assert!(store.namespaces[&id].tree[&key].location.memory.is_some());
         drop(store);
-        let store = Store::open(config.clone()).unwrap();
+        let store = reopen_store(config.clone());
         assert!(store.namespaces.values().all(|ns| !ns.tree.contains(&key)));
         assert!(
             store
@@ -8230,7 +8591,7 @@ mod tests {
                 .contains("selene_shutdown_unflushed_bytes 16384\n")
         );
         drop(store); // This instance exits without recording a shutdown.
-        let store = Store::open(config).unwrap();
+        let store = reopen_store(config);
         assert!(!store.metrics_text().contains("selene_shutdown_unflushed_"));
         drop(store);
         let _ = fs::remove_dir_all(root);
@@ -10327,6 +10688,21 @@ mod tests {
         shm: PathBuf,
     }
 
+    fn reopen_store(config: Config) -> Store {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Store::open(config.clone()) {
+                Ok(store) => return store,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("reopening store failed: {error}"),
+            }
+        }
+    }
+
     impl RootTestStore {
         fn new(label: &str, memory: usize) -> Self {
             let (store, base, shm) = store_with_root(label, memory);
@@ -10347,7 +10723,7 @@ mod tests {
             drop(store);
             configure(&mut config, &base);
             Self {
-                store: Some(Store::open(config).unwrap()),
+                store: Some(reopen_store(config)),
                 base,
                 shm,
             }
@@ -11118,7 +11494,7 @@ mod tests {
         store.store.take();
 
         // Reopening the manager recovers the unaligned v4 record at its exact logical length.
-        let reopened = Store::open(config).unwrap();
+        let reopened = reopen_store(config);
         let recovered_id = reopened.namespace_id().expect("recovered namespace");
         let recovered = &reopened.namespaces[&recovered_id].tree[&key];
         assert!(recovered.row);
@@ -12051,10 +12427,10 @@ mod tests {
             shm_lock: Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock")),
         };
 
-        let err = match Store::open_with_direct_probe(config.clone(), |dir| {
-            disk::probe_direct_io_with(dir, |path, _| {
+        let err = match Store::open_with_direct_probe(config.clone(), |dir_fd, _| {
+            disk::probe_direct_io_in_dir_with(dir_fd, |fd, name, _| {
                 assert!(
-                    path.exists(),
+                    flare_eos::dirfd_fstatat_nofollow(fd, name).is_ok(),
                     "probe file must be created before direct open"
                 );
                 Err(io::Error::from_raw_os_error(libc::EINVAL))
@@ -12086,7 +12462,7 @@ mod tests {
         let store = match Store::open(config.clone()) {
             Ok(store) => store,
             Err(err) if err.to_string().contains("refuses direct I/O (O_DIRECT)") => {
-                Store::open_with_direct_probe(config, |_| Ok(())).unwrap()
+                Store::open_with_direct_probe(config, |_, _| Ok(())).unwrap()
             }
             Err(err) => panic!("unexpected reopen error: {err}"),
         };
@@ -12129,10 +12505,317 @@ mod tests {
             shm_lock: Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock")),
         };
 
-        let store = Store::open_with_direct_probe(config, |_| {
+        let store = Store::open_with_direct_probe(config, |_, _| {
             panic!("DRAM-only store must not probe O_DIRECT");
         })
         .unwrap();
         drop(store);
+    }
+
+    #[test]
+    fn durable_records_are_isolated_by_pool_name_on_the_same_root() {
+        let (store, base, directory) = store_with_root("pool-scope-a", 64 * 1024);
+        let config_a = store.config.clone();
+        let root = config_a.root.clone().unwrap();
+        drop(store);
+
+        // Seed a valid durable record under pool A's bound root.
+        let mut desc = descriptor();
+        desc.pool_name = config_a.name.clone();
+        let records = root.join(desc.name());
+        fs::create_dir_all(&records).unwrap();
+        let key = Key {
+            consumed_tokens: 64,
+            digest: [0x2a; 16],
+        };
+        let mut header = crate::record::new_header(&desc, key, None, [0; 16], 1).unwrap();
+        let mut bytes = vec![0; header.length(true) as usize];
+        let page_hash = flare_selene::shared::record::checksum(
+            &bytes[header.page_segment as usize..header.row_segment as usize],
+        );
+        header.row_checksum =
+            flare_selene::shared::record::checksum(&bytes[header.row_segment as usize..]);
+        bytes[..4096].copy_from_slice(&header.encode().unwrap());
+        bytes[4096..4104].copy_from_slice(&page_hash.to_le_bytes());
+        fs::write(records.join(record::file_name(&key)), &bytes).unwrap();
+
+        // Reopening with the same --name recovers the record under pool A.
+        let store_a = Store::open(config_a.clone()).unwrap();
+        let id_a = store_a.namespace_id().unwrap();
+        assert_eq!(store_a.namespaces[&id_a].descriptor.pool_name, config_a.name);
+        assert_eq!(store_a.namespaces[&id_a].tree.nodes().count(), 1);
+        drop(store_a);
+
+        // Starting with a different --name on the same --root must fail closed before
+        // probing or recovering, without modifying pool A's durable files.
+        let mut config_b = config_a.clone();
+        config_b.name = format!("{}-other", config_a.name);
+        config_b.socket = base.join("other.sock");
+        let other_shm_dir =
+            Path::new(crate::local::SHM_ROOT).join(config_b.region_name().unwrap());
+        let other_shm_lock =
+            Path::new(crate::local::SHM_ROOT).join(format!("{}.lock", config_b.name));
+        let err = match Store::open_with_direct_probe(config_b.clone(), |_, _| {
+            panic!("mismatched pool name must fail before O_DIRECT probe");
+        }) {
+            Ok(_) => panic!("expected mismatched pool name to fail startup"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(msg.contains(&config_a.name) && msg.contains(&config_b.name), "{msg}");
+        let _ = fs::remove_dir_all(&other_shm_dir);
+        let _ = fs::remove_file(&other_shm_lock);
+
+        // Pool A's records remain intact and recoverable after the refused startup.
+        let store_a2 = Store::open(config_a.clone()).unwrap();
+        let id_a2 = store_a2.namespace_id().unwrap();
+        assert_eq!(store_a2.namespaces[&id_a2].tree.nodes().count(), 1);
+        drop(store_a2);
+
+        // Removing .pool-name simulates a pre-upgrade root: first open adopts it for
+        // the configured name and rejects a different name thereafter.
+        fs::remove_file(root.join(disk::POOL_NAME_FILE)).unwrap();
+        let adopted = Store::open(config_a.clone()).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join(disk::POOL_NAME_FILE)).unwrap(),
+            format!("{}\n", config_a.name)
+        );
+        assert_eq!(
+            adopted.namespaces[&adopted.namespace_id().unwrap()]
+                .tree
+                .nodes()
+                .count(),
+            1
+        );
+        drop(adopted);
+        let err = match Store::open(config_b.clone()) {
+            Ok(_) => panic!("expected mismatched pool name after adoption to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let _ = fs::remove_dir_all(&other_shm_dir);
+        let _ = fs::remove_file(&other_shm_lock);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&directory);
+        let _ = fs::remove_file(
+            Path::new(crate::local::SHM_ROOT).join(format!("{}.lock", config_a.name)),
+        );
+    }
+
+    #[test]
+    fn failed_hello_leaves_no_orphaned_namespace_or_directory() {
+        let name = format!("selene-hello-refuse-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("{name}-root"));
+        let _ = fs::remove_dir_all(&root);
+        let mut config = Config::default();
+        config.name = name.clone();
+        config.root = Some(root.clone());
+        config.memory = 64 << 20;
+        config.nvme = 64 << 20;
+        config.staging = 8 << 20;
+        let shm_lock = Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock"));
+        let mut store = Store::open_with_direct_probe(config, |_, _| Ok(())).unwrap();
+        let shm_dir = store.local.directory().to_path_buf();
+        assert_eq!(store.namespaces.len(), 0);
+
+        // Obstruct holders.tmp so Local::accept fails during hello on a brand-new namespace.
+        let holders_tmp = shm_dir.join("holders.tmp");
+        fs::create_dir(&holders_tmp).unwrap();
+        let mut desc = descriptor();
+        desc.identity = [0xab; 32];
+        desc.pool_name = name.clone();
+        assert!(store.hello(1, std::process::id(), None, desc.clone()).is_err());
+        assert_eq!(store.namespaces.len(), 0, "failed hello must not register namespace");
+        assert!(
+            !root.join(desc.name()).exists(),
+            "failed hello must not create namespace directory on disk"
+        );
+        fs::remove_dir(&holders_tmp).unwrap();
+
+        // Once writable, hello succeeds and registers the namespace cleanly.
+        store.hello(1, std::process::id(), None, desc.clone()).unwrap();
+        assert_eq!(store.namespaces.len(), 1);
+        assert!(root.join(desc.name()).is_dir());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&shm_dir);
+        let _ = fs::remove_file(&shm_lock);
+    }
+
+    #[test]
+    fn failed_hello_namespace_creation_preserves_prior_hold() {
+        let name = format!("selene-hello-prior-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("{name}-root"));
+        let _ = fs::remove_dir_all(&root);
+        let mut config = Config::default();
+        config.name = name.clone();
+        config.root = Some(root.clone());
+        config.memory = 64 << 20;
+        config.nvme = 64 << 20;
+        config.staging = 8 << 20;
+        let shm_lock = Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock"));
+
+        // First run: record current PID as a live holder, then simulate manager restart.
+        let mut first = Store::open_with_direct_probe(config.clone(), |_, _| Ok(())).unwrap();
+        let shm_dir = first.local.directory().to_path_buf();
+        let mut first_desc = descriptor();
+        first_desc.pool_name = name.clone();
+        first.hello(1, std::process::id(), None, first_desc).unwrap();
+        drop(first);
+
+        // Second run: prior hold for current PID is active.
+        let mut second = Store::open_with_direct_probe(config, |_, _| Ok(())).unwrap();
+        assert!(
+            second.local.held_for_previous_run(),
+            "restarted store must hold regions for prior visible PID"
+        );
+
+        // Obstruct a brand-new namespace's directory with a regular file so namespace creation
+        // fails AFTER holders persistence succeeds.
+        let mut new_desc = descriptor();
+        new_desc.identity = [0xcd; 32];
+        new_desc.pool_name = name.clone();
+        let blocked = root.join(new_desc.name());
+        fs::write(&blocked, b"blocker-file").unwrap();
+
+        assert!(second.hello(1, std::process::id(), None, new_desc.clone()).is_err());
+        assert!(
+            !second.namespaces.contains_key(&new_desc.namespace_id()),
+            "failed hello must not register namespace"
+        );
+        assert!(
+            second.local.held_for_previous_run(),
+            "failed hello must NOT release prior-run hold"
+        );
+        let holders_text = fs::read_to_string(shm_dir.join("holders")).unwrap();
+        assert!(
+            holders_text.lines().any(|l| l.starts_with(&format!("{} ", std::process::id()))),
+            "on-disk holders file must still contain prior visible PID after failure, got:\n{holders_text}"
+        );
+        assert!(second.session(1).is_none());
+
+        // Also test holders persistence failure AFTER namespace preparation succeeds on a fresh
+        // namespace while the prior hold is active: directory must be cleaned up, namespace not
+        // registered, session not registered, and prior hold + holders file preserved intact.
+        let mut persist_desc = descriptor();
+        persist_desc.identity = [0xef; 32];
+        persist_desc.pool_name = name.clone();
+        let holders_before = fs::read_to_string(shm_dir.join("holders")).unwrap();
+        let holders_tmp = shm_dir.join("holders.tmp");
+        fs::create_dir(&holders_tmp).unwrap();
+        assert!(second.hello(2, std::process::id(), None, persist_desc.clone()).is_err());
+        fs::remove_dir(&holders_tmp).unwrap();
+        assert!(
+            !root.join(persist_desc.name()).exists(),
+            "failed holders persistence must remove newly created namespace directory"
+        );
+        assert!(!second.namespaces.contains_key(&persist_desc.namespace_id()));
+        assert!(second.session(2).is_none());
+        assert!(second.local.held_for_previous_run());
+        assert_eq!(fs::read_to_string(shm_dir.join("holders")).unwrap(), holders_before);
+
+        drop(second);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&shm_dir);
+        let _ = fs::remove_file(&shm_lock);
+    }
+
+    #[test]
+    fn store_open_rejects_root_swap_during_final_pool_name_bind() {
+        let base = std::env::temp_dir().join(format!(
+            "selene-store-final-bind-swap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let root_link = base.join("root-link");
+        std::os::unix::fs::symlink(&dir_a, &root_link).unwrap();
+
+        let name = format!("swap-final-bind-{}", std::process::id());
+        let mut config = Config::new(root_link.clone(), base.join("manager.sock"), 64 << 20, 64 << 20);
+        config.name = name.clone();
+        config.staging = 8 << 20;
+        let shm_dir = Path::new(crate::local::SHM_ROOT).join(config.region_name().unwrap());
+        let shm_lock = Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock"));
+
+        let dir_b_swap = dir_b.clone();
+        let err = match Store::open_with_hooks(
+            config,
+            |_, _| Ok(()),
+            move |root| {
+                fs::remove_file(root).unwrap();
+                std::os::unix::fs::symlink(&dir_b_swap, root).unwrap();
+            },
+        ) {
+            Ok(_) => panic!("Store::open must fail when root pathname swaps during final bind"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("changed while opening store"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            dir_a.join(".pool-name").exists(),
+            "pinned bind targeted dir_a"
+        );
+        assert!(
+            !dir_b.join(".pool-name").exists(),
+            "swapped target dir_b must remain untouched"
+        );
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&shm_dir);
+        let _ = fs::remove_file(&shm_lock);
+    }
+
+    #[test]
+    fn failed_startup_after_probe_leaves_legacy_root_unbound() {
+        let name = format!("selene-defer-bind-{}", std::process::id());
+        let root = std::env::temp_dir().join(format!("{name}-root"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut config = Config::default();
+        config.name = name.clone();
+        config.root = Some(root.clone());
+        config.memory = 64 << 20;
+        config.nvme = 64 << 20;
+        config.staging = 8 << 20;
+        let shm_dir = Path::new(crate::local::SHM_ROOT).join(config.region_name().unwrap());
+        let shm_lock = Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock"));
+        let _ = fs::remove_dir_all(&shm_dir);
+        let _ = fs::remove_file(&shm_lock);
+
+        // Obstruct the `holders` path in /dev/shm with a directory so Local::open fails
+        // AFTER root lock, pool-name check, O_DIRECT probe, and recovery have run.
+        fs::create_dir_all(shm_dir.join("holders")).unwrap();
+        let err = match Store::open_with_direct_probe(config.clone(), |_, _| Ok(())) {
+            Ok(_) => panic!("expected Local::open to fail on directory holders"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("open shared memory"),
+            "unexpected startup error: {err}"
+        );
+        assert!(
+            !root.join(disk::POOL_NAME_FILE).exists(),
+            "failed startup before Local::open completes must NOT stamp .pool-name"
+        );
+
+        // Once the obstruction is cleared, startup succeeds and binds .pool-name.
+        fs::remove_dir_all(&shm_dir).unwrap();
+        let store = Store::open_with_direct_probe(config, |_, _| Ok(())).unwrap();
+        assert!(root.join(disk::POOL_NAME_FILE).is_file());
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&shm_dir);
+        let _ = fs::remove_file(&shm_lock);
     }
 }

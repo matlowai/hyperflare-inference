@@ -13,7 +13,7 @@ import torch.multiprocessing as mp
 
 
 def _rank(rank, rendezvous):
-    from b12x.sequence._shared.disk_table import _tensor_from_pointer
+    from ignition.preparation.persistent import tensor_from_pointer
     from ignition.preparation.module_images import ModuleImages
     from ignition.preparation.core_storage import CoreStorage
 
@@ -42,8 +42,8 @@ def _rank(rank, rendezvous):
                 assert images.allocations[address] == (nbytes, "device")
 
         def remote(address, count):
-            return _tensor_from_pointer(address, shape=(count,), dtype=torch.uint8,
-                                        device=torch.device("cuda", rank), nbytes=count)
+            return tensor_from_pointer(address, shape=(count,), dtype=torch.uint8,
+                                       device=torch.device("cuda", rank), nbytes=count)
 
         assert (remote(imported, size).clone() == 12 - rank).all().item()
         assert (remote(addresses[1 - rank], 3 * size).clone() == 22 - rank).all().item()

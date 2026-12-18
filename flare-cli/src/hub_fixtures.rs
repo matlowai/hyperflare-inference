@@ -207,7 +207,7 @@ pub(crate) fn fixture(companions: &[&str]) -> Vec<u8> {
 #[cfg(unix)]
 #[test]
 fn cli_download_with_rank_preserves_default_ref() {
-    use flare_helios::core::{cache, derivation, reader};
+    use flare_helios::core::{cache, reader};
 
     let temp = tempfile::tempdir().unwrap();
     let (core_dir, _profile_path, publisher, commit) = signed_payload_fixture(temp.path());
@@ -223,7 +223,7 @@ fn cli_download_with_rank_preserves_default_ref() {
     .unwrap();
     let full_staging = store.stage_named("owner_2Foffline", "gb10-tp1-full").unwrap();
     let full_plan = store
-        .plan_acquisition(full_source, &derivation::Limits::default())
+        .plan_acquisition(full_source)
         .unwrap();
     let full_entry = store.install_planned_named(full_plan, full_staging).unwrap();
     store.publish_entry(&full_entry).unwrap();
@@ -240,7 +240,7 @@ fn cli_download_with_rank_preserves_default_ref() {
         .stage_named("owner_2Foffline", "gb10-tp1-rank0-fixture")
         .unwrap();
     let rank0_plan = store
-        .plan_acquisition(rank0_source, &derivation::Limits::default())
+        .plan_acquisition(rank0_source)
         .unwrap();
     let rank0_entry = store
         .install_planned_named(rank0_plan, rank0_staging)

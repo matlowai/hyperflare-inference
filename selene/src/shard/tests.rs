@@ -148,6 +148,7 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                shard_packed: crate::shared::packed::ShardPacked::default(),
                 started: Instant::now(),
             },
         );
@@ -156,6 +157,7 @@ use std::net::TcpListener;
             JobId(3),
             1,
             Err(invalid("no space")),
+            Default::default(),
             Duration::ZERO,
         );
         match events(&mut transport, 1).as_slice() {
@@ -185,10 +187,11 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                shard_packed: crate::shared::packed::ShardPacked::default(),
                 started: Instant::now(),
             },
         );
-        transport.record(Kind::Stored, JobId(4), 1, Ok(8192), Duration::ZERO);
+        transport.record(Kind::Stored, JobId(4), 1, Ok(8192), Default::default(), Duration::ZERO);
         let (tag, payload) = reply(&mut peer);
         let mut reader = Reader(&payload);
         let internal = reader.u64().unwrap();
@@ -224,10 +227,11 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                shard_packed: crate::shared::packed::ShardPacked::default(),
                 started: Instant::now(),
             },
         );
-        transport.record(Kind::Stored, JobId(6), 1, Ok(8192), Duration::ZERO);
+        transport.record(Kind::Stored, JobId(6), 1, Ok(8192), Default::default(), Duration::ZERO);
         let (tag, payload) = reply(&mut peer);
         let mut reader = Reader(&payload);
         let internal = reader.u64().unwrap();
@@ -266,6 +270,7 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                shard_packed: crate::shared::packed::ShardPacked::default(),
                 started: Instant::now(),
             },
         );
@@ -274,6 +279,7 @@ use std::net::TcpListener;
             JobId(7),
             1,
             Err(invalid("disk full")),
+            Default::default(),
             Duration::ZERO,
         );
         assert!(matches!(
@@ -485,6 +491,7 @@ use std::net::TcpListener;
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                shard_packed: crate::shared::packed::ShardPacked::default(),
                 started: Instant::now() - JOB_TIMEOUT - Duration::from_secs(1),
             },
         );
@@ -718,6 +725,7 @@ fn record_read_failure_survives_rank_events_and_aggregation() {
             max_active: Duration::ZERO,
             saw_excluded_wait: false,
             header: None,
+            shard_packed: crate::shared::packed::ShardPacked::default(),
             started: Instant::now(),
         },
     );
@@ -751,6 +759,7 @@ fn space_pressure_survives_rank_events_and_aggregation() {
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                shard_packed: crate::shared::packed::ShardPacked::default(),
                 started: Instant::now(),
             },
         );
@@ -850,9 +859,23 @@ fn agree_prunes_page_only_leaves_after_row_intersection() {
         },
     ];
     let mut peer = HashMap::new();
-    peer.insert(k1, (shape(&h1).unwrap(), true));
+    peer.insert(
+        k1,
+        PeerSummary {
+            shape: shape(&h1).unwrap(),
+            row: true,
+            packed: crate::shared::packed::ShardPacked::default(),
+        },
+    );
     // Peer lacks k2's row: intersecting drops k2's row, leaving k2 as a page-only leaf.
-    peer.insert(k2, (shape(&h2).unwrap(), false));
+    peer.insert(
+        k2,
+        PeerSummary {
+            shape: shape(&h2).unwrap(),
+            row: false,
+            packed: crate::shared::packed::ShardPacked::default(),
+        },
+    );
     let agreed = agree(&scanned, &[peer]).unwrap();
     assert_eq!(agreed.get(&k1), Some(&true));
     assert!(!agreed.contains_key(&k2), "page-only leaf must be pruned");
@@ -870,6 +893,7 @@ fn insert_pending_store(
             kind: Kind::Stored,
             results: vec![Some(rank0), None],
             invalidated: false,
+            shard_packed: crate::shared::packed::ShardPacked::default(),
             path: Some(path),
             cleanup: None,
             max_active: Duration::ZERO,
@@ -997,6 +1021,7 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
                 max_active: Duration::ZERO,
                 saw_excluded_wait: false,
                 header: None,
+                shard_packed: crate::shared::packed::ShardPacked::default(),
                 started: Instant::now() - elapsed,
             },
         );
@@ -1006,7 +1031,14 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
     // waits 140 ms at CopyEngineGate (150 ms wall, 10 ms active). Collective excluded_wait must
     // preserve rank 0's gate wait instead of collapsing to zero.
     insert_pending_fetch(&mut transport, JobId(101), Duration::from_millis(10));
-    transport.record(Kind::Fetched, JobId(101), 1, Ok(4096), Duration::ZERO);
+    transport.record(
+        Kind::Fetched,
+        JobId(101),
+        1,
+        Ok(4096),
+        Default::default(),
+        Duration::ZERO,
+    );
     transport
         .pending
         .get_mut(&(Kind::Fetched, JobId(101)))
@@ -1017,6 +1049,7 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
         JobId(101),
         0,
         Ok(4096),
+        Default::default(),
         Duration::from_millis(140),
     );
     match transport.events.pop() {
@@ -1037,13 +1070,27 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
     // Case 2: Rank 1 finishes fast (10 ms wall, 0 ms wait) while rank 0 has a slow disk
     // (150 ms wall, 0 ms wait). No rank waited at a gate, so collective excluded_wait is zero.
     insert_pending_fetch(&mut transport, JobId(102), Duration::from_millis(10));
-    transport.record(Kind::Fetched, JobId(102), 1, Ok(4096), Duration::ZERO);
+    transport.record(
+        Kind::Fetched,
+        JobId(102),
+        1,
+        Ok(4096),
+        Default::default(),
+        Duration::ZERO,
+    );
     transport
         .pending
         .get_mut(&(Kind::Fetched, JobId(102)))
         .unwrap()
         .started -= Duration::from_millis(140);
-    transport.record(Kind::Fetched, JobId(102), 0, Ok(4096), Duration::ZERO);
+    transport.record(
+        Kind::Fetched,
+        JobId(102),
+        0,
+        Ok(4096),
+        Default::default(),
+        Duration::ZERO,
+    );
     assert!(matches!(
         transport.events.pop(),
         Some(TransportEvent::Fetched {
@@ -1062,6 +1109,7 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
         JobId(103),
         1,
         Ok(4096),
+        Default::default(),
         Duration::from_millis(50),
     );
     transport
@@ -1069,7 +1117,14 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
         .get_mut(&(Kind::Fetched, JobId(103)))
         .unwrap()
         .started -= Duration::from_millis(90);
-    transport.record(Kind::Fetched, JobId(103), 0, Ok(4096), Duration::ZERO);
+    transport.record(
+        Kind::Fetched,
+        JobId(103),
+        0,
+        Ok(4096),
+        Default::default(),
+        Duration::ZERO,
+    );
     match transport.events.pop() {
         Some(TransportEvent::Fetched {
             id: JobId(103),
@@ -1086,4 +1141,181 @@ fn sharded_fetch_excluded_wait_tracks_slowest_active_rank() {
 
     drop(peer);
     let _ = transport.close();
+}
+
+#[test]
+fn shard_packed_propagates_across_summary_agreement_and_live_store_events() {
+    use crate::shared::{
+        packed::crc32,
+        wire::{
+            PackedOffer, PackedUnit,
+            packed_unit::{Kind as UnitKind, Representation},
+        },
+    };
+    let page_profile = [0xA1; 32];
+    let row_profile = [0xB2; 32];
+    let identity = [1u8; 32];
+    let fingerprint = [2u8; 16];
+    let g = vec![geometry(64, &[("kv", 4096)], 4096)];
+    let k = key(64, 9);
+    let raw_h = Header::new(
+        &g,
+        identity,
+        fingerprint,
+        k,
+        None,
+        [4; 16],
+        1,
+        SystemTime::now(),
+    )
+    .unwrap();
+    let peer_offer = PackedOffer {
+        first_page: 0,
+        units: vec![
+            PackedUnit {
+                kind: UnitKind::Page as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: page_profile.to_vec(),
+                original_length: 4096,
+                stored_length: 6,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"page-p"),
+                original_crc: 1,
+                raw_xxh3: 0,
+            },
+            PackedUnit {
+                kind: UnitKind::Row as i32,
+                logical_index: 0,
+                stored_rank: 0,
+                representation: Representation::Packet as i32,
+                profile: row_profile.to_vec(),
+                original_length: 4096,
+                stored_length: 5,
+                replicas: Vec::new(),
+                stored_crc: crc32(b"row-p"),
+                original_crc: 2,
+                raw_xxh3: 0,
+            },
+        ],
+    };
+    let peer_h = raw_h.clone().with_packed(peer_offer).unwrap();
+
+    // 1. Startup summary agreement merges peer's v4 profiles onto rank 0's raw v3 record.
+    let dir = std::env::temp_dir().join(format!(
+        "selene-shard-packed-prop-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let r0_scan = Scanned {
+        path: dir.join(record::file_name(&k)),
+        header: raw_h.clone(),
+        row: true,
+        bytes: raw_h.length(true),
+        modified: SystemTime::now(),
+    };
+    let r1_scan = Scanned {
+        path: dir.join(record::file_name(&k)),
+        header: peer_h.clone(),
+        row: true,
+        bytes: peer_h.length(true),
+        modified: SystemTime::now(),
+    };
+    let wire = summary(&[r1_scan]).unwrap();
+    let decoded_peer = decode_summary(&wire[5..]).unwrap();
+    let (agreed, shard_packed) = agree_with_packed(&[r0_scan.clone()], &[decoded_peer]).unwrap();
+    assert_eq!(agreed.get(&k), Some(&true));
+    let sp = shard_packed.get(&k).expect("peer v4 format must propagate");
+    assert!(sp.packed);
+    assert_eq!(sp.page_profiles, vec![page_profile]);
+    assert_eq!(sp.row_profiles, vec![row_profile]);
+
+    // 2. Live Sharded transport merges peer's packed Stored event when rank 0 wrote raw v3.
+    let (zero_stream, peer_stream) = connected();
+    let local_link = Link::new(zero_stream).unwrap();
+    let mut peer_link = Link::new(peer_stream).unwrap();
+    let mut sharded = Sharded::new(staged(), vec![local_link]).unwrap();
+    insert_pending_store(
+        &mut sharded,
+        JobId(77),
+        Ok(raw_h.length(true)),
+        dir.join(record::file_name(&k)),
+    );
+    peer_link
+        .send(&encode_event_full(
+            Kind::Stored,
+            JobId(77),
+            &Ok(peer_h.length(true)),
+            Duration::ZERO,
+            Some(sp),
+        ))
+        .unwrap();
+    let mut events = Vec::new();
+    for _ in 0..100 {
+        sharded.poll(&mut events).unwrap();
+        if !events.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(
+        events.as_slice(),
+        [TransportEvent::Stored { id: JobId(77), result: Ok(_), .. }]
+    ));
+    let taken = sharded
+        .take_shard_packed(JobId(77))
+        .expect("live peer packed summary must be available on Stored completion");
+    assert_eq!(taken, *sp);
+    drop(peer_link);
+    let _ = sharded.close();
+
+    // 3. DiskStore announces merged ShardPacked (both live and after RowDropped), even when
+    //    rank zero's local header is raw v3.
+    let lock = crate::testing::directory_lock(&dir).unwrap();
+    let transport = Box::new(staged());
+    let mut store = crate::disk_store::DiskStore::new(
+        lock,
+        identity,
+        fingerprint,
+        1 << 20,
+        g,
+        vec![r0_scan],
+        transport,
+    )
+    .unwrap();
+    store.set_shard_packed(shard_packed);
+    let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    let announcer = crate::pool::Announcer::new(wake);
+    store.announce_records(announcer.clone());
+    assert!(crate::store::TierStore::record_is_packed(&store, k));
+    let entry = store.announced_entry(&k).expect("announced entry");
+    assert!(entry.packed);
+    assert_eq!(
+        entry.required_profiles,
+        vec![page_profile.to_vec(), row_profile.to_vec()]
+    );
+    let snap = announcer.snapshot();
+    assert_eq!(snap.entries.len(), 1);
+    assert!(snap.entries[0].packed);
+    assert_eq!(
+        snap.entries[0].required_profiles,
+        vec![page_profile.to_vec(), row_profile.to_vec()]
+    );
+    // Dropping the row narrows required_profiles to page_profiles while keeping packed = true.
+    store.index_mut().drop_row(&k);
+    store.flush_announcements();
+    let after_drop = store.announced_entry(&k).expect("page-only announced entry");
+    assert!(after_drop.packed);
+    assert_eq!(after_drop.required_profiles, vec![page_profile.to_vec()]);
+    let snap_after = announcer.snapshot();
+    assert_eq!(snap_after.entries.len(), 1);
+    assert!(snap_after.entries[0].packed);
+    assert_eq!(
+        snap_after.entries[0].required_profiles,
+        vec![page_profile.to_vec()]
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

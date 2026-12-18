@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #include <immintrin.h>
 #define KV_X86_AVX2 1
 #define KV_AVX2_FMA __attribute__((target("avx2,fma,bmi2,lzcnt")))
@@ -847,9 +847,16 @@ KV_AVX2_FMA static void shuffle_bytes_2_avx2(B *dst, const B *src, size_t elems,
 }
 
 static inline bool has_avx2_fma() {
-    static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
-                                  __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt");
-    return supported;
+    static int cached = 0;
+    int state = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (state == 0) {
+        state = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+                 __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("lzcnt"))
+                    ? 2
+                    : 1;
+        __atomic_store_n(&cached, state, __ATOMIC_RELAXED);
+    }
+    return state == 2;
 }
 
 #elif defined(KV_ARM_NEON)

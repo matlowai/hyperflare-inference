@@ -246,6 +246,15 @@ pub fn total_host_memory() -> Option<u64> {
     Some(status.ullTotalPhys)
 }
 
+/// CPU capacity affinity narrowing is implemented for asymmetric Linux topologies.
+pub fn prefer_high_capacity_cpus() {}
+
+/// Single-core worker pinning is implemented for Linux topologies.
+pub fn pin_current_thread(_slot: usize) {}
+
+/// Restoring the process-initial CPU affinity mask is implemented for Linux topologies.
+pub fn unpin_current_thread() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

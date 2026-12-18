@@ -66,45 +66,70 @@ fn ranges(
         .collect())
 }
 
-/// Query host-NUMA VMM allocation properties and granularity for `device`.
-/// Returns `Ok(None)` when the driver reports `HOST_NUMA_VMM == 0`.
+/// Query host-backed CUDA VMM allocation properties and granularity for `device`.
+/// Prefers `CU_MEM_LOCATION_TYPE_HOST_NUMA` (`kind = 3`) when `HOST_NUMA_VMM == 1`, and
+/// falls back to `CU_MEM_LOCATION_TYPE_HOST` (`kind = 2`, `device = 0`) when the driver
+/// supports generic host-backed VMM without NUMA location attributes (for example Windows
+/// WDDM or older drivers). Returns `Ok(None)` when neither host VMM location is supported.
 ///
 /// # Safety
 /// `driver` must be initialized and `device` must be a valid CUDA device ordinal.
-pub unsafe fn host_numa_properties(
+pub unsafe fn host_vmm_properties(
     driver: &super::driver::Driver,
     device: i32,
 ) -> Result<Option<(super::AllocationProperties, usize)>> {
     use super::driver;
     unsafe {
         let mut supported = 0;
-        driver.check(
-            "cuDeviceGetAttribute(HOST_NUMA_VMM)",
-            (driver.device_attribute)(&mut supported, driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM, device),
-        )?;
-        if supported == 0 {
-            return Ok(None);
+        let numa_attr_ok = (driver.device_attribute)(
+            &mut supported,
+            driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_VMM,
+            device,
+        ) == 0;
+        if numa_attr_ok && supported != 0 {
+            let mut numa = 0;
+            driver.check(
+                "cuDeviceGetAttribute(HOST_NUMA_ID)",
+                (driver.device_attribute)(
+                    &mut numa,
+                    driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID,
+                    device,
+                ),
+            )?;
+            let properties = super::AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: super::Location {
+                    kind: 3,
+                    device: numa.max(0),
+                },
+                windows: std::ptr::null_mut(),
+                flags: [0; 8],
+            };
+            let mut granularity = 0;
+            driver.check(
+                "cuMemGetAllocationGranularity(host_numa)",
+                (driver.granularity)(&mut granularity, &properties, 0),
+            )?;
+            if !granularity.is_power_of_two() {
+                return Err(invalid(format!(
+                    "invalid host allocation granularity {granularity:#x}"
+                )));
+            }
+            return Ok(Some((properties, granularity)));
         }
-        let mut numa = 0;
-        driver.check(
-            "cuDeviceGetAttribute(HOST_NUMA_ID)",
-            (driver.device_attribute)(&mut numa, driver::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device),
-        )?;
+        // Fall back to generic CU_MEM_LOCATION_TYPE_HOST (kind = 2, device = 0).
         let properties = super::AllocationProperties {
             kind: 1,
             handles: 0,
-            location: super::Location {
-                kind: 3,
-                device: numa.max(0),
-            },
+            location: super::Location { kind: 2, device: 0 },
             windows: std::ptr::null_mut(),
             flags: [0; 8],
         };
         let mut granularity = 0;
-        driver.check(
-            "cuMemGetAllocationGranularity(host)",
-            (driver.granularity)(&mut granularity, &properties, 0),
-        )?;
+        if (driver.granularity)(&mut granularity, &properties, 0) != 0 {
+            return Ok(None);
+        }
         if !granularity.is_power_of_two() {
             return Err(invalid(format!(
                 "invalid host allocation granularity {granularity:#x}"
@@ -115,7 +140,11 @@ pub unsafe fn host_numa_properties(
 }
 
 impl super::NativeResources {
-    pub(super) unsafe fn allocate_host(&mut self, core: &super::Core) -> Result<()> {
+    pub(super) unsafe fn allocate_host(
+        &mut self,
+        core: &super::Core,
+        phase: &crate::startup::Phase,
+    ) -> Result<()> {
         use super::driver::Access;
         use super::{Location, Memory};
 
@@ -129,7 +158,7 @@ impl super::NativeResources {
         let driver = &self.driver;
         unsafe {
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
-            let (properties, granularity) = host_numa_properties(driver, self.device)?
+            let (properties, granularity) = host_vmm_properties(driver, self.device)?
                 .ok_or_else(|| invalid("mapped core storage requires host-backed CUDA VMM"))?;
             let ranges = ranges(
                 core
@@ -157,6 +186,7 @@ impl super::NativeResources {
             ];
             let bits = super::address_space::virtual_address_bits(self.device);
             for (address, bytes) in ranges {
+                phase.check_cancelled()?;
                 super::address_space::check_fits("host reservation", address, bytes as u64, bits)
                     .map_err(|error| invalid(format!("{error}; re-export the core for this GPU")))?;
                 let mut pointer = 0;
