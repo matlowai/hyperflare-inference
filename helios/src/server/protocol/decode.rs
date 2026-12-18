@@ -789,6 +789,67 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             .ok_or("kvlink_gamma must be a finite float in [0.0, 1.0]")?;
         options.kvlink_gamma = Some(g as f32);
     }
+    if present(body, "kvlink_gamma_gdn") || present(body, "gdn_damping_gamma") {
+        let key = if present(body, "kvlink_gamma_gdn") {
+            "kvlink_gamma_gdn"
+        } else {
+            "gdn_damping_gamma"
+        };
+        let g = body[key]
+            .as_f64()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .ok_or("kvlink_gamma_gdn (gdn_damping_gamma) must be a finite float in [0.0, 1.0]")?;
+        options.kvlink_gamma_gdn = Some(g as f32);
+    }
+    if present(body, "kvlink_keystone_balance") || present(body, "keystone_balance") {
+        let key = if present(body, "kvlink_keystone_balance") {
+            "kvlink_keystone_balance"
+        } else {
+            "keystone_balance"
+        };
+        let b = body[key]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .ok_or("kvlink_keystone_balance must be a finite float >= 1.0")?;
+        options.kvlink_keystone_balance = Some(b as f32);
+    }
+    if present(body, "kvlink_keystone_anchor_brick") || present(body, "keystone_anchor_brick") {
+        let key = if present(body, "kvlink_keystone_anchor_brick") {
+            "kvlink_keystone_anchor_brick"
+        } else {
+            "keystone_anchor_brick"
+        };
+        let anchor = field(body, key)?;
+        if anchor.trim().is_empty() {
+            return Err("kvlink_keystone_anchor_brick must be a nonempty string".into());
+        }
+        options.kvlink_keystone_anchor_brick = Some(anchor.to_owned());
+    }
+    if present(body, "kvlink_keystone_v_scale_k") || present(body, "keystone_v_scale_k") {
+        let key = if present(body, "kvlink_keystone_v_scale_k") {
+            "kvlink_keystone_v_scale_k"
+        } else {
+            "keystone_v_scale_k"
+        };
+        let v = body[key]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .ok_or("kvlink_keystone_v_scale_k must be a finite float >= 1.0")?;
+        options.kvlink_keystone_v_scale_k = Some(v as f32);
+    }
+    if present(body, "kvlink_lightning_5m") || present(body, "lightning_5m") {
+        let key = if present(body, "kvlink_lightning_5m") {
+            "kvlink_lightning_5m"
+        } else {
+            "lightning_5m"
+        };
+        let cfg: crate::kvlink::Lightning5MConfig = serde_json::from_value(body[key].clone())
+            .map_err(|e| format!("invalid {key} configuration: {e}"))?;
+        cfg.validate()?;
+        if cfg.is_active() {
+            options.kvlink_lightning_5m = Some(cfg);
+        }
+    }
     if options.kvlink_compose_mode.is_some() || options.kvlink_gamma.is_some() {
         let mode_str = options
             .kvlink_compose_mode

@@ -12,6 +12,7 @@ pub mod io_backend;
 mod kani_proofs;
 #[cfg(test)]
 mod lifecycle_tests;
+pub mod lightning_lookahead;
 pub mod ring;
 pub mod scheduler;
 #[cfg(feature = "runtime-core")]

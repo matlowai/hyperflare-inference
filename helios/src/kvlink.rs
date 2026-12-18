@@ -11,7 +11,10 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::{CStr, c_void},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,6 +23,7 @@ use blake2::{
     digest::consts::{U16, U32},
 };
 use flare_selene::{CacheGeometry, CheckpointId, PageId, StateSlotId};
+use rayon::prelude::*;
 
 use crate::{
     AdmissionError, Error, ExecutionError, Result,
@@ -40,7 +44,30 @@ pub use kvb3::*;
 /// - `kvb2_batch_copy_shift_selector_bf16`
 /// - `kvb2_batch_compose_gdn_state`
 /// - `kvb2_batch_stitch_local_rings`
+/// - `kvb2_batch_gdn_ortho_gram`
+/// - `kvb2_batch_gdn_ortho_solve`
+/// - `kvb2_batch_gdn_ortho_apply`
+/// - `keystone_flash_3way_autoboost_kernel`
+/// - `keystone_flash_3way_autoboost_bf16_kernel`
 pub const KVB2_FP8_MROPE_SHIFT_CUBIN: &[u8] = include_bytes!("kvlink/kvb2_fp8_mrope_shift.cubin");
+
+/// Default mount-boundary GDN recurrent state damping factor `gamma_gdn` (`1.0` = exact
+/// bit-identical bypass; production opt-in `0.50` for split-brick/coding bleed cure; `0.0` for
+/// Exp X7 pure-QSA verbatim mode). Applied ONCE at mount boundary to carried `S_0`, NEVER
+/// per-token pre-`RMSNormGated` (A7b Table 42).
+pub const DEFAULT_GDN_DAMPING_GAMMA: f32 = 1.0;
+
+/// Validates an optional mount-boundary GDN damping scalar `gamma_gdn` (`[0.0, 1.0]`, default `1.0`).
+pub fn validate_gamma_gdn(gamma_gdn: Option<f32>) -> Result<f32> {
+    let g = gamma_gdn.unwrap_or(DEFAULT_GDN_DAMPING_GAMMA);
+    if !g.is_finite() || !(0.0..=1.0).contains(&g) {
+        return Err(format!(
+            "gamma_gdn (gdn_damping_gamma) must be a finite float in [0.0, 1.0], got {g}"
+        )
+        .into());
+    }
+    Ok(if g == 0.0 { 0.0 } else { g })
+}
 
 /// Default reusable GPU descriptor staging buffer size (1 MiB, allocated lazily once).
 pub const KVLINK_STAGING_MIN_BYTES: usize = 1 << 20;
@@ -137,6 +164,14 @@ pub enum ComposeMode {
     /// Normalized convex blend (`mode = 2`, default `gamma = 0.65`):
     /// `dst = renorm_scale * (g * src_a + (1 - g) * src_b)`.
     DecayBlend { gamma: f32 },
+    /// `S_warm`-centered per-head sequential Modified Gram-Schmidt orthogonalization over
+    /// `ΔS_i = S_i - S_warm`, followed by per-head Frobenius norm matching to
+    /// `mean_i ||ΔS_i||_F` (`mode = 3`).
+    JepaGdnOrthoNorm,
+    /// `S_warm`-centered order-invariant per-head Löwdin symmetric orthogonalization (`C^{+/2}`)
+    /// over `ΔS_i = S_i - S_warm`, followed by per-head Frobenius norm matching to
+    /// `mean_i ||ΔS_i||_F` (`mode = 4`).
+    JepaGdnOrthoSymNorm,
 }
 
 impl Default for ComposeMode {
@@ -162,8 +197,10 @@ impl ComposeMode {
                 }
                 Ok(Self::DecayBlend { gamma: g })
             }
+            "jepa_gdn_ortho_norm" => Ok(Self::JepaGdnOrthoNorm),
+            "jepa_gdn_ortho_sym_norm" => Ok(Self::JepaGdnOrthoSymNorm),
             _ => Err(format!(
-                "compose_mode must be \"decay_blend\", \"naive_zero\", or \"naive_last\" (got {mode:?})"
+                "compose_mode must be \"decay_blend\", \"naive_zero\", \"naive_last\", \"jepa_gdn_ortho_norm\", or \"jepa_gdn_ortho_sym_norm\" (got {mode:?})"
             )
             .into()),
         }
@@ -174,15 +211,1629 @@ impl ComposeMode {
             Self::NaiveZero => 0,
             Self::NaiveLast => 1,
             Self::DecayBlend { .. } => 2,
+            Self::JepaGdnOrthoNorm => 3,
+            Self::JepaGdnOrthoSymNorm => 4,
         }
     }
 
     pub fn gamma(self) -> f32 {
         match self {
             Self::DecayBlend { gamma } => gamma,
-            Self::NaiveZero | Self::NaiveLast => 0.0,
+            Self::NaiveZero
+            | Self::NaiveLast
+            | Self::JepaGdnOrthoNorm
+            | Self::JepaGdnOrthoSymNorm => 0.0,
         }
     }
+
+    pub fn is_jepa_gdn_ortho(self) -> bool {
+        matches!(self, Self::JepaGdnOrthoNorm | Self::JepaGdnOrthoSymNorm)
+    }
+
+    pub fn is_jepa_gdn_ortho_sym(self) -> bool {
+        matches!(self, Self::JepaGdnOrthoSymNorm)
+    }
+}
+
+/// Elements per `Float32Matrix128` GDN recurrent head (`128 × 128` FP32 = `65_536` bytes).
+pub const GDN_RECURRENT_HEAD_ELEMS: usize = 128 * 128;
+/// Maximum number of active bricks supported by the native SM120 GPU `kvb2_batch_gdn_ortho_*`
+/// 3-kernel path (`K > 32` falls back automatically to `compose_gdn_ortho_gpu_via_host`).
+pub const KVB2_GDN_ORTHO_MAX_K: usize = 32;
+/// Maximum CUDA `gridDim.y` for `kvb2_batch_gdn_ortho_apply` (`total_heads` across all GDN spans).
+const KVB2_GDN_ORTHO_MAX_GRID_Y: usize = 65_535;
+const JEPA_GDN_ORTHO_EPS: f64 = 1e-8;
+const JEPA_GDN_ORTHO_REL_TOL: f64 = 1e-6;
+const JEPA_GDN_LOWDIN_EIG_TOL: f64 = 1e-6;
+
+fn jepa_gdn_ortho_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let env_threads = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        let default_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        // Strictly cap at 8 threads to preserve EPYC 9554 host stability.
+        let threads = env_threads.unwrap_or(default_threads).clamp(1, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|idx| format!("kvlink-gdn-ortho-{idx}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn infer_gdn_head_elems(n_elems: usize) -> usize {
+    if n_elems >= GDN_RECURRENT_HEAD_ELEMS && n_elems.is_multiple_of(GDN_RECURRENT_HEAD_ELEMS) {
+        GDN_RECURRENT_HEAD_ELEMS
+    } else {
+        n_elems.max(1)
+    }
+}
+
+/// Pure-Rust cyclic Jacobi eigendecomposition of a real symmetric `n × n` matrix (row-major).
+/// Returns `(eigvals, eigvecs)` where column `m` (`eigvecs[i * n + m]`) is the unit eigenvector
+/// associated with `eigvals[m]`.
+fn jacobi_symmetric_eigh(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut a = matrix.to_vec();
+    let mut v = vec![0.0f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    if n <= 1 {
+        let vals = if n == 1 { vec![a[0]] } else { Vec::new() };
+        return (vals, v);
+    }
+
+    const MAX_SWEEPS: usize = 100;
+    const OFFDIAG_TOL: f64 = 1e-14;
+
+    for _ in 0..MAX_SWEEPS {
+        let mut max_off = 0.0f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q].abs();
+                if apq > max_off {
+                    max_off = apq;
+                }
+            }
+        }
+        if max_off <= OFFDIAG_TOL {
+            break;
+        }
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                if apq.abs() <= 1e-15 {
+                    continue;
+                }
+                let app = a[p * n + p];
+                let aqq = a[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let hyp = tau.hypot(1.0);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + hyp)
+                } else {
+                    -1.0 / (-tau + hyp)
+                };
+                let c = 1.0 / t.hypot(1.0);
+                let s = t * c;
+
+                a[p * n + p] = app - t * apq;
+                a[q * n + q] = aqq + t * apq;
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+
+                for r in 0..n {
+                    if r == p || r == q {
+                        continue;
+                    }
+                    let arp = a[r * n + p];
+                    let arq = a[r * n + q];
+                    let nrp = c * arp - s * arq;
+                    let nrq = s * arp + c * arq;
+                    a[r * n + p] = nrp;
+                    a[p * n + r] = nrp;
+                    a[r * n + q] = nrq;
+                    a[q * n + r] = nrq;
+                }
+
+                for r in 0..n {
+                    let vrp = v[r * n + p];
+                    let vrq = v[r * n + q];
+                    v[r * n + p] = c * vrp - s * vrq;
+                    v[r * n + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+
+    let eigvals = (0..n).map(|i| a[i * n + i]).collect();
+    (eigvals, v)
+}
+
+fn compose_gdn_ortho_single_head_mgs(
+    dst: &mut [f32],
+    bricks: &[&[f32]],
+    warm: Option<&[f32]>,
+) {
+    let d = dst.len();
+    let k = bricks.len();
+    let mut basis: Vec<Vec<f32>> = Vec::with_capacity(k);
+    let mut total = vec![0.0f64; d];
+    let mut u = vec![0.0f32; d];
+    let mut sum_delta_norms = 0.0f64;
+
+    for &brick in bricks {
+        let mut d_norm_sq = 0.0f64;
+        if let Some(w) = warm {
+            for j in 0..d {
+                let delta = brick[j] - w[j];
+                u[j] = delta;
+                let df = f64::from(delta);
+                d_norm_sq += df * df;
+            }
+        } else {
+            for j in 0..d {
+                let delta = brick[j];
+                u[j] = delta;
+                let df = f64::from(delta);
+                d_norm_sq += df * df;
+            }
+        }
+        let d_norm = d_norm_sq.sqrt();
+        sum_delta_norms += d_norm;
+
+        // Two-pass Modified Gram-Schmidt for high orthogonality precision across large K.
+        if !basis.is_empty() {
+            for _ in 0..2 {
+                for q in &basis {
+                    let mut proj = 0.0f64;
+                    for j in 0..d {
+                        proj += f64::from(u[j]) * f64::from(q[j]);
+                    }
+                    let proj_f32 = proj as f32;
+                    for j in 0..d {
+                        u[j] -= proj_f32 * q[j];
+                    }
+                }
+            }
+        }
+
+        let mut u_norm_sq = 0.0f64;
+        for &val in &u {
+            let vf = f64::from(val);
+            u_norm_sq += vf * vf;
+        }
+        let u_norm = u_norm_sq.sqrt();
+        let thresh = JEPA_GDN_ORTHO_EPS.max(JEPA_GDN_ORTHO_REL_TOL * d_norm);
+        if u_norm > thresh {
+            for j in 0..d {
+                total[j] += f64::from(u[j]);
+            }
+            let inv_norm = (1.0 / u_norm) as f32;
+            let q: Vec<f32> = u.iter().map(|&v| v * inv_norm).collect();
+            basis.push(q);
+        }
+    }
+
+    let target_norm = sum_delta_norms / (k as f64);
+    let cur_norm = total.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    let scale = if cur_norm > JEPA_GDN_ORTHO_EPS {
+        target_norm / cur_norm
+    } else {
+        0.0
+    };
+
+    if let Some(w) = warm {
+        for j in 0..d {
+            dst[j] = (f64::from(w[j]) + total[j] * scale) as f32;
+        }
+    } else {
+        for j in 0..d {
+            dst[j] = (total[j] * scale) as f32;
+        }
+    }
+}
+
+fn compose_gdn_ortho_single_head_lowdin(
+    dst: &mut [f32],
+    bricks: &[&[f32]],
+    warm: Option<&[f32]>,
+) {
+    let d = dst.len();
+    let k = bricks.len();
+    let mut norms = vec![0.0f64; k];
+    let mut d_hats: Vec<Vec<f32>> = vec![vec![0.0f32; d]; k];
+
+    for (i, &brick) in bricks.iter().enumerate() {
+        let mut norm_sq = 0.0f64;
+        let row = &mut d_hats[i];
+        if let Some(w) = warm {
+            for j in 0..d {
+                let delta = brick[j] - w[j];
+                row[j] = delta;
+                let df = f64::from(delta);
+                norm_sq += df * df;
+            }
+        } else {
+            for j in 0..d {
+                let delta = brick[j];
+                row[j] = delta;
+                let df = f64::from(delta);
+                norm_sq += df * df;
+            }
+        }
+        let norm = norm_sq.sqrt();
+        norms[i] = norm;
+        if norm > JEPA_GDN_ORTHO_EPS {
+            let inv = (1.0 / norm) as f32;
+            for val in row.iter_mut() {
+                *val *= inv;
+            }
+        } else {
+            row.fill(0.0);
+        }
+    }
+
+    // Symmetric K x K pairwise cosine Gram matrix C = D_hat @ D_hat^T.
+    let mut gram = vec![0.0f64; k * k];
+    for i in 0..k {
+        if norms[i] <= JEPA_GDN_ORTHO_EPS {
+            continue;
+        }
+        let mut diag = 0.0f64;
+        for &val in &d_hats[i] {
+            let vf = f64::from(val);
+            diag += vf * vf;
+        }
+        gram[i * k + i] = diag;
+        for j in (i + 1)..k {
+            if norms[j] <= JEPA_GDN_ORTHO_EPS {
+                continue;
+            }
+            let mut dot = 0.0f64;
+            let row_i = &d_hats[i];
+            let row_j = &d_hats[j];
+            for idx in 0..d {
+                dot += f64::from(row_i[idx]) * f64::from(row_j[idx]);
+            }
+            gram[i * k + j] = dot;
+            gram[j * k + i] = dot;
+        }
+    }
+
+    let (eigvals, eigvecs) = jacobi_symmetric_eigh(&gram, k);
+    let eig_tol = JEPA_GDN_ORTHO_EPS.max(JEPA_GDN_LOWDIN_EIG_TOL);
+    let inv_sqrt: Vec<f64> = eigvals
+        .iter()
+        .map(|&ev| if ev > eig_tol { ev.sqrt().recip() } else { 0.0 })
+        .collect();
+
+    // w = C^{+/2} @ norms = V diag(inv_sqrt) (V^T @ norms).
+    let mut vt_norms = vec![0.0f64; k];
+    for m in 0..k {
+        let mut acc = 0.0f64;
+        for j in 0..k {
+            acc += eigvecs[j * k + m] * norms[j];
+        }
+        vt_norms[m] = acc * inv_sqrt[m];
+    }
+    let mut weights = vec![0.0f64; k];
+    for i in 0..k {
+        let mut acc = 0.0f64;
+        for m in 0..k {
+            acc += eigvecs[i * k + m] * vt_norms[m];
+        }
+        weights[i] = acc;
+    }
+
+    let mut delta_raw = vec![0.0f64; d];
+    for (i, &weight) in weights.iter().enumerate() {
+        if weight == 0.0 {
+            continue;
+        }
+        let row = &d_hats[i];
+        for j in 0..d {
+            delta_raw[j] += weight * f64::from(row[j]);
+        }
+    }
+
+    let target_norm = norms.iter().sum::<f64>() / (k as f64);
+    let cur_norm = delta_raw.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    let scale = if cur_norm > JEPA_GDN_ORTHO_EPS {
+        target_norm / cur_norm
+    } else {
+        0.0
+    };
+
+    if let Some(w) = warm {
+        for j in 0..d {
+            dst[j] = (f64::from(w[j]) + delta_raw[j] * scale) as f32;
+        }
+    } else {
+        for j in 0..d {
+            dst[j] = (delta_raw[j] * scale) as f32;
+        }
+    }
+}
+
+/// Composes `K` per-brick FP32 GDN recurrent state tensors across `H = dst.len() / head_elems`
+/// independent heads using either sequential Modified Gram-Schmidt (`symmetric == false`,
+/// `jepa_gdn_ortho_norm`) or order-invariant Löwdin symmetric orthogonalization (`symmetric == true`,
+/// `jepa_gdn_ortho_sym_norm`), with optional `S_warm` centering and per-head Frobenius norm
+/// matching to `mean_i ||ΔS_i||_F`.
+pub fn compose_gdn_ortho_heads(
+    dst: &mut [f32],
+    bricks: &[&[f32]],
+    warm: Option<&[f32]>,
+    head_elems: usize,
+    symmetric: bool,
+) -> Result<()> {
+    let total_len = dst.len();
+    if total_len == 0 {
+        return Ok(());
+    }
+    if head_elems == 0 || !total_len.is_multiple_of(head_elems) {
+        return Err(format!(
+            "compose_gdn_ortho_heads requires dst.len() ({total_len}) to be a multiple of head_elems ({head_elems})"
+        )
+        .into());
+    }
+    for (i, b) in bricks.iter().enumerate() {
+        if b.len() != total_len {
+            return Err(format!(
+                "compose_gdn_ortho_heads brick {i} length ({}) does not match dst length ({total_len})",
+                b.len()
+            )
+            .into());
+        }
+    }
+    if let Some(w) = warm
+        && w.len() != total_len
+    {
+        return Err(format!(
+            "compose_gdn_ortho_heads warm length ({}) does not match dst length ({total_len})",
+            w.len()
+        )
+        .into());
+    }
+    if bricks.is_empty() {
+        dst.fill(0.0);
+        return Ok(());
+    }
+    if bricks.len() == 1 {
+        dst.copy_from_slice(bricks[0]);
+        return Ok(());
+    }
+
+    let n_heads = total_len / head_elems;
+    let run_head = |h: usize, dst_head: &mut [f32]| {
+        let start = h * head_elems;
+        let end = start + head_elems;
+        let brick_heads: Vec<&[f32]> = bricks.iter().map(|b| &b[start..end]).collect();
+        let warm_head = warm.map(|w| &w[start..end]);
+        if symmetric {
+            compose_gdn_ortho_single_head_lowdin(dst_head, &brick_heads, warm_head);
+        } else {
+            compose_gdn_ortho_single_head_mgs(dst_head, &brick_heads, warm_head);
+        }
+    };
+
+    if n_heads > 1
+        && total_len >= GDN_RECURRENT_HEAD_ELEMS
+        && let Some(pool) = jepa_gdn_ortho_pool()
+    {
+        pool.install(|| {
+            dst.par_chunks_exact_mut(head_elems)
+                .enumerate()
+                .for_each(|(h, dst_head)| run_head(h, dst_head));
+        });
+    } else {
+        for (h, dst_head) in dst.chunks_exact_mut(head_elems).enumerate() {
+            run_head(h, dst_head);
+        }
+    }
+    Ok(())
+}
+
+/// Composes one `Float32Matrix128` GDN recurrent span using [`compose_gdn_ortho_heads`],
+/// automatically partitioning into `128 × 128` (`16_384`-element) heads for full Qwen4 spans
+/// and falling back to single-head mode for tiny synthetic test spans.
+pub fn compose_gdn_ortho_span_host(
+    dst: &mut [f32],
+    bricks: &[&[f32]],
+    warm: Option<&[f32]>,
+    symmetric: bool,
+) -> Result<()> {
+    compose_gdn_ortho_span_host_with_damping(dst, bricks, warm, symmetric, DEFAULT_GDN_DAMPING_GAMMA)
+}
+
+/// Mount-boundary damped variant of [`compose_gdn_ortho_span_host`]:
+/// computes `dst = gamma_gdn * S_ortho` with exact bit-identical bypass when `gamma_gdn == 1.0`
+/// and exact zero-fill when `gamma_gdn == 0.0`.
+pub fn compose_gdn_ortho_span_host_with_damping(
+    dst: &mut [f32],
+    bricks: &[&[f32]],
+    warm: Option<&[f32]>,
+    symmetric: bool,
+    gamma_gdn: f32,
+) -> Result<()> {
+    let g = validate_gamma_gdn(Some(gamma_gdn))?;
+    if g == 0.0 {
+        dst.fill(0.0);
+        return Ok(());
+    }
+    let head_elems = infer_gdn_head_elems(dst.len());
+    compose_gdn_ortho_heads(dst, bricks, warm, head_elems, symmetric)?;
+    if g != 1.0 {
+        let g64 = f64::from(g);
+        for v in dst.iter_mut() {
+            *v = (f64::from(*v) * g64) as f32;
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Keystone-KVB (Wave 5 A9 Relevance-Gated AutoBoost + Bayram Mask + PRISM-V)
+// ============================================================================
+
+/// Logical KV slice tag for 3-way FlashDecoding (`0 = R`, `1 = K`, `2 = C`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeystoneSliceTag {
+    /// Rest slice `R`: BOS + `KVD_SYSTEM_PRIMER` + recent turns + live query tokens (untouched).
+    Rest = 0,
+    /// Keystone / Anchor brick slice `K`: primary anchor `.kvb` brick.
+    Keystone = 1,
+    /// Carried bricks slice `C`: remaining mounted `.kvb` bricks.
+    Carried = 2,
+}
+
+/// Reweighting mode for `keystone_flash_3way_autoboost_kernel` matching `keystone_autoboost.py`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "server", feature = "runtime-core"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
+#[cfg_attr(
+    any(feature = "server", feature = "runtime-core"),
+    serde(rename_all = "snake_case")
+)]
+pub enum KeystoneMode {
+    #[default]
+    Static,
+    RatioClip,
+    ExactTarget,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(alias = "gated_boost")
+    )]
+    GatedAutoboost,
+}
+
+impl KeystoneMode {
+    pub fn parse(mode: &str) -> Result<Self> {
+        match mode {
+            "static" => Ok(Self::Static),
+            "ratio_clip" => Ok(Self::RatioClip),
+            "exact_target" => Ok(Self::ExactTarget),
+            "gated_autoboost" | "gated_boost" => Ok(Self::GatedAutoboost),
+            _ => Err(format!(
+                "keystone mode must be \"static\", \"ratio_clip\", \"exact_target\", or \"gated_autoboost\" (got {mode:?})"
+            )
+            .into()),
+        }
+    }
+
+    pub const fn mode_id(self) -> i32 {
+        match self {
+            Self::Static => 0,
+            Self::RatioClip => 1,
+            Self::ExactTarget => 2,
+            Self::GatedAutoboost => 3,
+        }
+    }
+}
+
+/// Configuration for exact O(N) 3-way FlashDecoding `Keystone-AutoBoost` + Bayram Query-Head
+/// Exclusion + `PRISM-V` anchor steering (defaults are exact 0.0 bit-identical bypass).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "server", feature = "runtime-core"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
+pub struct KeystoneKvbConfig {
+    #[cfg_attr(any(feature = "server", feature = "runtime-core"), serde(default))]
+    pub mode: KeystoneMode,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_one_f32")
+    )]
+    pub balance: f32,
+    #[cfg_attr(any(feature = "server", feature = "runtime-core"), serde(default))]
+    pub psi_target: f32,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_keystone_eps_carry")
+    )]
+    pub eps_carry: f32,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_keystone_delta")
+    )]
+    pub delta: f32,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_keystone_tau_gate")
+    )]
+    pub tau_gate: f32,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_keystone_b_cap")
+    )]
+    pub b_cap: f32,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_one_f32")
+    )]
+    pub v_scale_k: f32,
+    #[cfg_attr(any(feature = "server", feature = "runtime-core"), serde(default))]
+    pub anchor_brick: Option<String>,
+    /// Number of leading tokens (BOS + `KVD_SYSTEM_PRIMER`, e.g. `53` or `64` on Qwen4-35B)
+    /// that MUST reside strictly in the untouched Rest slice `R`.
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_keystone_primer_tokens")
+    )]
+    pub primer_tokens: u64,
+    /// Optional Bayram per-query-head exclusion mask (`[H_q]`; `1` = exempt -> `b=1.0, v_scale_k=1.0`).
+    #[cfg_attr(any(feature = "server", feature = "runtime-core"), serde(default))]
+    pub head_exempt_mask: Option<Vec<u8>>,
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_keystone_eps_carry() -> f32 {
+    0.05
+}
+
+fn default_keystone_delta() -> f32 {
+    1e-6
+}
+
+fn default_keystone_tau_gate() -> f32 {
+    0.05
+}
+
+fn default_keystone_b_cap() -> f32 {
+    5.0
+}
+
+fn default_keystone_primer_tokens() -> u64 {
+    1
+}
+
+impl Default for KeystoneKvbConfig {
+    fn default() -> Self {
+        Self {
+            mode: KeystoneMode::Static,
+            balance: 1.0,
+            psi_target: 0.0,
+            eps_carry: default_keystone_eps_carry(),
+            delta: default_keystone_delta(),
+            tau_gate: default_keystone_tau_gate(),
+            b_cap: default_keystone_b_cap(),
+            v_scale_k: 1.0,
+            anchor_brick: None,
+            primer_tokens: default_keystone_primer_tokens(),
+            head_exempt_mask: None,
+        }
+    }
+}
+
+impl KeystoneKvbConfig {
+    /// Verified Wave 5 A9 Table 38 production policy (`gated_autoboost`).
+    pub fn a9_production(anchor_brick: impl Into<String>, primer_tokens: u64) -> Self {
+        Self {
+            mode: KeystoneMode::GatedAutoboost,
+            balance: 2.0,
+            psi_target: 0.80,
+            eps_carry: 0.05,
+            delta: 1e-6,
+            tau_gate: 0.05,
+            b_cap: 5.0,
+            v_scale_k: 1.0,
+            anchor_brick: Some(anchor_brick.into()),
+            primer_tokens: primer_tokens.max(1),
+            head_exempt_mask: None,
+        }
+    }
+
+    /// Verified Wave 5 A9 `PRISM-V` V-only anchor steering (`b = 1.0`, softmax untouched).
+    pub fn prism_v(anchor_brick: impl Into<String>, v_scale_k: f32, primer_tokens: u64) -> Self {
+        Self {
+            mode: KeystoneMode::Static,
+            balance: 1.0,
+            psi_target: 0.0,
+            v_scale_k,
+            anchor_brick: Some(anchor_brick.into()),
+            primer_tokens: primer_tokens.max(1),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when this config is an exact `0.0` bit-identical bypass.
+    pub fn is_identity(&self) -> bool {
+        if self.v_scale_k != 1.0 {
+            return false;
+        }
+        match self.mode {
+            KeystoneMode::Static => self.balance == 1.0,
+            KeystoneMode::RatioClip | KeystoneMode::ExactTarget | KeystoneMode::GatedAutoboost => {
+                self.psi_target <= 0.0
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.balance.is_finite() || self.balance < 1.0 {
+            return Err(format!(
+                "keystone balance must be finite and >= 1.0, got {}",
+                self.balance
+            )
+            .into());
+        }
+        if !self.psi_target.is_finite() || !(0.0..=1.0).contains(&self.psi_target) {
+            return Err(format!(
+                "keystone psi_target must be finite and in [0.0, 1.0], got {}",
+                self.psi_target
+            )
+            .into());
+        }
+        if !self.eps_carry.is_finite() || !(0.0..=1.0).contains(&self.eps_carry) {
+            return Err(format!(
+                "keystone eps_carry must be finite and in [0.0, 1.0], got {}",
+                self.eps_carry
+            )
+            .into());
+        }
+        if !self.delta.is_finite() || self.delta <= 0.0 {
+            return Err(format!(
+                "keystone delta must be finite and > 0.0, got {}",
+                self.delta
+            )
+            .into());
+        }
+        if !self.tau_gate.is_finite() || self.tau_gate < 0.0 {
+            return Err(format!(
+                "keystone tau_gate must be finite and >= 0.0, got {}",
+                self.tau_gate
+            )
+            .into());
+        }
+        if !self.b_cap.is_finite() || self.b_cap < 1.0 {
+            return Err(format!(
+                "keystone b_cap must be finite and >= 1.0, got {}",
+                self.b_cap
+            )
+            .into());
+        }
+        if !self.v_scale_k.is_finite() || self.v_scale_k < 1.0 {
+            return Err(format!(
+                "keystone v_scale_k must be finite and >= 1.0, got {}",
+                self.v_scale_k
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// Summary of logical page-slice tags (`R` / `K` / `C`) and BOS-in-`R` validation for a mounted view.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "server", feature = "runtime-core"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
+pub struct KeystoneSliceSummary {
+    pub anchor_brick: Option<String>,
+    pub mode: KeystoneMode,
+    pub balance: f32,
+    pub v_scale_k: f32,
+    pub k_pages: usize,
+    pub c_pages: usize,
+    pub r_pages: usize,
+    pub bos_in_rest_verified: bool,
+    pub execution_status: String,
+}
+
+/// Enforces the Wave 5 A9 Pivot #4 BOS / `KVD_SYSTEM_PRIMER` sink isolation invariant:
+/// token `0` (BOS) and `[0, primer_len)` MUST strictly reside in the untouched Rest slice `R`,
+/// NEVER in `K` (Keystone) or `C` (Carried).
+pub fn assert_bos_in_rest_slice(
+    k_spans: &[(u64, u64)],
+    c_spans: &[(u64, u64)],
+    primer_len: u64,
+) -> Result<()> {
+    let guard_end = primer_len.max(1);
+    for &(start, end) in k_spans {
+        if end > start && start < guard_end {
+            return Err(format!(
+                "BOS/primer sink isolation violation: Keystone K span [{start}, {end}) overlaps Rest sink [0, {guard_end}); isolate token 0 and KVD_SYSTEM_PRIMER strictly in R"
+            )
+            .into());
+        }
+    }
+    for &(start, end) in c_spans {
+        if end > start && start < guard_end {
+            return Err(format!(
+                "BOS/primer sink isolation violation: Carried C span [{start}, {end}) overlaps Rest sink [0, {guard_end}); isolate token 0 and KVD_SYSTEM_PRIMER strictly in R"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Builds the 1-byte-per-logical-page `uint8_t page_slice_tag[total_pages]` table (`0=R, 1=K, 2=C`)
+/// for a mounted brick list and verifies the BOS-in-`R` invariant whenever an active Keystone
+/// policy is configured.
+pub fn build_keystone_page_slice_tags(
+    bricks: &[BrickRecord],
+    config: &KeystoneKvbConfig,
+) -> Result<(Vec<u8>, KeystoneSliceSummary)> {
+    config.validate()?;
+    let total_pages: usize = bricks.iter().map(|b| b.page_ids.len()).sum();
+    let mut tags = vec![KeystoneSliceTag::Rest as u8; total_pages];
+    let mut k_spans = Vec::new();
+    let mut c_spans = Vec::new();
+    let mut k_pages = 0usize;
+    let mut c_pages = 0usize;
+    let mut r_pages = 0usize;
+    let mut page_cursor = 0usize;
+    let mut tok_cursor = 0u64;
+    let mut anchor_found = false;
+
+    for (idx, brick) in bricks.iter().enumerate() {
+        let n_p = brick.page_ids.len();
+        let tok_start = tok_cursor;
+        let tok_end = tok_cursor.saturating_add(brick.n_tokens);
+        let is_primer_sink = idx == 0 && brick.orig_pos_offset == 0 && bricks.len() > 1;
+        let is_anchor = config
+            .anchor_brick
+            .as_deref()
+            .is_some_and(|a| a == brick.brick_id);
+
+        let tag = if is_anchor {
+            anchor_found = true;
+            k_spans.push((tok_start, tok_end));
+            k_pages += n_p;
+            KeystoneSliceTag::Keystone
+        } else if is_primer_sink || tok_end <= config.primer_tokens.max(1) {
+            r_pages += n_p;
+            KeystoneSliceTag::Rest
+        } else if config.anchor_brick.is_some() {
+            c_spans.push((tok_start, tok_end));
+            c_pages += n_p;
+            KeystoneSliceTag::Carried
+        } else {
+            r_pages += n_p;
+            KeystoneSliceTag::Rest
+        };
+
+        for slot in &mut tags[page_cursor..page_cursor + n_p] {
+            *slot = tag as u8;
+        }
+        page_cursor += n_p;
+        tok_cursor = tok_end;
+    }
+
+    if let Some(anchor) = config.anchor_brick.as_deref()
+        && !anchor_found
+    {
+        return Err(format!(
+            "keystone_anchor_brick {anchor:?} is not present in mounted brick_ids"
+        )
+        .into());
+    }
+
+    if !config.is_identity() {
+        assert_bos_in_rest_slice(&k_spans, &c_spans, config.primer_tokens)?;
+    }
+
+    let execution_status = if config.is_identity() {
+        "bypass".to_owned()
+    } else {
+        "staged_page_tags_cubin_ready_awaiting_aot_qsa_graph_seam".to_owned()
+    };
+
+    Ok((
+        tags,
+        KeystoneSliceSummary {
+            anchor_brick: config.anchor_brick.clone(),
+            mode: config.mode,
+            balance: config.balance,
+            v_scale_k: config.v_scale_k,
+            k_pages,
+            c_pages,
+            r_pages,
+            bos_in_rest_verified: true,
+            execution_status,
+        },
+    ))
+}
+
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+fn default_lightning_top_k_pages() -> usize {
+    crate::offload::lightning_5m::LIGHTNING_TOP_K_PAGES_DEFAULT
+}
+
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+fn default_lightning_brick_gap() -> u64 {
+    crate::offload::lightning_5m::LIGHTNING_DEFAULT_BRICK_GAP
+}
+
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+fn default_lightning_k_cand() -> usize {
+    crate::offload::lightning_5m::LIGHTNING_K_CAND_DEFAULT
+}
+
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+fn default_true_bool() -> bool {
+    true
+}
+
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+fn default_lightning_suffix_cap() -> usize {
+    crate::offload::lightning_5m::LIGHTNING_KOBAYASHI_SUFFIX_CAP
+}
+
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+fn default_lightning_lookahead_k() -> usize {
+    crate::async_transfer::lightning_lookahead::MAX_GDN_LOOKAHEAD_K
+}
+
+/// Explicit opt-in configuration for Phase 2 `Lightning-5M` (`arm3` NoPE-only Stage-1 FP8 scan
+/// + brick-scoped Virtual MRoPE + `sym_norm` GDN + `Keystone-AutoBoost` + 3-GDN lookahead DMA).
+///
+/// Defaults strictly to `enabled: false`, preserving 100% bit-identical zero-overhead bypass
+/// on all existing `/v1/kv/mount`, `/v1/kv/patch`, `jepa_gdn_ortho_sym_norm`, and
+/// `keystone_flash_3way_autoboost` paths.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "server", feature = "runtime-core"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
+pub struct Lightning5MConfig {
+    #[cfg_attr(any(feature = "server", feature = "runtime-core"), serde(default))]
+    pub enabled: bool,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_lightning_top_k_pages")
+    )]
+    pub top_k_pages: usize,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_lightning_brick_gap")
+    )]
+    pub brick_gap: u64,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_one_f32")
+    )]
+    pub keystone_boost: f32,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_one_f32")
+    )]
+    pub gamma_gdn: f32,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_lightning_k_cand")
+    )]
+    pub k_cand: usize,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_true_bool")
+    )]
+    pub nope_only_stage1: bool,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_lightning_suffix_cap")
+    )]
+    pub suffix_flush_cap: usize,
+    #[cfg_attr(
+        any(feature = "server", feature = "runtime-core"),
+        serde(default = "default_lightning_lookahead_k")
+    )]
+    pub lookahead_k: usize,
+}
+
+impl Default for Lightning5MConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            top_k_pages: crate::offload::lightning_5m::LIGHTNING_TOP_K_PAGES_DEFAULT,
+            brick_gap: crate::offload::lightning_5m::LIGHTNING_DEFAULT_BRICK_GAP,
+            keystone_boost: 1.0,
+            gamma_gdn: DEFAULT_GDN_DAMPING_GAMMA,
+            k_cand: crate::offload::lightning_5m::LIGHTNING_K_CAND_DEFAULT,
+            nope_only_stage1: true,
+            suffix_flush_cap: crate::offload::lightning_5m::LIGHTNING_KOBAYASHI_SUFFIX_CAP,
+            lookahead_k: crate::async_transfer::lightning_lookahead::MAX_GDN_LOOKAHEAD_K,
+        }
+    }
+}
+
+impl Lightning5MConfig {
+    /// Returns `true` only when `Lightning-5M` was explicitly enabled.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        self.enabled
+    }
+
+    /// Validates all active parameters. When `enabled == false`, succeeds immediately with zero work.
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.top_k_pages == 0 {
+            return Err("lightning_5m.top_k_pages must be >= 1".into());
+        }
+        if self.k_cand == 0 {
+            return Err("lightning_5m.k_cand must be >= 1".into());
+        }
+        if !self.keystone_boost.is_finite() || self.keystone_boost < 1.0 {
+            return Err("lightning_5m.keystone_boost must be a finite float >= 1.0".into());
+        }
+        if !self.gamma_gdn.is_finite() || !(0.0..=1.0).contains(&self.gamma_gdn) {
+            return Err("lightning_5m.gamma_gdn must be a finite float in [0.0, 1.0]".into());
+        }
+        if self.suffix_flush_cap == 0
+            || self.suffix_flush_cap > crate::offload::lightning_5m::LIGHTNING_KOBAYASHI_SUFFIX_CAP
+            || !self
+                .suffix_flush_cap
+                .is_multiple_of(crate::offload::lightning_5m::LIGHTNING_PAGE_TOKENS)
+        {
+            return Err(format!(
+                "lightning_5m.suffix_flush_cap ({}) must be a positive multiple of {} and <= {}",
+                self.suffix_flush_cap,
+                crate::offload::lightning_5m::LIGHTNING_PAGE_TOKENS,
+                crate::offload::lightning_5m::LIGHTNING_KOBAYASHI_SUFFIX_CAP
+            )
+            .into());
+        }
+        if self.lookahead_k == 0
+            || self.lookahead_k > crate::async_transfer::lightning_lookahead::MAX_GDN_LOOKAHEAD_K
+        {
+            return Err(format!(
+                "lightning_5m.lookahead_k ({}) must be in 1..={}",
+                self.lookahead_k,
+                crate::async_transfer::lightning_lookahead::MAX_GDN_LOOKAHEAD_K
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Deterministic non-zero fingerprint when enabled; exact `0` when disabled so `MountViewKey`
+    /// and manifest hashes remain bit-identical on the disabled default path.
+    pub fn cache_fingerprint(&self) -> u64 {
+        if !self.enabled {
+            return 0;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut h, b"lightning_5m_v1");
+        mix(&mut h, &(self.top_k_pages as u64).to_le_bytes());
+        mix(&mut h, &self.brick_gap.to_le_bytes());
+        let kb = if self.keystone_boost == 0.0 {
+            0.0f32
+        } else {
+            self.keystone_boost
+        };
+        let gd = if self.gamma_gdn == 0.0 {
+            0.0f32
+        } else {
+            self.gamma_gdn
+        };
+        mix(&mut h, &kb.to_bits().to_le_bytes());
+        mix(&mut h, &gd.to_bits().to_le_bytes());
+        mix(&mut h, &(self.k_cand as u64).to_le_bytes());
+        mix(&mut h, &[u8::from(self.nope_only_stage1)]);
+        mix(&mut h, &(self.suffix_flush_cap as u64).to_le_bytes());
+        mix(&mut h, &(self.lookahead_k as u64).to_le_bytes());
+        if h == 0 { 1 } else { h }
+    }
+}
+
+/// Mount-time telemetry summary emitted when `lightning_5m.enabled == true`.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    any(feature = "server", feature = "runtime-core"),
+    derive(serde::Deserialize, serde::Serialize)
+)]
+pub struct Lightning5MMountSummary {
+    pub enabled: bool,
+    pub top_k_pages: usize,
+    pub brick_gap: u64,
+    pub keystone_boost: f32,
+    pub gamma_gdn: f32,
+    pub nope_only_stage1: bool,
+    pub k_cand: usize,
+    pub suffix_flush_cap: usize,
+    pub lookahead_k: usize,
+    pub logical_pages: usize,
+    pub virtual_span_tokens: u64,
+    pub bos_in_rest_verified: bool,
+}
+
+/// Computes the validated `Lightning-5M` virtual MRoPE span & BOS-in-`R` verification for a
+/// mounted brick list when `config.enabled == true`.
+pub fn build_lightning_5m_mount_summary(
+    bricks: &[BrickRecord],
+    config: &Lightning5MConfig,
+    anchor_brick: Option<&str>,
+    primer_tokens: u64,
+) -> Result<Lightning5MMountSummary> {
+    config.validate()?;
+    let logical_pages: usize = bricks.iter().map(|b| b.page_ids.len()).sum();
+    let mut virtual_span_tokens = 0u64;
+    let mut k_spans = Vec::new();
+    let mut c_spans = Vec::new();
+    let mut tok_cursor = 0u64;
+
+    for (idx, brick) in bricks.iter().enumerate() {
+        if idx > 0 {
+            virtual_span_tokens = virtual_span_tokens.saturating_add(config.brick_gap);
+        }
+        virtual_span_tokens = virtual_span_tokens.saturating_add(brick.n_tokens);
+
+        let tok_start = tok_cursor;
+        let tok_end = tok_cursor.saturating_add(brick.n_tokens);
+        let is_anchor = anchor_brick.is_some_and(|a| a == brick.brick_id);
+        let is_primer = idx == 0 && brick.orig_pos_offset == 0 && bricks.len() > 1;
+        if is_anchor {
+            k_spans.push((tok_start, tok_end));
+        } else if !is_primer && anchor_brick.is_some() && tok_end > primer_tokens.max(1) {
+            c_spans.push((tok_start, tok_end));
+        }
+        tok_cursor = tok_end;
+    }
+
+    if config.keystone_boost > 1.0 || anchor_brick.is_some() {
+        assert_bos_in_rest_slice(&k_spans, &c_spans, primer_tokens)?;
+    }
+
+    Ok(Lightning5MMountSummary {
+        enabled: config.enabled,
+        top_k_pages: config.top_k_pages,
+        brick_gap: config.brick_gap,
+        keystone_boost: config.keystone_boost,
+        gamma_gdn: config.gamma_gdn,
+        nope_only_stage1: config.nope_only_stage1,
+        k_cand: config.k_cand,
+        suffix_flush_cap: config.suffix_flush_cap,
+        lookahead_k: config.lookahead_k,
+        logical_pages,
+        virtual_span_tokens,
+        bos_in_rest_verified: true,
+    })
+}
+
+/// Telemetry returned by [`reduce_3way_keystone_autoboost_host`] for algebraic verification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Keystone3WayTelemetry {
+    pub p_k_before: f32,
+    pub p_c_before: f32,
+    pub s_pie: f32,
+    pub p_k_after: f32,
+    pub p_c_after: f32,
+    pub p_r_after: f32,
+    pub b_eff: f32,
+    pub v_k_eff: f32,
+    pub max_pie_err: f32,
+    pub max_row_sum_err: f32,
+    pub clamp_floor_violation: f32,
+}
+
+/// Pure-Rust FP32 mirror of `keystone_flash_3way_autoboost_kernel` for CPU unit testing and
+/// algebraic equivalence verification (zero GPU required).
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_3way_keystone_autoboost_host(
+    o_k: Option<&[f32]>,
+    lse_k: &[f32],
+    o_c: Option<&[f32]>,
+    lse_c: &[f32],
+    o_r: Option<&[f32]>,
+    lse_r: &[f32],
+    num_q_heads: usize,
+    head_dim: usize,
+    config: &KeystoneKvbConfig,
+) -> Result<(Vec<f32>, Vec<f32>, Vec<Keystone3WayTelemetry>)> {
+    config.validate()?;
+    let num_rows = lse_k.len();
+    if lse_c.len() != num_rows || lse_r.len() != num_rows {
+        return Err("lse_k, lse_c, lse_r must have identical row counts".into());
+    }
+    if head_dim == 0 || num_q_heads == 0 {
+        return Err("head_dim and num_q_heads must be positive".into());
+    }
+    let expected = num_rows
+        .checked_mul(head_dim)
+        .ok_or("reduce_3way_keystone_autoboost_host size overflow")?;
+    for (name, opt) in [("o_k", o_k), ("o_c", o_c), ("o_r", o_r)] {
+        if let Some(buf) = opt
+            && buf.len() != expected
+        {
+            return Err(format!("{name} length {} != expected {expected}", buf.len()).into());
+        }
+    }
+    if let Some(mask) = config.head_exempt_mask.as_deref()
+        && mask.len() != num_q_heads
+    {
+        return Err(format!(
+            "head_exempt_mask length {} != num_q_heads {num_q_heads}",
+            mask.len()
+        )
+        .into());
+    }
+
+    let mut out = vec![0.0f32; expected];
+    let mut lse_out = vec![f32::NEG_INFINITY; num_rows];
+    let mut telem = Vec::with_capacity(num_rows);
+    const EPS: f32 = 1e-12;
+
+    for row in 0..num_rows {
+        let lk = lse_k[row];
+        let lc = lse_c[row];
+        let lr = lse_r[row];
+
+        let m = lk.max(lc).max(lr);
+        let all_empty = m.is_infinite() && m.is_sign_negative();
+        let m_safe = if all_empty { 0.0 } else { m };
+
+        let z_k = if lk.is_infinite() && lk.is_sign_negative() {
+            0.0
+        } else {
+            (lk - m_safe).exp()
+        };
+        let z_c = if lc.is_infinite() && lc.is_sign_negative() {
+            0.0
+        } else {
+            (lc - m_safe).exp()
+        };
+        let z_r = if lr.is_infinite() && lr.is_sign_negative() {
+            0.0
+        } else {
+            (lr - m_safe).exp()
+        };
+        let z_tot = z_k + z_c + z_r;
+        let z_tot_safe = z_tot.max(1e-38);
+        let inv_z_tot = 1.0 / z_tot_safe;
+
+        let s_num = z_k + z_c;
+        let p_k = z_k * inv_z_tot;
+        let p_c = z_c * inv_z_tot;
+        let s_pie = s_num * inv_z_tot;
+
+        let mut b_eff = match config.mode {
+            KeystoneMode::Static => config.balance,
+            KeystoneMode::RatioClip => {
+                if p_k > EPS && p_c > EPS && config.psi_target > 0.0 {
+                    let denom_d = p_k + config.delta;
+                    let b_raw = config.psi_target / denom_d;
+                    let b_max = ((s_pie - config.eps_carry).max(p_k) / denom_d).max(1.0);
+                    b_raw.max(1.0).min(b_max)
+                } else {
+                    1.0
+                }
+            }
+            KeystoneMode::ExactTarget => {
+                if p_k > EPS && p_c > EPS && config.psi_target > p_k {
+                    let psi_hi = (s_pie - config.eps_carry).max(p_k);
+                    let psi_star = config.psi_target.max(0.0).min(psi_hi).max(p_k);
+                    let rem_c = (s_pie - psi_star).max(EPS);
+                    let b_exact = (psi_star * p_c) / (rem_c * p_k).max(EPS);
+                    b_exact.max(1.0)
+                } else {
+                    1.0
+                }
+            }
+            KeystoneMode::GatedAutoboost => {
+                if p_k > EPS && p_c > EPS && config.psi_target > 0.0 {
+                    let denom_d = p_k + config.delta;
+                    let b_raw = config.psi_target / denom_d;
+                    let b_soft = (s_pie - config.eps_carry).max(p_k) / denom_d;
+                    let b_hi = config.b_cap.min(b_soft).max(1.0);
+                    let b_clamped = b_raw.max(1.0).min(b_hi);
+                    let gate = p_k / (p_k + config.tau_gate.max(1e-12));
+                    (b_clamped - 1.0).mul_add(gate, 1.0)
+                } else {
+                    1.0
+                }
+            }
+        };
+
+        let mut v_k_eff = config.v_scale_k;
+        if let Some(mask) = config.head_exempt_mask.as_deref() {
+            let h = row % num_q_heads;
+            if mask[h] != 0 {
+                b_eff = 1.0;
+                v_k_eff = 1.0;
+            }
+        }
+
+        let (w_k, w_c) = if b_eff != 1.0 {
+            let denom = b_eff.mul_add(z_k, z_c);
+            if denom > EPS {
+                let alpha_c = s_num / denom;
+                let alpha_k = b_eff * alpha_c;
+                (alpha_k * z_k, alpha_c * z_c)
+            } else {
+                (z_k, z_c)
+            }
+        } else {
+            (z_k, z_c)
+        };
+        let w_k_v = if v_k_eff != 1.0 { w_k * v_k_eff } else { w_k };
+
+        let row_base = row * head_dim;
+        if z_tot > 0.0 {
+            for d in 0..head_dim {
+                let idx = row_base + d;
+                let ok = if z_k > 0.0 {
+                    o_k.map_or(0.0, |b| b[idx])
+                } else {
+                    0.0
+                };
+                let oc = if z_c > 0.0 {
+                    o_c.map_or(0.0, |b| b[idx])
+                } else {
+                    0.0
+                };
+                let or_ = if z_r > 0.0 {
+                    o_r.map_or(0.0, |b| b[idx])
+                } else {
+                    0.0
+                };
+                out[idx] = w_k_v.mul_add(ok, w_c.mul_add(oc, z_r * or_)) * inv_z_tot;
+            }
+            lse_out[row] = m_safe + z_tot.ln();
+        }
+
+        let p_k_after = w_k * inv_z_tot;
+        let p_c_after = w_c * inv_z_tot;
+        let p_r_after = z_r * inv_z_tot;
+        let floor_target = p_c.min(config.eps_carry);
+        let clamp_floor_violation = if z_tot > 0.0 {
+            (floor_target - p_c_after).max(0.0)
+        } else {
+            0.0
+        };
+        telem.push(Keystone3WayTelemetry {
+            p_k_before: p_k,
+            p_c_before: p_c,
+            s_pie,
+            p_k_after,
+            p_c_after,
+            p_r_after,
+            b_eff,
+            v_k_eff,
+            max_pie_err: if z_tot > 0.0 {
+                (p_k_after + p_c_after - s_pie).abs()
+            } else {
+                0.0
+            },
+            max_row_sum_err: if z_tot > 0.0 {
+                (p_k_after + p_c_after + p_r_after - 1.0).abs()
+            } else {
+                0.0
+            },
+            clamp_floor_violation,
+        });
+    }
+
+    Ok((out, lse_out, telem))
+}
+
+/// Flattens `state_layout.recurrent_spans` into per-head `(byte_offsets, n_elems, max_head_elems)`
+/// descriptors matching [`infer_gdn_head_elems`] for the native SM120 `kvb2_batch_gdn_ortho_*`
+/// kernels.
+pub fn build_gdn_ortho_head_plan(state_layout: &StateRowKvLinkLayout) -> (Vec<u64>, Vec<i64>, i64) {
+    let mut head_offsets = Vec::new();
+    let mut head_elems_vec = Vec::new();
+    let mut max_head_elems = 0i64;
+    for &(span_off, span_bytes) in &state_layout.recurrent_spans {
+        if span_bytes == 0 || !span_bytes.is_multiple_of(4) {
+            continue;
+        }
+        let Ok(n_elems_usize) = usize::try_from(span_bytes / 4) else {
+            continue;
+        };
+        if n_elems_usize == 0 {
+            continue;
+        }
+        let head_elems = infer_gdn_head_elems(n_elems_usize);
+        let n_heads = n_elems_usize / head_elems;
+        let head_bytes = (head_elems as u64) * 4;
+        let head_elems_i64 = head_elems as i64;
+        if head_elems_i64 > max_head_elems {
+            max_head_elems = head_elems_i64;
+        }
+        for h in 0..n_heads {
+            head_offsets.push(span_off + (h as u64) * head_bytes);
+            head_elems_vec.push(head_elems_i64);
+        }
+    }
+    (head_offsets, head_elems_vec, max_head_elems)
+}
+
+/// Pure-Rust mirror of the SM120 `kvb2_batch_gdn_ortho_solve` kernel: solves per-brick FP64
+/// delta combination weights `alpha[0..k]` purely from the symmetric FP64 Gram matrix
+/// `gram[i * k + j] = <Δ_i, Δ_j>`.
+pub fn solve_gdn_ortho_gram_weights_host(gram: &[f64], k: usize, symmetric: bool) -> Vec<f64> {
+    if k == 0 {
+        return Vec::new();
+    }
+    if k == 1 {
+        return vec![1.0];
+    }
+    debug_assert_eq!(gram.len(), k * k);
+
+    if !symmetric {
+        let mut q_mat = vec![0.0f64; k * k];
+        let mut p_mat = vec![0.0f64; k * k];
+        let mut total_c = vec![0.0f64; k];
+        let mut c = vec![0.0f64; k];
+        let mut sum_delta_norms = 0.0f64;
+        let mut r = 0usize;
+
+        for i in 0..k {
+            let d_norm = gram[i * k + i].max(0.0).sqrt();
+            sum_delta_norms += d_norm;
+            c.fill(0.0);
+            c[i] = 1.0;
+
+            if r > 0 {
+                for _ in 0..2 {
+                    for m in 0..r {
+                        let mut proj = 0.0f64;
+                        for a in 0..=i {
+                            proj += c[a] * p_mat[m * k + a];
+                        }
+                        for a in 0..=i {
+                            c[a] -= proj * q_mat[m * k + a];
+                        }
+                    }
+                }
+            }
+
+            let mut u_norm_sq = 0.0f64;
+            for a in 0..=i {
+                let mut gc_a = 0.0f64;
+                for b in 0..=i {
+                    gc_a += gram[a * k + b] * c[b];
+                }
+                u_norm_sq += c[a] * gc_a;
+            }
+            let u_norm = u_norm_sq.max(0.0).sqrt();
+            let thresh = JEPA_GDN_ORTHO_EPS.max(JEPA_GDN_ORTHO_REL_TOL * d_norm);
+            if u_norm > thresh {
+                let inv_norm = 1.0 / u_norm;
+                for a in 0..=i {
+                    total_c[a] += c[a];
+                    q_mat[r * k + a] = c[a] * inv_norm;
+                }
+                for a in 0..k {
+                    let mut p_val = 0.0f64;
+                    for b in 0..=i {
+                        p_val += gram[a * k + b] * q_mat[r * k + b];
+                    }
+                    p_mat[r * k + a] = p_val;
+                }
+                r += 1;
+            }
+        }
+
+        let mut cur_norm_sq = 0.0f64;
+        for a in 0..k {
+            let mut gt_a = 0.0f64;
+            for b in 0..k {
+                gt_a += gram[a * k + b] * total_c[b];
+            }
+            cur_norm_sq += total_c[a] * gt_a;
+        }
+        let cur_norm = cur_norm_sq.max(0.0).sqrt();
+        let target_norm = sum_delta_norms / (k as f64);
+        let scale = if cur_norm > JEPA_GDN_ORTHO_EPS {
+            target_norm / cur_norm
+        } else {
+            0.0
+        };
+        return total_c.into_iter().map(|v| v * scale).collect();
+    }
+
+    // Order-invariant Löwdin symmetric orthogonalization in Gram space.
+    let norms: Vec<f64> = (0..k).map(|i| gram[i * k + i].max(0.0).sqrt()).collect();
+    let mut cos_gram = vec![0.0f64; k * k];
+    for i in 0..k {
+        if norms[i] <= JEPA_GDN_ORTHO_EPS {
+            continue;
+        }
+        for j in 0..k {
+            if norms[j] <= JEPA_GDN_ORTHO_EPS {
+                continue;
+            }
+            cos_gram[i * k + j] = gram[i * k + j] / (norms[i] * norms[j]);
+        }
+    }
+
+    let (eigvals, eigvecs) = jacobi_symmetric_eigh(&cos_gram, k);
+    let eig_tol = JEPA_GDN_ORTHO_EPS.max(JEPA_GDN_LOWDIN_EIG_TOL);
+    let mut z_scaled = vec![0.0f64; k];
+    let mut cur_norm_sq = 0.0f64;
+    for m in 0..k {
+        let mut z_m = 0.0f64;
+        for j in 0..k {
+            z_m += eigvecs[j * k + m] * norms[j];
+        }
+        if eigvals[m] > eig_tol {
+            z_scaled[m] = z_m / eigvals[m].sqrt();
+            cur_norm_sq += z_m * z_m;
+        }
+    }
+    let cur_norm = cur_norm_sq.max(0.0).sqrt();
+    let target_norm = norms.iter().sum::<f64>() / (k as f64);
+    let scale = if cur_norm > JEPA_GDN_ORTHO_EPS {
+        target_norm / cur_norm
+    } else {
+        0.0
+    };
+
+    let mut alpha = vec![0.0f64; k];
+    for i in 0..k {
+        if norms[i] <= JEPA_GDN_ORTHO_EPS {
+            continue;
+        }
+        let mut w_i = 0.0f64;
+        for m in 0..k {
+            w_i += eigvecs[i * k + m] * z_scaled[m];
+        }
+        alpha[i] = scale * (w_i / norms[i]);
+    }
+    alpha
+}
+
+/// Pure-Rust mirror of the 3-pass SM120 GPU pipeline (`gram` -> `solve` -> `apply`) for CPU
+/// equivalence testing against [`compose_gdn_ortho_heads`].
+pub fn compose_gdn_ortho_heads_via_gram_host(
+    dst: &mut [f32],
+    bricks: &[&[f32]],
+    warm: Option<&[f32]>,
+    head_elems: usize,
+    symmetric: bool,
+) -> Result<()> {
+    let total_len = dst.len();
+    if total_len == 0 {
+        return Ok(());
+    }
+    if head_elems == 0 || !total_len.is_multiple_of(head_elems) {
+        return Err(format!(
+            "compose_gdn_ortho_heads_via_gram_host requires dst.len() ({total_len}) to be a multiple of head_elems ({head_elems})"
+        )
+        .into());
+    }
+    if bricks.is_empty() {
+        dst.fill(0.0);
+        return Ok(());
+    }
+    if bricks.len() == 1 {
+        dst.copy_from_slice(bricks[0]);
+        return Ok(());
+    }
+    let k = bricks.len();
+    let n_heads = total_len / head_elems;
+    for h in 0..n_heads {
+        let lo = h * head_elems;
+        let hi = lo + head_elems;
+        let w_slice = warm.map(|w| &w[lo..hi]);
+        let mut gram = vec![0.0f64; k * k];
+        for idx in 0..head_elems {
+            let wf = w_slice.map_or(0.0f32, |w| w[idx]);
+            let mut deltas = vec![0.0f64; k];
+            for b in 0..k {
+                deltas[b] = f64::from(if w_slice.is_some() {
+                    bricks[b][lo + idx] - wf
+                } else {
+                    bricks[b][lo + idx]
+                });
+            }
+            for i in 0..k {
+                for j in i..k {
+                    gram[i * k + j] += deltas[i] * deltas[j];
+                }
+            }
+        }
+        for i in 0..k {
+            for j in (i + 1)..k {
+                gram[j * k + i] = gram[i * k + j];
+            }
+        }
+        let alpha = solve_gdn_ortho_gram_weights_host(&gram, k, symmetric);
+        let dst_head = &mut dst[lo..hi];
+        if let Some(w) = w_slice {
+            for idx in 0..head_elems {
+                let wf = w[idx];
+                let mut acc = 0.0f64;
+                for b in 0..k {
+                    let delta = bricks[b][lo + idx] - wf;
+                    acc = alpha[b].mul_add(f64::from(delta), acc);
+                }
+                dst_head[idx] = (f64::from(wf) + acc) as f32;
+            }
+        } else {
+            for idx in 0..head_elems {
+                let mut acc = 0.0f64;
+                for b in 0..k {
+                    acc = alpha[b].mul_add(f64::from(bricks[b][lo + idx]), acc);
+                }
+                dst_head[idx] = acc as f32;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Partitions `bricks` into `(warm_brick_idx, active_brick_indices)` for primer-aware
+/// JEPA-GDN-Ortho composition.
+///
+/// When `bricks.len() >= 2`, `bricks[0].orig_pos_offset == 0`, and at least one brick in
+/// `bricks[1..]` is primer-conditioned (`orig_pos_offset > 0`), Slot-0 (`bricks[0]`) serves
+/// as `S_warm` (if it retains `STATE_ROWS`) and the state-bearing bricks in `bricks[1..]`
+/// form the active delta set `ΔS_i = S_i - S_warm`. Otherwise `S_warm` is `None`
+/// (zero-centered) and all state-bearing bricks participate.
+pub fn jepa_gdn_ortho_partition_bricks(bricks: &[BrickRecord]) -> (Option<usize>, Vec<usize>) {
+    let has_primer_at_0 = bricks.len() >= 2
+        && bricks[0].orig_pos_offset == 0
+        && bricks[1..].iter().any(|b| b.orig_pos_offset > 0);
+    if has_primer_at_0 {
+        let active: Vec<usize> = bricks
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, b)| !b.state_stripped())
+            .map(|(i, _)| i)
+            .collect();
+        if !active.is_empty() {
+            let warm = (!bricks[0].state_stripped()).then_some(0);
+            return (warm, active);
+        }
+        if !bricks[0].state_stripped() {
+            return (None, vec![0]);
+        }
+        return (None, Vec::new());
+    }
+    let active: Vec<usize> = bricks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.state_stripped())
+        .map(|(i, _)| i)
+        .collect();
+    (None, active)
 }
 
 /// Computes the exact normalized convex blend weights `(w_a, w_b)` used by
@@ -227,6 +1878,25 @@ pub fn compose_gdn_state_host(
                 let b = src_b.and_then(|s| s.get(i).copied()).unwrap_or(0.0);
                 *d = w_a.mul_add(a, w_b * b);
             }
+        }
+        ComposeMode::JepaGdnOrthoNorm | ComposeMode::JepaGdnOrthoSymNorm => {
+            let mut inputs: Vec<&[f32]> = Vec::with_capacity(2);
+            if let Some(a) = src_a
+                && a.len() == dst.len()
+            {
+                inputs.push(a);
+            }
+            if let Some(b) = src_b
+                && b.len() == dst.len()
+            {
+                inputs.push(b);
+            }
+            let _ = compose_gdn_ortho_span_host(
+                dst,
+                &inputs,
+                None,
+                mode.is_jepa_gdn_ortho_sym(),
+            );
         }
     }
 }
@@ -890,6 +2560,22 @@ pub fn compute_manifest_bus_hash(
     mode: ComposeMode,
     core_parameters: &CoreParameters,
 ) -> [u8; 32] {
+    compute_manifest_bus_hash_with_gamma_gdn(
+        bricks,
+        mode,
+        DEFAULT_GDN_DAMPING_GAMMA,
+        core_parameters,
+    )
+}
+
+/// Damping-aware manifest fingerprint `H_bus`. Bit-identical to [`compute_manifest_bus_hash`]
+/// whenever `gamma_gdn == 1.0`, and domain-separated whenever `gamma_gdn != 1.0`.
+pub fn compute_manifest_bus_hash_with_gamma_gdn(
+    bricks: &[BrickRecord],
+    mode: ComposeMode,
+    gamma_gdn: f32,
+    core_parameters: &CoreParameters,
+) -> [u8; 32] {
     let mut hash = Blake2b::<U32>::new();
     hash.update(b"kvlink-hbus-manifest-v1\0");
     hash.update(core_parameters_digest(core_parameters));
@@ -904,6 +2590,12 @@ pub fn compute_manifest_bus_hash(
             hash.update([2u8]);
             let canonical_gamma = if gamma == 0.0 { 0.0f32 } else { gamma };
             hash.update(canonical_gamma.to_bits().to_le_bytes());
+        }
+        ComposeMode::JepaGdnOrthoNorm => {
+            hash.update([3u8]);
+        }
+        ComposeMode::JepaGdnOrthoSymNorm => {
+            hash.update([4u8]);
         }
     }
     let weights = decay_blend_batch_weights_for_bricks(bricks, mode);
@@ -925,6 +2617,32 @@ pub fn compute_manifest_bus_hash(
             hash.update(tok.to_le_bytes());
         }
     }
+    if gamma_gdn != DEFAULT_GDN_DAMPING_GAMMA {
+        let canonical_damping = if gamma_gdn == 0.0 { 0.0f32 } else { gamma_gdn };
+        hash.update(b"gamma_gdn\0");
+        hash.update(canonical_damping.to_bits().to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+/// Lightning-5M-aware manifest fingerprint `H_bus`. Bit-identical to
+/// [`compute_manifest_bus_hash_with_gamma_gdn`] whenever `lightning_5m` is `None` or
+/// `enabled == false`, and domain-separated whenever `lightning_5m.enabled == true`.
+pub fn compute_manifest_bus_hash_with_lightning_5m(
+    bricks: &[BrickRecord],
+    mode: ComposeMode,
+    gamma_gdn: f32,
+    lightning_5m: Option<&Lightning5MConfig>,
+    core_parameters: &CoreParameters,
+) -> [u8; 32] {
+    let base = compute_manifest_bus_hash_with_gamma_gdn(bricks, mode, gamma_gdn, core_parameters);
+    let Some(cfg) = lightning_5m.filter(|c| c.is_active()) else {
+        return base;
+    };
+    let mut hash = Blake2b::<U32>::new();
+    hash.update(b"kvlink-hbus-lightning-5m-v1\0");
+    hash.update(base);
+    hash.update(cfg.cache_fingerprint().to_le_bytes());
     hash.finalize().into()
 }
 
@@ -1127,6 +2845,27 @@ impl ManifestViewCache {
         let h_bus = self.by_handle.remove(checkpoint_handle)?;
         self.active.remove(&h_bus)
     }
+
+    /// Evicts the least-recently-used **idle** (`active_borrows == 0`) cached `H_bus` manifest
+    /// view so its pinned MRoPE-repositioned KV pages and `STATE_ROWS` slot can be reclaimed
+    /// immediately under VRAM arena pressure. Returns `None` if all cached views are currently
+    /// borrowed by in-flight requests.
+    pub fn evict_lru_idle(&mut self) -> Option<ManifestViewEntry> {
+        let victim_key = self
+            .active
+            .iter()
+            .filter(|(_, e)| e.active_borrows == 0)
+            .min_by_key(|(_, e)| e.last_used_seq)
+            .map(|(k, _)| *k)?;
+        let victim = self.active.remove(&victim_key)?;
+        self.by_handle.remove(&victim.checkpoint_handle);
+        Some(victim)
+    }
+
+    /// Total number of KV pages currently held by active cached manifest views.
+    pub fn total_cached_pages(&self) -> usize {
+        self.active.values().map(|e| e.n_pages).sum()
+    }
 }
 
 /// Validates that `bricks` carry sufficient `STATE_ROWS` for `mode`, failing closed with
@@ -1165,6 +2904,14 @@ pub fn validate_mount_states(bricks: &[BrickRecord], mode: ComposeMode) -> Resul
                 return Err(Error::admission(
                     AdmissionError::Conflict,
                     "cannot mount all-stripped bricks under naive_zero; at least one brick must retain STATE_ROWS metadata",
+                ));
+            }
+        }
+        ComposeMode::JepaGdnOrthoNorm | ComposeMode::JepaGdnOrthoSymNorm => {
+            if bricks.iter().all(|b| b.state_stripped()) {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "cannot mount all-stripped bricks under jepa_gdn_ortho; at least one brick must retain STATE_ROWS",
                 ));
             }
         }
@@ -2369,12 +4116,30 @@ pub fn compose_state_row_bytes_host(
     mode: ComposeMode,
     total_tokens: u64,
 ) -> Result<()> {
+    compose_state_row_bytes_host_with_warm(dst_row, brick_rows, None, layout, mode, total_tokens)
+}
+
+/// Pure host reference implementation of `STATE_ROWS` composition with optional primer row
+/// `warm_row` (`S_warm`) for `JepaGdnOrthoNorm` / `JepaGdnOrthoSymNorm`.
+pub fn compose_state_row_bytes_host_with_warm(
+    dst_row: &mut [u8],
+    brick_rows: &[&[u8]],
+    warm_row: Option<&[u8]>,
+    layout: &StateRowKvLinkLayout,
+    mode: ComposeMode,
+    total_tokens: u64,
+) -> Result<()> {
     if brick_rows.is_empty() {
         return Err("compose_state_row_bytes_host requires at least one brick row".into());
     }
     let row_len = dst_row.len();
     if brick_rows.iter().any(|r| r.len() != row_len) {
         return Err("all brick state rows must match dst_row byte length".into());
+    }
+    if let Some(w) = warm_row
+        && w.len() != row_len
+    {
+        return Err("warm_row must match dst_row byte length".into());
     }
     // 1. Copy full last-brick row metadata first (`conv1d`, `ple_*`, `rope_delta`, QSA, DFlash2).
     dst_row.copy_from_slice(brick_rows.last().unwrap());
@@ -2415,6 +4180,17 @@ pub fn compose_state_row_bytes_host(
                         1.0,
                     );
                 }
+            }
+            ComposeMode::JepaGdnOrthoNorm | ComposeMode::JepaGdnOrthoSymNorm => {
+                let brick_vecs: Vec<Vec<f32>> = brick_rows.iter().map(|r| read_f32s(r)).collect();
+                let brick_slices: Vec<&[f32]> = brick_vecs.iter().map(|v| v.as_slice()).collect();
+                let warm_vec = warm_row.map(read_f32s);
+                compose_gdn_ortho_span_host(
+                    &mut acc,
+                    &brick_slices,
+                    warm_vec.as_deref(),
+                    mode.is_jepa_gdn_ortho_sym(),
+                )?;
             }
         }
         for (dst_chunk, &val) in dst_row[start..end].chunks_exact_mut(4).zip(&acc) {
@@ -2486,6 +4262,7 @@ pub fn decay_blend_batch_weights(n_bricks: usize, mode: ComposeMode) -> Vec<f32>
             weights[0] = pow as f32;
             weights
         }
+        ComposeMode::JepaGdnOrthoNorm | ComposeMode::JepaGdnOrthoSymNorm => Vec::new(),
     }
 }
 
@@ -2589,6 +4366,74 @@ pub struct ShiftMainKFp8Args {
     pub mrope_s2: i32,
 }
 
+/// Kernel arguments for `keystone_flash_3way_autoboost_kernel` (& `_bf16_kernel`).
+#[derive(Clone, Copy, Debug)]
+pub struct Keystone3WayAutoboostArgs {
+    pub o_k: u64,
+    pub lse_k: u64,
+    pub o_c: u64,
+    pub lse_c: u64,
+    pub o_r: u64,
+    pub lse_r: u64,
+    pub o_out: u64,
+    pub lse_out: u64,
+    pub head_exempt_mask: u64,
+    pub mode: KeystoneMode,
+    pub balance: f32,
+    pub psi_target: f32,
+    pub eps_carry: f32,
+    pub delta: f32,
+    pub tau_gate: f32,
+    pub b_cap: f32,
+    pub v_scale_k: f32,
+    pub num_rows: i32,
+    pub num_q_heads: i32,
+    pub head_dim: i32,
+}
+
+/// Device arguments for SM120 `lightning_fp8_nope_stage1_scan` (Kernel 14).
+#[derive(Clone, Copy, Debug)]
+pub struct LightningFp8NopeStage1ScanArgs {
+    pub k_fp8: u64,
+    pub k_descale: u64,
+    pub q_fp32: u64,
+    pub q_weights: u64,
+    pub scores_out: u64,
+    pub block_max_out: u64,
+    pub block_argmax_out: u64,
+    pub n_layers: i32,
+    pub n_tokens: i64,
+    pub n_q_heads: i32,
+    pub head_dim: i32,
+    pub nope_start: i32,
+    pub nope_end: i32,
+    pub page_size: i32,
+    pub brick_tokens: i64,
+    pub sink_exempt_tokens: i32,
+    pub local_exempt_tokens: i32,
+    pub block_n: u32,
+}
+
+/// Device arguments for SM120 `lightning_virtual_mrope_scatter` (Kernel 15).
+#[derive(Clone, Copy, Debug)]
+pub struct LightningVirtualMRoPEScatterArgs {
+    pub src_plane_ptrs: u64,
+    pub dst_plane_ptrs: u64,
+    pub src_pages: u64,
+    pub dst_pages: u64,
+    pub src_orig_pos: u64,
+    pub dst_virtual_pos: u64,
+    pub n_planes: i32,
+    pub n_selected_pages: i32,
+    pub src_unit_bytes: u64,
+    pub dst_unit_bytes: u64,
+    pub page_tokens: i32,
+    pub n_kv_heads: i32,
+    pub head_dim: i32,
+    pub rotary_dim: i32,
+    pub rope_theta: f32,
+}
+
 struct LoadedKvLinkKernels {
     _module: LoadedModule,
     fn_mount_k_mrope_fp8: usize,
@@ -2600,13 +4445,29 @@ struct LoadedKvLinkKernels {
     fn_batch_copy_shift_selector_bf16: usize,
     fn_batch_compose_gdn_state: usize,
     fn_batch_stitch_local_rings: usize,
+    fn_batch_gdn_ortho_gram: usize,
+    fn_batch_gdn_ortho_solve: usize,
+    fn_batch_gdn_ortho_apply: usize,
+    fn_keystone_3way_autoboost_f32: usize,
+    fn_keystone_3way_autoboost_bf16: usize,
+    fn_lightning_fp8_nope_stage1_scan: usize,
+    fn_lightning_virtual_mrope_scatter: usize,
     stream: Stream,
     sync_event: Event,
     d_page_table: Option<DeviceBuffer>,
     d_page_table_cap: usize,
     d_staging: Option<DeviceBuffer>,
     d_staging_cap: usize,
+    d_ortho_workspace: Option<DeviceBuffer>,
+    d_ortho_workspace_cap: usize,
     staging_host: Vec<u8>,
+}
+
+struct GdnOrthoGpuPlan<'a> {
+    warm_row_addr: Option<u64>,
+    active_row_addrs: &'a [u64],
+    symmetric: bool,
+    gdn_damping_gamma: f64,
 }
 
 fn pack_staged_bytes<T: Copy>(staging: &mut Vec<u8>, slice: &[T]) -> u64 {
@@ -2678,6 +4539,27 @@ impl KvLinkGpuComposer {
             let fn_batch_stitch_local_rings = module.function(
                 CStr::from_bytes_with_nul(b"kvb2_batch_stitch_local_rings\0").unwrap(),
             )?;
+            let fn_batch_gdn_ortho_gram = module.function(
+                CStr::from_bytes_with_nul(b"kvb2_batch_gdn_ortho_gram\0").unwrap(),
+            )?;
+            let fn_batch_gdn_ortho_solve = module.function(
+                CStr::from_bytes_with_nul(b"kvb2_batch_gdn_ortho_solve\0").unwrap(),
+            )?;
+            let fn_batch_gdn_ortho_apply = module.function(
+                CStr::from_bytes_with_nul(b"kvb2_batch_gdn_ortho_apply\0").unwrap(),
+            )?;
+            let fn_keystone_3way_autoboost_f32 = module.function(
+                CStr::from_bytes_with_nul(b"keystone_flash_3way_autoboost_kernel\0").unwrap(),
+            )?;
+            let fn_keystone_3way_autoboost_bf16 = module.function(
+                CStr::from_bytes_with_nul(b"keystone_flash_3way_autoboost_bf16_kernel\0").unwrap(),
+            )?;
+            let fn_lightning_fp8_nope_stage1_scan = module.function(
+                CStr::from_bytes_with_nul(b"lightning_fp8_nope_stage1_scan\0").unwrap(),
+            )?;
+            let fn_lightning_virtual_mrope_scatter = module.function(
+                CStr::from_bytes_with_nul(b"lightning_virtual_mrope_scatter\0").unwrap(),
+            )?;
             self.loaded = Some(LoadedKvLinkKernels {
                 _module: module,
                 fn_mount_k_mrope_fp8,
@@ -2689,16 +4571,268 @@ impl KvLinkGpuComposer {
                 fn_batch_copy_shift_selector_bf16,
                 fn_batch_compose_gdn_state,
                 fn_batch_stitch_local_rings,
+                fn_batch_gdn_ortho_gram,
+                fn_batch_gdn_ortho_solve,
+                fn_batch_gdn_ortho_apply,
+                fn_keystone_3way_autoboost_f32,
+                fn_keystone_3way_autoboost_bf16,
+                fn_lightning_fp8_nope_stage1_scan,
+                fn_lightning_virtual_mrope_scatter,
                 stream,
                 sync_event,
                 d_page_table: None,
                 d_page_table_cap: 0,
                 d_staging: None,
                 d_staging_cap: 0,
+                d_ortho_workspace: None,
+                d_ortho_workspace_cap: 0,
                 staging_host: Vec::with_capacity(64 * 1024),
             });
         }
         Ok(self.loaded.as_mut().unwrap())
+    }
+
+    /// Dispatches `keystone_flash_3way_autoboost_kernel` (FP32 `O_out`) on the composer's
+    /// normal-priority CUDA stream.
+    ///
+    /// # Safety
+    /// Non-zero device pointers in `args` must be valid device allocations in this composer's
+    /// CUDA context sized for `(num_rows, head_dim)` / `(num_rows,)` / `(num_q_heads,)`.
+    pub unsafe fn launch_keystone_3way_autoboost_f32(
+        &mut self,
+        args: &Keystone3WayAutoboostArgs,
+    ) -> Result<()> {
+        unsafe { self.launch_keystone_3way_autoboost_inner(args, false) }
+    }
+
+    /// Dispatches `keystone_flash_3way_autoboost_bf16_kernel` (BF16 `O_out`) on the composer's
+    /// normal-priority CUDA stream.
+    ///
+    /// # Safety
+    /// Non-zero device pointers in `args` must be valid device allocations in this composer's
+    /// CUDA context sized for `(num_rows, head_dim)` / `(num_rows,)` / `(num_q_heads,)`.
+    pub unsafe fn launch_keystone_3way_autoboost_bf16(
+        &mut self,
+        args: &Keystone3WayAutoboostArgs,
+    ) -> Result<()> {
+        unsafe { self.launch_keystone_3way_autoboost_inner(args, true) }
+    }
+
+    unsafe fn launch_keystone_3way_autoboost_inner(
+        &mut self,
+        args: &Keystone3WayAutoboostArgs,
+        out_bf16: bool,
+    ) -> Result<()> {
+        if args.num_rows <= 0 || args.head_dim <= 0 || args.num_q_heads <= 0 {
+            return Err(
+                "keystone_flash_3way_autoboost requires positive num_rows, num_q_heads, head_dim"
+                    .into(),
+            );
+        }
+        let loaded = self.ensure_loaded()?;
+        let grid_x = u32::try_from(args.num_rows)
+            .map_err(|_| "keystone_flash_3way_autoboost num_rows exceeds u32")?;
+        let mut o_k = args.o_k;
+        let mut lse_k = args.lse_k;
+        let mut o_c = args.o_c;
+        let mut lse_c = args.lse_c;
+        let mut o_r = args.o_r;
+        let mut lse_r = args.lse_r;
+        let mut o_out = args.o_out;
+        let mut lse_out = args.lse_out;
+        let mut head_mask = args.head_exempt_mask;
+        let mut mode = args.mode.mode_id();
+        let mut balance = args.balance;
+        let mut psi_target = args.psi_target;
+        let mut eps_carry = args.eps_carry;
+        let mut delta = args.delta;
+        let mut tau_gate = args.tau_gate;
+        let mut b_cap = args.b_cap;
+        let mut v_scale_k = args.v_scale_k;
+        let mut num_rows = args.num_rows;
+        let mut num_q_heads = args.num_q_heads;
+        let mut head_dim = args.head_dim;
+        let mut params: [*mut c_void; 20] = [
+            (&mut o_k as *mut u64).cast(),
+            (&mut lse_k as *mut u64).cast(),
+            (&mut o_c as *mut u64).cast(),
+            (&mut lse_c as *mut u64).cast(),
+            (&mut o_r as *mut u64).cast(),
+            (&mut lse_r as *mut u64).cast(),
+            (&mut o_out as *mut u64).cast(),
+            (&mut lse_out as *mut u64).cast(),
+            (&mut head_mask as *mut u64).cast(),
+            (&mut mode as *mut i32).cast(),
+            (&mut balance as *mut f32).cast(),
+            (&mut psi_target as *mut f32).cast(),
+            (&mut eps_carry as *mut f32).cast(),
+            (&mut delta as *mut f32).cast(),
+            (&mut tau_gate as *mut f32).cast(),
+            (&mut b_cap as *mut f32).cast(),
+            (&mut v_scale_k as *mut f32).cast(),
+            (&mut num_rows as *mut i32).cast(),
+            (&mut num_q_heads as *mut i32).cast(),
+            (&mut head_dim as *mut i32).cast(),
+        ];
+        let (func, name) = if out_bf16 {
+            (
+                loaded.fn_keystone_3way_autoboost_bf16,
+                "keystone_flash_3way_autoboost_bf16_kernel",
+            )
+        } else {
+            (
+                loaded.fn_keystone_3way_autoboost_f32,
+                "keystone_flash_3way_autoboost_kernel",
+            )
+        };
+        unsafe { loaded.stream.launch_1d(func, grid_x, 256, 0, &mut params, name) }
+    }
+
+    /// Dispatches `lightning_fp8_nope_stage1_scan` (Kernel 14) on the composer's normal-priority
+    /// CUDA stream over arbitrary `N <= 5,000,000+` FP8 E4M3FN keys without mutating `k_fp8`.
+    ///
+    /// # Safety
+    /// All non-zero device pointers in `args` must reference valid device allocations in this
+    /// composer's CUDA context sized for the specified `[n_layers, n_tokens, head_dim]` geometry.
+    pub unsafe fn launch_lightning_fp8_nope_stage1_scan(
+        &mut self,
+        args: &LightningFp8NopeStage1ScanArgs,
+    ) -> Result<()> {
+        if args.n_layers <= 0 || args.n_tokens <= 0 || args.n_q_heads <= 0 || args.head_dim <= 0 {
+            return Err(
+                "lightning_fp8_nope_stage1_scan requires positive n_layers, n_tokens, n_q_heads, head_dim"
+                    .into(),
+            );
+        }
+        let block_n = args.block_n.clamp(32, 256);
+        let n_blocks_i64 = (args.n_tokens + i64::from(block_n) - 1) / i64::from(block_n);
+        let grid_x = u32::try_from(n_blocks_i64)
+            .map_err(|_| "lightning_fp8_nope_stage1_scan grid_x exceeds u32")?;
+        let grid_y = u32::try_from(args.n_layers)
+            .map_err(|_| "lightning_fp8_nope_stage1_scan grid_y exceeds u32")?;
+        let loaded = self.ensure_loaded()?;
+        let mut k_fp8 = args.k_fp8;
+        let mut k_descale = args.k_descale;
+        let mut q_fp32 = args.q_fp32;
+        let mut q_weights = args.q_weights;
+        let mut scores_out = args.scores_out;
+        let mut block_max_out = args.block_max_out;
+        let mut block_argmax_out = args.block_argmax_out;
+        let mut n_layers = args.n_layers;
+        let mut n_tokens = args.n_tokens;
+        let mut n_q_heads = args.n_q_heads;
+        let mut head_dim = args.head_dim;
+        let mut nope_start = args.nope_start;
+        let mut nope_end = args.nope_end;
+        let mut page_size = args.page_size;
+        let mut brick_tokens = args.brick_tokens;
+        let mut sink_exempt_tokens = args.sink_exempt_tokens;
+        let mut local_exempt_tokens = args.local_exempt_tokens;
+        let mut params: [*mut c_void; 17] = [
+            (&mut k_fp8 as *mut u64).cast(),
+            (&mut k_descale as *mut u64).cast(),
+            (&mut q_fp32 as *mut u64).cast(),
+            (&mut q_weights as *mut u64).cast(),
+            (&mut scores_out as *mut u64).cast(),
+            (&mut block_max_out as *mut u64).cast(),
+            (&mut block_argmax_out as *mut u64).cast(),
+            (&mut n_layers as *mut i32).cast(),
+            (&mut n_tokens as *mut i64).cast(),
+            (&mut n_q_heads as *mut i32).cast(),
+            (&mut head_dim as *mut i32).cast(),
+            (&mut nope_start as *mut i32).cast(),
+            (&mut nope_end as *mut i32).cast(),
+            (&mut page_size as *mut i32).cast(),
+            (&mut brick_tokens as *mut i64).cast(),
+            (&mut sink_exempt_tokens as *mut i32).cast(),
+            (&mut local_exempt_tokens as *mut i32).cast(),
+        ];
+        unsafe {
+            loaded.stream.launch_2d(
+                loaded.fn_lightning_fp8_nope_stage1_scan,
+                grid_x,
+                grid_y,
+                block_n,
+                0,
+                &mut params,
+                "lightning_fp8_nope_stage1_scan",
+            )
+        }
+    }
+
+    /// Dispatches `lightning_virtual_mrope_scatter` (Kernel 15) on the composer's normal-priority
+    /// CUDA stream, assigning clean brick-scoped virtual MRoPE positions to top-`K` resident VRAM
+    /// pages without mutating the archived cold bank.
+    ///
+    /// # Safety
+    /// All device pointers in `args` must reference valid device allocations in this composer's
+    /// CUDA context sized for `[n_planes]` and `[n_selected_pages]`.
+    pub unsafe fn launch_lightning_virtual_mrope_scatter(
+        &mut self,
+        args: &LightningVirtualMRoPEScatterArgs,
+    ) -> Result<()> {
+        if args.n_planes <= 0
+            || args.n_selected_pages <= 0
+            || args.page_tokens <= 0
+            || args.n_kv_heads <= 0
+            || args.head_dim <= 0
+        {
+            return Err(
+                "lightning_virtual_mrope_scatter requires positive plane/page/head dimensions"
+                    .into(),
+            );
+        }
+        let total_rows = i64::from(args.n_selected_pages)
+            * i64::from(args.page_tokens)
+            * i64::from(args.n_kv_heads);
+        let grid_x = u32::try_from(total_rows)
+            .map_err(|_| "lightning_virtual_mrope_scatter grid_x exceeds u32")?;
+        let grid_y = u32::try_from(args.n_planes)
+            .map_err(|_| "lightning_virtual_mrope_scatter grid_y exceeds u32")?;
+        let loaded = self.ensure_loaded()?;
+        let mut src_plane_ptrs = args.src_plane_ptrs;
+        let mut dst_plane_ptrs = args.dst_plane_ptrs;
+        let mut src_pages = args.src_pages;
+        let mut dst_pages = args.dst_pages;
+        let mut src_orig_pos = args.src_orig_pos;
+        let mut dst_virtual_pos = args.dst_virtual_pos;
+        let mut n_planes = args.n_planes;
+        let mut n_selected_pages = args.n_selected_pages;
+        let mut src_unit_bytes = args.src_unit_bytes;
+        let mut dst_unit_bytes = args.dst_unit_bytes;
+        let mut page_tokens = args.page_tokens;
+        let mut n_kv_heads = args.n_kv_heads;
+        let mut head_dim = args.head_dim;
+        let mut rotary_dim = args.rotary_dim;
+        let mut rope_theta = args.rope_theta;
+        let mut params: [*mut c_void; 15] = [
+            (&mut src_plane_ptrs as *mut u64).cast(),
+            (&mut dst_plane_ptrs as *mut u64).cast(),
+            (&mut src_pages as *mut u64).cast(),
+            (&mut dst_pages as *mut u64).cast(),
+            (&mut src_orig_pos as *mut u64).cast(),
+            (&mut dst_virtual_pos as *mut u64).cast(),
+            (&mut n_planes as *mut i32).cast(),
+            (&mut n_selected_pages as *mut i32).cast(),
+            (&mut src_unit_bytes as *mut u64).cast(),
+            (&mut dst_unit_bytes as *mut u64).cast(),
+            (&mut page_tokens as *mut i32).cast(),
+            (&mut n_kv_heads as *mut i32).cast(),
+            (&mut head_dim as *mut i32).cast(),
+            (&mut rotary_dim as *mut i32).cast(),
+            (&mut rope_theta as *mut f32).cast(),
+        ];
+        unsafe {
+            loaded.stream.launch_2d(
+                loaded.fn_lightning_virtual_mrope_scatter,
+                grid_x,
+                grid_y,
+                64,
+                0,
+                &mut params,
+                "lightning_virtual_mrope_scatter",
+            )
+        }
     }
 
     /// Dispatches `kvb2_mount_k_mrope_fp8` on the composer's normal-priority CUDA stream.
@@ -2827,6 +4961,12 @@ impl KvLinkGpuComposer {
     pub unsafe fn launch_compose_gdn_state(&mut self, args: &ComposeGdnStateArgs) -> Result<()> {
         if args.n_elements <= 0 {
             return Err("kvb2_compose_gdn_state requires n_elements > 0".into());
+        }
+        if args.mode.is_jepa_gdn_ortho() {
+            return Err(
+                "kvb2_compose_gdn_state only supports naive_zero/naive_last/decay_blend; use compose_bricks_gpu[_selective] for jepa_gdn_ortho[_sym]_norm"
+                    .into(),
+            );
         }
         let loaded = self.ensure_loaded()?;
         let grid = u32::try_from((args.n_elements + 255) / 256)
@@ -2974,6 +5114,7 @@ impl KvLinkGpuComposer {
         gdn_src_row_ptrs: &[u64],
         gdn_weights: &[f32],
         run_gdn_kernel: bool,
+        gdn_ortho: Option<GdnOrthoGpuPlan<'_>>,
         local_ring_copies: &[(u64, u32, u32)],
         consumed_tokens: i64,
         preserve_live_state: bool,
@@ -3025,6 +5166,12 @@ impl KvLinkGpuComposer {
         let ring_src_slots: Vec<u32> = local_ring_copies.iter().map(|&(_, s, _)| s).collect();
         let ring_dst_slots: Vec<u32> = local_ring_copies.iter().map(|&(_, _, d)| d).collect();
 
+        let (ortho_head_offsets, ortho_head_elems, ortho_max_head_elems) = if gdn_ortho.is_some() {
+            build_gdn_ortho_head_plan(state_layout)
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+
         let loaded = self.ensure_loaded()?;
         loaded.staging_host.clear();
 
@@ -3049,6 +5196,29 @@ impl KvLinkGpuComposer {
         let gdn_w_off = pack_staged_bytes(&mut loaded.staging_host, gdn_weights);
         let span_off_off = pack_staged_bytes(&mut loaded.staging_host, &span_offsets);
         let span_n_off = pack_staged_bytes(&mut loaded.staging_host, &span_n_fp32);
+        let ortho_staged = if let Some(ref plan) = gdn_ortho
+            && plan.active_row_addrs.len() >= 2
+            && plan.active_row_addrs.len() <= KVB2_GDN_ORTHO_MAX_K
+            && !ortho_head_offsets.is_empty()
+            && ortho_head_offsets.len() <= KVB2_GDN_ORTHO_MAX_GRID_Y
+        {
+            let active_off = pack_staged_bytes(&mut loaded.staging_host, plan.active_row_addrs);
+            let head_offs_off = pack_staged_bytes(&mut loaded.staging_host, &ortho_head_offsets);
+            let head_elems_off = pack_staged_bytes(&mut loaded.staging_host, &ortho_head_elems);
+            Some((
+                active_off,
+                head_offs_off,
+                head_elems_off,
+                plan.active_row_addrs.len(),
+                ortho_head_offsets.len(),
+                ortho_max_head_elems,
+                plan.warm_row_addr.unwrap_or(0),
+                plan.symmetric,
+                plan.gdn_damping_gamma,
+            ))
+        } else {
+            None
+        };
         let ring_offs_off =
             pack_staged_bytes(&mut loaded.staging_host, &state_layout.local_ring_offsets);
         let ring_src_rows_off = pack_staged_bytes(&mut loaded.staging_host, &ring_src_rows);
@@ -3277,7 +5447,120 @@ impl KvLinkGpuComposer {
         }
 
         // Launch 4: Single-pass batched GDN recurrent state compose across ALL 30 spans x ALL bricks.
-        if run_gdn_kernel && !span_offsets.is_empty() && max_span_n_fp32 > 0 {
+        if let Some((
+            active_off,
+            head_offs_off,
+            head_elems_off,
+            n_bricks,
+            total_heads,
+            max_head_elems,
+            warm_ptr_val,
+            symmetric,
+            gdn_damping_gamma,
+        )) = ortho_staged
+        {
+            // Native SM120 3-kernel JEPA-GDN-Ortho path (ZERO host PCIe round-trip!):
+            //   4a. `kvb2_batch_gdn_ortho_gram`  : FP64 KxK per-head Gram matrix across all heads
+            //   4b. `kvb2_batch_gdn_ortho_solve` : 1-warp/head FP64 MGS or Lowdin Jacobi solve
+            //   4c. `kvb2_batch_gdn_ortho_apply` : FP64-accumulated per-head linear apply
+            let gram_bytes = total_heads
+                .checked_mul(n_bricks)
+                .and_then(|v| v.checked_mul(n_bricks))
+                .and_then(|v| v.checked_mul(size_of::<f64>()))
+                .ok_or("jepa_gdn_ortho GPU gram workspace size overflow")?;
+            let alpha_bytes = total_heads
+                .checked_mul(n_bricks)
+                .and_then(|v| v.checked_mul(size_of::<f64>()))
+                .ok_or("jepa_gdn_ortho GPU alpha workspace size overflow")?;
+            let workspace_bytes = gram_bytes
+                .checked_add(alpha_bytes)
+                .ok_or("jepa_gdn_ortho GPU workspace size overflow")?;
+            if loaded.d_ortho_workspace.is_none() || loaded.d_ortho_workspace_cap < workspace_bytes {
+                loaded.d_ortho_workspace = Some(loaded.stream.alloc_device(workspace_bytes)?);
+                loaded.d_ortho_workspace_cap = workspace_bytes;
+            }
+            let d_gram_base = loaded.d_ortho_workspace.as_ref().unwrap().ptr();
+            let d_alpha_base = d_gram_base
+                .checked_add(gram_bytes as u64)
+                .ok_or("jepa_gdn_ortho GPU alpha workspace address overflow")?;
+
+            let total_heads_u32 = u32::try_from(total_heads)
+                .map_err(|_| "kvb2_batch_gdn_ortho total_heads exceeds u32")?;
+            let mut d_active_rows = d_base + active_off;
+            let mut warm_ptr = warm_ptr_val;
+            let mut n_bricks_i32 = n_bricks as i32;
+            let mut d_head_offs = d_base + head_offs_off;
+            let mut d_head_elems = d_base + head_elems_off;
+            let mut total_heads_i32 = total_heads as i32;
+            let mut d_gram = d_gram_base;
+            let mut gram_params: [*mut c_void; 7] = [
+                (&mut d_active_rows as *mut u64).cast(),
+                (&mut warm_ptr as *mut u64).cast(),
+                (&mut n_bricks_i32 as *mut i32).cast(),
+                (&mut d_head_offs as *mut u64).cast(),
+                (&mut d_head_elems as *mut u64).cast(),
+                (&mut total_heads_i32 as *mut i32).cast(),
+                (&mut d_gram as *mut u64).cast(),
+            ];
+            unsafe {
+                loaded.stream.launch_1d(
+                    loaded.fn_batch_gdn_ortho_gram,
+                    total_heads_u32,
+                    256,
+                    0,
+                    &mut gram_params,
+                    "kvb2_batch_gdn_ortho_gram",
+                )?;
+            }
+
+            let mut symmetric_i32 = i32::from(symmetric);
+            let mut d_alpha = d_alpha_base;
+            let mut solve_params: [*mut c_void; 5] = [
+                (&mut d_gram as *mut u64).cast(),
+                (&mut n_bricks_i32 as *mut i32).cast(),
+                (&mut total_heads_i32 as *mut i32).cast(),
+                (&mut symmetric_i32 as *mut i32).cast(),
+                (&mut d_alpha as *mut u64).cast(),
+            ];
+            unsafe {
+                loaded.stream.launch_1d(
+                    loaded.fn_batch_gdn_ortho_solve,
+                    total_heads_u32,
+                    32,
+                    0,
+                    &mut solve_params,
+                    "kvb2_batch_gdn_ortho_solve",
+                )?;
+            }
+
+            let blocks_per_head = u32::try_from((max_head_elems + 255) / 256)
+                .unwrap_or(8)
+                .clamp(1, 8);
+            let mut dst_ptr = dst_row_addr;
+            let mut damping_f64 = gdn_damping_gamma;
+            let mut apply_params: [*mut c_void; 9] = [
+                (&mut dst_ptr as *mut u64).cast(),
+                (&mut d_active_rows as *mut u64).cast(),
+                (&mut warm_ptr as *mut u64).cast(),
+                (&mut n_bricks_i32 as *mut i32).cast(),
+                (&mut d_head_offs as *mut u64).cast(),
+                (&mut d_head_elems as *mut u64).cast(),
+                (&mut total_heads_i32 as *mut i32).cast(),
+                (&mut d_alpha as *mut u64).cast(),
+                (&mut damping_f64 as *mut f64).cast(),
+            ];
+            unsafe {
+                loaded.stream.launch_2d(
+                    loaded.fn_batch_gdn_ortho_apply,
+                    blocks_per_head,
+                    total_heads_u32,
+                    256,
+                    0,
+                    &mut apply_params,
+                    "kvb2_batch_gdn_ortho_apply",
+                )?;
+            }
+        } else if run_gdn_kernel && !span_offsets.is_empty() && max_span_n_fp32 > 0 {
             let blocks_per_span = u32::try_from((max_span_n_fp32 + 255) / 256)
                 .unwrap_or(2048)
                 .min(2048)
@@ -3362,6 +5645,308 @@ impl KvLinkGpuComposer {
         Ok(())
     }
 
+    /// Composes ONLY `state_layout.recurrent_spans` natively on GPU via the 3-kernel SM120
+    /// pipeline (`kvb2_batch_gdn_ortho_gram` -> `kvb2_batch_gdn_ortho_solve` ->
+    /// `kvb2_batch_gdn_ortho_apply`) with ZERO host PCIe round-trip of the GDN state tensors.
+    /// Automatically falls back to [`Self::compose_gdn_ortho_gpu_via_host`] only when
+    /// `active_row_addrs.len() > KVB2_GDN_ORTHO_MAX_K` (`32`) or `total_heads > 65_535`.
+    ///
+    /// # Safety
+    /// All device row addresses must be valid live GPU `STATE_ROWS` allocations in this
+    /// composer's CUDA context.
+    pub unsafe fn compose_gdn_ortho_gpu(
+        &mut self,
+        state_layout: &StateRowKvLinkLayout,
+        dst_row_addr: u64,
+        active_row_addrs: &[u64],
+        warm_row_addr: Option<u64>,
+        symmetric: bool,
+    ) -> Result<()> {
+        unsafe {
+            self.compose_gdn_ortho_gpu_with_damping(
+                state_layout,
+                dst_row_addr,
+                active_row_addrs,
+                warm_row_addr,
+                symmetric,
+                DEFAULT_GDN_DAMPING_GAMMA,
+            )
+        }
+    }
+
+    /// Mount-boundary damped variant of [`Self::compose_gdn_ortho_gpu`].
+    ///
+    /// # Safety
+    /// All device row addresses must be valid live GPU `STATE_ROWS` allocations in this
+    /// composer's CUDA context.
+    pub unsafe fn compose_gdn_ortho_gpu_with_damping(
+        &mut self,
+        state_layout: &StateRowKvLinkLayout,
+        dst_row_addr: u64,
+        active_row_addrs: &[u64],
+        warm_row_addr: Option<u64>,
+        symmetric: bool,
+        gamma_gdn: f32,
+    ) -> Result<()> {
+        let g_damp = validate_gamma_gdn(Some(gamma_gdn))?;
+        if active_row_addrs.len() <= 1 || state_layout.recurrent_spans.is_empty() {
+            return Ok(());
+        }
+        let (head_offsets, head_elems, max_head_elems) = build_gdn_ortho_head_plan(state_layout);
+        if head_offsets.is_empty() || max_head_elems <= 0 {
+            return Ok(());
+        }
+        if active_row_addrs.len() > KVB2_GDN_ORTHO_MAX_K
+            || head_offsets.len() > KVB2_GDN_ORTHO_MAX_GRID_Y
+        {
+            return unsafe {
+                self.compose_gdn_ortho_gpu_via_host(
+                    state_layout,
+                    dst_row_addr,
+                    active_row_addrs,
+                    warm_row_addr,
+                    symmetric,
+                    g_damp,
+                )
+            };
+        }
+
+        let n_bricks = active_row_addrs.len();
+        let total_heads = head_offsets.len();
+        let gram_bytes = total_heads
+            .checked_mul(n_bricks)
+            .and_then(|v| v.checked_mul(n_bricks))
+            .and_then(|v| v.checked_mul(size_of::<f64>()))
+            .ok_or("jepa_gdn_ortho GPU gram workspace size overflow")?;
+        let alpha_bytes = total_heads
+            .checked_mul(n_bricks)
+            .and_then(|v| v.checked_mul(size_of::<f64>()))
+            .ok_or("jepa_gdn_ortho GPU alpha workspace size overflow")?;
+        let workspace_bytes = gram_bytes
+            .checked_add(alpha_bytes)
+            .ok_or("jepa_gdn_ortho GPU workspace size overflow")?;
+
+        let loaded = self.ensure_loaded()?;
+        loaded.staging_host.clear();
+        let active_off = pack_staged_bytes(&mut loaded.staging_host, active_row_addrs);
+        let head_offs_off = pack_staged_bytes(&mut loaded.staging_host, &head_offsets);
+        let head_elems_off = pack_staged_bytes(&mut loaded.staging_host, &head_elems);
+
+        let required_stage = loaded.staging_host.len().max(KVLINK_STAGING_MIN_BYTES);
+        if loaded.d_staging.is_none() || loaded.d_staging_cap < loaded.staging_host.len() {
+            loaded.d_staging = Some(loaded.stream.alloc_device(required_stage)?);
+            loaded.d_staging_cap = required_stage;
+        }
+        if loaded.d_ortho_workspace.is_none() || loaded.d_ortho_workspace_cap < workspace_bytes {
+            loaded.d_ortho_workspace = Some(loaded.stream.alloc_device(workspace_bytes)?);
+            loaded.d_ortho_workspace_cap = workspace_bytes;
+        }
+
+        let d_base = loaded.d_staging.as_ref().unwrap().ptr();
+        unsafe {
+            loaded.stream.copy_htod_async(
+                d_base,
+                loaded.staging_host.as_ptr().cast::<c_void>(),
+                loaded.staging_host.len(),
+            )?;
+        }
+
+        let d_gram_base = loaded.d_ortho_workspace.as_ref().unwrap().ptr();
+        let d_alpha_base = d_gram_base
+            .checked_add(gram_bytes as u64)
+            .ok_or("jepa_gdn_ortho GPU alpha workspace address overflow")?;
+
+        let total_heads_u32 = u32::try_from(total_heads)
+            .map_err(|_| "kvb2_batch_gdn_ortho total_heads exceeds u32")?;
+        let mut d_active_rows = d_base + active_off;
+        let mut warm_ptr = warm_row_addr.unwrap_or(0);
+        let mut n_bricks_i32 = n_bricks as i32;
+        let mut d_head_offs = d_base + head_offs_off;
+        let mut d_head_elems = d_base + head_elems_off;
+        let mut total_heads_i32 = total_heads as i32;
+        let mut d_gram = d_gram_base;
+        let mut gram_params: [*mut c_void; 7] = [
+            (&mut d_active_rows as *mut u64).cast(),
+            (&mut warm_ptr as *mut u64).cast(),
+            (&mut n_bricks_i32 as *mut i32).cast(),
+            (&mut d_head_offs as *mut u64).cast(),
+            (&mut d_head_elems as *mut u64).cast(),
+            (&mut total_heads_i32 as *mut i32).cast(),
+            (&mut d_gram as *mut u64).cast(),
+        ];
+        unsafe {
+            loaded.stream.launch_1d(
+                loaded.fn_batch_gdn_ortho_gram,
+                total_heads_u32,
+                256,
+                0,
+                &mut gram_params,
+                "kvb2_batch_gdn_ortho_gram",
+            )?;
+        }
+
+        let mut symmetric_i32 = i32::from(symmetric);
+        let mut d_alpha = d_alpha_base;
+        let mut solve_params: [*mut c_void; 5] = [
+            (&mut d_gram as *mut u64).cast(),
+            (&mut n_bricks_i32 as *mut i32).cast(),
+            (&mut total_heads_i32 as *mut i32).cast(),
+            (&mut symmetric_i32 as *mut i32).cast(),
+            (&mut d_alpha as *mut u64).cast(),
+        ];
+        unsafe {
+            loaded.stream.launch_1d(
+                loaded.fn_batch_gdn_ortho_solve,
+                total_heads_u32,
+                32,
+                0,
+                &mut solve_params,
+                "kvb2_batch_gdn_ortho_solve",
+            )?;
+        }
+
+        let blocks_per_head = u32::try_from((max_head_elems + 255) / 256)
+            .unwrap_or(8)
+            .clamp(1, 8);
+        let mut dst_ptr = dst_row_addr;
+        let mut damping_f64 = f64::from(g_damp);
+        let mut apply_params: [*mut c_void; 9] = [
+            (&mut dst_ptr as *mut u64).cast(),
+            (&mut d_active_rows as *mut u64).cast(),
+            (&mut warm_ptr as *mut u64).cast(),
+            (&mut n_bricks_i32 as *mut i32).cast(),
+            (&mut d_head_offs as *mut u64).cast(),
+            (&mut d_head_elems as *mut u64).cast(),
+            (&mut total_heads_i32 as *mut i32).cast(),
+            (&mut d_alpha as *mut u64).cast(),
+            (&mut damping_f64 as *mut f64).cast(),
+        ];
+        unsafe {
+            loaded.stream.launch_2d(
+                loaded.fn_batch_gdn_ortho_apply,
+                blocks_per_head,
+                total_heads_u32,
+                256,
+                0,
+                &mut apply_params,
+                "kvb2_batch_gdn_ortho_apply",
+            )?;
+        }
+
+        loaded.stream.record(&loaded.sync_event)?;
+        loaded.sync_event.synchronize()?;
+        Ok(())
+    }
+
+    /// Host fallback for `state_layout.recurrent_spans` JEPA-GDN-Ortho composition when
+    /// `K > KVB2_GDN_ORTHO_MAX_K` (`32`) or `total_heads > 65_535`, processing one recurrent
+    /// span at a time (`~2 MiB/brick` peak host RAM) via `copy_dtoh_async` -> bounded-thread
+    /// Rust compute -> `copy_htod_async` directly into `dst_row_addr`.
+    ///
+    /// # Safety
+    /// All device row addresses must be valid live GPU `STATE_ROWS` allocations in this
+    /// composer's CUDA context.
+    unsafe fn compose_gdn_ortho_gpu_via_host(
+        &mut self,
+        state_layout: &StateRowKvLinkLayout,
+        dst_row_addr: u64,
+        active_row_addrs: &[u64],
+        warm_row_addr: Option<u64>,
+        symmetric: bool,
+        gamma_gdn: f32,
+    ) -> Result<()> {
+        if active_row_addrs.len() <= 1 || state_layout.recurrent_spans.is_empty() {
+            return Ok(());
+        }
+        let valid_spans: Vec<(u64, usize)> = state_layout
+            .recurrent_spans
+            .iter()
+            .filter_map(|&(off, len)| {
+                if len == 0 || !len.is_multiple_of(4) {
+                    return None;
+                }
+                usize::try_from(len).ok().map(|len_usize| (off, len_usize))
+            })
+            .collect();
+        if valid_spans.is_empty() {
+            return Ok(());
+        }
+        let max_elems = valid_spans
+            .iter()
+            .map(|&(_, len)| len / 4)
+            .max()
+            .unwrap_or(0);
+        if max_elems == 0 {
+            return Ok(());
+        }
+
+        let loaded = self.ensure_loaded()?;
+        let mut warm_buf = if warm_row_addr.is_some() {
+            vec![0.0f32; max_elems]
+        } else {
+            Vec::new()
+        };
+        let mut src_bufs: Vec<Vec<f32>> = (0..active_row_addrs.len())
+            .map(|_| vec![0.0f32; max_elems])
+            .collect();
+        let mut dst_buf = vec![0.0f32; max_elems];
+
+        for &(offset, len_bytes) in &valid_spans {
+            let n_elems = len_bytes / 4;
+            if let Some(w_addr) = warm_row_addr {
+                let src = w_addr
+                    .checked_add(offset)
+                    .ok_or("jepa_gdn_ortho warm span GPU address overflow")?;
+                unsafe {
+                    loaded.stream.copy_dtoh_async(
+                        warm_buf[..n_elems].as_mut_ptr().cast::<c_void>(),
+                        src,
+                        len_bytes,
+                    )?;
+                }
+            }
+            for (&row_addr, buf) in active_row_addrs.iter().zip(src_bufs.iter_mut()) {
+                let src = row_addr
+                    .checked_add(offset)
+                    .ok_or("jepa_gdn_ortho brick span GPU address overflow")?;
+                unsafe {
+                    loaded.stream.copy_dtoh_async(
+                        buf[..n_elems].as_mut_ptr().cast::<c_void>(),
+                        src,
+                        len_bytes,
+                    )?;
+                }
+            }
+            loaded.stream.record(&loaded.sync_event)?;
+            loaded.sync_event.synchronize()?;
+
+            let src_slices: Vec<&[f32]> =
+                src_bufs.iter().map(|b| &b[..n_elems]).collect();
+            let warm_slice = warm_row_addr.map(|_| &warm_buf[..n_elems]);
+            compose_gdn_ortho_span_host_with_damping(
+                &mut dst_buf[..n_elems],
+                &src_slices,
+                warm_slice,
+                symmetric,
+                gamma_gdn,
+            )?;
+
+            let dst = dst_row_addr
+                .checked_add(offset)
+                .ok_or("jepa_gdn_ortho dst span GPU address overflow")?;
+            unsafe {
+                loaded.stream.copy_htod_async(
+                    dst,
+                    dst_buf[..n_elems].as_ptr().cast::<c_void>(),
+                    len_bytes,
+                )?;
+            }
+            loaded.stream.record(&loaded.sync_event)?;
+            loaded.sync_event.synchronize()?;
+        }
+        Ok(())
+    }
+
     /// Composes `bricks` GPU-to-GPU directly into `dst_pages` and `dst_slot` using
     /// `geometry` and `state_layout` in **<= 4 batched SM120 kernel launches**:
     /// - 1 launch across all `kv-*-key` planes x all pages (copy + FP8 MRoPE shift)
@@ -3382,6 +5967,38 @@ impl KvLinkGpuComposer {
         dst_slot: StateSlotId,
         mode: ComposeMode,
     ) -> Result<()> {
+        unsafe {
+            self.compose_bricks_gpu_with_damping(
+                geometry,
+                state_layout,
+                bricks,
+                dst_pages,
+                dst_slot,
+                mode,
+                DEFAULT_GDN_DAMPING_GAMMA,
+            )
+        }
+    }
+
+    /// Mount-boundary damped variant of [`Self::compose_bricks_gpu`]: applies
+    /// `S_damped = gamma_gdn * S_composed` across all GDN recurrent spans with exact bit-identical
+    /// bypass at `gamma_gdn == 1.0` and exact zero-fill at `gamma_gdn == 0.0`.
+    ///
+    /// # Safety
+    /// `geometry` plane/row addresses and all page/state slot IDs must be valid live
+    /// GPU allocations in this composer's CUDA context.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn compose_bricks_gpu_with_damping(
+        &mut self,
+        geometry: &CacheGeometry,
+        state_layout: &StateRowKvLinkLayout,
+        bricks: &[BrickRecord],
+        dst_pages: &[PageId],
+        dst_slot: StateSlotId,
+        mode: ComposeMode,
+        gamma_gdn: f32,
+    ) -> Result<()> {
+        let g_damp = validate_gamma_gdn(Some(gamma_gdn))?;
         let total_pages: usize = bricks.iter().map(|b| b.page_ids.len()).sum();
         if total_pages != dst_pages.len() {
             return Err(format!(
@@ -3433,47 +6050,104 @@ impl KvLinkGpuComposer {
             .checked_add(u64::from(last_present_slot.0) * row_bytes)
             .ok_or("last brick state row address overflow")?;
 
-        let (gdn_src_ptrs, gdn_weights, run_gdn_kernel) = match mode {
-            ComposeMode::NaiveZero => (Vec::new(), Vec::new(), true),
-            ComposeMode::NaiveLast => (Vec::new(), Vec::new(), false),
-            ComposeMode::DecayBlend { .. } => {
-                let raw_weights = decay_blend_batch_weights_for_bricks(bricks, mode);
-                let mut ptrs = Vec::with_capacity(bricks.len());
-                let mut weights = Vec::with_capacity(bricks.len());
-                let mut stripped_positive = false;
-                for (brick, &w) in bricks.iter().zip(raw_weights.iter()) {
-                    if w <= 0.0 {
-                        continue;
-                    }
-                    if let BrickState::Present(slot) = brick.state {
-                        let addr = geometry
-                            .row
-                            .address
-                            .checked_add(u64::from(slot.0) * row_bytes)
-                            .ok_or("brick state row address overflow")?;
-                        ptrs.push(addr);
-                        weights.push(w);
+        let mut ortho_plan: Option<(Option<u64>, Vec<u64>, bool)> = None;
+        let (gdn_src_ptrs, gdn_weights, run_gdn_kernel) = if g_damp == 0.0 {
+            (Vec::new(), Vec::new(), true)
+        } else {
+            match mode {
+                ComposeMode::NaiveZero => (Vec::new(), Vec::new(), true),
+                ComposeMode::NaiveLast => {
+                    if g_damp != 1.0 {
+                        (vec![copy_row_addr], vec![g_damp], true)
                     } else {
-                        stripped_positive = true;
+                        (Vec::new(), Vec::new(), false)
                     }
                 }
-                if ptrs.is_empty() {
-                    (Vec::new(), Vec::new(), false)
-                } else if ptrs.len() == 1 {
-                    copy_row_addr = ptrs[0];
-                    (Vec::new(), Vec::new(), false)
-                } else {
-                    // Only renormalize if any positive-weight brick was stripped; otherwise
-                    // weights remain bit-identical to `decay_blend_batch_weights_for_bricks`.
-                    if stripped_positive {
-                        let sum: f32 = weights.iter().sum();
-                        if sum > 0.0 {
-                            for w in &mut weights {
-                                *w /= sum;
-                            }
+                ComposeMode::DecayBlend { .. } => {
+                    let raw_weights = decay_blend_batch_weights_for_bricks(bricks, mode);
+                    let mut ptrs = Vec::with_capacity(bricks.len());
+                    let mut weights = Vec::with_capacity(bricks.len());
+                    let mut stripped_positive = false;
+                    for (brick, &w) in bricks.iter().zip(raw_weights.iter()) {
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        if let BrickState::Present(slot) = brick.state {
+                            let addr = geometry
+                                .row
+                                .address
+                                .checked_add(u64::from(slot.0) * row_bytes)
+                                .ok_or("brick state row address overflow")?;
+                            ptrs.push(addr);
+                            weights.push(w);
+                        } else {
+                            stripped_positive = true;
                         }
                     }
-                    (ptrs, weights, true)
+                    if ptrs.is_empty() {
+                        (Vec::new(), Vec::new(), false)
+                    } else if ptrs.len() == 1 {
+                        copy_row_addr = ptrs[0];
+                        if g_damp != 1.0 {
+                            (vec![ptrs[0]], vec![g_damp], true)
+                        } else {
+                            (Vec::new(), Vec::new(), false)
+                        }
+                    } else {
+                        // Only renormalize if any positive-weight brick was stripped; otherwise
+                        // weights remain bit-identical to `decay_blend_batch_weights_for_bricks`.
+                        if stripped_positive {
+                            let sum: f32 = weights.iter().sum();
+                            if sum > 0.0 {
+                                for w in &mut weights {
+                                    *w /= sum;
+                                }
+                            }
+                        }
+                        if g_damp != 1.0 {
+                            for w in &mut weights {
+                                *w *= g_damp;
+                            }
+                        }
+                        (ptrs, weights, true)
+                    }
+                }
+                ComposeMode::JepaGdnOrthoNorm | ComposeMode::JepaGdnOrthoSymNorm => {
+                    let (warm_idx, active_indices) = jepa_gdn_ortho_partition_bricks(bricks);
+                    let mut active_addrs = Vec::with_capacity(active_indices.len());
+                    for idx in active_indices {
+                        if let BrickState::Present(slot) = bricks[idx].state {
+                            let addr = geometry
+                                .row
+                                .address
+                                .checked_add(u64::from(slot.0) * row_bytes)
+                                .ok_or("brick state row address overflow")?;
+                            active_addrs.push(addr);
+                        }
+                    }
+                    let warm_addr = match warm_idx.and_then(|idx| bricks[idx].state.slot()) {
+                        Some(slot) => Some(
+                            geometry
+                                .row
+                                .address
+                                .checked_add(u64::from(slot.0) * row_bytes)
+                                .ok_or("primer state row address overflow")?,
+                        ),
+                        None => None,
+                    };
+                    if active_addrs.len() == 1 {
+                        copy_row_addr = active_addrs[0];
+                        if g_damp != 1.0 {
+                            (vec![active_addrs[0]], vec![g_damp], true)
+                        } else {
+                            (Vec::new(), Vec::new(), false)
+                        }
+                    } else if active_addrs.len() >= 2 {
+                        ortho_plan = Some((warm_addr, active_addrs, mode.is_jepa_gdn_ortho_sym()));
+                        (Vec::new(), Vec::new(), false)
+                    } else {
+                        (Vec::new(), Vec::new(), false)
+                    }
                 }
             }
         };
@@ -3498,6 +6172,28 @@ impl KvLinkGpuComposer {
             }
         }
 
+        let (ortho_gpu_ok, ortho_host_fallback) = match &ortho_plan {
+            Some((_, active_addrs, _)) => {
+                let (head_offs, _, _) = build_gdn_ortho_head_plan(state_layout);
+                let fits_gpu = active_addrs.len() <= KVB2_GDN_ORTHO_MAX_K
+                    && head_offs.len() <= KVB2_GDN_ORTHO_MAX_GRID_Y;
+                (fits_gpu, !fits_gpu)
+            }
+            None => (false, false),
+        };
+        let gdn_ortho_arg = if ortho_gpu_ok {
+            ortho_plan
+                .as_ref()
+                .map(|(warm_addr, active_addrs, symmetric)| GdnOrthoGpuPlan {
+                    warm_row_addr: *warm_addr,
+                    active_row_addrs: active_addrs.as_slice(),
+                    symmetric: *symmetric,
+                    gdn_damping_gamma: f64::from(g_damp),
+                })
+        } else {
+            None
+        };
+
         unsafe {
             self.dispatch_batched_compose(
                 geometry,
@@ -3510,11 +6206,25 @@ impl KvLinkGpuComposer {
                 &gdn_src_ptrs,
                 &gdn_weights,
                 run_gdn_kernel,
+                gdn_ortho_arg,
                 &local_ring_copies,
                 pos_target,
                 false,
-            )
+            )?;
+            if ortho_host_fallback
+                && let Some((warm_addr, active_addrs, symmetric)) = ortho_plan
+            {
+                self.compose_gdn_ortho_gpu_via_host(
+                    state_layout,
+                    dst_row_addr,
+                    &active_addrs,
+                    warm_addr,
+                    symmetric,
+                    g_damp,
+                )?;
+            }
         }
+        Ok(())
     }
 
     /// Selective zero-copy variant of [`Self::compose_bricks_gpu`]: copies/MRoPE-shifts ONLY
@@ -3533,6 +6243,35 @@ impl KvLinkGpuComposer {
         dst_slot: StateSlotId,
         mode: ComposeMode,
     ) -> Result<()> {
+        unsafe {
+            self.compose_bricks_gpu_selective_with_damping(
+                geometry,
+                state_layout,
+                bricks,
+                copy_ops,
+                dst_slot,
+                mode,
+                DEFAULT_GDN_DAMPING_GAMMA,
+            )
+        }
+    }
+
+    /// Mount-boundary damped variant of [`Self::compose_bricks_gpu_selective`].
+    ///
+    /// # Safety
+    /// All pages and state slot IDs must be valid live GPU allocations in `geometry`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn compose_bricks_gpu_selective_with_damping(
+        &mut self,
+        geometry: &CacheGeometry,
+        state_layout: &StateRowKvLinkLayout,
+        bricks: &[BrickRecord],
+        copy_ops: &[(PageId, PageId, i64)],
+        dst_slot: StateSlotId,
+        mode: ComposeMode,
+        gamma_gdn: f32,
+    ) -> Result<()> {
+        let g_damp = validate_gamma_gdn(Some(gamma_gdn))?;
         if bricks.is_empty() {
             return Err("compose_bricks_gpu_selective requires at least one brick".into());
         }
@@ -3564,42 +6303,102 @@ impl KvLinkGpuComposer {
                     "no brick retains STATE_ROWS for mount",
                 )
             })?;
-        let last_row_addr = geometry
+        let mut last_row_addr = geometry
             .row
             .address
             .checked_add(u64::from(last_present_slot.0) * row_bytes)
             .ok_or("last brick state row address overflow")?;
 
-        let (gdn_src_ptrs, gdn_weights, run_gdn_kernel) = match mode {
-            ComposeMode::NaiveZero => (Vec::new(), Vec::new(), true),
-            ComposeMode::NaiveLast => (Vec::new(), Vec::new(), false),
-            ComposeMode::DecayBlend { .. } => {
-                let raw_weights = decay_blend_batch_weights(bricks.len(), mode);
-                let mut ptrs = Vec::with_capacity(bricks.len());
-                let mut weights = Vec::with_capacity(bricks.len());
-                for (brick, &w) in bricks.iter().zip(raw_weights.iter()) {
-                    if let BrickState::Present(slot) = brick.state {
-                        let addr = geometry
-                            .row
-                            .address
-                            .checked_add(u64::from(slot.0) * row_bytes)
-                            .ok_or("brick state row address overflow")?;
-                        ptrs.push(addr);
-                        weights.push(w);
+        let mut ortho_plan: Option<(Option<u64>, Vec<u64>, bool)> = None;
+        let (gdn_src_ptrs, gdn_weights, run_gdn_kernel) = if g_damp == 0.0 {
+            (Vec::new(), Vec::new(), true)
+        } else {
+            match mode {
+                ComposeMode::NaiveZero => (Vec::new(), Vec::new(), true),
+                ComposeMode::NaiveLast => {
+                    if g_damp != 1.0 {
+                        (vec![last_row_addr], vec![g_damp], true)
+                    } else {
+                        (Vec::new(), Vec::new(), false)
                     }
                 }
-                if ptrs.len() <= 1 {
-                    (Vec::new(), Vec::new(), false)
-                } else {
-                    if ptrs.len() < bricks.len() {
-                        let sum: f32 = weights.iter().sum();
-                        if sum > 0.0 {
-                            for w in &mut weights {
-                                *w /= sum;
-                            }
+                ComposeMode::DecayBlend { .. } => {
+                    let raw_weights = decay_blend_batch_weights(bricks.len(), mode);
+                    let mut ptrs = Vec::with_capacity(bricks.len());
+                    let mut weights = Vec::with_capacity(bricks.len());
+                    for (brick, &w) in bricks.iter().zip(raw_weights.iter()) {
+                        if let BrickState::Present(slot) = brick.state {
+                            let addr = geometry
+                                .row
+                                .address
+                                .checked_add(u64::from(slot.0) * row_bytes)
+                                .ok_or("brick state row address overflow")?;
+                            ptrs.push(addr);
+                            weights.push(w);
                         }
                     }
-                    (ptrs, weights, true)
+                    if ptrs.is_empty() {
+                        (Vec::new(), Vec::new(), false)
+                    } else if ptrs.len() == 1 {
+                        if g_damp != 1.0 {
+                            last_row_addr = ptrs[0];
+                            (vec![ptrs[0]], vec![g_damp], true)
+                        } else {
+                            (Vec::new(), Vec::new(), false)
+                        }
+                    } else {
+                        if ptrs.len() < bricks.len() {
+                            let sum: f32 = weights.iter().sum();
+                            if sum > 0.0 {
+                                for w in &mut weights {
+                                    *w /= sum;
+                                }
+                            }
+                        }
+                        if g_damp != 1.0 {
+                            for w in &mut weights {
+                                *w *= g_damp;
+                            }
+                        }
+                        (ptrs, weights, true)
+                    }
+                }
+                ComposeMode::JepaGdnOrthoNorm | ComposeMode::JepaGdnOrthoSymNorm => {
+                    let (warm_idx, active_indices) = jepa_gdn_ortho_partition_bricks(bricks);
+                    let mut active_addrs = Vec::with_capacity(active_indices.len());
+                    for idx in active_indices {
+                        if let BrickState::Present(slot) = bricks[idx].state {
+                            let addr = geometry
+                                .row
+                                .address
+                                .checked_add(u64::from(slot.0) * row_bytes)
+                                .ok_or("brick state row address overflow")?;
+                            active_addrs.push(addr);
+                        }
+                    }
+                    let warm_addr = match warm_idx.and_then(|idx| bricks[idx].state.slot()) {
+                        Some(slot) => Some(
+                            geometry
+                                .row
+                                .address
+                                .checked_add(u64::from(slot.0) * row_bytes)
+                                .ok_or("primer state row address overflow")?,
+                        ),
+                        None => None,
+                    };
+                    if active_addrs.len() == 1 {
+                        last_row_addr = active_addrs[0];
+                        if g_damp != 1.0 {
+                            (vec![active_addrs[0]], vec![g_damp], true)
+                        } else {
+                            (Vec::new(), Vec::new(), false)
+                        }
+                    } else if active_addrs.len() >= 2 {
+                        ortho_plan = Some((warm_addr, active_addrs, mode.is_jepa_gdn_ortho_sym()));
+                        (Vec::new(), Vec::new(), false)
+                    } else {
+                        (Vec::new(), Vec::new(), false)
+                    }
                 }
             }
         };
@@ -3624,6 +6423,28 @@ impl KvLinkGpuComposer {
             }
         }
 
+        let (ortho_gpu_ok, ortho_host_fallback) = match &ortho_plan {
+            Some((_, active_addrs, _)) => {
+                let (head_offs, _, _) = build_gdn_ortho_head_plan(state_layout);
+                let fits_gpu = active_addrs.len() <= KVB2_GDN_ORTHO_MAX_K
+                    && head_offs.len() <= KVB2_GDN_ORTHO_MAX_GRID_Y;
+                (fits_gpu, !fits_gpu)
+            }
+            None => (false, false),
+        };
+        let gdn_ortho_arg = if ortho_gpu_ok {
+            ortho_plan
+                .as_ref()
+                .map(|(warm_addr, active_addrs, symmetric)| GdnOrthoGpuPlan {
+                    warm_row_addr: *warm_addr,
+                    active_row_addrs: active_addrs.as_slice(),
+                    symmetric: *symmetric,
+                    gdn_damping_gamma: f64::from(g_damp),
+                })
+        } else {
+            None
+        };
+
         unsafe {
             self.dispatch_batched_compose(
                 geometry,
@@ -3636,11 +6457,25 @@ impl KvLinkGpuComposer {
                 &gdn_src_ptrs,
                 &gdn_weights,
                 run_gdn_kernel,
+                gdn_ortho_arg,
                 &local_ring_copies,
                 pos_target,
                 false,
-            )
+            )?;
+            if ortho_host_fallback
+                && let Some((warm_addr, active_addrs, symmetric)) = ortho_plan
+            {
+                self.compose_gdn_ortho_gpu_via_host(
+                    state_layout,
+                    dst_row_addr,
+                    &active_addrs,
+                    warm_addr,
+                    symmetric,
+                    g_damp,
+                )?;
+            }
         }
+        Ok(())
     }
 
     /// Executes batched page copies/MRoPE shifts for live mid-decode hot-swap (`ΔL == 0`) or
@@ -3699,6 +6534,7 @@ impl KvLinkGpuComposer {
                 &[],
                 &[],
                 false,
+                None,
                 local_ring_copies,
                 new_consumed_tokens as i64,
                 preserve_live_state,
@@ -3806,6 +6642,7 @@ impl KvLinkGpuComposer {
                 &[],
                 &[],
                 false,
+                None,
                 &local_ring_copies,
                 new_total_tokens as i64,
                 false,
@@ -4056,8 +6893,81 @@ pub struct KvMountRequest {
     pub compose_mode: String,
     #[serde(default)]
     pub gamma: Option<f32>,
+    /// Optional mount-boundary GDN recurrent state damping factor (`[0.0, 1.0]`, default `1.0`).
+    /// Production opt-in `0.50` cures split-brick / Coding / ARC-C bleed; `0.0` is Exp X7 pure QSA.
+    #[serde(default, alias = "gdn_damping_gamma")]
+    pub gamma_gdn: Option<f32>,
+    /// Optional structured Wave 5 A9 Keystone-KVB configuration (`mode`, `psi_target`, `tau_gate`,
+    /// `eps_carry`, `b_cap`, `v_scale_k`, `anchor_brick`, `head_exempt_mask`).
+    #[serde(default)]
+    pub keystone: Option<KeystoneKvbConfig>,
+    /// Flat backward-compatible Keystone balance override (`>= 1.0`, default `1.0`).
+    #[serde(default)]
+    pub keystone_balance: Option<f32>,
+    /// Flat backward-compatible Keystone anchor brick ID.
+    #[serde(default)]
+    pub keystone_anchor_brick: Option<String>,
+    /// Flat backward-compatible `PRISM-V` anchor value multiplier (`>= 1.0`, default `1.0`).
+    #[serde(default)]
+    pub keystone_v_scale_k: Option<f32>,
+    /// Explicit opt-in Phase 2 `Lightning-5M` configuration (`enabled: false` default).
+    #[serde(default)]
+    pub lightning_5m: Option<Lightning5MConfig>,
     #[serde(default)]
     pub core_parameters: CoreParameters,
+}
+
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+impl KvMountRequest {
+    /// Resolves structured `keystone` + flat `keystone_*` fields into a validated optional
+    /// [`KeystoneKvbConfig`]. Returns `Ok(None)` when no Keystone fields were supplied.
+    pub fn resolve_keystone_config(&self) -> Result<Option<KeystoneKvbConfig>> {
+        if self.keystone.is_none()
+            && self.keystone_balance.is_none()
+            && self.keystone_anchor_brick.is_none()
+            && self.keystone_v_scale_k.is_none()
+        {
+            return Ok(None);
+        }
+        let mut cfg = self.keystone.clone().unwrap_or_default();
+        if let Some(b) = self.keystone_balance {
+            cfg.balance = b;
+        }
+        if let Some(anchor) = &self.keystone_anchor_brick {
+            cfg.anchor_brick = Some(anchor.clone());
+        }
+        if let Some(v) = self.keystone_v_scale_k {
+            cfg.v_scale_k = v;
+        }
+        cfg.validate()?;
+        Ok(Some(cfg))
+    }
+
+    /// Resolves opt-in `lightning_5m` configuration. Returns `Ok(None)` whenever absent or
+    /// `enabled == false` (strict zero-overhead bypass).
+    pub fn resolve_lightning_5m_config(&self) -> Result<Option<Lightning5MConfig>> {
+        let Some(cfg) = self.lightning_5m.as_ref() else {
+            return Ok(None);
+        };
+        if !cfg.is_active() {
+            return Ok(None);
+        }
+        cfg.validate()?;
+        Ok(Some(cfg.clone()))
+    }
+
+    /// Resolves effective mount-boundary `gamma_gdn`, preferring explicit `request.gamma_gdn`,
+    /// falling back to `lightning_5m.gamma_gdn` when `lightning_5m.enabled == true`, and
+    /// defaulting strictly to `1.0` otherwise.
+    pub fn resolve_effective_gamma_gdn(&self) -> Result<f32> {
+        if self.gamma_gdn.is_some() {
+            return validate_gamma_gdn(self.gamma_gdn);
+        }
+        if let Some(cfg) = self.lightning_5m.as_ref().filter(|c| c.is_active()) {
+            return validate_gamma_gdn(Some(cfg.gamma_gdn));
+        }
+        Ok(DEFAULT_GDN_DAMPING_GAMMA)
+    }
 }
 
 #[cfg(any(feature = "server", feature = "runtime-core"))]
@@ -4079,6 +6989,12 @@ pub struct KvMountResponse {
     pub allocated_pages: usize,
     #[serde(default)]
     pub view_cache_hit: bool,
+    #[serde(default = "default_one_f32")]
+    pub gamma_gdn: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keystone_slice_summary: Option<KeystoneSliceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightning_5m_summary: Option<Lightning5MMountSummary>,
 }
 
 /// Active decoding/prefilling request entry returned by `GET /v1/kv/active`.
@@ -4398,6 +7314,14 @@ mod tests {
             b"kvb2_batch_copy_pages_u128".as_slice(),
             b"kvb2_batch_copy_shift_selector_bf16".as_slice(),
             b"kvb2_batch_compose_gdn_state".as_slice(),
+            b"kvb2_batch_stitch_local_rings".as_slice(),
+            b"kvb2_batch_gdn_ortho_gram".as_slice(),
+            b"kvb2_batch_gdn_ortho_solve".as_slice(),
+            b"kvb2_batch_gdn_ortho_apply".as_slice(),
+            b"keystone_flash_3way_autoboost_kernel".as_slice(),
+            b"keystone_flash_3way_autoboost_bf16_kernel".as_slice(),
+            b"lightning_fp8_nope_stage1_scan".as_slice(),
+            b"lightning_virtual_mrope_scatter".as_slice(),
         ] {
             assert!(
                 KVB2_FP8_MROPE_SHIFT_CUBIN
@@ -4761,5 +7685,1383 @@ mod tests {
         assert_eq!(wrap_plan[6], (2, 2, 0));
         assert_eq!(wrap_plan[7], (2, 3, 1));
         assert_eq!(wrap_plan[8], (2, 4, 2));
+    }
+
+    fn test_l2_norm(xs: &[f32]) -> f64 {
+        xs.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt()
+    }
+
+    fn test_dot(a: &[f32], b: &[f32]) -> f64 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| f64::from(x) * f64::from(y))
+            .sum()
+    }
+
+    fn test_max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn make_ortho_test_brick(
+        id: &str,
+        orig_pos_offset: u64,
+        slot: u32,
+        stripped: bool,
+    ) -> BrickRecord {
+        let mut rec = BrickRecord::new(
+            id,
+            vec![PageId(slot)],
+            StateSlotId(slot),
+            None,
+            orig_pos_offset,
+            64,
+            vec![1; 64],
+            CoreParameters::default(),
+        );
+        if stripped {
+            rec = rec.with_state(BrickState::Stripped);
+        }
+        rec
+    }
+
+    #[test]
+    fn compose_mode_parse_all_five_modes_and_ids() {
+        let m0 = ComposeMode::parse("naive_zero", None).unwrap();
+        let m1 = ComposeMode::parse("naive_last", None).unwrap();
+        let m2 = ComposeMode::parse("decay_blend", Some(0.65)).unwrap();
+        let m3 = ComposeMode::parse("jepa_gdn_ortho_norm", None).unwrap();
+        let m4 = ComposeMode::parse("jepa_gdn_ortho_sym_norm", Some(0.65)).unwrap();
+
+        assert_eq!(m0, ComposeMode::NaiveZero);
+        assert_eq!(m1, ComposeMode::NaiveLast);
+        assert_eq!(m2, ComposeMode::DecayBlend { gamma: 0.65 });
+        assert_eq!(m3, ComposeMode::JepaGdnOrthoNorm);
+        assert_eq!(m4, ComposeMode::JepaGdnOrthoSymNorm);
+
+        assert_eq!(m0.mode_id(), 0);
+        assert_eq!(m1.mode_id(), 1);
+        assert_eq!(m2.mode_id(), 2);
+        assert_eq!(m3.mode_id(), 3);
+        assert_eq!(m4.mode_id(), 4);
+
+        assert!(!m2.is_jepa_gdn_ortho());
+        assert!(m3.is_jepa_gdn_ortho());
+        assert!(!m3.is_jepa_gdn_ortho_sym());
+        assert!(m4.is_jepa_gdn_ortho());
+        assert!(m4.is_jepa_gdn_ortho_sym());
+
+        assert!(ComposeMode::parse("unknown_mode", None).is_err());
+
+        // Distinct H_bus hashes across all 5 modes.
+        let bricks = vec![
+            make_ortho_test_brick("b0", 0, 0, false),
+            make_ortho_test_brick("f1", 64, 1, false),
+            make_ortho_test_brick("f2", 64, 2, false),
+        ];
+        let params = CoreParameters::default();
+        let hashes = [m0, m1, m2, m3, m4].map(|m| compute_manifest_bus_hash(&bricks, m, &params));
+        for i in 0..hashes.len() {
+            for j in (i + 1)..hashes.len() {
+                assert_ne!(hashes[i], hashes[j], "mode {i} and mode {j} collided in H_bus");
+            }
+        }
+    }
+
+    #[test]
+    fn jepa_gdn_ortho_k1_identity_and_duplicate_zero_double_counting() {
+        let heads = 4usize;
+        let head_dim = 32usize;
+        let total = heads * head_dim;
+
+        let warm: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.13).sin() * 0.7).collect();
+        let s1: Vec<f32> = (0..total)
+            .map(|i| warm[i] + ((i as f32) * 0.37 + 0.5).cos() * 1.3)
+            .collect();
+
+        for symmetric in [false, true] {
+            for warm_opt in [None, Some(warm.as_slice())] {
+                // 1. K = 1 exact identity.
+                let mut dst_k1 = vec![0.0f32; total];
+                compose_gdn_ortho_heads(&mut dst_k1, &[s1.as_slice()], warm_opt, head_dim, symmetric)
+                    .unwrap();
+                assert!(
+                    test_max_abs_diff(&dst_k1, &s1) < 1e-6,
+                    "K=1 identity failed (sym={symmetric}, warm={})",
+                    warm_opt.is_some()
+                );
+
+                // 2. Duplicate bricks [s1, s1, s1, s1] -> exact s1 (zero double-counting).
+                let mut dst_dup = vec![0.0f32; total];
+                compose_gdn_ortho_heads(
+                    &mut dst_dup,
+                    &[s1.as_slice(), s1.as_slice(), s1.as_slice(), s1.as_slice()],
+                    warm_opt,
+                    head_dim,
+                    symmetric,
+                )
+                .unwrap();
+                assert!(
+                    test_max_abs_diff(&dst_dup, &s1) < 1e-5,
+                    "duplicate-brick zero double-counting failed (sym={symmetric}, warm={}, max_diff={})",
+                    warm_opt.is_some(),
+                    test_max_abs_diff(&dst_dup, &s1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jepa_gdn_ortho_k8_equal_brick1_retention_and_exact_norm_matching() {
+        let heads = 4usize;
+        let head_dim = 64usize;
+        let total = heads * head_dim;
+        let k = 8usize;
+
+        let warm: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.09).sin() * 0.5).collect();
+        // Construct K=8 mutually orthogonal equal-norm deltas per head (non-overlapping 8-element blocks).
+        let mut bricks: Vec<Vec<f32>> = Vec::with_capacity(k);
+        let mut deltas: Vec<Vec<f32>> = Vec::with_capacity(k);
+        for b in 0..k {
+            let mut s = warm.clone();
+            let mut d = vec![0.0f32; total];
+            for h in 0..heads {
+                let scale = 1.0 + 0.5 * (h as f32);
+                let block_start = h * head_dim + b * 8;
+                for j in 0..8 {
+                    let v = scale * (if (j + b) % 2 == 0 { 1.0 } else { -1.0 });
+                    d[block_start + j] = v;
+                    s[block_start + j] += v;
+                }
+            }
+            bricks.push(s);
+            deltas.push(d);
+        }
+        let brick_slices: Vec<&[f32]> = bricks.iter().map(|v| v.as_slice()).collect();
+
+        for symmetric in [false, true] {
+            let mut dst = vec![0.0f32; total];
+            compose_gdn_ortho_heads(&mut dst, &brick_slices, Some(&warm), head_dim, symmetric)
+                .unwrap();
+
+            for h in 0..heads {
+                let lo = h * head_dim;
+                let hi = lo + head_dim;
+                let delta_comp: Vec<f32> = (lo..hi).map(|i| dst[i] - warm[i]).collect();
+
+                // Per-head Frobenius norm ratio normR == ||delta_comp|| / mean_i ||delta_i|| ≈ 1.0.
+                let mean_norm: f64 = deltas
+                    .iter()
+                    .map(|d| test_l2_norm(&d[lo..hi]))
+                    .sum::<f64>()
+                    / (k as f64);
+                let comp_norm = test_l2_norm(&delta_comp);
+                let norm_r = comp_norm / mean_norm;
+                assert!(
+                    (norm_r - 1.0).abs() < 1e-5,
+                    "sym={symmetric} head={h}: expected normR ≈ 1.0, got {norm_r}"
+                );
+
+                // Equal Brick-1..Brick-8 retention: every brick has cosine == 1 / sqrt(8).
+                let expected_cos = 1.0 / (k as f64).sqrt();
+                let mut cosines = Vec::with_capacity(k);
+                for b in 0..k {
+                    let db = &deltas[b][lo..hi];
+                    let cos = test_dot(&delta_comp, db) / (comp_norm * test_l2_norm(db));
+                    assert!(
+                        (cos - expected_cos).abs() < 1e-5,
+                        "sym={symmetric} head={h} brick={b}: cos={cos}, expected {expected_cos}"
+                    );
+                    cosines.push(cos);
+                }
+                assert!(
+                    (cosines[0] - cosines[k - 1]).abs() < 1e-6,
+                    "Brick-1 retention ({}) != Brick-8 retention ({})",
+                    cosines[0],
+                    cosines[k - 1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jepa_gdn_ortho_sym_norm_is_order_permutation_invariant() {
+        let heads = 4usize;
+        let head_dim = 48usize;
+        let total = heads * head_dim;
+        let k = 8usize;
+
+        // Deterministic correlated non-orthogonal multi-head bricks with varying norms.
+        let warm: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.17).cos() * 0.6).collect();
+        let common: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.23 + 0.3).sin()).collect();
+        let mut bricks: Vec<Vec<f32>> = Vec::with_capacity(k);
+        for b in 0..k {
+            let amp = 0.7 + 0.19 * (b as f32);
+            let s: Vec<f32> = (0..total)
+                .map(|i| {
+                    let phase = ((i * (b + 3) + b * 17) as f32) * 0.11;
+                    warm[i] + amp * (0.45 * common[i] + phase.sin() + 0.3 * (phase * 1.7).cos())
+                })
+                .collect();
+            bricks.push(s);
+        }
+
+        let perms: [&[usize]; 5] = [
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            &[7, 6, 5, 4, 3, 2, 1, 0],
+            &[3, 0, 7, 2, 5, 1, 6, 4],
+            &[5, 2, 0, 6, 1, 7, 4, 3],
+            &[1, 4, 7, 0, 3, 6, 2, 5],
+        ];
+
+        for warm_opt in [None, Some(warm.as_slice())] {
+            let ref_slices: Vec<&[f32]> = perms[0].iter().map(|&idx| bricks[idx].as_slice()).collect();
+            let mut ref_out = vec![0.0f32; total];
+            compose_gdn_ortho_heads(&mut ref_out, &ref_slices, warm_opt, head_dim, true).unwrap();
+
+            for &perm in &perms[1..] {
+                let perm_slices: Vec<&[f32]> = perm.iter().map(|&idx| bricks[idx].as_slice()).collect();
+                let mut out = vec![0.0f32; total];
+                compose_gdn_ortho_heads(&mut out, &perm_slices, warm_opt, head_dim, true).unwrap();
+                let max_diff = test_max_abs_diff(&ref_out, &out);
+                assert!(
+                    max_diff < 1e-4,
+                    "Löwdin permutation invariance violated (warm={}, perm={perm:?}, max_diff={max_diff})",
+                    warm_opt.is_some()
+                );
+            }
+
+            // Also verify per-head normR ≈ 1.0 on correlated bricks.
+            for h in 0..heads {
+                let lo = h * head_dim;
+                let hi = lo + head_dim;
+                let mean_norm: f64 = bricks
+                    .iter()
+                    .map(|b| {
+                        let d: Vec<f32> = match warm_opt {
+                            Some(w) => (lo..hi).map(|i| b[i] - w[i]).collect(),
+                            None => b[lo..hi].to_vec(),
+                        };
+                        test_l2_norm(&d)
+                    })
+                    .sum::<f64>()
+                    / (k as f64);
+                let comp_delta: Vec<f32> = match warm_opt {
+                    Some(w) => (lo..hi).map(|i| ref_out[i] - w[i]).collect(),
+                    None => ref_out[lo..hi].to_vec(),
+                };
+                let norm_r = test_l2_norm(&comp_delta) / mean_norm;
+                assert!(
+                    (norm_r - 1.0).abs() < 1e-5,
+                    "correlated Löwdin normR={norm_r} (warm={}, head={h})",
+                    warm_opt.is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn jepa_gdn_ortho_full_matrix128_parallel_heads_and_primer_partition() {
+        // 1. Exercise full Float32Matrix128 (4 heads x 128 x 128 = 65_536 floats) parallel path.
+        let n_heads = 4usize;
+        let total = n_heads * GDN_RECURRENT_HEAD_ELEMS;
+        let warm: Vec<f32> = (0..total).map(|i| ((i % 257) as f32) * 0.002 - 0.25).collect();
+        let b0: Vec<f32> = (0..total)
+            .map(|i| warm[i] + (((i * 3 + 7) % 193) as f32) * 0.005 - 0.45)
+            .collect();
+        let b1: Vec<f32> = (0..total)
+            .map(|i| warm[i] + (((i * 5 + 11) % 211) as f32) * 0.004 - 0.40)
+            .collect();
+        let b2: Vec<f32> = (0..total)
+            .map(|i| warm[i] + (((i * 7 + 13) % 223) as f32) * 0.006 - 0.60)
+            .collect();
+
+        let mut out_abc = vec![0.0f32; total];
+        let mut out_cba = vec![0.0f32; total];
+        compose_gdn_ortho_span_host(&mut out_abc, &[&b0, &b1, &b2], Some(&warm), true).unwrap();
+        compose_gdn_ortho_span_host(&mut out_cba, &[&b2, &b1, &b0], Some(&warm), true).unwrap();
+        assert!(
+            test_max_abs_diff(&out_abc, &out_cba) < 1e-5,
+            "full 128x128 parallel Löwdin permutation diff={}",
+            test_max_abs_diff(&out_abc, &out_cba)
+        );
+
+        // 2. Verify primer-aware partitioning across primed, unprimed, and stripped configs.
+        let primer = make_ortho_test_brick("b0", 0, 0, false);
+        let primer_stripped = make_ortho_test_brick("b0", 0, 0, true);
+        let f1_primed = make_ortho_test_brick("f1", 64, 1, false);
+        let f2_primed = make_ortho_test_brick("f2", 64, 2, false);
+        let f1_unprimed = make_ortho_test_brick("f1", 0, 1, false);
+        let f2_unprimed = make_ortho_test_brick("f2", 0, 2, false);
+
+        assert_eq!(
+            jepa_gdn_ortho_partition_bricks(&[primer.clone(), f1_primed.clone(), f2_primed.clone()]),
+            (Some(0), vec![1, 2])
+        );
+        assert_eq!(
+            jepa_gdn_ortho_partition_bricks(&[primer.clone(), f1_primed.clone()]),
+            (Some(0), vec![1])
+        );
+        assert_eq!(
+            jepa_gdn_ortho_partition_bricks(&[
+                primer_stripped,
+                f1_primed.clone(),
+                f2_primed.clone(),
+            ]),
+            (None, vec![1, 2])
+        );
+        assert_eq!(
+            jepa_gdn_ortho_partition_bricks(&[primer.clone(), f1_unprimed, f2_unprimed]),
+            (None, vec![0, 1, 2])
+        );
+        assert_eq!(
+            jepa_gdn_ortho_partition_bricks(&[f1_primed, f2_primed]),
+            (None, vec![0, 1])
+        );
+    }
+
+    #[test]
+    fn jepa_gdn_ortho_state_row_bytes_preserves_metadata_and_validates_stripped() {
+        let mut fields = Vec::new();
+        let mut offset = 0u64;
+        let mut push_field = |len: u64, encoding: u32| -> u64 {
+            offset = offset.div_ceil(64) * 64;
+            let start = offset;
+            fields.push(CodecField {
+                buffer: "continuations".into(),
+                offset: start,
+                length: len,
+                encoding,
+            });
+            offset += len;
+            start
+        };
+        let gdn_rec = push_field(32, CODEC_ENCODING_FLOAT32_MATRIX_128); // 8 f32s
+        let gdn_conv = push_field(32, 20);
+        let consumed_off = push_field(8, CODEC_ENCODING_BYTES);
+        let row_bytes = offset.div_ceil(64) * 64;
+
+        let geometry = CacheGeometry {
+            page_tokens: 64,
+            page_capacity: 16,
+            row_capacity: 8,
+            row: Plane {
+                name: "continuations".into(),
+                address: 0x1000_0000,
+                unit_bytes: row_bytes,
+            },
+            planes: vec![Plane {
+                name: "kv-3-key".into(),
+                address: 0x2000_0000,
+                unit_bytes: 32768,
+            }],
+            placement: Default::default(),
+            codec_fields: fields,
+            snapshot_pages: Vec::new(),
+        };
+        let layout = StateRowKvLinkLayout::from_geometry_and_contract(&geometry, None);
+
+        let write_f32s = |row: &mut [u8], vals: &[f32]| {
+            let start = gdn_rec as usize;
+            for (chunk, &v) in row[start..start + vals.len() * 4].chunks_exact_mut(4).zip(vals) {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+        };
+        let read_f32s = |row: &[u8]| -> Vec<f32> {
+            let start = gdn_rec as usize;
+            row[start..start + 32]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        let mut warm_row = vec![0u8; row_bytes as usize];
+        write_f32s(&mut warm_row, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+
+        let mut row_a = vec![0x11u8; row_bytes as usize];
+        row_a[gdn_conv as usize..gdn_conv as usize + 32].fill(0xAA);
+        write_f32s(&mut row_a, &[3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]); // delta = [2, 0, ...]
+
+        let mut row_b = vec![0x22u8; row_bytes as usize];
+        row_b[gdn_conv as usize..gdn_conv as usize + 32].fill(0xBB);
+        write_f32s(&mut row_b, &[1.0, 3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]); // delta = [0, 2, ...]
+
+        for mode in [
+            ComposeMode::JepaGdnOrthoNorm,
+            ComposeMode::JepaGdnOrthoSymNorm,
+        ] {
+            let mut dst = vec![0u8; row_bytes as usize];
+            compose_state_row_bytes_host_with_warm(
+                &mut dst,
+                &[&row_a, &row_b],
+                Some(&warm_row),
+                &layout,
+                mode,
+                192,
+            )
+            .unwrap();
+            // Non-GDN metadata preserved from tail row (`row_b`) and consumed_tokens stamped.
+            assert_eq!(&dst[gdn_conv as usize..gdn_conv as usize + 32], &[0xBBu8; 32]);
+            assert_eq!(
+                i64::from_le_bytes(
+                    dst[consumed_off as usize..consumed_off as usize + 8]
+                        .try_into()
+                        .unwrap()
+                ),
+                192
+            );
+            // Expected composed vector: warm + (1/sqrt(2)) * [2, 2, 0, ...] = [1 + sqrt(2), 1 + sqrt(2), 1, ...]
+            let got = read_f32s(&dst);
+            let exp = 1.0 + std::f32::consts::SQRT_2;
+            assert!((got[0] - exp).abs() < 1e-5, "mode={mode:?} got[0]={}", got[0]);
+            assert!((got[1] - exp).abs() < 1e-5, "mode={mode:?} got[1]={}", got[1]);
+            for &v in &got[2..] {
+                assert!((v - 1.0).abs() < 1e-5, "mode={mode:?} tail={v}");
+            }
+        }
+
+        // validate_mount_states fails closed when all bricks are stripped.
+        let stripped = vec![
+            make_ortho_test_brick("s0", 0, 0, true),
+            make_ortho_test_brick("s1", 64, 1, true),
+        ];
+        assert!(validate_mount_states(&stripped, ComposeMode::JepaGdnOrthoNorm).is_err());
+        assert!(validate_mount_states(&stripped, ComposeMode::JepaGdnOrthoSymNorm).is_err());
+    }
+
+    #[test]
+    fn jepa_gdn_ortho_gram_pipeline_matches_host_reference_across_k_modes_and_degeneracies() {
+        let heads = 4usize;
+        let head_dim = 64usize;
+        let total = heads * head_dim;
+
+        let make_rel_err = |a: &[f32], b: &[f32]| -> f64 {
+            let diff_norm = a
+                .iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| {
+                    let d = f64::from(x) - f64::from(y);
+                    d * d
+                })
+                .sum::<f64>()
+                .sqrt();
+            let ref_norm = test_l2_norm(b).max(1e-12);
+            diff_norm / ref_norm
+        };
+
+        // Test warm = None, moderate warm, and large-offset warm (checks zero cancellation!).
+        let warm_mod: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.13).sin() * 0.9).collect();
+        let warm_big: Vec<f32> = (0..total)
+            .map(|i| 100.0 + ((i as f32) * 0.07).cos() * 5.0)
+            .collect();
+        let common: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.19 + 0.4).sin()).collect();
+
+        for &k in &[1usize, 2, 4, 8, 12, 16] {
+            for (warm_label, warm_opt) in [
+                ("none", None),
+                ("mod", Some(warm_mod.as_slice())),
+                ("big", Some(warm_big.as_slice())),
+            ] {
+                let mut bricks: Vec<Vec<f32>> = Vec::with_capacity(k);
+                for b in 0..k {
+                    let amp = 0.6 + 0.17 * (b as f32);
+                    let s: Vec<f32> = (0..total)
+                        .map(|i| {
+                            let w = warm_opt.map_or(0.0f32, |ws| ws[i]);
+                            let phase = ((i * (b + 3) + b * 29) as f32) * 0.093;
+                            w + amp
+                                * (0.4 * common[i]
+                                    + phase.sin()
+                                    + 0.35 * (phase * 1.618).cos())
+                        })
+                        .collect();
+                    bricks.push(s);
+                }
+                let slices: Vec<&[f32]> = bricks.iter().map(|v| v.as_slice()).collect();
+
+                for symmetric in [false, true] {
+                    let mut ref_out = vec![0.0f32; total];
+                    let mut gram_out = vec![0.0f32; total];
+                    compose_gdn_ortho_heads(&mut ref_out, &slices, warm_opt, head_dim, symmetric)
+                        .unwrap();
+                    compose_gdn_ortho_heads_via_gram_host(
+                        &mut gram_out,
+                        &slices,
+                        warm_opt,
+                        head_dim,
+                        symmetric,
+                    )
+                    .unwrap();
+                    let rel = make_rel_err(&gram_out, &ref_out);
+                    assert!(
+                        rel < 1e-5,
+                        "Gram pipeline diverged from host ref: K={k}, warm={warm_label}, sym={symmetric}, rel_err={rel:.3e}"
+                    );
+
+                    // Verify exact per-head Frobenius norm matching on Gram pipeline output.
+                    if k >= 2 {
+                        for h in 0..heads {
+                            let lo = h * head_dim;
+                            let hi = lo + head_dim;
+                            let mean_norm: f64 = slices
+                                .iter()
+                                .map(|b| {
+                                    let d: Vec<f32> = match warm_opt {
+                                        Some(w) => (lo..hi).map(|i| b[i] - w[i]).collect(),
+                                        None => b[lo..hi].to_vec(),
+                                    };
+                                    test_l2_norm(&d)
+                                })
+                                .sum::<f64>()
+                                / (k as f64);
+                            let comp_delta: Vec<f32> = match warm_opt {
+                                Some(w) => (lo..hi).map(|i| gram_out[i] - w[i]).collect(),
+                                None => gram_out[lo..hi].to_vec(),
+                            };
+                            let norm_r = test_l2_norm(&comp_delta) / mean_norm;
+                            assert!(
+                                (norm_r - 1.0).abs() < 1e-4,
+                                "Gram pipeline norm_preserve violated: K={k}, warm={warm_label}, sym={symmetric}, head={h}, normR={norm_r}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Degenerate / collinear / duplicate / zero bricks (K = 4 and K = 8).
+        let base_delta: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.27).sin() * 1.5).collect();
+        let orth_delta: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.41 + 1.1).cos() * 1.2).collect();
+        let b_dup0: Vec<f32> = (0..total).map(|i| warm_mod[i] + base_delta[i]).collect();
+        let b_dup1: Vec<f32> = (0..total).map(|i| warm_mod[i] + 2.0 * base_delta[i]).collect(); // collinear
+        let b_zero: Vec<f32> = warm_mod.clone(); // zero delta
+        let b_orth: Vec<f32> = (0..total).map(|i| warm_mod[i] + orth_delta[i]).collect();
+        let b_combo: Vec<f32> = (0..total)
+            .map(|i| warm_mod[i] + 0.5 * base_delta[i] - 0.75 * orth_delta[i])
+            .collect(); // exact linear combination in span
+
+        let degenerate_sets: [Vec<&[f32]>; 3] = [
+            vec![b_dup0.as_slice(), b_dup0.as_slice(), b_dup0.as_slice(), b_dup0.as_slice()],
+            vec![b_zero.as_slice(), b_zero.as_slice()],
+            vec![
+                b_dup0.as_slice(),
+                b_dup1.as_slice(),
+                b_zero.as_slice(),
+                b_orth.as_slice(),
+                b_combo.as_slice(),
+                b_dup0.as_slice(),
+                b_orth.as_slice(),
+                b_zero.as_slice(),
+            ],
+        ];
+        for (case_idx, set) in degenerate_sets.iter().enumerate() {
+            for symmetric in [false, true] {
+                let mut ref_out = vec![0.0f32; total];
+                let mut gram_out = vec![0.0f32; total];
+                compose_gdn_ortho_heads(&mut ref_out, set, Some(&warm_mod), head_dim, symmetric)
+                    .unwrap();
+                compose_gdn_ortho_heads_via_gram_host(
+                    &mut gram_out,
+                    set,
+                    Some(&warm_mod),
+                    head_dim,
+                    symmetric,
+                )
+                .unwrap();
+                let max_diff = test_max_abs_diff(&gram_out, &ref_out);
+                assert!(
+                    max_diff < 1e-4,
+                    "degenerate case {case_idx} sym={symmetric}: max_diff={max_diff:.3e}"
+                );
+            }
+        }
+
+        // Full Float32Matrix128 (2 heads x 128 x 128) multi-head equivalence check.
+        let full_total = 2 * GDN_RECURRENT_HEAD_ELEMS;
+        let full_warm: Vec<f32> = (0..full_total).map(|i| ((i % 251) as f32) * 0.003 - 0.3).collect();
+        let full_bricks: Vec<Vec<f32>> = (0..4)
+            .map(|b| {
+                (0..full_total)
+                    .map(|i| {
+                        full_warm[i] + (((i * (b + 2) + b * 19) % 199) as f32) * 0.004 - 0.4
+                    })
+                    .collect()
+            })
+            .collect();
+        let full_slices: Vec<&[f32]> = full_bricks.iter().map(|v| v.as_slice()).collect();
+        for symmetric in [false, true] {
+            let mut ref_out = vec![0.0f32; full_total];
+            let mut gram_out = vec![0.0f32; full_total];
+            compose_gdn_ortho_heads(
+                &mut ref_out,
+                &full_slices,
+                Some(&full_warm),
+                GDN_RECURRENT_HEAD_ELEMS,
+                symmetric,
+            )
+            .unwrap();
+            compose_gdn_ortho_heads_via_gram_host(
+                &mut gram_out,
+                &full_slices,
+                Some(&full_warm),
+                GDN_RECURRENT_HEAD_ELEMS,
+                symmetric,
+            )
+            .unwrap();
+            let rel = make_rel_err(&gram_out, &ref_out);
+            assert!(
+                rel < 1e-5,
+                "full 128x128 Gram pipeline diverged: sym={symmetric}, rel_err={rel:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn gdn_ortho_head_plan_flattens_full_and_synthetic_spans() {
+        let mut layout = StateRowKvLinkLayout::default();
+        // 2 full Qwen4 spans (32 heads x 128 x 128 x 4 B = 2_097_152 B each) + 1 tiny synthetic span (32 B = 8 floats).
+        let full_span_bytes = (32 * GDN_RECURRENT_HEAD_ELEMS * 4) as u64;
+        layout.recurrent_spans = vec![
+            (0, full_span_bytes),
+            (full_span_bytes + 4096, full_span_bytes),
+            (2 * full_span_bytes + 8192, 32),
+        ];
+        let (offs, elems, max_elems) = build_gdn_ortho_head_plan(&layout);
+        assert_eq!(offs.len(), 65);
+        assert_eq!(elems.len(), 65);
+        assert_eq!(max_elems, GDN_RECURRENT_HEAD_ELEMS as i64);
+        assert_eq!(offs[0], 0);
+        assert_eq!(offs[1], (GDN_RECURRENT_HEAD_ELEMS * 4) as u64);
+        assert_eq!(offs[32], full_span_bytes + 4096);
+        assert_eq!(offs[64], 2 * full_span_bytes + 8192);
+        assert_eq!(elems[0], GDN_RECURRENT_HEAD_ELEMS as i64);
+        assert_eq!(elems[64], 8);
+    }
+
+    #[test]
+    fn manifest_view_cache_evict_lru_idle_respects_active_borrows() {
+        let mut cache = ManifestViewCache::with_capacity(8);
+        let b0 = make_ortho_test_brick("b0", 0, 0, false);
+        let b1 = make_ortho_test_brick("b1", 64, 1, false);
+        let b2 = make_ortho_test_brick("b2", 64, 2, false);
+
+        // Insert 3 views (all initially borrowed with active_borrows = 1).
+        let h0 = [1u8; 32];
+        let h1 = [2u8; 32];
+        let h2 = [3u8; 32];
+        assert!(
+            cache
+                .insert_and_borrow(h0, CheckpointId::new(10), "v0".into(), &[b0.clone()], 64, 10)
+                .is_empty()
+        );
+        assert!(
+            cache
+                .insert_and_borrow(h1, CheckpointId::new(11), "v1".into(), &[b1.clone()], 64, 20)
+                .is_empty()
+        );
+        assert!(
+            cache
+                .insert_and_borrow(h2, CheckpointId::new(12), "v2".into(), &[b2.clone()], 64, 30)
+                .is_empty()
+        );
+        assert_eq!(cache.total_cached_pages(), 60);
+
+        // All 3 are actively borrowed -> evict_lru_idle must return None.
+        assert!(cache.evict_lru_idle().is_none());
+
+        // Release v1 and v2 (v0 remains borrowed). Touch v1 via borrow+release so v2 is oldest idle.
+        assert!(cache.release("v1").is_none());
+        assert!(cache.release("v2").is_none());
+        assert!(cache.borrow_hit(&h1, &[b1.clone()]).is_some());
+        assert!(cache.release("v1").is_none());
+
+        // Oldest idle must be v2 (30 pages), then v1 (20 pages), leaving borrowed v0 (10 pages).
+        let ev1 = cache.evict_lru_idle().expect("expected idle v2");
+        assert_eq!(ev1.checkpoint_handle, "v2");
+        assert_eq!(cache.total_cached_pages(), 30);
+
+        let ev2 = cache.evict_lru_idle().expect("expected idle v1");
+        assert_eq!(ev2.checkpoint_handle, "v1");
+        assert_eq!(cache.total_cached_pages(), 10);
+
+        // Only borrowed v0 remains -> None.
+        assert!(cache.evict_lru_idle().is_none());
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a free SM120 GPU; run with CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 cargo test --lib --features 'server runtime-core' jepa_gdn_ortho_gpu_equivalence_and_microbench -- --ignored --nocapture"]
+    fn jepa_gdn_ortho_gpu_equivalence_and_microbench() {
+        type CuInit = unsafe extern "C" fn(u32) -> i32;
+        type CuDeviceGet = unsafe extern "C" fn(*mut i32, i32) -> i32;
+        type CuCtxCreate = unsafe extern "C" fn(*mut *mut c_void, u32, i32) -> i32;
+        type CuCtxDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
+
+        let lib = unsafe { libloading::Library::new("libcuda.so.1").expect("load libcuda.so.1") };
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        let mut dev: i32 = 0;
+        unsafe {
+            let cu_init: libloading::Symbol<CuInit> = lib.get(b"cuInit\0").unwrap();
+            let cu_dev_get: libloading::Symbol<CuDeviceGet> = lib.get(b"cuDeviceGet\0").unwrap();
+            let cu_ctx_create: libloading::Symbol<CuCtxCreate> =
+                lib.get(b"cuCtxCreate_v2\0").unwrap();
+            assert_eq!(cu_init(0), 0, "cuInit failed");
+            assert_eq!(cu_dev_get(&mut dev, 0), 0, "cuDeviceGet(0) failed");
+            assert_eq!(cu_ctx_create(&mut ctx, 0, dev), 0, "cuCtxCreate_v2 failed");
+        }
+
+        let stream = Stream::open(ctx as usize, dev).expect("open CUDA stream");
+        let mut composer = KvLinkGpuComposer::new(ctx as usize, dev);
+
+        // Part 1: Exact numerical equivalence across K in {2, 4, 8, 12}, MGS & Lowdin,
+        // warm = None / Some, plus collinear/duplicate degenerate bricks on 2 full 128x128 spans.
+        let n_spans = 2usize;
+        let heads_per_span = 4usize;
+        let span_elems = heads_per_span * GDN_RECURRENT_HEAD_ELEMS;
+        let span_bytes = (span_elems * 4) as u64;
+        let row_bytes = (n_spans as u64) * span_bytes;
+        let mut layout = StateRowKvLinkLayout::default();
+        for s in 0..n_spans {
+            layout.recurrent_spans.push(((s as u64) * span_bytes, span_bytes));
+        }
+        let total_elems = n_spans * span_elems;
+
+        let d_warm = stream.alloc_device(row_bytes as usize).unwrap();
+        let d_dst = stream.alloc_device(row_bytes as usize).unwrap();
+        let d_bricks: Vec<DeviceBuffer> = (0..12)
+            .map(|_| stream.alloc_device(row_bytes as usize).unwrap())
+            .collect();
+
+        let warm_host: Vec<f32> = (0..total_elems)
+            .map(|i| ((i % 251) as f32) * 0.004 - 0.5)
+            .collect();
+        unsafe {
+            stream
+                .copy_htod_async(d_warm.ptr(), warm_host.as_ptr().cast(), row_bytes as usize)
+                .unwrap();
+        }
+        let common_host: Vec<f32> = (0..total_elems)
+            .map(|i| (((i * 7 + 13) % 199) as f32) * 0.005 - 0.5)
+            .collect();
+        let mut bricks_host: Vec<Vec<f32>> = Vec::with_capacity(12);
+        for b in 0..12 {
+            let amp = 0.65 + 0.11 * (b as f32);
+            let data: Vec<f32> = (0..total_elems)
+                .map(|i| {
+                    let v = (((i * (b + 3) + b * 31) % 227) as f32) * 0.004 - 0.45;
+                    warm_host[i] + amp * (0.35 * common_host[i] + v)
+                })
+                .collect();
+            unsafe {
+                stream
+                    .copy_htod_async(d_bricks[b].ptr(), data.as_ptr().cast(), row_bytes as usize)
+                    .unwrap();
+            }
+            bricks_host.push(data);
+        }
+        stream.synchronize().unwrap();
+
+        let mut gpu_out = vec![0.0f32; total_elems];
+        for &k in &[2usize, 4, 8, 12] {
+            let active_addrs: Vec<u64> = d_bricks[..k].iter().map(|b| b.ptr()).collect();
+            for use_warm in [false, true] {
+                let warm_ptr = use_warm.then_some(d_warm.ptr());
+                for symmetric in [false, true] {
+                    unsafe {
+                        composer
+                            .compose_gdn_ortho_gpu(
+                                &layout,
+                                d_dst.ptr(),
+                                &active_addrs,
+                                warm_ptr,
+                                symmetric,
+                            )
+                            .unwrap();
+                        stream
+                            .copy_dtoh_async(
+                                gpu_out.as_mut_ptr().cast(),
+                                d_dst.ptr(),
+                                row_bytes as usize,
+                            )
+                            .unwrap();
+                    }
+                    stream.synchronize().unwrap();
+
+                    let mut max_rel = 0.0f64;
+                    for s in 0..n_spans {
+                        let lo = s * span_elems;
+                        let hi = lo + span_elems;
+                        let host_slices: Vec<&[f32]> =
+                            bricks_host[..k].iter().map(|b| &b[lo..hi]).collect();
+                        let warm_slice = use_warm.then_some(&warm_host[lo..hi]);
+                        let mut host_ref = vec![0.0f32; span_elems];
+                        compose_gdn_ortho_span_host(&mut host_ref, &host_slices, warm_slice, symmetric)
+                            .unwrap();
+                        let diff_norm = gpu_out[lo..hi]
+                            .iter()
+                            .zip(host_ref.iter())
+                            .map(|(&g, &r)| {
+                                let d = f64::from(g) - f64::from(r);
+                                d * d
+                            })
+                            .sum::<f64>()
+                            .sqrt();
+                        let ref_norm = test_l2_norm(&host_ref).max(1e-12);
+                        max_rel = max_rel.max(diff_norm / ref_norm);
+                    }
+                    assert!(
+                        max_rel <= 1e-4,
+                        "GPU vs host mismatch: K={k}, warm={use_warm}, sym={symmetric}, rel_err={max_rel:.3e}"
+                    );
+                    eprintln!(
+                        "[PASS] GPU equivalence K={k:2} warm={use_warm:5} sym={symmetric:5} max_rel_err={max_rel:.3e}"
+                    );
+                }
+            }
+        }
+
+        // Duplicate / collinear degeneracy check on GPU (K=4 identical bricks -> exact identity).
+        let dup_addrs = vec![d_bricks[0].ptr(); 4];
+        for symmetric in [false, true] {
+            unsafe {
+                composer
+                    .compose_gdn_ortho_gpu(
+                        &layout,
+                        d_dst.ptr(),
+                        &dup_addrs,
+                        Some(d_warm.ptr()),
+                        symmetric,
+                    )
+                    .unwrap();
+                stream
+                    .copy_dtoh_async(gpu_out.as_mut_ptr().cast(), d_dst.ptr(), row_bytes as usize)
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let max_diff = test_max_abs_diff(&gpu_out, &bricks_host[0]);
+            assert!(
+                max_diff < 1e-4,
+                "GPU duplicate bricks failed (sym={symmetric}, max_diff={max_diff:.3e})"
+            );
+            eprintln!("[PASS] GPU duplicate/collinear K=4 sym={symmetric:5} max_diff={max_diff:.3e}");
+        }
+
+        // Part 2: Full Qwen4-35B-A3B latency microbench (30 GDN spans x 32 heads x 128 x 128 FP32 = 60 MiB/brick).
+        drop(d_bricks);
+        drop(d_warm);
+        drop(d_dst);
+        let q_spans = 30usize;
+        let q_span_bytes = (32 * GDN_RECURRENT_HEAD_ELEMS * 4) as u64;
+        let q_row_bytes = (q_spans as u64) * q_span_bytes; // 60 MiB
+        let mut q_layout = StateRowKvLinkLayout::default();
+        for s in 0..q_spans {
+            q_layout.recurrent_spans.push(((s as u64) * q_span_bytes, q_span_bytes));
+        }
+        let q_warm = stream.alloc_device(q_row_bytes as usize).unwrap();
+        let q_dst = stream.alloc_device(q_row_bytes as usize).unwrap();
+        let q_bricks: Vec<DeviceBuffer> = (0..8)
+            .map(|_| stream.alloc_device(q_row_bytes as usize).unwrap())
+            .collect();
+        for &k in &[2usize, 4, 8] {
+            let addrs: Vec<u64> = q_bricks[..k].iter().map(|b| b.ptr()).collect();
+            for symmetric in [false, true] {
+                for _ in 0..5 {
+                    unsafe {
+                        composer
+                            .compose_gdn_ortho_gpu(
+                                &q_layout,
+                                q_dst.ptr(),
+                                &addrs,
+                                Some(q_warm.ptr()),
+                                symmetric,
+                            )
+                            .unwrap();
+                    }
+                }
+                let iters = 25;
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    unsafe {
+                        composer
+                            .compose_gdn_ortho_gpu(
+                                &q_layout,
+                                q_dst.ptr(),
+                                &addrs,
+                                Some(q_warm.ptr()),
+                                symmetric,
+                            )
+                            .unwrap();
+                    }
+                }
+                let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+                let mode_name = if symmetric {
+                    "jepa_gdn_ortho_sym_norm"
+                } else {
+                    "jepa_gdn_ortho_norm"
+                };
+                eprintln!("[BENCH] Qwen4-35B (30x32x128x128) {mode_name} K={k}: {avg_ms:.3} ms");
+            }
+        }
+
+        drop(q_bricks);
+        drop(q_warm);
+        drop(q_dst);
+        drop(composer);
+        drop(stream);
+        unsafe {
+            let cu_ctx_destroy: libloading::Symbol<CuCtxDestroy> =
+                lib.get(b"cuCtxDestroy_v2\0").unwrap();
+            let _ = cu_ctx_destroy(ctx);
+        }
+    }
+
+    #[test]
+    fn gamma_gdn_damping_bypass_scale_zero_and_manifest_hash() {
+        assert_eq!(validate_gamma_gdn(None).unwrap(), 1.0);
+        assert_eq!(validate_gamma_gdn(Some(0.5)).unwrap(), 0.5);
+        assert_eq!(validate_gamma_gdn(Some(0.0)).unwrap(), 0.0);
+        assert!(validate_gamma_gdn(Some(-0.01)).is_err());
+        assert!(validate_gamma_gdn(Some(1.01)).is_err());
+        assert!(validate_gamma_gdn(Some(f32::NAN)).is_err());
+
+        let warm = vec![0.25f32; 16];
+        let b0: Vec<f32> = (0..16).map(|i| 0.25 + ((i as f32) * 0.13).sin()).collect();
+        let b1: Vec<f32> = (0..16).map(|i| 0.25 + ((i as f32) * 0.29).cos()).collect();
+        let b2: Vec<f32> = (0..16).map(|i| 0.25 + ((i as f32) * 0.07 - 0.4)).collect();
+        let bricks = [b0.as_slice(), b1.as_slice(), b2.as_slice()];
+
+        for symmetric in [false, true] {
+            let mut ref_out = vec![0.0f32; 16];
+            let mut bypass_out = vec![0.0f32; 16];
+            let mut half_out = vec![0.0f32; 16];
+            let mut zero_out = vec![99.0f32; 16];
+            compose_gdn_ortho_span_host(&mut ref_out, &bricks, Some(&warm), symmetric).unwrap();
+            compose_gdn_ortho_span_host_with_damping(
+                &mut bypass_out,
+                &bricks,
+                Some(&warm),
+                symmetric,
+                1.0,
+            )
+            .unwrap();
+            compose_gdn_ortho_span_host_with_damping(
+                &mut half_out,
+                &bricks,
+                Some(&warm),
+                symmetric,
+                0.5,
+            )
+            .unwrap();
+            compose_gdn_ortho_span_host_with_damping(
+                &mut zero_out,
+                &bricks,
+                Some(&warm),
+                symmetric,
+                0.0,
+            )
+            .unwrap();
+
+            assert_eq!(
+                bypass_out, ref_out,
+                "gamma_gdn=1.0 must be bit-exact identical to undamped compose"
+            );
+            for (h, r) in half_out.iter().zip(ref_out.iter()) {
+                assert!((*h - 0.5 * *r).abs() < 1e-6);
+            }
+            assert!(zero_out.iter().all(|&v| v == 0.0));
+        }
+
+        let params = CoreParameters::default();
+        let dummy = vec![BrickRecord::new(
+            "b0",
+            vec![PageId(0)],
+            StateSlotId(1),
+            None,
+            0,
+            64,
+            vec![1u32; 64],
+            params.clone(),
+        )];
+        let h_base = compute_manifest_bus_hash(&dummy, ComposeMode::JepaGdnOrthoSymNorm, &params);
+        let h_one = compute_manifest_bus_hash_with_gamma_gdn(
+            &dummy,
+            ComposeMode::JepaGdnOrthoSymNorm,
+            1.0,
+            &params,
+        );
+        let h_half = compute_manifest_bus_hash_with_gamma_gdn(
+            &dummy,
+            ComposeMode::JepaGdnOrthoSymNorm,
+            0.5,
+            &params,
+        );
+        let h_zero = compute_manifest_bus_hash_with_gamma_gdn(
+            &dummy,
+            ComposeMode::JepaGdnOrthoSymNorm,
+            0.0,
+            &params,
+        );
+        assert_eq!(h_base, h_one, "gamma_gdn=1.0 must preserve exact H_bus hash");
+        assert_ne!(h_one, h_half);
+        assert_ne!(h_half, h_zero);
+    }
+
+    #[test]
+    fn keystone_3way_autoboost_algebra_invariants_bayram_prism_and_empty_slices() {
+        let num_q_heads = 4usize;
+        let head_dim = 8usize;
+        // 4 heads with distinct probability regimes:
+        //   h=0: Carried-focused query (p_K = 0.002, p_C = 0.800, p_R = 0.198) -> inverted-selectivity test
+        //   h=1: Anchor-focused query  (p_K = 0.25,  p_C = 0.65,  p_R = 0.10)  -> active boost test
+        //   h=2: Near-floor carried    (p_K = 0.77,  p_C = 0.03,  p_R = 0.20)  -> p_C < eps_carry=0.05 floor test
+        //   h=3: Bayram-exempt head    (p_K = 0.25,  p_C = 0.65,  p_R = 0.10)  -> pinned to b=1, v=1
+        let probs: [(f32, f32, f32); 4] = [
+            (0.002, 0.800, 0.198),
+            (0.250, 0.650, 0.100),
+            (0.770, 0.030, 0.200),
+            (0.250, 0.650, 0.100),
+        ];
+        let lse_k: Vec<f32> = probs.iter().map(|(pk, _, _)| pk.ln()).collect();
+        let lse_c: Vec<f32> = probs.iter().map(|(_, pc, _)| pc.ln()).collect();
+        let lse_r: Vec<f32> = probs.iter().map(|(_, _, pr)| pr.ln()).collect();
+
+        let o_k = vec![1.0f32; num_q_heads * head_dim];
+        let o_c = vec![2.0f32; num_q_heads * head_dim];
+        let o_r = vec![3.0f32; num_q_heads * head_dim];
+
+        // 1. Exact 0.0 bit-identical bypass at Static(1.0) vs GatedAutoboost(psi=0.0)
+        let cfg_id = KeystoneKvbConfig::default();
+        assert!(cfg_id.is_identity());
+        let (out_id, lse_id, tel_id) = reduce_3way_keystone_autoboost_host(
+            Some(&o_k),
+            &lse_k,
+            Some(&o_c),
+            &lse_c,
+            Some(&o_r),
+            &lse_r,
+            num_q_heads,
+            head_dim,
+            &cfg_id,
+        )
+        .unwrap();
+        let cfg_gated_zero = KeystoneKvbConfig {
+            mode: KeystoneMode::GatedAutoboost,
+            psi_target: 0.0,
+            ..KeystoneKvbConfig::default()
+        };
+        assert!(cfg_gated_zero.is_identity());
+        let (out_gz, lse_gz, _) = reduce_3way_keystone_autoboost_host(
+            Some(&o_k),
+            &lse_k,
+            Some(&o_c),
+            &lse_c,
+            Some(&o_r),
+            &lse_r,
+            num_q_heads,
+            head_dim,
+            &cfg_gated_zero,
+        )
+        .unwrap();
+        assert_eq!(out_id, out_gz);
+        assert_eq!(lse_id, lse_gz);
+        for t in &tel_id {
+            assert!(t.max_pie_err < 1e-6);
+            assert!(t.max_row_sum_err < 1e-6);
+        }
+
+        // 2. Wave 5 A9 GatedAutoBoost + Bayram head_exempt_mask on h=3
+        let mut cfg_a9 = KeystoneKvbConfig::a9_production("anchor", 64);
+        cfg_a9.head_exempt_mask = Some(vec![0, 0, 0, 1]);
+        let (out_a9, _, tel_a9) = reduce_3way_keystone_autoboost_host(
+            Some(&o_k),
+            &lse_k,
+            Some(&o_c),
+            &lse_c,
+            Some(&o_r),
+            &lse_r,
+            num_q_heads,
+            head_dim,
+            &cfg_a9,
+        )
+        .unwrap();
+        // Inverted-selectivity cure on h=0: p_K=0.002 -> b_eff ~ 1.154 (NOT 400x!)
+        assert!(
+            (tel_a9[0].b_eff - 1.1538).abs() < 0.01,
+            "expected inverted-selectivity b_eff ~ 1.154, got {}",
+            tel_a9[0].b_eff
+        );
+        // Active anchor boost on h=1: b_eff > 1.0 and p_K_after > p_K_before
+        assert!(tel_a9[1].b_eff > 2.5);
+        assert!(tel_a9[1].p_k_after > tel_a9[1].p_k_before);
+        // Carried-context floor on h=2 (p_C=0.03 < eps_carry=0.05 -> untouched!)
+        assert_eq!(tel_a9[2].b_eff, 1.0);
+        // Bayram-exempt h=3: bit-exact 0.0 diff vs identity
+        assert_eq!(tel_a9[3].b_eff, 1.0);
+        assert_eq!(
+            &out_a9[3 * head_dim..4 * head_dim],
+            &out_id[3 * head_dim..4 * head_dim],
+            "Bayram-exempt head must have bit-exact 0.0 diff"
+        );
+        // Pie preservation + zero clamp floor violation across all heads
+        for t in &tel_a9 {
+            assert!(t.max_pie_err < 1e-6);
+            assert!(t.max_row_sum_err < 1e-6);
+            assert_eq!(t.clamp_floor_violation, 0.0);
+        }
+
+        // 3. PRISM-V (b=1.0, v_scale_k=2.5): softmax probs untouched, O_K scaled 2.5x
+        let cfg_prism = KeystoneKvbConfig::prism_v("anchor", 2.5, 64);
+        let (out_prism, _, tel_prism) = reduce_3way_keystone_autoboost_host(
+            Some(&o_k),
+            &lse_k,
+            Some(&o_c),
+            &lse_c,
+            Some(&o_r),
+            &lse_r,
+            num_q_heads,
+            head_dim,
+            &cfg_prism,
+        )
+        .unwrap();
+        for h in 0..num_q_heads {
+            assert_eq!(tel_prism[h].b_eff, 1.0);
+            assert!((tel_prism[h].p_k_after - tel_prism[h].p_k_before).abs() < 1e-6);
+            assert!((tel_prism[h].p_c_after - tel_prism[h].p_c_before).abs() < 1e-6);
+            let expected =
+                probs[h].0 * 2.5 * 1.0 + probs[h].1 * 2.0 + probs[h].2 * 3.0;
+            assert!((out_prism[h * head_dim] - expected).abs() < 1e-5);
+        }
+
+        // 4. Empty-slice safety (K=-inf, C=-inf, K=C=-inf, all=-inf)
+        let (out_empty, lse_empty, _) = reduce_3way_keystone_autoboost_host(
+            Some(&o_k),
+            &[f32::NEG_INFINITY, 0.0, f32::NEG_INFINITY, f32::NEG_INFINITY],
+            Some(&o_c),
+            &[0.0, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY],
+            Some(&o_r),
+            &[0.0, 0.0, 0.0, f32::NEG_INFINITY],
+            num_q_heads,
+            head_dim,
+            &cfg_a9,
+        )
+        .unwrap();
+        assert!(out_empty.iter().all(|v| v.is_finite()));
+        assert!((out_empty[2 * head_dim] - 3.0).abs() < 1e-6);
+        assert_eq!(out_empty[3 * head_dim], 0.0);
+        assert!(lse_empty[3].is_infinite() && lse_empty[3].is_sign_negative());
+    }
+
+    #[test]
+    fn keystone_bos_in_rest_guard_and_page_slice_tags() {
+        let params = CoreParameters::default();
+        let make_brick = |id: &str, orig_pos: u64, n_pages: usize| {
+            BrickRecord::new(
+                id,
+                (0..n_pages).map(|i| PageId(i as u32)).collect(),
+                StateSlotId(1),
+                None,
+                orig_pos,
+                (n_pages as u64) * 64,
+                vec![1u32; n_pages * 64],
+                params.clone(),
+            )
+        };
+
+        let primer = make_brick("primer", 0, 1);
+        let anchor = make_brick("soul", 64, 2);
+        let carried = make_brick("doc_a", 64, 3);
+
+        // Valid layout: primer in R [0..64), soul in K [64..192), doc_a in C [192..384)
+        let cfg = KeystoneKvbConfig::a9_production("soul", 64);
+        let (tags, summary) =
+            build_keystone_page_slice_tags(&[primer.clone(), anchor.clone(), carried.clone()], &cfg)
+                .unwrap();
+        assert_eq!(tags, vec![0, 1, 1, 2, 2, 2]);
+        assert_eq!(summary.r_pages, 1);
+        assert_eq!(summary.k_pages, 2);
+        assert_eq!(summary.c_pages, 3);
+        assert!(summary.bos_in_rest_verified);
+
+        // Invalid layout: anchor starts at token 0 (BOS in K!) -> must be rejected!
+        let bad_anchor = make_brick("soul", 0, 2);
+        let err = build_keystone_page_slice_tags(&[bad_anchor, carried], &cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("BOS/primer sink isolation violation"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(any(feature = "server", feature = "runtime-core"))]
+    #[test]
+    fn kv_mount_request_serde_backward_compat_and_aliases() {
+        // Legacy request without gamma_gdn or keystone fields
+        let legacy: KvMountRequest =
+            serde_json::from_str(r#"{"brick_ids":["b0","b1"],"compose_mode":"jepa_gdn_ortho_sym_norm"}"#)
+                .unwrap();
+        assert_eq!(legacy.gamma_gdn, None);
+        assert_eq!(validate_gamma_gdn(legacy.gamma_gdn).unwrap(), 1.0);
+        assert_eq!(legacy.resolve_keystone_config().unwrap(), None);
+
+        // New request with `gdn_damping_gamma` alias + flat Keystone fields
+        let alias_req: KvMountRequest = serde_json::from_str(
+            r#"{
+                "brick_ids":["primer","soul","doc1"],
+                "compose_mode":"jepa_gdn_ortho_sym_norm",
+                "gdn_damping_gamma":0.5,
+                "keystone_balance":2.0,
+                "keystone_anchor_brick":"soul",
+                "keystone_v_scale_k":1.5
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(alias_req.gamma_gdn, Some(0.5));
+        let ks = alias_req.resolve_keystone_config().unwrap().unwrap();
+        assert_eq!(ks.balance, 2.0);
+        assert_eq!(ks.anchor_brick.as_deref(), Some("soul"));
+        assert_eq!(ks.v_scale_k, 1.5);
+    }
+
+    #[cfg(any(feature = "server", feature = "runtime-core"))]
+    #[test]
+    fn lightning_5m_disabled_zero_overhead_bypass_and_enabled_bos_guard() {
+        let params = CoreParameters::default();
+        let make_brick = |id: &str, orig_pos: u64, n_pages: usize| {
+            BrickRecord::new(
+                id,
+                (0..n_pages).map(|i| PageId(i as u32)).collect(),
+                StateSlotId(1),
+                None,
+                orig_pos,
+                (n_pages as u64) * 64,
+                vec![7u32; n_pages * 64],
+                params.clone(),
+            )
+        };
+        let primer = make_brick("primer", 0, 1);
+        let soul = make_brick("soul", 64, 2);
+        let doc = make_brick("doc", 64, 3);
+        let bricks = [primer.clone(), soul.clone(), doc.clone()];
+
+        // 1. Default / `enabled: false` must be exact zero-overhead bypass:
+        //    - resolve_lightning_5m_config() == None
+        //    - effective gamma_gdn == 1.0
+        //    - cache_fingerprint() == 0
+        //    - H_bus bit-identical to baseline `compute_manifest_bus_hash`
+        let disabled_req: KvMountRequest = serde_json::from_str(
+            r#"{
+                "brick_ids":["primer","soul","doc"],
+                "compose_mode":"jepa_gdn_ortho_sym_norm",
+                "lightning_5m":{"enabled":false,"top_k_pages":16,"brick_gap":128,"keystone_boost":2.5,"gamma_gdn":0.5}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(disabled_req.resolve_lightning_5m_config().unwrap(), None);
+        assert_eq!(disabled_req.resolve_effective_gamma_gdn().unwrap(), 1.0);
+        assert_eq!(
+            disabled_req.lightning_5m.as_ref().unwrap().cache_fingerprint(),
+            0
+        );
+        let h_base = compute_manifest_bus_hash(&bricks, ComposeMode::JepaGdnOrthoSymNorm, &params);
+        let h_dis = compute_manifest_bus_hash_with_lightning_5m(
+            &bricks,
+            ComposeMode::JepaGdnOrthoSymNorm,
+            1.0,
+            disabled_req.lightning_5m.as_ref(),
+            &params,
+        );
+        assert_eq!(h_base, h_dis, "enabled: false must preserve bit-identical H_bus");
+
+        // 2. Enabled `Lightning-5M` opt-in request:
+        let enabled_req: KvMountRequest = serde_json::from_str(
+            r#"{
+                "brick_ids":["primer","soul","doc"],
+                "compose_mode":"jepa_gdn_ortho_sym_norm",
+                "keystone_anchor_brick":"soul",
+                "lightning_5m":{
+                    "enabled":true,
+                    "top_k_pages":32,
+                    "brick_gap":128,
+                    "keystone_boost":2.0,
+                    "gamma_gdn":0.5
+                }
+            }"#,
+        )
+        .unwrap();
+        let lcfg = enabled_req.resolve_lightning_5m_config().unwrap().unwrap();
+        assert!(lcfg.enabled);
+        assert_eq!(lcfg.top_k_pages, 32);
+        assert_eq!(lcfg.brick_gap, 128);
+        assert_eq!(lcfg.keystone_boost, 2.0);
+        assert_eq!(lcfg.gamma_gdn, 0.5);
+        assert_eq!(enabled_req.resolve_effective_gamma_gdn().unwrap(), 0.5);
+        assert_ne!(lcfg.cache_fingerprint(), 0);
+
+        let h_en = compute_manifest_bus_hash_with_lightning_5m(
+            &bricks,
+            ComposeMode::JepaGdnOrthoSymNorm,
+            0.5,
+            Some(&lcfg),
+            &params,
+        );
+        assert_ne!(h_base, h_en, "enabled Lightning-5M must domain-separate H_bus");
+
+        // Virtual span with 3 bricks (64 + 128 + 192 = 384 tok) + 2 gaps * 128 = 640 tokens.
+        let summary =
+            build_lightning_5m_mount_summary(&bricks, &lcfg, Some("soul"), 64).unwrap();
+        assert_eq!(summary.logical_pages, 6);
+        assert_eq!(summary.virtual_span_tokens, 64 + 128 + 128 + 128 + 192);
+        assert!(summary.bos_in_rest_verified);
+
+        // 3. BOS-in-R guard: anchoring primer at token 0 must fail closed!
+        let err = build_lightning_5m_mount_summary(&bricks, &lcfg, Some("primer"), 64).unwrap_err();
+        assert!(
+            err.to_string().contains("BOS/primer sink isolation violation"),
+            "expected BOS-in-R error, got {err}"
+        );
+    }
+
+    #[test]
+    fn decoupled_cache_logical_index_capacity_5m_and_resident_page_table() {
+        let cap = crate::cache::LogicalIndexCapacity::lightning_5m_default();
+        assert_eq!(cap.vram_kv_page_capacity, 4_096);
+        assert_eq!(cap.index_page_capacity, 78_125);
+        assert_eq!(cap.max_logical_tokens(), 5_000_000);
+        assert_eq!(cap.max_resident_tokens(), 262_144);
+
+        let mut table = crate::cache::ResidentPageTable::new(cap);
+        // Bind logical page at 4.99M tokens (page 78_000) into resident VRAM slot 3.
+        assert_eq!(
+            table
+                .bind(crate::cache::IndexPageId(78_000), PageId(3))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            table.lookup(crate::cache::IndexPageId(78_000)),
+            Some(PageId(3))
+        );
+        // Rebinding physical slot 3 evicts logical 78_000 cleanly.
+        assert_eq!(
+            table
+                .bind(crate::cache::IndexPageId(12), PageId(3))
+                .unwrap(),
+            Some(crate::cache::IndexPageId(78_000))
+        );
+        assert_eq!(table.lookup(crate::cache::IndexPageId(78_000)), None);
+        assert_eq!(table.lookup(crate::cache::IndexPageId(12)), Some(PageId(3)));
+        assert_eq!(table.resident_count(), 1);
+        // Out-of-bounds logical or physical IDs are rejected.
+        assert!(
+            table
+                .bind(crate::cache::IndexPageId(78_125), PageId(0))
+                .is_err()
+        );
+        assert!(
+            table
+                .bind(crate::cache::IndexPageId(0), PageId(4_096))
+                .is_err()
+        );
     }
 }

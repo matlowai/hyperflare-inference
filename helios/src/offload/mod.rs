@@ -17,6 +17,7 @@
 #[cfg(all(test, feature = "runtime-core"))]
 mod gpu_tests;
 pub mod copy_gate;
+pub mod lightning_5m;
 #[cfg(feature = "runtime-core")]
 pub(crate) mod pool;
 mod registrar;

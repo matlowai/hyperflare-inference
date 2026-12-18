@@ -405,6 +405,12 @@ pub(super) async fn generate(
                     .clone()
                     .unwrap_or_else(|| "decay_blend".to_owned()),
                 gamma: decoded.request.options.kvlink_gamma,
+                gamma_gdn: decoded.request.options.kvlink_gamma_gdn,
+                keystone: None,
+                keystone_balance: decoded.request.options.kvlink_keystone_balance,
+                keystone_anchor_brick: decoded.request.options.kvlink_keystone_anchor_brick.clone(),
+                keystone_v_scale_k: decoded.request.options.kvlink_keystone_v_scale_k,
+                lightning_5m: decoded.request.options.kvlink_lightning_5m.clone(),
                 core_parameters: decoded.request.options.core_parameters.clone(),
             };
             let use_manifest_cache = decoded.request.options.kvlink_tail_only;

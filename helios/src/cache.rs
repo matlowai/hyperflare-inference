@@ -1663,6 +1663,128 @@ impl PrefixCheckpointCache {
     }
 }
 
+/// Logical page identifier inside the decoupled `Lightning-5M` FP8 QSA key index
+/// (`0..78_125` for `5,000,000` tokens at `64` tokens/page).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IndexPageId(pub u32);
+
+/// Decoupled logical-index vs. resident-VRAM page capacities (`Lightning-5M` Pillar 1).
+///
+/// Separates the resident hot working set (`vram_kv_page_capacity`, e.g. `4,096` pages ~ `2.5 GiB`
+/// covering `C8 * top-2048` + active tails) from the `5,000,000`-token FP8 selector index
+/// (`index_page_capacity`, e.g. `78,125` pages in `5.96 GiB` VRAM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogicalIndexCapacity {
+    pub vram_kv_page_capacity: u32,
+    pub index_page_capacity: u32,
+    pub page_tokens: usize,
+}
+
+impl LogicalIndexCapacity {
+    pub fn new(
+        vram_kv_page_capacity: u32,
+        index_page_capacity: u32,
+        page_tokens: usize,
+    ) -> Result<Self> {
+        if vram_kv_page_capacity == 0 || index_page_capacity == 0 || page_tokens == 0 {
+            return Err(
+                "LogicalIndexCapacity requires positive vram_kv_page_capacity, index_page_capacity, and page_tokens"
+                    .into(),
+            );
+        }
+        if index_page_capacity < vram_kv_page_capacity {
+            return Err("index_page_capacity must be >= vram_kv_page_capacity".into());
+        }
+        Ok(Self {
+            vram_kv_page_capacity,
+            index_page_capacity,
+            page_tokens,
+        })
+    }
+
+    /// Standard Qwen4 `Lightning-5M` configuration (`4,096` resident VRAM pages, `78,125` logical
+    /// index pages = `5,000,000` tokens @ `64` tokens/page).
+    pub const fn lightning_5m_default() -> Self {
+        Self {
+            vram_kv_page_capacity: 4_096,
+            index_page_capacity: 78_125,
+            page_tokens: 64,
+        }
+    }
+
+    pub const fn max_logical_tokens(&self) -> u64 {
+        (self.index_page_capacity as u64) * (self.page_tokens as u64)
+    }
+
+    pub const fn max_resident_tokens(&self) -> u64 {
+        (self.vram_kv_page_capacity as u64) * (self.page_tokens as u64)
+    }
+}
+
+/// Maps hot selected logical [`IndexPageId`]s into physical resident VRAM [`PageId`]s without
+/// allocating physical VRAM for cold archived pages.
+#[derive(Clone, Debug)]
+pub struct ResidentPageTable {
+    capacity: LogicalIndexCapacity,
+    logical_to_vram: HashMap<IndexPageId, PageId>,
+    vram_to_logical: HashMap<PageId, IndexPageId>,
+}
+
+impl ResidentPageTable {
+    pub fn new(capacity: LogicalIndexCapacity) -> Self {
+        Self {
+            capacity,
+            logical_to_vram: HashMap::new(),
+            vram_to_logical: HashMap::new(),
+        }
+    }
+
+    pub fn capacity(&self) -> LogicalIndexCapacity {
+        self.capacity
+    }
+
+    pub fn resident_count(&self) -> usize {
+        self.logical_to_vram.len()
+    }
+
+    pub fn lookup(&self, logical: IndexPageId) -> Option<PageId> {
+        self.logical_to_vram.get(&logical).copied()
+    }
+
+    /// Binds `logical` to physical `vram_page`, evicting any stale reverse mapping on `vram_page`.
+    pub fn bind(&mut self, logical: IndexPageId, vram_page: PageId) -> Result<Option<IndexPageId>> {
+        if logical.0 >= self.capacity.index_page_capacity {
+            return Err(format!(
+                "IndexPageId({}) exceeds index_page_capacity {}",
+                logical.0, self.capacity.index_page_capacity
+            )
+            .into());
+        }
+        if vram_page.0 >= self.capacity.vram_kv_page_capacity {
+            return Err(format!(
+                "PageId({}) exceeds vram_kv_page_capacity {}",
+                vram_page.0, self.capacity.vram_kv_page_capacity
+            )
+            .into());
+        }
+        if let Some(prev_vram) = self.logical_to_vram.remove(&logical) {
+            self.vram_to_logical.remove(&prev_vram);
+        }
+        let evicted = self.vram_to_logical.insert(vram_page, logical);
+        if let Some(evicted_logical) = evicted {
+            self.logical_to_vram.remove(&evicted_logical);
+        }
+        self.logical_to_vram.insert(logical, vram_page);
+        Ok(evicted)
+    }
+
+    pub fn unbind(&mut self, logical: IndexPageId) -> Option<PageId> {
+        let vram = self.logical_to_vram.remove(&logical)?;
+        self.vram_to_logical.remove(&vram);
+        Some(vram)
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

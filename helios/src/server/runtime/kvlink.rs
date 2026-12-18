@@ -70,6 +70,8 @@ pub(super) struct MountViewKey {
     pub brick_ids: Vec<String>,
     pub mode_id: i32,
     pub gamma_bits: u32,
+    pub gamma_gdn_bits: u32,
+    pub lightning_5m_fingerprint: u64,
     pub params_digest: [u8; 16],
 }
 
@@ -81,6 +83,9 @@ pub(super) struct MountedViewCacheEntry {
     pub total_tokens: u64,
     pub n_pages: usize,
     pub persistent: bool,
+    pub gamma_gdn: f32,
+    pub keystone_slice_summary: Option<crate::kvlink::KeystoneSliceSummary>,
+    pub lightning_5m_summary: Option<crate::kvlink::Lightning5MMountSummary>,
 }
 
 pub(super) struct PendingKvExtract {
@@ -436,6 +441,11 @@ impl ModelRuntime {
             ));
         }
         crate::kvlink::ComposeMode::parse(&request.compose_mode, request.gamma)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        crate::kvlink::validate_gamma_gdn(request.gamma_gdn)
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        request
+            .resolve_keystone_config()
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
         let core_parameters = self
             .config
@@ -1082,6 +1092,33 @@ impl<'a> Worker<'a> {
     ) -> Result<crate::kvlink::KvMountResponse> {
         let mode = crate::kvlink::ComposeMode::parse(&request.compose_mode, request.gamma)
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let lightning_cfg = request
+            .resolve_lightning_5m_config()
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let gamma_gdn = request
+            .resolve_effective_gamma_gdn()
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        let mut keystone_cfg = request
+            .resolve_keystone_config()
+            .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        if let Some(lcfg) = lightning_cfg.as_ref()
+            && lcfg.keystone_boost > 1.0
+        {
+            match keystone_cfg.as_mut() {
+                Some(ks) => {
+                    if ks.balance == 1.0 {
+                        ks.balance = lcfg.keystone_boost;
+                    }
+                }
+                None => {
+                    keystone_cfg = Some(crate::kvlink::KeystoneKvbConfig {
+                        balance: lcfg.keystone_boost,
+                        anchor_brick: request.keystone_anchor_brick.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         let bricks = self
             .kvlink
             .bricks
@@ -1089,6 +1126,32 @@ impl<'a> Worker<'a> {
         // Fail closed with HTTP 409 Conflict if tail is Stripped under `naive_last` or all
         // bricks are Stripped under `decay_blend` / `naive_zero`.
         crate::kvlink::validate_mount_states(&bricks, mode)?;
+        let keystone_slice_summary = match keystone_cfg.as_ref() {
+            Some(cfg) => {
+                let (_tags, summary) = crate::kvlink::build_keystone_page_slice_tags(&bricks, cfg)
+                    .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+                Some(summary)
+            }
+            None => None,
+        };
+        let lightning_5m_summary = match lightning_cfg.as_ref() {
+            Some(lcfg) => {
+                let anchor = keystone_cfg
+                    .as_ref()
+                    .and_then(|ks| ks.anchor_brick.as_deref())
+                    .or(request.keystone_anchor_brick.as_deref());
+                let primer_tokens = keystone_cfg.as_ref().map_or(64, |ks| ks.primer_tokens);
+                let summary = crate::kvlink::build_lightning_5m_mount_summary(
+                    &bricks,
+                    lcfg,
+                    anchor,
+                    primer_tokens,
+                )
+                .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+                Some(summary)
+            }
+            None => None,
+        };
 
         let total_pages: usize = bricks.iter().map(|b| b.page_ids.len()).sum();
         let total_tokens: u64 = bricks.iter().map(|b| b.n_tokens).sum();
@@ -1103,6 +1166,10 @@ impl<'a> Worker<'a> {
             brick_ids: request.brick_ids.clone(),
             mode_id: mode.mode_id(),
             gamma_bits: mode.gamma().to_bits(),
+            gamma_gdn_bits: gamma_gdn.to_bits(),
+            lightning_5m_fingerprint: lightning_cfg
+                .as_ref()
+                .map_or(0, crate::kvlink::Lightning5MConfig::cache_fingerprint),
             params_digest: digest,
         };
 
@@ -1113,6 +1180,13 @@ impl<'a> Worker<'a> {
             let cp_id = entry.checkpoint_id;
             let cached_tokens = entry.total_tokens;
             let cached_pages = entry.n_pages;
+            let cached_gamma_gdn = entry.gamma_gdn;
+            let cached_keystone = keystone_slice_summary
+                .clone()
+                .or_else(|| entry.keystone_slice_summary.clone());
+            let cached_lightning = lightning_5m_summary
+                .clone()
+                .or_else(|| entry.lightning_5m_summary.clone());
             let still_live = self
                 .scheduler
                 .lookup_synthetic_checkpoint(&handle)
@@ -1147,6 +1221,9 @@ impl<'a> Worker<'a> {
                     shared_pages_reused: cached_pages,
                     allocated_pages: 0,
                     view_cache_hit: true,
+                    gamma_gdn: cached_gamma_gdn,
+                    keystone_slice_summary: cached_keystone,
+                    lightning_5m_summary: cached_lightning,
                 });
             } else {
                 self.kvlink.mounted_views.remove(&view_key);
@@ -1154,7 +1231,13 @@ impl<'a> Worker<'a> {
         }
 
         let h_bus = if cache_manifest {
-            let h_bus = crate::kvlink::compute_manifest_bus_hash(&bricks, mode, &core_parameters);
+            let h_bus = crate::kvlink::compute_manifest_bus_hash_with_lightning_5m(
+                &bricks,
+                mode,
+                gamma_gdn,
+                lightning_cfg.as_ref(),
+                &core_parameters,
+            );
             if let Some(hit) = self.kvlink.manifest_views.borrow_hit(&h_bus, &bricks) {
                 if self
                     .scheduler
@@ -1180,6 +1263,9 @@ impl<'a> Worker<'a> {
                         allocated_pages: 0,
                         view_cache_hit: true,
                         compose_ms: started.elapsed().as_secs_f64() * 1000.0,
+                        gamma_gdn,
+                        keystone_slice_summary,
+                        lightning_5m_summary,
                     });
                 }
                 let _ = self
@@ -1193,9 +1279,12 @@ impl<'a> Worker<'a> {
         };
 
         // Zero-copy tail-borrowing fast path for single-brick `orig_pos_offset == 0` under
-        // `naive_last` when NOT building a domain-separated cached `H_bus` manifest root.
+        // `naive_last` (and `gamma_gdn == 1.0`, `lightning_5m` disabled, so neither damping nor
+        // virtual MRoPE mutates the source brick) when NOT building a cached `H_bus` manifest root.
         if !cache_manifest
             && mode == crate::kvlink::ComposeMode::NaiveLast
+            && gamma_gdn == crate::kvlink::DEFAULT_GDN_DAMPING_GAMMA
+            && lightning_cfg.is_none()
             && bricks.len() == 1
             && bricks[0].orig_pos_offset == 0
             && !bricks[0].state_stripped()
@@ -1239,6 +1328,9 @@ impl<'a> Worker<'a> {
                 shared_pages_reused: total_pages,
                 allocated_pages: 0,
                 view_cache_hit: false,
+                gamma_gdn,
+                keystone_slice_summary,
+                lightning_5m_summary,
             });
         }
 
@@ -1253,7 +1345,12 @@ impl<'a> Worker<'a> {
         let mut copy_needed_pages = 0usize;
         let mut shared_pages_reused = 0usize;
         let mut pos_target = 0i64;
-        for brick in &bricks {
+        for (idx, brick) in bricks.iter().enumerate() {
+            if idx > 0
+                && let Some(lcfg) = lightning_cfg.as_ref()
+            {
+                pos_target = pos_target.saturating_add(lcfg.brick_gap as i64);
+            }
             let delta = pos_target - brick.orig_pos_offset as i64;
             let zero_copy_arch =
                 delta == 0 || arch != crate::kvlink::KvArchProfile::QwenMrRope;
@@ -1273,7 +1370,7 @@ impl<'a> Worker<'a> {
         }
 
         let (fresh_pages, dst_snaps) =
-            self.scheduler.allocate_kvlink_storage(copy_needed_pages, 1)?;
+            self.allocate_kvlink_storage_with_view_eviction(copy_needed_pages, 1)?;
         let dst_snap = dst_snaps[0];
         let dst_slot = self.scheduler.snapshot_slot(dst_snap);
         let mut final_pages = Vec::with_capacity(total_pages);
@@ -1296,13 +1393,14 @@ impl<'a> Worker<'a> {
             (&self.kvlink.geometry, &mut self.kvlink.composer)
         {
             if let Err(error) = unsafe {
-                composer.compose_bricks_gpu_selective(
+                composer.compose_bricks_gpu_selective_with_damping(
                     geometry,
                     &self.kvlink.state_layout,
                     &bricks,
                     &copy_ops,
                     dst_slot,
                     mode,
+                    gamma_gdn,
                 )
             } {
                 self.scheduler
@@ -1359,6 +1457,9 @@ impl<'a> Worker<'a> {
                     total_tokens,
                     n_pages: total_pages,
                     persistent: !ephemeral,
+                    gamma_gdn,
+                    keystone_slice_summary: keystone_slice_summary.clone(),
+                    lightning_5m_summary: lightning_5m_summary.clone(),
                 },
             );
         }
@@ -1383,7 +1484,30 @@ impl<'a> Worker<'a> {
             shared_pages_reused,
             allocated_pages: copy_needed_pages,
             view_cache_hit: false,
+            gamma_gdn,
+            keystone_slice_summary,
+            lightning_5m_summary,
         })
+    }
+
+    fn allocate_kvlink_storage_with_view_eviction(
+        &mut self,
+        pages: usize,
+        snapshots: usize,
+    ) -> Result<(Vec<crate::cache::PageId>, Vec<crate::cache::SnapshotId>)> {
+        loop {
+            match self.scheduler.allocate_kvlink_storage(pages, snapshots) {
+                Ok(alloc) => return Ok(alloc),
+                Err(err) if matches!(err, Error::Admission(AdmissionError::Capacity(_))) => {
+                    if let Some(victim) = self.kvlink.manifest_views.evict_lru_idle() {
+                        self.reclaim_manifest_view_entries(vec![victim]);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn reclaim_manifest_view_entries(&mut self, entries: Vec<crate::kvlink::ManifestViewEntry>) {
@@ -1509,7 +1633,8 @@ impl<'a> Worker<'a> {
         let base_snap = self.scheduler.cache().checkpoint(base_id)?.snapshot();
         let base_slot = self.scheduler.snapshot_slot(base_snap);
         self.scheduler.pin_checkpoint(base_id)?;
-        let (cow_pages, cow_snaps) = match self.scheduler.allocate_kvlink_storage(repl_page_count, 1)
+        let (cow_pages, cow_snaps) =
+            match self.allocate_kvlink_storage_with_view_eviction(repl_page_count, 1)
         {
             Ok(storage) => storage,
             Err(error) => {
@@ -1979,9 +2104,8 @@ impl<'a> Worker<'a> {
             };
 
             let needed_snaps = usize::from(!payload.state_stripped);
-            let (dst_pages, dst_snaps) = self
-                .scheduler
-                .allocate_kvlink_storage(snapshot.n_pages, needed_snaps)?;
+            let (dst_pages, dst_snaps) =
+                self.allocate_kvlink_storage_with_view_eviction(snapshot.n_pages, needed_snaps)?;
             let dst_snap = dst_snaps.first().copied();
             let dst_slot = dst_snap
                 .map(|snap| self.scheduler.snapshot_slot(snap))
