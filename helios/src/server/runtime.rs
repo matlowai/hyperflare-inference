@@ -2669,7 +2669,7 @@ impl ModelRuntime {
         for prompt in prompts {
             prompt
                 .sampling
-                .validate()
+                .validate_with_policy(self.config.allow_unclamped_sampling)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
             super::stops::TokenStops::new(
                 prompt.stop_sequences.clone(),

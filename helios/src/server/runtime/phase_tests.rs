@@ -18633,6 +18633,152 @@ async fn http_sampling_clamps_record_only_after_admission_and_once_per_request()
 }
 
 #[tokio::test]
+async fn runtime_admission_allows_greedy_zero_temperature_only_when_unclamped_sampling_enabled() {
+    use super::super::http;
+    use axum::{Extension, extract::State, http::StatusCode};
+
+    let make_state = |allow_unclamped: bool| {
+        let mut fixture = Fixture::new();
+        fixture.config.sampling_defaults = crate::model::SamplingParameters {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 20,
+            ..Default::default()
+        };
+        fixture.config.sampling_ranges = crate::model::SamplingRanges {
+            temperature: Some(crate::model::SamplingRange { min: 0.7, max: 1.0 }),
+            top_p: Some(crate::model::SamplingRange { min: 0.8, max: 0.95 }),
+            ..Default::default()
+        };
+        fixture.config.allow_unclamped_sampling = allow_unclamped;
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let state = http_state_for(fixture, sender, None, &[]);
+        (state, receiver)
+    };
+
+    // 1. Direct ModelRuntime::generate_for_output admission check (exact runtime.rs:2670 path):
+    //    literal temperature=0.0, top_k=1 must fail closed when allow_unclamped_sampling == false,
+    //    and succeed + preserve temperature=0.0, top_k=1 when allow_unclamped_sampling == true.
+    let mut greedy_prompt = Fixture::prompt_for(
+        vec![1, 2],
+        2,
+        PromptData {
+            positions: vec![[0; 3], [1; 3]],
+            vision_token_indices: vec![-1, -1],
+            ..Default::default()
+        },
+    );
+    greedy_prompt.sampling.temperature = 0.0;
+    greedy_prompt.sampling.top_k = 1;
+    greedy_prompt.sampling.seed = 42;
+
+    {
+        let (state, _rx) = make_state(false);
+        let (model, _) = state.text_runtime().unwrap();
+        let err = model
+            .generate_for_output(vec![greedy_prompt.clone()], None)
+            .err()
+            .expect("temperature=0.0 must fail closed at runtime admission when allow_unclamped_sampling=false");
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "unexpected error: {err}");
+    }
+    {
+        let (state, rx) = make_state(true);
+        let (model, _) = state.text_runtime().unwrap();
+        let gens = model
+            .generate_for_output(vec![greedy_prompt.clone()], None)
+            .expect("temperature=0.0, top_k=1 must pass runtime admission when allow_unclamped_sampling=true");
+        assert_eq!(gens.len(), 1);
+        let batch = rx.recv().unwrap().into_text();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].prompt.sampling.temperature, 0.0);
+        assert_eq!(batch[0].prompt.sampling.top_k, 1);
+        assert_eq!(batch[0].prompt.sampling.seed, 42);
+    }
+
+    // 2. End-to-end HTTP POST /v1/completions and /v1/chat/completions with literal
+    //    temperature=0.0, top_k=1: verifies HTTP 200, x-flare-sampling-clamped header,
+    //    JSON sampling_clamped field, and admitted sampling values for both false and true.
+    for allow_unclamped in [false, true] {
+        for (path, body) in [
+            (
+                "/v1/completions",
+                serde_json::json!({
+                    "model": "qwen-worker-phases",
+                    "prompt": "a",
+                    "max_tokens": 2,
+                    "stream": false,
+                    "temperature": 0.0,
+                    "top_k": 1,
+                    "seed": 42,
+                }),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({
+                    "model": "qwen-worker-phases",
+                    "messages": [{"role": "user", "content": "a"}],
+                    "max_tokens": 2,
+                    "stream": false,
+                    "temperature": 0.0,
+                    "top_k": 1,
+                    "seed": 42,
+                }),
+            ),
+        ] {
+            let (state, rx) = make_state(allow_unclamped);
+            let ingress = Arc::new(state.ingress_slots.clone().acquire_owned().await.unwrap());
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let handle = tokio::spawn(http::generate(State(state.clone()), Extension(ingress), req));
+            let batch = tokio::task::spawn_blocking(move || rx.recv().unwrap().into_text())
+                .await
+                .unwrap();
+            assert_eq!(batch.len(), 1);
+            if allow_unclamped {
+                assert_eq!(batch[0].prompt.sampling.temperature, 0.0, "path={path}");
+                assert_eq!(batch[0].prompt.sampling.top_k, 1, "path={path}");
+            } else {
+                assert_eq!(batch[0].prompt.sampling.temperature, 0.7, "path={path}");
+                // http_state_for sets sampling_defaults.top_k = -1 with ranges.top_k = None
+                assert_eq!(batch[0].prompt.sampling.top_k, -1, "path={path}");
+            }
+            batch[0].notify_admission(Ok(()));
+            batch[0].observe_token(1, 0);
+            batch[0].emit_token(1);
+            batch[0].emit(GenerationEvent::Finished {
+                prompt_tokens: batch[0].prompt.tokens.len(),
+                generated_tokens: 1,
+                reused_prompt_tokens: 0,
+                reason: "length",
+                stop_sequence: None,
+                termination: crate::output::Termination::OutputLimit,
+            });
+            let resp = handle.await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "path={path} allow_unclamped={allow_unclamped}");
+            let expected_header = if allow_unclamped { "false" } else { "true" };
+            assert_eq!(
+                resp.headers()
+                    .get("x-flare-sampling-clamped")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_header),
+                "path={path} allow_unclamped={allow_unclamped}"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                json["sampling_clamped"],
+                serde_json::json!(!allow_unclamped),
+                "path={path} allow_unclamped={allow_unclamped}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn chat_multi_choice_http_buffered_streaming_observation_and_prompt_logprobs() {
     use axum::{Extension, extract::State};
     use serde_json::{Value, json};

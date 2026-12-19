@@ -1199,6 +1199,7 @@ async fn handle_speech(
 
     let defaults = &runtime.config().sampling_defaults;
     let ranges = &runtime.config().sampling_ranges;
+    let allow_unclamped = runtime.config().allow_unclamped_sampling;
     ranges.validate(defaults)?;
     let clamp_f32 = |name: &str, value: Option<f32>, default: f32, range: Option<SamplingRange<f32>>| -> Result<f32> {
         match value {
@@ -1208,8 +1209,12 @@ async fn handle_speech(
                 format!("{name} must be a finite number"),
             )),
             Some(v) => {
-                let r = range.unwrap_or_else(|| SamplingRange::fixed(default));
-                Ok(v.clamp(r.min, r.max))
+                if allow_unclamped {
+                    Ok(if v == 0.0 { 0.0 } else { v })
+                } else {
+                    let r = range.unwrap_or_else(|| SamplingRange::fixed(default));
+                    Ok(v.clamp(r.min, r.max))
+                }
             }
         }
     };
@@ -1219,9 +1224,13 @@ async fn handle_speech(
     let sampling = SamplingParameters {
         seed: req.seed.unwrap_or(defaults.seed),
         temperature: clamp_f32("temperature", req.temperature, defaults.temperature, ranges.temperature)?,
-        top_k: req
-            .top_k
-            .map_or(defaults.top_k, |v| v.clamp(top_k_range.min, top_k_range.max)),
+        top_k: req.top_k.map_or(defaults.top_k, |v| {
+            if allow_unclamped {
+                v
+            } else {
+                v.clamp(top_k_range.min, top_k_range.max)
+            }
+        }),
         top_p: clamp_f32("top_p", req.top_p, defaults.top_p, ranges.top_p)?,
         min_p: defaults.min_p,
         repetition_penalty: clamp_f32(
@@ -1233,7 +1242,7 @@ async fn handle_speech(
         presence_penalty: defaults.presence_penalty,
         frequency_penalty: defaults.frequency_penalty,
     };
-    sampling.validate()?;
+    sampling.validate_with_policy(allow_unclamped)?;
 
     let mut prompt_text = req.input;
     if let Some(ref_text) = resolved_ref_text.as_deref().filter(|s| !s.is_empty()) {
