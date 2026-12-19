@@ -209,7 +209,7 @@ pub(super) fn manifest() -> ExecutionManifest {
         graphs: vec![graph],
         async_transfer_channels: 0,
         queued_upload_module: None,
-        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+        peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), vision_feature_arena: None,
     }
 }
 

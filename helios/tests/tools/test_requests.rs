@@ -84,6 +84,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         speculative_token_capacity: 0,
         decode_weight_bytes: 0,
         device_pages: None,
+        vision_feature_hidden_size: None,
     };
     let mut text_count = 0;
     let mut tool_string_count = 0;

@@ -309,6 +309,217 @@ pub struct NativeResources {
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
+    vision_feature_arena_probe: VisionArenaProbe,
+}
+
+#[derive(Clone, Debug, Default)]
+struct VisionArenaProbe {
+    inject: Option<(u64, u64, u64, u32)>,
+    validate: Option<(u64, u64)>,
+    inconsistent: bool,
+}
+
+impl VisionArenaProbe {
+    fn arg_u64(storage: &[Vec<u8>], index: usize) -> Option<u64> {
+        let bytes = storage.get(index)?;
+        if bytes.len() != 8 {
+            return None;
+        }
+        Some(u64::from_le_bytes(bytes[..8].try_into().ok()?))
+    }
+
+    fn observe_kernel(
+        &mut self,
+        symbol: &str,
+        grid: [u32; 3],
+        storage: &[Vec<u8>],
+        expected_vision_indices: Option<u64>,
+        expected_vision_slot: Option<u64>,
+    ) {
+        if self.inconsistent {
+            return;
+        }
+        let (Some(exp_idx), Some(exp_slot)) = (expected_vision_indices, expected_vision_slot)
+        else {
+            return;
+        };
+        if symbol == "_inject" && storage.len() >= 13 {
+            let (Some(arena), Some(indices), Some(feat_gen), Some(cnt), Some(slot)) = (
+                Self::arg_u64(storage, 1),
+                Self::arg_u64(storage, 2),
+                Self::arg_u64(storage, 9),
+                Self::arg_u64(storage, 10),
+                Self::arg_u64(storage, 11),
+            ) else {
+                return;
+            };
+            if indices != exp_idx || slot != exp_slot || grid[1] == 0 {
+                return;
+            }
+            let obs = (arena, feat_gen, cnt, grid[1]);
+            match self.inject {
+                None => self.inject = Some(obs),
+                Some(prev) if prev == obs => {}
+                Some(_) => self.inconsistent = true,
+            }
+        } else if symbol == "_injection_validate" && storage.len() >= 12 {
+            let (Some(indices), Some(feat_gen), Some(cnt), Some(slot)) = (
+                Self::arg_u64(storage, 0),
+                Self::arg_u64(storage, 8),
+                Self::arg_u64(storage, 9),
+                Self::arg_u64(storage, 10),
+            ) else {
+                return;
+            };
+            if indices != exp_idx || slot != exp_slot {
+                return;
+            }
+            let obs = (feat_gen, cnt);
+            match self.validate {
+                None => self.validate = Some(obs),
+                Some(prev) if prev == obs => {}
+                Some(_) => self.inconsistent = true,
+            }
+        }
+    }
+
+    fn resolve(
+        &self,
+        execution: &protobuf::wire::Execution,
+        allocations: &HashMap<String, (u64, usize)>,
+        feature_slots: usize,
+        features_per_request: usize,
+    ) -> Option<crate::audio_embeds::VisionFeatureArenaLayout> {
+        let max_active = usize::try_from(execution.max_active).ok()?;
+        if feature_slots == 0 || features_per_request == 0 || max_active == 0 {
+            return None;
+        }
+        let exec_buf_addr = |name: &str| -> Option<(u64, usize, String, usize)> {
+            let b = execution.buffers.iter().find(|b| b.name == name)?;
+            let r = b.reference.as_ref()?;
+            let &(base, alloc_nbytes) = allocations.get(&r.allocation)?;
+            let off = usize::try_from(r.offset).ok()?;
+            let nbytes = usize::try_from(b.nbytes).ok()?;
+            if off.checked_add(nbytes)? > alloc_nbytes {
+                return None;
+            }
+            Some((base.checked_add(off as u64)?, nbytes, r.allocation.clone(), off))
+        };
+
+        // Fast path: explicit execution_buffers export (future upstream-clean cores).
+        if let (
+            Some((arena_addr, arena_nbytes, _, _)),
+            Some((gen_addr, gen_nbytes, _, _)),
+            Some((cnt_addr, cnt_nbytes, _, _)),
+        ) = (
+            exec_buf_addr("vision_feature_arena"),
+            exec_buf_addr("vision_feature_generation"),
+            exec_buf_addr("vision_feature_count"),
+        ) {
+            let denom = feature_slots
+                .checked_mul(features_per_request)?
+                .checked_mul(2)?;
+            if denom > 0
+                && arena_nbytes.is_multiple_of(denom)
+                && gen_nbytes >= max_active * std::mem::size_of::<i64>()
+                && cnt_nbytes >= max_active * std::mem::size_of::<i32>()
+            {
+                let hidden_size = arena_nbytes / denom;
+                if hidden_size > 0 {
+                    return Some(crate::audio_embeds::VisionFeatureArenaLayout {
+                        arena_address: arena_addr,
+                        arena_nbytes,
+                        feature_generation_address: gen_addr,
+                        feature_count_address: cnt_addr,
+                        feature_slots,
+                        features_per_request,
+                        hidden_size,
+                        max_active,
+                    });
+                }
+            }
+        }
+
+        // Fallback path: cross-verified `_inject` + `_injection_validate` kernel arguments.
+        if self.inconsistent {
+            return None;
+        }
+        let (arena_addr, gen_addr, cnt_addr, grid_y) = self.inject?;
+        let (val_gen, val_cnt) = self.validate?;
+        if gen_addr != val_gen || cnt_addr != val_cnt || grid_y == 0 {
+            return None;
+        }
+
+        // Locate owning allocation for each resolved device pointer and verify bounds.
+        let find_owner = |addr: u64, min_bytes: usize| -> Option<(&str, u64, usize)> {
+            for (name, &(base, nbytes)) in allocations {
+                let end = base.checked_add(nbytes as u64)?;
+                if addr >= base && addr < end {
+                    let rem = usize::try_from(end - addr).ok()?;
+                    if rem >= min_bytes {
+                        return Some((name.as_str(), base, nbytes));
+                    }
+                }
+            }
+            None
+        };
+        let (arena_alloc_name, arena_alloc_base, arena_alloc_nbytes) = find_owner(arena_addr, 2)?;
+        find_owner(gen_addr, max_active.checked_mul(std::mem::size_of::<i64>())?)?;
+        find_owner(cnt_addr, max_active.checked_mul(std::mem::size_of::<i32>())?)?;
+
+        let arena_offset = usize::try_from(arena_addr - arena_alloc_base).ok()?;
+        let alloc_remaining = arena_alloc_nbytes.checked_sub(arena_offset)?;
+
+        // If another execution_buffer sits later inside the same allocation (e.g.
+        // `vision_pixel_values` at `device-2 + 268435456` on WARMIND), use it as a tight ceiling.
+        let mut tight_end_offset = arena_alloc_nbytes;
+        for b in &execution.buffers {
+            if let Some(r) = b.reference.as_ref()
+                && r.allocation == arena_alloc_name
+                && let Ok(off) = usize::try_from(r.offset)
+                && off > arena_offset
+                && off < tight_end_offset
+            {
+                tight_end_offset = off;
+            }
+        }
+        let tight_span = tight_end_offset.checked_sub(arena_offset)?.min(alloc_remaining);
+        let denom = feature_slots
+            .checked_mul(features_per_request)?
+            .checked_mul(2)?;
+        if denom == 0 {
+            return None;
+        }
+
+        let hidden_size = if tight_end_offset < arena_alloc_nbytes && tight_span.is_multiple_of(denom) {
+            let candidate = tight_span / denom;
+            if candidate == 0 || candidate.div_ceil(512) != grid_y as usize {
+                return None;
+            }
+            candidate
+        } else {
+            let candidate = (grid_y as usize).checked_mul(512)?;
+            if candidate == 0 || candidate.checked_mul(denom)? > tight_span {
+                return None;
+            }
+            candidate
+        };
+        let required_bytes = hidden_size.checked_mul(denom)?;
+        if required_bytes > tight_span {
+            return None;
+        }
+
+        Some(crate::audio_embeds::VisionFeatureArenaLayout {
+            arena_address: arena_addr,
+            arena_nbytes: required_bytes,
+            feature_generation_address: gen_addr,
+            feature_count_address: cnt_addr,
+            feature_slots,
+            features_per_request,
+            hidden_size,
+            max_active,
+        })
+    }
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -1011,6 +1222,7 @@ impl NativeResources {
                 shared_cache_plan: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
+                vision_feature_arena_probe: VisionArenaProbe::default(),
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -1976,6 +2188,18 @@ impl NativeResources {
                 .iter()
                 .map(|entry| (entry.id, entry.symbol.as_str()))
                 .collect();
+            let expected_vision_indices = core.execution.as_ref().and_then(|exec| {
+                let b = exec.buffers.iter().find(|b| b.name == "vision_token_indices")?;
+                let r = b.reference.as_ref()?;
+                let s = self.allocations.get(&r.allocation)?;
+                Some(s.address + r.offset)
+            });
+            let expected_vision_slot = core.execution.as_ref().and_then(|exec| {
+                let b = exec.buffers.iter().find(|b| b.name == "vision_feature_slot")?;
+                let r = b.reference.as_ref()?;
+                let s = self.allocations.get(&r.allocation)?;
+                Some(s.address + r.offset)
+            });
             let device_sms = device_sm_count(&driver, self.device)?;
             let worker_graph_name = core
                 .execution
@@ -2155,6 +2379,13 @@ impl NativeResources {
                                 .get(function)
                                 .copied()
                                 .unwrap_or("unknown");
+                            self.vision_feature_arena_probe.observe_kernel(
+                                symbol,
+                                *grid,
+                                &storage,
+                                expected_vision_indices,
+                                expected_vision_slot,
+                            );
                             let count_compute_partition = partition_cluster
                                 .filter(|p| !p.structured_split && p.compute_coscheduled.is_some());
                             let replay_attributes = kernel_attributes_for_replay(attributes);
@@ -3312,6 +3543,27 @@ impl NativeResources {
             )?;
         }
         Ok(())
+    }
+
+    pub(super) fn resolve_vision_feature_arena(
+        &self,
+        contract: &crate::model::PreparedContract,
+    ) -> Option<crate::audio_embeds::VisionFeatureArenaLayout> {
+        if !contract.vision.enabled() {
+            return None;
+        }
+        let execution = self.execution.as_ref()?;
+        let allocs: HashMap<String, (u64, usize)> = self
+            .allocations
+            .iter()
+            .map(|(name, storage)| (name.clone(), (storage.address, storage.nbytes)))
+            .collect();
+        self.vision_feature_arena_probe.resolve(
+            execution,
+            &allocs,
+            contract.vision.feature_slots,
+            contract.vision.features_per_request,
+        )
     }
 }
 
@@ -8754,5 +9006,134 @@ mod persisting_l2_limit_tests {
                 libc::munmap(addr as Handle, bytes);
             }
         }
+    }
+
+    #[test]
+    fn vision_arena_probe_resolves_real_warmind_core_on_cpu() {
+        use super::{
+            Publisher, VisionArenaProbe, format, payload::Files as _, protection, protobuf,
+        };
+        use std::collections::HashMap;
+
+        let model_dir =
+            std::path::Path::new("/mnt/weights/ai/flare/models/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202");
+        if !model_dir.exists() {
+            return;
+        }
+        let pub_bytes = std::fs::read_to_string(model_dir.join("publisher.json"))
+            .expect("read WARMIND publisher.json");
+        let pubs: Vec<Publisher> =
+            serde_json::from_str(&pub_bytes).expect("parse WARMIND publisher.json");
+        let opened =
+            protection::VerifiedCore::open_deployment_id(model_dir, &pubs, "gb202-tp1", Some(0))
+                .expect("open WARMIND deployment on CPU");
+        let authorized = opened
+            .authorize_metadata(&pubs[0].namespace, false)
+            .expect("authorize WARMIND metadata on CPU");
+        let protection::AuthorizedKind::Payload(payload_core) = authorized.kind else {
+            panic!("expected payload core for WARMIND");
+        };
+        let descriptor = payload_core
+            .loaded_descriptor()
+            .expect("WARMIND loaded descriptor");
+        let vision = descriptor
+            .contract
+            .as_ref()
+            .and_then(|c| c.model_contract.as_ref())
+            .and_then(|m| m.vision.as_ref())
+            .expect("WARMIND vision contract");
+        let feature_slots = vision.feature_slots as usize;
+        let features_per_request = vision.features_per_request as usize;
+        let (source, cores) = payload_core.into_parts();
+        let core = &cores[0];
+        let execution = core.execution.as_ref().expect("WARMIND execution contract");
+
+        let mut next_synth_addr = 0x1000_0000_0000u64;
+        let allocs: HashMap<String, (u64, usize)> = core
+            .allocations
+            .iter()
+            .map(|a| {
+                let addr = a.address.unwrap_or_else(|| {
+                    let assigned = next_synth_addr;
+                    next_synth_addr += ((a.nbytes as u64).max(1) + 0x1F_FFFF) & !0x1F_FFFF;
+                    assigned
+                });
+                (a.name.clone(), (addr, a.nbytes))
+            })
+            .collect();
+        let expected_vision_indices = execution
+            .buffers
+            .iter()
+            .find(|b| b.name == "vision_token_indices")
+            .and_then(|b| b.reference.as_ref())
+            .and_then(|r| allocs.get(&r.allocation).map(|&(base, _)| base + r.offset));
+        let expected_vision_slot = execution
+            .buffers
+            .iter()
+            .find(|b| b.name == "vision_feature_slot")
+            .and_then(|b| b.reference.as_ref())
+            .and_then(|r| allocs.get(&r.allocation).map(|&(base, _)| base + r.offset));
+        let function_symbols: HashMap<usize, &str> = core
+            .functions
+            .iter()
+            .map(|entry| (entry.id, entry.symbol.as_str()))
+            .collect();
+
+        let mut probe = VisionArenaProbe::default();
+        for graph in core.graphs.iter().filter(|g| g.name.contains("prefill")) {
+            let mut records = source.records(core, &graph.resource).expect("graph records");
+            for _ in 0..graph.node_count {
+                let node = protobuf::node(records.read().expect("node record")).expect("parse node");
+                if let format::Node::Kernel {
+                    function,
+                    grid,
+                    arguments,
+                    ..
+                } = node
+                {
+                    let symbol = function_symbols
+                        .get(&function)
+                        .copied()
+                        .unwrap_or("unknown");
+                    if symbol == "_inject" || symbol == "_injection_validate" {
+                        let bound: Vec<Vec<u8>> = arguments
+                            .iter()
+                            .map(|blob| {
+                                let mut data = blob.data.clone();
+                                for rel in &blob.relocations {
+                                    if matches!(rel.kind, format::RelocationKind::Pointer) {
+                                        let &(base, _) = &allocs[&rel.target.allocation];
+                                        let addr = base + rel.target.offset as u64;
+                                        data[rel.offset..rel.offset + 8]
+                                            .copy_from_slice(&addr.to_le_bytes());
+                                    }
+                                }
+                                data
+                            })
+                            .collect();
+                        probe.observe_kernel(
+                            symbol,
+                            grid,
+                            &bound,
+                            expected_vision_indices,
+                            expected_vision_slot,
+                        );
+                    }
+                }
+            }
+        }
+
+        let layout = probe
+            .resolve(execution, &allocs, feature_slots, features_per_request)
+            .expect("WARMIND core must resolve VisionFeatureArenaLayout");
+        assert_eq!(layout.feature_slots, 4);
+        assert_eq!(layout.features_per_request, 16_384);
+        assert_eq!(layout.hidden_size, 2048);
+        assert_eq!(layout.max_active, 8);
+        assert_eq!(layout.arena_nbytes, 4 * 16_384 * 2048 * 2);
+        let &(dev2_base, _) = &allocs["device-2"];
+        assert_eq!(layout.arena_address, dev2_base);
+        assert_ne!(layout.feature_generation_address, 0);
+        assert_ne!(layout.feature_count_address, 0);
     }
 }

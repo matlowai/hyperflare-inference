@@ -1148,6 +1148,53 @@ impl GraphExecutor {
         &self.manifest
     }
 
+    /// Stage validated contiguous BF16 continuous embeddings into `VisionFeatureState.arena`
+    /// and publish `(FeatureGeneration[request_slot], FeatureCount[request_slot])` on the
+    /// compute stream so the immediately following `prefill*` CUDA graph observes them in order.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn stage_external_embeds(
+        &mut self,
+        request_slot: usize,
+        generation: u64,
+        image_slot: usize,
+        num_tokens: usize,
+        bf16_bytes: &[u8],
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        let layout = self.manifest.vision_feature_arena.ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Manifest,
+                "core does not expose a compiled vision feature arena",
+            )
+        })?;
+        let (arena_dst, gen_dst, count_dst) =
+            layout.staging_addresses(request_slot, image_slot, num_tokens, bf16_bytes.len())?;
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        let gen_bytes = (generation as i64).to_le_bytes();
+        let count_bytes = (num_tokens as i32).to_le_bytes();
+        // SAFETY: `staging_addresses` bounds-checked every destination inside validated core
+        // device allocations. `copy_htod_async` from pageable host slices copies synchronously
+        // out of host memory before returning while strictly ordering GPU writes on
+        // `resources.model` ahead of the immediately following `launch()` on the same stream.
+        unsafe {
+            resources
+                .model
+                .copy_htod_async(arena_dst, bf16_bytes.as_ptr().cast(), bf16_bytes.len())?;
+            resources
+                .model
+                .copy_htod_async(gen_dst, gen_bytes.as_ptr().cast(), gen_bytes.len())?;
+            resources
+                .model
+                .copy_htod_async(count_dst, count_bytes.as_ptr().cast(), count_bytes.len())?;
+        }
+        Ok(())
+    }
+
     /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared
     /// `KV_PAGES` plane on this rank's copy stream and waits for stream completion.
     ///
@@ -3440,7 +3487,7 @@ mod confidence_tests {
                     rank_zero_only: true,
                 }],
             }],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), vision_feature_arena: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
@@ -3908,7 +3955,7 @@ mod confidence_tests {
                 frames: FRAMES as u32,
                 fps: FPS,
             }],
-            audio_output_graphs: Vec::new(),
+            audio_output_graphs: Vec::new(), vision_feature_arena: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,

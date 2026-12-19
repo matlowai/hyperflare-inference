@@ -384,6 +384,7 @@ impl Bootstrap {
                     ))
                 })?),
             },
+            vision_feature_hidden_size: manifest.vision_feature_arena.map(|arena| arena.hidden_size),
         };
         model
             .contract

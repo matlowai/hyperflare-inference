@@ -88,6 +88,7 @@ impl Fixture {
             speculative_token_capacity: 0,
             decode_weight_bytes: 0,
             device_pages: None,
+            vision_feature_hidden_size: None,
         };
         let delimiters =
             flare_helios::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend)

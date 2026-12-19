@@ -3095,6 +3095,7 @@ impl NativeModel {
                 if let Some(contract) = &contract {
                     manifest.bind_video_outputs(contract)?;
                     manifest.bind_audio_outputs(contract);
+                    manifest.vision_feature_arena = rank.resolve_vision_feature_arena(contract);
                 }
                 manifest.offload = self.offload.binding(index).map(|b| {
                     crate::offload::Binding::new(

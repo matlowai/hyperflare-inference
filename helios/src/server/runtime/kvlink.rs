@@ -348,12 +348,53 @@ impl ModelRuntime {
             spans: Vec::new(),
             ..Default::default()
         };
-        let prompt = Prompt {
+        let mut prepared_input = crate::model::PreparedInput {
             tokens,
-            message_boundaries,
+            token_expansions: Vec::new(),
             data,
-            conditioned_inputs: Vec::new(),
             conditioning: Vec::new(),
+            conditioned_inputs: Vec::new(),
+        };
+        if let Some(audio_spans) = request
+            .audio_embeds_spans
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            if audio_spans.iter().any(|s| s.placeholder_tag.is_some()) {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "kv/extract audio_embeds_spans requires explicit start_idx offsets",
+                ));
+            }
+            crate::audio_embeds::apply_audio_embed_spans(
+                &mut prepared_input,
+                None,
+                None,
+                audio_spans,
+                self.config.vision_feature_hidden_size,
+                self.config.contract.vision.features_per_request,
+                self.config.contract.vocabulary,
+                self.config.contract.frontend.position_dimensions,
+            )?;
+            // Ensure spliced spans stay strictly inside the extracted brick body (before sentinel).
+            if prepared_input
+                .data
+                .vision_token_indices
+                .last()
+                .is_some_and(|&idx| idx >= 0)
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "kv/extract audio_embeds_spans cannot cover the trailing sentinel token",
+                ));
+            }
+        }
+        let prompt = Prompt {
+            tokens: prepared_input.tokens,
+            message_boundaries,
+            data: prepared_input.data,
+            conditioned_inputs: prepared_input.conditioned_inputs,
+            conditioning: prepared_input.conditioning,
             sampling: SamplingParameters {
                 top_k: 1,
                 ..Default::default()

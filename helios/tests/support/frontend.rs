@@ -118,5 +118,6 @@ pub fn model_config(contract: crate::model::PreparedContract) -> crate::model::M
         speculative_token_capacity: 512,
         decode_weight_bytes: 0,
         device_pages: None,
+        vision_feature_hidden_size: None,
     }
 }

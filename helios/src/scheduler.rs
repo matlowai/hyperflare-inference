@@ -356,6 +356,10 @@ pub struct HotswapSnapshotInfo {
 
 pub struct LiveRequest {
     pub image_slot: Option<usize>,
+    /// True when `image_slot` was acquired strictly for pre-staged continuous external/audio
+    /// embeddings (no `GraphKind::Vision` passes), so the slot can return to `free_image_slots`
+    /// as soon as the final prefill fence completes.
+    external_image_slot_only: bool,
     pub audio_slot: Option<usize>,
     audio_encode_pending: bool,
     conditioned_features: Option<Vec<std::ops::Range<usize>>>,
@@ -2573,6 +2577,10 @@ impl RequestScheduler {
         !self.free_image_slots.is_empty()
     }
 
+    pub fn free_image_slot_count(&self) -> usize {
+        self.free_image_slots.len()
+    }
+
     pub fn set_audio_input_slots(&mut self, slots: usize) {
         self.free_audio_slots = (0..slots).collect();
     }
@@ -3257,6 +3265,7 @@ impl RequestScheduler {
         self.slots[slot].generation = generation;
         self.slots[slot].request = Some(LiveRequest {
             image_slot: None,
+            external_image_slot_only: false,
             audio_slot: None,
             audio_encode_pending: false,
             conditioned_features: None,
@@ -3960,6 +3969,30 @@ impl RequestScheduler {
         request.image_slot = Some(slot);
         request.vision_patches.extend(patches.iter().copied());
         Ok(())
+    }
+
+    /// Acquire an exclusive `VisionFeatureState` arena slot for pre-staged continuous
+    /// external/audio embeddings without scheduling any `GraphKind::Vision` encoder passes.
+    pub fn assign_external_feature_slot(&mut self, handle: RequestHandle) -> Result<usize> {
+        let request = self.request_mut(handle)?;
+        if request.last_use != Fence(0)
+            || !request.vision_patches.is_empty()
+            || request.image_slot.is_some()
+        {
+            return Err(
+                "external feature slot must be assigned once before request initialization".into(),
+            );
+        }
+        let slot = self.free_image_slots.pop_first().ok_or_else(|| {
+            crate::Error::admission(
+                crate::AdmissionError::Capacity,
+                "image feature slots are occupied or awaiting GPU retirement",
+            )
+        })?;
+        let request = self.request_mut(handle)?;
+        request.image_slot = Some(slot);
+        request.external_image_slot_only = true;
+        Ok(slot)
     }
 
     pub fn assign_audio_input(&mut self, handle: RequestHandle) -> Result<usize> {
@@ -5055,6 +5088,7 @@ impl RequestScheduler {
         let mut boundaries = Vec::new();
         let mut captures = Vec::new();
         let mut window_snapshots = Vec::new();
+        let mut released_external_image_slots = Vec::new();
         for (row, lane) in step.lanes.iter().enumerate() {
             let kind = step.lane_kind(row);
             let record = &records[lane.request.slot as usize];
@@ -5217,6 +5251,12 @@ impl RequestScheduler {
                 request.accounting.terminal_since_ns.get_or_insert(now_ns);
             }
             if kind.is_prefill() && request.error_code.is_none() {
+                if request.external_image_slot_only
+                    && request.consumed_tokens >= request.prompt_tokens as u64
+                    && let Some(image_slot) = request.image_slot.take()
+                {
+                    released_external_image_slots.push(image_slot);
+                }
                 let endpoint = request.consumed_tokens;
                 if !finished
                     && request.conditioned_windows.len() > 1
@@ -5267,6 +5307,9 @@ impl RequestScheduler {
             }
         }
         self.advance_retirement(fence)?;
+        for image_slot in released_external_image_slots {
+            self.free_image_slots.insert(image_slot);
+        }
         for snapshot in window_snapshots {
             self.release_snapshot(snapshot);
         }

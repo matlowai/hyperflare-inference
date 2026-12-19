@@ -460,13 +460,28 @@ fn prepare_inference_inner(
         }
     };
     let mut message_boundaries = rendered.message_boundaries.clone();
+    let mut prepared_input =
+        crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?;
+    if let Some(audio_spans) = opts.audio_embeds_spans.as_deref().filter(|s| !s.is_empty()) {
+        let encode_fn = |text: &str, special: bool| frontend.encode(text, special);
+        crate::audio_embeds::apply_audio_embed_spans(
+            &mut prepared_input,
+            Some(rendered.text.as_str()),
+            Some(&encode_fn),
+            audio_spans,
+            config.vision_feature_hidden_size,
+            config.contract.vision.features_per_request,
+            config.contract.vocabulary,
+            config.contract.frontend.position_dimensions,
+        )?;
+    }
     let crate::model::PreparedInput {
         tokens,
         token_expansions,
         data,
         conditioning,
         conditioned_inputs,
-    } = crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?;
+    } = prepared_input;
     let mut expansions = token_expansions.iter().peekable();
     let mut additional = 0;
     for boundary in &mut message_boundaries {

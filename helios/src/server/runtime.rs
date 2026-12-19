@@ -676,7 +676,7 @@ struct Incoming {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AdmissionBlock {
     /// Waiting on scheduler GPU capacity; wakes when resource counts or completed fence advance.
-    Capacity((crate::cache::Fence, usize, usize, usize, usize)),
+    Capacity((crate::cache::Fence, usize, usize, usize, usize, usize)),
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
@@ -686,7 +686,10 @@ enum AdmissionBlock {
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: (crate::cache::Fence, usize, usize, usize, usize)) -> bool {
+    fn is_blocked(
+        self,
+        resources: (crate::cache::Fence, usize, usize, usize, usize, usize),
+    ) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
             Self::StoreInbound | Self::GroupLeader(_) => true,
@@ -1177,6 +1180,7 @@ struct Active<'a> {
     next_image: usize,
     selected_images: Vec<crate::frontend::images::PreparedImageInput>,
     prepared_image: Option<crate::frontend::images::ProcessedImages>,
+    external_embeds_staged: bool,
     stops: super::stops::TokenStops,
     text_stops: Option<super::stops::TextStops<'a>>,
     carried: Carried,
@@ -1424,6 +1428,19 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<()> {
         Ok(())
     }
+    fn stage_external_embeds(
+        &mut self,
+        _request_slot: usize,
+        _generation: u64,
+        _image_slot: usize,
+        _num_tokens: usize,
+        _bf16_bytes: &[u8],
+    ) -> Result<()> {
+        Err(Error::execution(
+            crate::ExecutionError::Manifest,
+            "executor does not support external continuous embedding staging",
+        ))
+    }
     fn synchronize_idle(&self) -> Result<()> {
         Ok(())
     }
@@ -1503,6 +1520,23 @@ impl RuntimeExecutor for RankExecutor {
         pairs: &[(crate::cache::PageId, crate::cache::PageId)],
     ) -> Result<()> {
         RankExecutor::migrate_kv_pages(self, pairs)
+    }
+    fn stage_external_embeds(
+        &mut self,
+        request_slot: usize,
+        generation: u64,
+        image_slot: usize,
+        num_tokens: usize,
+        bf16_bytes: &[u8],
+    ) -> Result<()> {
+        RankExecutor::stage_external_embeds(
+            self,
+            request_slot,
+            generation,
+            image_slot,
+            num_tokens,
+            bf16_bytes,
+        )
     }
     fn synchronize_idle(&self) -> Result<()> {
         RankExecutor::synchronize_idle(self)
@@ -4300,6 +4334,7 @@ impl<'a> Worker<'a> {
                 self.scheduler.free_snapshot_count(),
                 self.scheduler.free_slot_count(),
                 self.scheduler.free_audio_slot_count(),
+                self.scheduler.free_image_slot_count(),
             );
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
@@ -4340,6 +4375,16 @@ impl<'a> Worker<'a> {
             }
             if incoming.prompt.data.audio_reference.is_some()
                 && !self.scheduler.has_available_audio_slot()
+            {
+                incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                continue;
+            }
+            if incoming.prompt.data.external_embeds.is_some()
+                && !self.scheduler.has_available_image_slot()
             {
                 incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                 match parked {
@@ -4530,6 +4575,29 @@ impl<'a> Worker<'a> {
                 }
             }
             let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
+            let needs_external_embeds = incoming.prompt.data.external_embeds.is_some()
+                && incoming
+                    .prompt
+                    .data
+                    .vision_token_indices
+                    .get(consumed..)
+                    .is_some_and(|rest| rest.iter().any(|&idx| idx >= 0));
+            if needs_external_embeds {
+                if let Err(error) = self.scheduler.assign_external_feature_slot(handle) {
+                    self.scheduler.cancel(handle)?;
+                    if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
+                        incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                    } else {
+                        self.release_incoming_views(&mut incoming);
+                        incoming.fail(error);
+                    }
+                    continue;
+                }
+            }
             for image in incoming
                 .prompt
                 .conditioned_inputs
@@ -4731,6 +4799,7 @@ impl<'a> Worker<'a> {
                 next_image: 0,
                 selected_images,
                 prepared_image: None,
+                external_embeds_staged: false,
                 carried: parked.carried,
                 checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
@@ -7030,6 +7099,33 @@ impl<'a> Worker<'a> {
         } else {
             false
         };
+        for (row, lane) in step.lanes.iter().enumerate() {
+            if !step.lane_kind(row).is_prefill() {
+                continue;
+            }
+            let slot = lane.request.slot as usize;
+            let stage_info = self.active.get(slot).and_then(Option::as_ref).and_then(|active| {
+                if active.external_embeds_staged {
+                    return None;
+                }
+                let embeds = active.incoming.prompt.data.external_embeds.as_ref()?;
+                Some((embeds.num_tokens, embeds.bf16_bytes.clone()))
+            });
+            if let Some((num_tokens, bf16_bytes)) = stage_info {
+                if let Some(image_slot) = self.scheduler.request(lane.request)?.image_slot {
+                    executor.stage_external_embeds(
+                        slot,
+                        lane.request.generation,
+                        image_slot,
+                        num_tokens,
+                        &bf16_bytes,
+                    )?;
+                    if let Some(active) = self.active[slot].as_mut() {
+                        active.external_embeds_staged = true;
+                    }
+                }
+            }
+        }
         let submitted = executor.submit_step(
             graph,
             &uploads,
@@ -7800,6 +7896,7 @@ fn next_admission(
         scheduler.free_snapshot_count(),
         scheduler.free_slot_count(),
         scheduler.free_audio_slot_count(),
+        scheduler.free_image_slot_count(),
     );
     parked
         .iter()
@@ -9080,6 +9177,7 @@ mod tests {
             next_image: 0,
             selected_images: vec![],
             prepared_image: None,
+            external_embeds_staged: false,
             stops: super::super::stops::TokenStops::new(vec![], 6).unwrap(),
             text_stops: None,
             held_logprobs: VecDeque::new(),
@@ -9281,6 +9379,7 @@ mod tests {
             next_image: 0,
             selected_images: vec![],
             prepared_image: None,
+            external_embeds_staged: false,
             stops: super::super::stops::TokenStops::new(vec![], 248320).unwrap(),
             held_logprobs: VecDeque::new(),
             text_stops: Some(
@@ -9976,7 +10075,7 @@ mod tests {
             graphs: Vec::new(),
             async_transfer_channels: 0,
             queued_upload_module: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(), vision_feature_arena: None,
             tuning_graphs: Vec::new(),
             persistent_workers: Vec::new(),
         };

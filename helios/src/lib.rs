@@ -4,6 +4,7 @@
  */
 
 pub mod async_transfer;
+pub mod audio_embeds;
 pub mod cache;
 #[cfg(all(test, feature = "frontend"))]
 #[path = "../tests/support/templates.rs"]

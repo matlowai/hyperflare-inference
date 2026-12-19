@@ -3584,7 +3584,7 @@ pub(crate) mod tests {
             offload: None,
             collectives: None,
             async_transfers: None,
-            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: Vec::new(), video_outputs: Vec::new(), audio_output_graphs: Vec::new(), vision_feature_arena: None,
         };
 
         let iteration_bounds = IterationBounds {
@@ -3646,6 +3646,7 @@ pub(crate) mod tests {
             speculative_token_capacity: 0,
             decode_weight_bytes: 0,
             device_pages: None,
+            vision_feature_hidden_size: None,
         };
 
         (manifest, config)

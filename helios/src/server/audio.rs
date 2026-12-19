@@ -2343,6 +2343,7 @@ mod tests {
             speculative_token_capacity: 512,
             decode_weight_bytes: 0,
             device_pages: None,
+            vision_feature_hidden_size: None,
         };
         cfg.contract.vocabulary = 128;
         cfg.contract.input_vocabulary = 128;

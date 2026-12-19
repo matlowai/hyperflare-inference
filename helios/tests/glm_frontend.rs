@@ -86,6 +86,7 @@ fn checkpoint_template_tokenization_requests_and_message_boundaries_match_transf
         speculative_token_capacity: 0,
         decode_weight_bytes: 0,
         device_pages: None,
+        vision_feature_hidden_size: None,
     };
     let delimiters =
         model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend).unwrap();

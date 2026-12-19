@@ -145,6 +145,10 @@ pub struct ModelConfig {
     /// (`0..device_pages` in device memory, `device_pages..limits.pages` in host RAM).
     /// `None` means all pages reside in device memory.
     pub device_pages: Option<u32>,
+    /// Hidden width of the compiled `VisionFeatureState.arena` (`Some(2048)` on Qwen4-35B-A3B),
+    /// populated from `ExecutionManifest.vision_feature_arena`. `None` when the core lacks a
+    /// verified continuous embedding injection arena.
+    pub vision_feature_hidden_size: Option<usize>,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -330,6 +334,7 @@ pub struct PromptData {
     pub spans: Vec<std::ops::Range<usize>>,
     pub language_index: Option<i32>,
     pub audio_reference: Option<PreparedAudioInput>,
+    pub external_embeds: Option<crate::audio_embeds::PreparedExternalEmbeds>,
 }
 
 impl PromptData {
@@ -510,7 +515,23 @@ pub fn validate_continuation_prompt_data(
     {
         return Err("prompt arrays violate prepared geometry".into());
     }
-    if let Some(layout) = &config.contract.frontend.image_tokens {
+    if let Some(embeds) = &data.external_embeds {
+        if data.vision_token_indices.len() != tokens.len()
+            || data
+                .vision_token_indices
+                .iter()
+                .enumerate()
+                .any(|(position, &index)| {
+                    if position < initial_prompt_tokens {
+                        index >= embeds.num_tokens as i32
+                    } else {
+                        index != -1
+                    }
+                })
+        {
+            return Err("external embedding indices do not match prepared payload".into());
+        }
+    } else if let Some(layout) = &config.contract.frontend.image_tokens {
         if data.vision_token_indices.len() != tokens.len()
             || tokens
                 .iter()

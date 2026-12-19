@@ -3083,6 +3083,7 @@ mod tests {
             speculative_token_capacity: 64,
             decode_weight_bytes: 0,
             device_pages: None,
+            vision_feature_hidden_size: None,
         };
         config.contract.vocabulary = 130;
         config.contract.input_vocabulary = 130;

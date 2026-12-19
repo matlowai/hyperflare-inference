@@ -207,6 +207,7 @@ pub struct Options {
     pub kvlink_lightning_5m: Option<crate::kvlink::Lightning5MConfig>,
     pub kvlink_tail_only: bool,
     pub kvlink_agent_id: Option<String>,
+    pub audio_embeds_spans: Option<Vec<crate::audio_embeds::AudioEmbedSpanInput>>,
     pub stops: Vec<String>,
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,

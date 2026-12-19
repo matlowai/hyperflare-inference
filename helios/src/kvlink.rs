@@ -7070,6 +7070,9 @@ pub struct KvExtractRequest {
     pub pad_to_pages: Option<usize>,
     #[serde(default)]
     pub core_parameters: CoreParameters,
+    /// Optional continuous BF16 audio/external embedding spans spliced into the extracted brick.
+    #[serde(default)]
+    pub audio_embeds_spans: Option<Vec<crate::audio_embeds::AudioEmbedSpanInput>>,
 }
 
 /// Response payload for `POST /v1/kv/extract`.

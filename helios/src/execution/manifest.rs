@@ -626,6 +626,9 @@ pub struct ExecutionManifest {
     /// Non-diffusion graph indices whose `output_bindings` include an `AUDIO_PCM_F32`
     /// buffer and therefore encode per-step `output_samples` in `CompletionRecord` word 7.
     pub audio_output_graphs: Vec<usize>,
+    /// Verified GPU layout of the compiled `VisionFeatureState` arena & metadata buffers,
+    /// enabling zero-reexport continuous BF16 audio/external embedding injection.
+    pub vision_feature_arena: Option<crate::audio_embeds::VisionFeatureArenaLayout>,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,

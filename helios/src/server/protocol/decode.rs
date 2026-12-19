@@ -904,6 +904,20 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         }
         options.kvlink_agent_id = Some(agent_id.to_owned());
     }
+    if present(body, "audio_embeds_spans") {
+        if !matches!(protocol, Protocol::Chat | Protocol::Completions) {
+            return Err(
+                "audio_embeds_spans is supported only on /v1/chat/completions and /v1/completions"
+                    .into(),
+            );
+        }
+        let spans: Vec<crate::audio_embeds::AudioEmbedSpanInput> =
+            serde_json::from_value(body["audio_embeds_spans"].clone())
+                .map_err(|e| crate::Error::from(format!("invalid audio_embeds_spans: {e}")))?;
+        if !spans.is_empty() {
+            options.audio_embeds_spans = Some(spans);
+        }
+    }
     if present(body, "chat_template_kwargs") {
         options.template.extend(
             body["chat_template_kwargs"]
@@ -1163,7 +1177,24 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     let mut checkpoint_hints = Vec::new();
     let mut instructions = None;
     let input = match protocol {
-        Protocol::Chat => Input::Conversation(chat_messages(&body)?),
+        Protocol::Chat => {
+            if present(&body, "prompt_token_ids") {
+                if present(&body, "messages") {
+                    return Err(
+                        "prompt_token_ids and messages are mutually exclusive on /v1/chat/completions"
+                            .into(),
+                    );
+                }
+                let ids: Vec<u32> = serde_json::from_value(body["prompt_token_ids"].clone())
+                    .map_err(|_| "prompt_token_ids must be an array of uint32 token IDs")?;
+                if ids.is_empty() {
+                    return Err("prompt_token_ids must be nonempty".into());
+                }
+                Input::Raw(vec![RawPrompt::Tokens(ids)])
+            } else {
+                Input::Conversation(chat_messages(&body)?)
+            }
+        }
         Protocol::Messages => {
             let messages = anthropic_messages(&body, &mut checkpoint_hints)?;
             if messages.last().is_some_and(|m| m.role == Role::Assistant) {
@@ -1192,7 +1223,24 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             instructions = inst;
             Input::Conversation(messages)
         }
-        Protocol::Completions => Input::Raw(raw_prompts(&body["prompt"])?),
+        Protocol::Completions => {
+            if present(&body, "prompt_token_ids") {
+                if present(&body, "prompt") {
+                    return Err(
+                        "prompt_token_ids and prompt are mutually exclusive on /v1/completions"
+                            .into(),
+                    );
+                }
+                let ids: Vec<u32> = serde_json::from_value(body["prompt_token_ids"].clone())
+                    .map_err(|_| "prompt_token_ids must be an array of uint32 token IDs")?;
+                if ids.is_empty() {
+                    return Err("prompt_token_ids must be nonempty".into());
+                }
+                Input::Raw(vec![RawPrompt::Tokens(ids)])
+            } else {
+                Input::Raw(raw_prompts(&body["prompt"])?)
+            }
+        }
     };
     options.logprobs = logprobs;
     options.prompt_logprobs = prompt_logprobs;

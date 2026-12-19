@@ -379,6 +379,32 @@ impl RankExecutor {
         }
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn stage_external_embeds(
+        &mut self,
+        request_slot: usize,
+        generation: u64,
+        image_slot: usize,
+        num_tokens: usize,
+        bf16_bytes: &[u8],
+    ) -> Result<()> {
+        match &mut self.inner {
+            RankExecutorInner::Local(executor) => executor.stage_external_embeds(
+                request_slot,
+                generation,
+                image_slot,
+                num_tokens,
+                bf16_bytes,
+            ),
+            RankExecutorInner::Threaded(_) | RankExecutorInner::Parallel(_) => Err(
+                crate::Error::execution(
+                    crate::ExecutionError::State,
+                    "audio_embeds_spans continuous embedding staging currently requires single-rank local execution",
+                ),
+            ),
+        }
+    }
+
     pub(crate) fn close(&mut self) -> Shutdown {
         let shutdown = self.inner.close();
         self.leases.finish_shutdown(&shutdown);

@@ -3298,7 +3298,7 @@ mod cuda_tests {
             queued_upload_module: None,
             peer_copy_graphs: vec![],
             video_outputs: vec![],
-            audio_output_graphs: vec![],
+            audio_output_graphs: vec![], vision_feature_arena: None,
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };

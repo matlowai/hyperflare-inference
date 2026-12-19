@@ -1738,7 +1738,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![], vision_feature_arena: None,
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -2276,7 +2276,7 @@ mod tests {
                     input_bindings: base_bindings, tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), vision_feature_arena: None, tuning_graphs: vec![], persistent_workers: vec![],
         };
 
         let contract = PreparedContract {
@@ -2382,6 +2382,7 @@ mod tests {
             speculative_token_capacity: 0,
             decode_weight_bytes: 0,
             device_pages: None,
+            vision_feature_hidden_size: None,
         };
         // fit_context preserves prepared_sequence_tokens when page_tokens == 0.
         config.fit_context();

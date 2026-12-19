@@ -52,6 +52,7 @@ pub(super) fn config() -> ModelConfig {
         speculative_token_capacity: 512,
         decode_weight_bytes: 0,
         device_pages: None,
+        vision_feature_hidden_size: None,
     }
 }
 
@@ -3741,4 +3742,278 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
     let selected = caps.default_streaming_audio_output().unwrap();
     assert_eq!(selected.graph_name, "ar_decode");
     assert_eq!(selected.sample_rate, 24_000);
+}
+
+#[test]
+fn audio_embeds_multichunk_4096_packing_and_slot_lifecycle() {
+    use crate::execution::ExecutionTiming;
+    use crate::scheduler::RequestPhase;
+
+    let mut cfg = config();
+    cfg.limits.max_sequence_tokens = 8192;
+    cfg.limits.prefill_chunk_size = 4096;
+    cfg.limits.pages = 256;
+    cfg.limits.snapshots = 16;
+    cfg.prepared_sequence_tokens = 8192;
+    cfg.vision_feature_hidden_size = Some(2048);
+    cfg.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 4,
+        features_per_request: 16_384,
+        max_images: 16,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+        patch_features: 0,
+    };
+    cfg.contract.frontend.position_dimensions = 3;
+    cfg.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+    cfg.contract.frontend.image_preparation = Some(ImagePreparationKind::PatchMerge);
+    cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+        feature_token: 248_056,
+        span: None,
+    });
+
+    // Use prefill-1-4096 graph (already carries vision_token_indices + vision_feature_slot when vision is enabled).
+    let mut prefill_template = cfg
+        .contract
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphOperation::Prefill)
+        .unwrap()
+        .clone();
+    if !prefill_template.inputs.iter().any(|b| b.buffer == "vision_token_indices") {
+        prefill_template.inputs.push(testing::binding(
+            "vision_token_indices",
+            ValueSource::ImageFeatureIndex,
+            InputIndexing::PackedToken,
+            0,
+            -1,
+        ));
+    }
+    if !prefill_template.inputs.iter().any(|b| b.buffer == "vision_feature_slot") {
+        prefill_template.inputs.push(testing::binding(
+            "vision_feature_slot",
+            ValueSource::ImageFeatureSlot,
+            InputIndexing::Scalar,
+            0,
+            -1,
+        ));
+    }
+    let mut prefill_4096 = prefill_template;
+    prefill_4096.graph = "prefill-1-4096".into();
+    cfg.contract.graphs.retain(|g| g.kind != GraphOperation::Prefill);
+    cfg.contract.graphs.push(prefill_4096);
+
+    let mut man = manifest(&cfg);
+    // Add matching vision-1-256 graph to both contract and manifest after `manifest(&cfg)`.
+    cfg.contract.graphs.push(GraphContract {
+        graph: "vision-1-256".into(),
+        kind: GraphOperation::Vision,
+        state_rows_per_request: 1,
+        inputs: vec![
+            testing::binding("vision_feature_slot", ValueSource::ImageFeatureSlot, InputIndexing::Scalar, 0, -1),
+        ],
+        state: vec![],
+        outputs: vec![],
+        pending_token: None,
+        draft_cursor: None,
+        tuned_bindings: vec![],
+        embedding_tables: vec![],
+    });
+    let vision_bindings: Vec<_> = man
+        .graphs
+        .iter()
+        .find(|g| g.name == "prefill-1-4096")
+        .unwrap()
+        .input_bindings
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.buffer_name.as_str(),
+                "frame_index" | "submission_sequence" | "vision_feature_slot"
+            )
+        })
+        .cloned()
+        .collect();
+    man.graphs.push(crate::execution::GraphDescriptor {
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        output_bindings: vec![],
+        grammar_delivery: false,
+        name: "vision-1-256".into(),
+        kind: GraphKind::Vision,
+        sampling_mode: crate::execution::SamplingMode::General,
+        handle: 99,
+        batch_capacity: 1,
+        token_capacity: 256,
+        prefill_capacity: 0,
+        estimated_duration_ns: 1000,
+        input_bindings: vision_bindings,
+    });
+
+    let mut scheduler = RequestScheduler::new(
+        cfg.identity,
+        cfg.limits,
+        scheduler_capabilities(&cfg),
+    )
+    .unwrap();
+    scheduler.measured_graph_durations(&man.graphs).unwrap();
+    assert_eq!(scheduler.free_image_slot_count(), 4);
+
+    // Build a 5000-token prompt with an audio span crossing the 4096-token chunk boundary: [4090..4110).
+    let prompt_len = 5000usize;
+    let mut vis_indices = vec![-1i32; prompt_len];
+    for i in 0..20 {
+        vis_indices[4090 + i] = i as i32;
+    }
+    let spec = RequestSpec {
+        force_boundary_snapshots: false,
+        skip_host_prefix_offload: false,
+        synthetic_checkpoint: None,
+        synthetic_tail_cache: false,
+        message_boundaries: vec![],
+        prompt: vec![42; prompt_len],
+        conditioning: vec![],
+        max_new_tokens: 4,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+    };
+    let handle = scheduler.admit(spec.clone()).unwrap();
+    let assigned_slot = scheduler.assign_external_feature_slot(handle).unwrap();
+    assert_eq!(assigned_slot, 0);
+    assert_eq!(scheduler.free_image_slot_count(), 3);
+
+    let prompt_data = PromptData {
+        positions: (0..prompt_len).map(|p| [p as i64; 3]).collect(),
+        vision_token_indices: vis_indices,
+        spans: vec![],
+        external_embeds: Some(crate::audio_embeds::PreparedExternalEmbeds {
+            num_tokens: 20,
+            hidden_size: 2048,
+            bf16_bytes: std::sync::Arc::new(vec![0u8; 20 * 2048 * 2]),
+            content_digest: [7u8; 32],
+        }),
+        ..Default::default()
+    };
+    // Verify validate_prompt_data accepts non-image_pad tokens (e.g. 248044 or text tokens)
+    // when external_embeds is set, even when image_tokens.feature_token == 248056!
+    validate_prompt_data(&cfg, &vec![42; prompt_len], &prompt_data).unwrap();
+
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    admissions[handle.slot as usize] = Some(Admission {
+        handle,
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 4,
+        ignore_eos: false,
+        prompt_logprobs: false,
+        prompt: vec![42; prompt_len],
+        data: prompt_data,
+        grammar: AdmissionGrammar::Disabled,
+    });
+
+    let mut inputs = Inputs::new(&cfg, &man).unwrap();
+
+    // Init step
+    let init_plan = scheduler.plan().unwrap();
+    assert_eq!(init_plan.kind, GraphKind::Init);
+    scheduler.commit(&init_plan, Fence(1)).unwrap();
+    let mut recs = vec![CompletionRecord::default(); cfg.limits.request_capacity()];
+    recs[handle.slot as usize] = CompletionRecord {
+        generation: handle.generation as i64,
+        submission_sequence: 1,
+        consumed_tokens: 0,
+        generated_tokens: 0,
+        token_id: -1,
+        status: 1,
+        error_code: 0,
+        reserved: 0,
+        vector: None,
+    };
+    let timing = |ns: u64| ExecutionTiming {
+        wall_ns: ns,
+        ..Default::default()
+    };
+    scheduler.complete(Fence(1), &recs, timing(1_000)).unwrap();
+
+    // Chunk 0: tokens [0..4096) — audio indices [4090..4096) must pack as 0..6!
+    let chunk0 = scheduler.plan().unwrap();
+    assert_eq!(chunk0.kind, GraphKind::Prefill);
+    assert_eq!(chunk0.lanes[0].start_position, 0);
+    assert_eq!(chunk0.lanes[0].tokens, 4096);
+    scheduler.commit(&chunk0, Fence(2)).unwrap();
+    pack_inputs(&mut inputs, &cfg, &scheduler, &chunk0, &admissions).unwrap();
+    let uploads0 = inputs.uploads();
+    let slot_upload0 = uploads0
+        .iter()
+        .find(|u| u.buffer == "vision_feature_slot")
+        .unwrap();
+    assert_eq!(i32::from_le_bytes(slot_upload0.bytes[..4].try_into().unwrap()), 0);
+    let idx_upload0 = uploads0
+        .iter()
+        .find(|u| u.buffer == "vision_token_indices")
+        .unwrap();
+    let packed0: Vec<i32> = idx_upload0
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(packed0[4089], -1);
+    assert_eq!(&packed0[4090..4096], &[0, 1, 2, 3, 4, 5]);
+    recs[handle.slot as usize].submission_sequence = 2;
+    recs[handle.slot as usize].consumed_tokens = 4096;
+    scheduler.complete(Fence(2), &recs, timing(2_000)).unwrap();
+    // Still prefilling chunk 1 -> image_slot remains held!
+    assert_eq!(scheduler.free_image_slot_count(), 3);
+
+    // Chunk 1: tokens [4096..5000) — audio indices [0..14) must pack as 6..20, then -1!
+    let chunk1 = scheduler.plan().unwrap();
+    assert_eq!(chunk1.kind, GraphKind::Prefill);
+    assert_eq!(chunk1.lanes[0].start_position, 4096);
+    assert_eq!(chunk1.lanes[0].tokens, 904);
+    scheduler.commit(&chunk1, Fence(3)).unwrap();
+    pack_inputs(&mut inputs, &cfg, &scheduler, &chunk1, &admissions).unwrap();
+    let uploads1 = inputs.uploads();
+    let slot_upload1 = uploads1
+        .iter()
+        .find(|u| u.buffer == "vision_feature_slot")
+        .unwrap();
+    assert_eq!(i32::from_le_bytes(slot_upload1.bytes[..4].try_into().unwrap()), 0);
+    let idx_upload1 = uploads1
+        .iter()
+        .find(|u| u.buffer == "vision_token_indices")
+        .unwrap();
+    let packed1: Vec<i32> = idx_upload1
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let expected_tail: Vec<i32> = (6..20).collect();
+    assert_eq!(&packed1[0..14], expected_tail.as_slice());
+    assert_eq!(packed1[14], -1);
+    assert_eq!(packed1[903], -1);
+    recs[handle.slot as usize].submission_sequence = 3;
+    recs[handle.slot as usize].consumed_tokens = prompt_len as i64;
+    recs[handle.slot as usize].generated_tokens = 1;
+    recs[handle.slot as usize].token_id = 99;
+    scheduler.complete(Fence(3), &recs, timing(3_000)).unwrap();
+
+    // Final prefill fence completed -> image_slot immediately returned while request snapshots/decodes!
+    assert!(matches!(
+        scheduler.request(handle).unwrap().phase,
+        RequestPhase::Decode | RequestPhase::Snapshot
+    ));
+    assert_eq!(scheduler.request(handle).unwrap().image_slot, None);
+    assert_eq!(scheduler.free_image_slot_count(), 4);
+
+    // Verify barge-in / cancellation BEFORE prefill completes also releases image_slot cleanly!
+    let handle2 = scheduler.admit(spec).unwrap();
+    let slot2 = scheduler.assign_external_feature_slot(handle2).unwrap();
+    assert_eq!(slot2, 0);
+    assert_eq!(scheduler.free_image_slot_count(), 3);
+    scheduler.cancel(handle2).unwrap();
+    assert_eq!(scheduler.free_image_slot_count(), 4);
 }
