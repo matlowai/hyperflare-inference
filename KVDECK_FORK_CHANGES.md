@@ -39,7 +39,7 @@
 ### 7. Storage Hygiene & RAM-PLE Safety
 - **SSD TBW write budget & `SSD=OFF` default** (`--prefix-cache-disk-max-write-gb-per-day 0`), state stripping + GDSF RAM eviction, and RAM-resident PLE execution paths to eliminate NVMe wear during high-throughput KVLink benchmarks.
 
-### 8. Zero-ASR Project Chimera Continuous `audio_embeds_spans` Ingest Seam
+### 8. Direct Neural Audio (`PlatoEar`) Project Chimera Continuous `audio_embeds_spans` Ingest Seam
 - **Zero-Reexport, Zero-Extra-VRAM Continuous Audio-Embedding Injection** (`helios/src/model/prompt.rs`, `helios/src/scheduler.rs`, `helios/src/server/runtime.rs`, `helios/src/server/runtime/kvlink.rs`, `helios/src/server/protocol/`):
   - Reuses the existing `256 MiB` `VisionFeatureState.arena` (`external_image_slot_only`) so external BF16 continuous neural audio embeddings (e.g., `MOSS-Audio-8B -> Qwen4-35B-A3B` temporal projector) enter compiled `helios` prefill directly alongside mounted `.kvcore/` / `.kvb` bricks with **0 core re-export** and **0 MiB extra VRAM**.
   - Supports **simultaneous `.kvcore/` soul bricks + `audio_embeds_spans`** (`kvlink_brick_ids + kvlink_tail_only=true`) via `+consumed` offset shifting in `splice_kvlink_synthetic_prompt`, AND **`POST /v1/kv/extract` directly over raw spoken audio spans** (`22.45 ms`) via `PrefixHistory::append` conditioning preservation.
@@ -53,9 +53,9 @@ Verified live on a single RTX PRO 6000 Blackwell (`SM120`, `WARMIND-Qwen4-35B-A3
 
 - **Unit Tests (`helios`):** `134/134` non-template Rust unit tests PASS across `audio_embeds`, `lightning_5m`, `lightning_lookahead`, and `server::protocol`.
 - **8-Gate Core Qwen4 Parity Smoke:** `8/8` gates PASS (`1,472.5 tok/s` C8 RAM-PLE, `0` leaks, `0 B` SSD writes).
-- **Zero-ASR `audio_embeds_spans` Probes 1–3:**
-  - **Step-0 Text-Embedding Identity (`8/8` prompts):** `max |logprob_diff| = 0.00000000`, `max KL = 0.00000000`, `6/6` HTTP 400 fail-closed. *(Known rough edge: under `--mtp-draft-tokens 7`, `5/8` prompts stay bit-exact across 32 steps while `3/8` can exhibit minor DFlash2 MTP-7 draft drift after 6–31 bit-exact steps; `7/8` `100%` greedy match, `1/8` `96.88%`.)*
-  - **Sustained C8 Zero-ASR Audio-Conditioned Decode (`n=8`):** **`1,177.34 tok/s`** (`6,074` tok in `5.16 s`, `Cutoffs = 0`), `8/8 (100%)` C3 vocal prosody parity vs PyTorch, Aligned WER `0.0942` (`F1 = 0.9157`) vs Shuffled `1.2474` / Slot-Zero `3.0019`, `.kvcore/` co-existence `HTTP 200`, audio-span `/v1/kv/extract` `HTTP 200` (`22.45 ms`).
+- **Direct Neural Audio (`PlatoEar`) `audio_embeds_spans` Probes 1–3:**
+  - **Step-0 Text-Embedding Identity (`8/8` prompts):** `max |logprob_diff| = 0.00000000`, `max KL = 0.00000000`, `6/6` HTTP 400 fail-closed. *(Known rough edge: under `--mtp-draft-tokens 7`, `5/8` prompts stay bit-exact across 32 steps while `3/8` can exhibit minor DFlash2 MTP-7 draft drift after 6–31 bit-exact steps; `7/8` `100%` greedy match, `1/8` `96.88%` — `--mtp-draft-tokens 0` gives `8/8 = 0.00000000` KL across all `2,843` tokens.)*
+  - **Sustained C8 Direct Neural Audio Decode (`n=8`):** **`1,177.34 tok/s`** (`6,074` tok in `5.16 s`, `Cutoffs = 0`), `8/8 (100%)` C3 vocal prosody parity vs PyTorch, Aligned WER `0.0942` (`F1 = 0.9157`) vs Shuffled `1.2474` / Slot-Zero `3.0019`, `.kvcore/` co-existence `HTTP 200`, audio-span `/v1/kv/extract` `HTTP 200` (`22.45 ms`).
 - **5M Software-Context (`Lightning-5M`) Parity (Gate 9A–9C):**
   - **SM120 CUBIN Live:** `5,000,000`-tok FP8 NoPE Stage-1 Scan in **`7.47 ms`** (`857.28 GB/s`, `max_abs_diff = 1.91e-6`, bit-exact zero-mutation); `K=32` Virtual MRoPE Scatter in **`19.48 µs`** (`1,076.54 GB/s`, bit-exact).
   - **Compiled `kvlink_lightning_5m` (Rolling C8 `256k`):** `8/8 (100%)` needle recall, exact zero-overhead bypass (`0` alloc pages), fail-closed HTTP 400/403; real **`5,013,504`-token SWE-5M** blind MMU `4/4 (100%)` in `2.84 ms` + **`4/4 (100%)`** all-gold file & symbol hits with `enabled=true` (`Cutoffs = 0`).
