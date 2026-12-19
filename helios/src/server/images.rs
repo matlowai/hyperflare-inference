@@ -3084,6 +3084,7 @@ mod tests {
             decode_weight_bytes: 0,
             device_pages: None,
             vision_feature_hidden_size: None,
+            allow_unclamped_sampling: false,
         };
         config.contract.vocabulary = 130;
         config.contract.input_vocabulary = 130;
@@ -3865,6 +3866,7 @@ mod tests {
             kvlink_tail_cache: false,
             kvlink_agent_id: None,
             explicit_output_limit: false,
+            max_speculative_width: None,
         };
         let mut text_gens = runtime
             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])

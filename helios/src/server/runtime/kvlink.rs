@@ -426,6 +426,7 @@ impl ModelRuntime {
             kvlink_tail_only: false,
             kvlink_tail_cache: false,
             explicit_output_limit: false,
+            max_speculative_width: None,
         };
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_kv_command(KvControlCommand::Extract {

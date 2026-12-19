@@ -409,3 +409,36 @@ fn ingress_counts_each_clamped_parameter_once_per_accepted_request() {
         .unwrap();
     assert_eq!(counts_of(&counts), vec![2, 1, 2, 0, 0, 0, 0]);
 }
+
+#[test]
+fn unclamped_sampling_policy_allows_exact_greedy_and_reports_no_clamps() {
+    let defaults = SamplingParameters {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 20,
+        ..SamplingParameters::default()
+    };
+    let ranges = SamplingRanges {
+        temperature: Some(SamplingRange { min: 0.7, max: 1.0 }),
+        top_p: Some(SamplingRange { min: 0.8, max: 0.95 }),
+        ..SamplingRanges::default()
+    };
+    let body = json!({"temperature": 0.0, "top_k": 1, "seed": 42});
+    let object = body.as_object().unwrap();
+
+    let (clamped_sampling, clamps) =
+        sampling_parameters_with_policy(object, &defaults, &ranges, false).unwrap();
+    assert_eq!(clamped_sampling.temperature, 0.7);
+    assert_eq!(clamped_sampling.top_k, 20);
+    assert_eq!(
+        clamps,
+        clamps_of(&[SamplingParameter::Temperature, SamplingParameter::TopK])
+    );
+
+    let (unclamped_sampling, unclamped_clamps) =
+        sampling_parameters_with_policy(object, &defaults, &ranges, true).unwrap();
+    assert_eq!(unclamped_sampling.temperature, 0.0);
+    assert_eq!(unclamped_sampling.top_k, 1);
+    assert_eq!(unclamped_sampling.seed, 42);
+    assert!(unclamped_clamps.is_empty());
+}

@@ -290,6 +290,9 @@ pub struct RequestSpec {
     /// at `root_cp.prefix()` (`H_bus`) so radix tail prefix lookup (`lookup_up_to(len - 1)`)
     /// and GPU-only tail checkpoint publication stack natively behind the mounted brick bus.
     pub synthetic_tail_cache: bool,
+    /// Optional per-request speculative verification width cap (`Some(1)` disables drafting
+    /// for this request without affecting concurrent speculative siblings).
+    pub max_speculative_width: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -394,6 +397,8 @@ pub struct LiveRequest {
     pub synthetic_tail_cache: bool,
     /// Remaining decode steps clamped to proposal width 1 for DFlash2 ring refresh.
     pub dflash_refresh_steps: u8,
+    /// Optional per-request speculative verification width cap (`Some(drafts + 1)`).
+    pub max_speculative_width: Option<usize>,
     pub capture_prompt_endpoint: bool,
     pub error_code: Option<i64>,
     prompt_logprobs: bool,
@@ -3306,6 +3311,7 @@ impl RequestScheduler {
                 spec.prompt.len().saturating_sub(consumed as usize),
                 self.shifted_mtp_drafter,
             ),
+            max_speculative_width: spec.max_speculative_width.map(|w| w.max(1)),
             capture_prompt_endpoint: false,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
@@ -4360,6 +4366,7 @@ impl RequestScheduler {
         } else {
             width
         };
+        let proposal = proposal.min(request.max_speculative_width.unwrap_or(width));
         width.min(context).min(output).min(proposal)
     }
 
@@ -6200,6 +6207,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -6247,6 +6255,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -6286,6 +6295,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -6322,6 +6332,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -6360,6 +6371,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         // Span covering 12288 and 15360 forces fallback to 18432 instead of splitting the span.
@@ -6441,6 +6453,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         let req_b = sched
@@ -6457,6 +6470,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         let mut seq = 1u64;
@@ -6707,6 +6721,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         let init_plan = sched.plan().unwrap();
@@ -6752,6 +6767,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         sched.slots[h_short.slot as usize]
@@ -6788,6 +6804,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         let req_tail = sched.request(h_tail).unwrap();
@@ -6885,6 +6902,7 @@ mod tail_balance_tests {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         // Complete Init for the text request first.

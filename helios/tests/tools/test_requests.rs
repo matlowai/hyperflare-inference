@@ -85,6 +85,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         decode_weight_bytes: 0,
         device_pages: None,
         vision_feature_hidden_size: None,
+        allow_unclamped_sampling: false,
     };
     let mut text_count = 0;
     let mut tool_string_count = 0;

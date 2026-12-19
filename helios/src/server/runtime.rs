@@ -105,6 +105,9 @@ pub struct Prompt {
     /// (so context overflows after splicing `kvlink_tail_only` prefix tokens fail closed with
     /// `AdmissionError::Context` rather than silently clamping the user's explicit cap).
     pub explicit_output_limit: bool,
+    /// Optional per-request speculative verification width cap (`Some(drafts + 1)` from
+    /// request `mtp_draft_tokens`; `Some(1)` forces exact width-1 non-speculative decode).
+    pub max_speculative_width: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -909,6 +912,7 @@ impl Incoming {
                 || self.prompt.kvlink_checkpoint_id.is_some(),
             synthetic_checkpoint: None,
             synthetic_tail_cache: self.prompt.kvlink_tail_cache,
+            max_speculative_width: self.prompt.max_speculative_width,
         }
     }
 
@@ -8752,6 +8756,7 @@ mod tests {
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             message_boundaries: vec![],
             prompt: vec![token],
             conditioning: vec![],
@@ -8863,6 +8868,7 @@ mod tests {
                 kvlink_tail_only: false,
                 kvlink_tail_cache: false,
                 explicit_output_limit: false,
+                max_speculative_width: None,
             },
             derived_cache_salt: None,
             events,
@@ -9062,6 +9068,7 @@ mod tests {
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             message_boundaries: vec![],
             prompt: vec![0],
             conditioning: vec![],
@@ -9783,6 +9790,7 @@ mod tests {
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             message_boundaries: vec![],
             prompt: vec![7],
             conditioning: vec![],

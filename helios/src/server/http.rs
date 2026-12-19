@@ -71,6 +71,13 @@ fn with_request_id(mut response: Response, id: &str) -> Response {
         .insert("x-request-id", id.parse().unwrap());
     response
 }
+fn with_sampling_clamped(mut response: Response, clamped: bool) -> Response {
+    response.headers_mut().insert(
+        "x-flare-sampling-clamped",
+        if clamped { "true" } else { "false" }.parse().unwrap(),
+    );
+    response
+}
 pub(super) fn log_failure(id: &str, stage: &str, failure: &Error) {
     eprintln!("{}", failure_log(SystemTime::now(), id, stage, failure));
 }
@@ -238,6 +245,7 @@ pub(super) enum StartGenerationResult {
 pub(super) struct StartedGeneration {
     pub id: String,
     pub streaming: bool,
+    pub sampling_clamped: bool,
     pub delivery: Pin<Box<dyn Stream<Item = Delivery> + Send>>,
 }
 
@@ -711,6 +719,7 @@ pub(super) async fn start_generation(
             };
         }
     };
+    let sampling_clamped = !sampling_clamps.is_empty();
     let mut pending_clamps = if !decoded.stream {
         if let Err(e) = runtime::await_admission(&mut generation).await {
             if state.log_to_stderr {
@@ -1153,6 +1162,9 @@ pub(super) async fn start_generation(
             }
         }
         let mut response = encoder.complete_response();
+        if matches!(protocol, Protocol::Chat | Protocol::Completions) {
+            response["sampling_clamped"] = json!(sampling_clamped);
+        }
         if protocol == Protocol::Chat {
             if let Some(ids) = prompt_ids {
                 response["prompt_token_ids"] = json!(ids);
@@ -1181,6 +1193,7 @@ pub(super) async fn start_generation(
     StartGenerationResult::Started(StartedGeneration {
         id,
         streaming,
+        sampling_clamped,
         delivery: Box::pin(delivery),
     })
 }
@@ -1244,6 +1257,7 @@ pub(super) async fn generate(
     let StartedGeneration {
         id,
         streaming,
+        sampling_clamped,
         mut delivery,
     } = match start_generation(
         state.clone(),
@@ -1294,18 +1308,24 @@ pub(super) async fn generate(
             };
             std::future::ready(event)
         });
-        with_request_id(
-            Sse::new(events)
-                .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-                .into_response(),
-            &id,
+        with_sampling_clamped(
+            with_request_id(
+                Sse::new(events)
+                    .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+                    .into_response(),
+                &id,
+            ),
+            sampling_clamped,
         )
     } else {
         while let Some(event) = delivery.next().await {
             match event {
                 Delivery::Complete(body) => {
                     let visible = super::latency::response_text(&body);
-                    let response = with_request_id(Json(body).into_response(), &id);
+                    let response = with_sampling_clamped(
+                        with_request_id(Json(body).into_response(), &id),
+                        sampling_clamped,
+                    );
                     if !visible { return response; }
                     let (parts, body) = response.into_parts();
                     let body = body.into_data_stream().map(move |chunk| {

@@ -53,6 +53,7 @@ pub(super) fn config() -> ModelConfig {
         decode_weight_bytes: 0,
         device_pages: None,
         vision_feature_hidden_size: None,
+        allow_unclamped_sampling: false,
     }
 }
 
@@ -130,6 +131,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
         message_boundaries: vec![],
         prompt: vec![7; 4],
         conditioning: vec![],
@@ -391,6 +393,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
         message_boundaries: vec![],
         prompt: vec![7; 4],
         conditioning: vec![],
@@ -540,6 +543,7 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             message_boundaries: vec![],
             prompt: vec![7; 65],
             conditioning: vec![],
@@ -693,6 +697,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             message_boundaries: vec![],
             prompt: prompt.clone(),
             conditioning: vec![],
@@ -1010,6 +1015,7 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             message_boundaries: vec![],
             prompt: vec![7; 65],
             conditioning: vec![],
@@ -1130,6 +1136,7 @@ fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             message_boundaries: vec![],
             prompt: vec![7; 65],
             conditioning: vec![],
@@ -1265,6 +1272,7 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     skip_host_prefix_offload: false,
                     synthetic_checkpoint: None,
                     synthetic_tail_cache: false,
+                    max_speculative_width: None,
                     prompt: prompt.clone(),
                     message_boundaries: vec![],
                     conditioning: vec![],
@@ -1485,6 +1493,7 @@ fn state_transfer_and_resume_upload_fixture() {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
                 message_boundaries: vec![],
                 prompt: prompt.clone(),
                 conditioning: vec![],
@@ -1945,6 +1954,7 @@ fn grammar_packing_fixture() -> (
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
                 message_boundaries: vec![],
                 prompt: vec![7; 66],
                 conditioning: vec![],
@@ -2187,6 +2197,7 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             prompt: vec![7; 4],
             message_boundaries: vec![],
             conditioning: vec![],
@@ -2302,7 +2313,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
                 scheduler.fixed_speculative_width(Some(8)).unwrap();
             }
             scheduler.measured_graph_durations(&manifest.graphs).unwrap();
-            let handle = scheduler.admit(RequestSpec { force_boundary_snapshots: false, skip_host_prefix_offload: false, synthetic_checkpoint: None, synthetic_tail_cache: false, message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
+            let handle = scheduler.admit(RequestSpec { force_boundary_snapshots: false, skip_host_prefix_offload: false, synthetic_checkpoint: None, synthetic_tail_cache: false, max_speculative_width: None, message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
                 max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, growable_output: false, preserve_message_anchor: false }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
@@ -2470,6 +2481,7 @@ fn terminal_prefill_with_committed_cursor_populates_completion_inputs_and_requir
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
             })
             .unwrap();
         let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -2755,6 +2767,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
                 prompt: prompt.clone(),
                 message_boundaries: vec![],
                 conditioning: vec![],
@@ -3244,6 +3257,7 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
                 prompt: prompt.clone(),
                 message_boundaries: vec![],
                 conditioning: vec![],
@@ -3598,6 +3612,7 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
         })
         .unwrap();
     let h1 = scheduler
@@ -3614,6 +3629,7 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
         })
         .unwrap();
     scheduler.assign_audio_input(h0).unwrap();
@@ -3872,6 +3888,7 @@ fn audio_embeds_multichunk_4096_packing_and_slot_lifecycle() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
         message_boundaries: vec![],
         prompt: vec![42; prompt_len],
         conditioning: vec![],

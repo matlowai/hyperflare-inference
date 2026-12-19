@@ -3647,6 +3647,7 @@ pub(crate) mod tests {
             decode_weight_bytes: 0,
             device_pages: None,
             vision_feature_hidden_size: None,
+            allow_unclamped_sampling: false,
         };
 
         (manifest, config)

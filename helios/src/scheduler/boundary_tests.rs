@@ -87,6 +87,7 @@ fn spec(system: Option<usize>, prompt: usize, output: u32) -> RequestSpec {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
         message_boundaries: system.into_iter().collect(),
         prompt: (0..prompt as u32).collect(),
         conditioning: vec![],

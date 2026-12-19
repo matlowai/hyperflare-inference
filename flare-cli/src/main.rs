@@ -458,6 +458,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(dir) = &args.serving.kvlink_nvme_offload_dir {
         config["kvlink_nvme_offload_dir"] = dir.to_string_lossy().into();
     }
+    if args.serving.allow_unclamped_sampling {
+        config["allow_unclamped_sampling"] = true.into();
+    }
     if let Some(dir) = &args.video_dir {
         config["video_dir"] = dir.to_string_lossy().into_owned().into();
     }

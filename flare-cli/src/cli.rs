@@ -1493,6 +1493,11 @@ pub struct ServingOptions {
     #[arg(long, value_name = "SCALE", default_value_t = 1.0, value_parser = parse_lora_scale, allow_hyphen_values = true, help_heading = "Serving options")]
     pub lora_scale: f32,
 
+    /// Opt-in bypass of publisher `sampling_ranges` clamping so explicit per-request
+    /// `temperature=0.0, top_k=1` reaches the exact greedy branch [default: false].
+    #[arg(long, help_heading = "Serving options")]
+    pub allow_unclamped_sampling: bool,
+
     /// Drain DRAM to local disk or the pool at shutdown. Use 90s or 2m to limit the drain, or off to disable it [default: prefix_cache.drain_on_shutdown, else off].
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "on",
         value_name = "DURATION|on|off", value_parser = parse_drain_on_shutdown, help_heading = "Prefix cache options")]
@@ -1622,6 +1627,7 @@ impl Run {
                 kvlink_nvme_offload_dir: None,
                 lora_peft: None,
                 lora_scale: 1.0,
+                allow_unclamped_sampling: false,
                 prefix_cache_drain_on_shutdown: None,
                 prefix_cache_max_age: None,
                 prefix_cache_pool: None,
@@ -1777,6 +1783,9 @@ impl ServingOptions {
                 "--lora-scale".into(),
                 self.lora_scale.to_string(),
             ]);
+        }
+        if self.allow_unclamped_sampling {
+            options.push("--allow-unclamped-sampling".into());
         }
         if let Some(timeout) = self.prefix_cache_drain_on_shutdown {
             let value = match timeout {
@@ -2374,6 +2383,27 @@ mod tests {
         let hybrid_opts = hybrid.load_options();
         assert_eq!(hybrid_opts.embedding_table_storage, Some(Storage::Hybrid));
         assert_eq!(hybrid_opts.embedding_table_cache_bytes, Some(23 << 30));
+        assert!(!hybrid.serving.allow_unclamped_sampling);
+        assert!(
+            !hybrid
+                .rank_options()
+                .iter()
+                .any(|flag| flag == "--allow-unclamped-sampling")
+        );
+
+        let unclamped = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--allow-unclamped-sampling",
+        ]);
+        assert!(unclamped.serving.allow_unclamped_sampling);
+        assert!(
+            unclamped
+                .rank_options()
+                .iter()
+                .any(|flag| flag == "--allow-unclamped-sampling")
+        );
         let forwarded = hybrid.serving.rank_options(Shape::Mesh);
         assert!(
             forwarded

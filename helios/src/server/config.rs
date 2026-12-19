@@ -385,6 +385,18 @@ impl Bootstrap {
                 })?),
             },
             vision_feature_hidden_size: manifest.vision_feature_arena.map(|arena| arena.hidden_size),
+            allow_unclamped_sampling: match object
+                .get("allow_unclamped_sampling")
+                .filter(|v| !v.is_null())
+            {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(
+                        "server configuration allow_unclamped_sampling must be a boolean".into(),
+                    );
+                }
+            },
         };
         model
             .contract

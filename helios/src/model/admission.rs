@@ -132,7 +132,8 @@ impl Admission {
         config: &ModelConfig,
         initial_prompt_tokens: usize,
     ) -> Result<()> {
-        self.sampling.validate()?;
+        self.sampling
+            .validate_with_policy(config.allow_unclamped_sampling)?;
         config
             .contract
             .validate_core_parameters(&self.core_parameters)?;
@@ -235,7 +236,9 @@ impl Admission {
 
 #[cfg(feature = "server")]
 pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> Result<()> {
-    prompt.sampling.validate()?;
+    prompt
+        .sampling
+        .validate_with_policy(config.allow_unclamped_sampling)?;
     config
         .contract
         .validate_core_parameters(&prompt.core_parameters)?;

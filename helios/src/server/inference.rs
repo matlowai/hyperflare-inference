@@ -208,6 +208,7 @@ pub struct Options {
     pub kvlink_tail_only: bool,
     pub kvlink_agent_id: Option<String>,
     pub audio_embeds_spans: Option<Vec<crate::audio_embeds::AudioEmbedSpanInput>>,
+    pub mtp_draft_tokens: Option<u8>,
     pub stops: Vec<String>,
     pub token_stops: Vec<Vec<u32>>,
     pub constraint: Option<Constraint>,

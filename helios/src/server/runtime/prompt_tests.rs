@@ -61,6 +61,7 @@ fn prompt_prefill_gpu_and_native_costs() {
                         kvlink_tail_only: false,
                         kvlink_tail_cache: false,
                         explicit_output_limit: false,
+                        max_speculative_width: None,
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);
                     let started = Instant::now();

@@ -918,6 +918,13 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             options.audio_embeds_spans = Some(spans);
         }
     }
+    if present(body, "mtp_draft_tokens") {
+        let drafts = body["mtp_draft_tokens"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or("mtp_draft_tokens must be an integer in 0..=255")?;
+        options.mtp_draft_tokens = Some(drafts);
+    }
     if present(body, "chat_template_kwargs") {
         options.template.extend(
             body["chat_template_kwargs"]
@@ -4307,5 +4314,178 @@ add_hunk: \"*** Add File: \" /(.+)/ LF (\"+\" /(.*)/ LF)+
         assert!(!with_obj.rendered_prompt.contains("<schema>"));
         assert!(with_obj.rendered_prompt.contains("Return the final answer as a JSON value"));
         assert!(with_obj.prompt.grammar.is_some());
+    }
+
+    #[test]
+    fn mtp_draft_tokens_decodes_and_flows_to_max_speculative_width() {
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV4);
+
+        for protocol in [Protocol::Chat, Protocol::Completions] {
+            let base = |extra: Option<Value>| {
+                let mut body = match protocol {
+                    Protocol::Chat => json!({"messages": [{"role": "user", "content": "Hi"}]}),
+                    Protocol::Completions => json!({"prompt": "Hi"}),
+                    _ => unreachable!(),
+                };
+                if let Some(v) = extra {
+                    body["mtp_draft_tokens"] = v;
+                }
+                body
+            };
+
+            let default_decoded = decode(protocol, base(None), false).unwrap();
+            assert_eq!(default_decoded.request.options.mtp_draft_tokens, None);
+            let default_prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &default_decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert_eq!(default_prepared.prompt.max_speculative_width, None);
+
+            let null_decoded = decode(protocol, base(Some(Value::Null)), false).unwrap();
+            assert_eq!(null_decoded.request.options.mtp_draft_tokens, None);
+
+            let zero_decoded = decode(protocol, base(Some(json!(0))), false).unwrap();
+            assert_eq!(zero_decoded.request.options.mtp_draft_tokens, Some(0));
+            let zero_prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &zero_decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert_eq!(zero_prepared.prompt.max_speculative_width, Some(1));
+
+            let high_decoded = decode(protocol, base(Some(json!(99))), false).unwrap();
+            assert_eq!(high_decoded.request.options.mtp_draft_tokens, Some(99));
+            let high_prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &high_decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert_eq!(high_prepared.prompt.max_speculative_width, Some(100));
+
+            for invalid in [json!(-1), json!(256), json!("0"), json!(1.5), json!(true)] {
+                assert!(
+                    decode(protocol, base(Some(invalid.clone())), false).is_err(),
+                    "{protocol:?} rejected invalid mtp_draft_tokens={invalid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allow_unclamped_sampling_controls_greedy_and_sampling_clamped_telemetry() {
+        let (frontend, compiler, mut config) = native(PromptEncoder::DeepseekV4);
+        config.sampling_defaults = crate::model::SamplingParameters {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 20,
+            ..Default::default()
+        };
+        config.sampling_ranges = crate::model::SamplingRanges {
+            temperature: Some(crate::model::SamplingRange { min: 0.7, max: 1.0 }),
+            top_p: Some(crate::model::SamplingRange { min: 0.8, max: 0.95 }),
+            presence_penalty: Some(crate::model::SamplingRange { min: 0.0, max: 2.0 }),
+            ..Default::default()
+        };
+
+        let decoded = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Hi"}],
+                "temperature": 0.0,
+                "top_k": 1,
+                "seed": 42
+            }),
+            false,
+        )
+        .unwrap();
+
+        // Default (`allow_unclamped_sampling == false`): clamps to publisher bounds & reports sampling_clamped = true.
+        assert!(!config.allow_unclamped_sampling);
+        let clamped = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(clamped.prompt.sampling.temperature, 0.7);
+        assert_eq!(clamped.prompt.sampling.top_k, 20);
+        assert!(clamped.sampling_clamped);
+        assert!(!clamped.sampling_clamps.is_empty());
+        crate::model::admission::validate_prompt(&config, &clamped.prompt).unwrap();
+
+        // Opt-in (`allow_unclamped_sampling == true`): passes exact greedy T=0.0, top_k=1 & reports sampling_clamped = false.
+        config.allow_unclamped_sampling = true;
+        let unclamped = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_eq!(unclamped.prompt.sampling.temperature, 0.0);
+        assert_eq!(unclamped.prompt.sampling.top_k, 1);
+        assert_eq!(unclamped.prompt.sampling.seed, 42);
+        assert!(!unclamped.sampling_clamped);
+        assert!(unclamped.sampling_clamps.is_empty());
+        crate::model::admission::validate_prompt(&config, &unclamped.prompt).unwrap();
+        let handle = crate::scheduler::RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        let admission = crate::model::Admission::from_prompt(
+            &config,
+            handle,
+            &unclamped.prompt,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(admission.sampling.temperature, 0.0);
+        assert_eq!(admission.sampling.top_k, 1);
+
+        // Even under `--allow-unclamped-sampling`, invalid sampling values fail closed.
+        for bad in [
+            json!({"messages": [{"role": "user", "content": "Hi"}], "temperature": -0.1}),
+            json!({"messages": [{"role": "user", "content": "Hi"}], "top_k": -2}),
+            json!({"messages": [{"role": "user", "content": "Hi"}], "top_p": 0.0}),
+        ] {
+            let bad_decoded = decode(Protocol::Chat, bad.clone(), false).unwrap();
+            assert!(
+                crate::server::request::prepare_inference(
+                    &frontend,
+                    None,
+                    &compiler,
+                    &config,
+                    &bad_decoded.request,
+                    0,
+                    false,
+                )
+                .is_err(),
+                "invalid unclamped body must fail closed: {bad}"
+            );
+        }
     }
 }

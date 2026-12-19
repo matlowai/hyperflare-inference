@@ -165,6 +165,7 @@ impl Fixture {
                 decode_weight_bytes: 0,
                 device_pages: None,
                 vision_feature_hidden_size: None,
+                allow_unclamped_sampling: false,
             },
             frontend,
             stop: AtomicBool::new(false),
@@ -252,6 +253,7 @@ impl Fixture {
             kvlink_tail_cache: false,
             kvlink_agent_id: None,
             explicit_output_limit: false,
+            max_speculative_width: None,
             ignore_eos: false,
             cache_salt: None,
             grammar: None,
@@ -2870,6 +2872,7 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             conditioning: vec![],
             max_new_tokens: 1,
             grammar_constrained: false,
@@ -4889,6 +4892,7 @@ fn exercise_text_preemption(
                 skip_host_prefix_offload: false,
                 synthetic_checkpoint: None,
                 synthetic_tail_cache: false,
+                max_speculative_width: None,
                 message_boundaries: vec![],
                 conditioning: vec![],
                 grammar_constrained: false,
@@ -6777,6 +6781,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     skip_host_prefix_offload: false,
                     synthetic_checkpoint: None,
                     synthetic_tail_cache: false,
+                    max_speculative_width: None,
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -7533,6 +7538,7 @@ fn unpinned_checkpoint(
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -7699,6 +7705,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -7877,6 +7884,7 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -8589,6 +8597,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let running = worker
         .active
@@ -11419,6 +11428,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
                     skip_host_prefix_offload: false,
                     synthetic_checkpoint: None,
                     synthetic_tail_cache: false,
+                    max_speculative_width: None,
                     message_boundaries: vec![],
                     conditioning: vec![],
                     grammar_constrained: false,
@@ -15788,6 +15798,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let h_a = worker.scheduler.admit(spec_a).unwrap();
     let init = worker.scheduler.plan().unwrap();
@@ -15839,6 +15850,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let mut migrate = |pairs: &[(crate::cache::PageId, crate::cache::PageId)]| {
         migrated.borrow_mut().extend_from_slice(pairs);
@@ -15874,6 +15886,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let h_short = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
@@ -15905,6 +15918,7 @@ fn device_tiering_skips_failed_admissions_active_requests_and_short_replies() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let h_concurrent = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
@@ -15973,6 +15987,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
         })
         .unwrap();
     let init = worker.scheduler.plan().unwrap();
@@ -16020,6 +16035,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
         })
         .unwrap();
     let init_b = worker.scheduler.plan().unwrap();
@@ -16093,6 +16109,7 @@ fn device_tiering_with_host_store_accounts_for_inbound_pages_and_promotes_prefix
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let mut restore_wait = RestoreWait::default();
     let mut row_latency = RowRestoreLatency::default();
@@ -19611,6 +19628,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let h1 = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
@@ -19670,6 +19688,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
     };
     let plan_same = worker
         .scheduler

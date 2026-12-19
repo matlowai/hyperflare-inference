@@ -81,6 +81,7 @@ pub(super) struct PreparedInference {
     pub echo: String,
     pub prefix: Option<crate::frontend::RenderedPrefix>,
     pub sampling_clamps: SamplingClamps,
+    pub sampling_clamped: bool,
 }
 
 impl PreparedInference {
@@ -97,6 +98,7 @@ impl PreparedInference {
             echo: self.echo.clone(),
             prefix: None,
             sampling_clamps: self.sampling_clamps,
+            sampling_clamped: self.sampling_clamped,
         }
     }
 }
@@ -519,8 +521,12 @@ fn prepare_inference_inner(
         message_boundaries.sort_unstable();
         message_boundaries.dedup();
     }
-    let (mut sampling, clamped) =
-        sampling_parameters_clamped(object, &config.sampling_defaults, &config.sampling_ranges)?;
+    let (mut sampling, clamped) = sampling_parameters_with_policy(
+        object,
+        &config.sampling_defaults,
+        &config.sampling_ranges,
+        config.allow_unclamped_sampling,
+    )?;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
     let core_parameters = config
         .contract
@@ -725,6 +731,7 @@ fn prepare_inference_inner(
     } else {
         clamped
     };
+    let sampling_clamped = !sampling_clamps.is_empty();
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
@@ -765,12 +772,16 @@ fn prepare_inference_inner(
                 && (opts.kvlink_checkpoint_id.is_some() || opts.kvlink_brick_ids.is_some()),
             kvlink_tail_cache: false,
             explicit_output_limit: opts.output_limit.is_some(),
+            max_speculative_width: opts
+                .mtp_draft_tokens
+                .map(|drafts| usize::from(drafts).saturating_add(1)),
         },
         output,
         rendered_prompt: rendered.text,
         echo,
         prefix,
         sampling_clamps,
+        sampling_clamped,
     })
 }
 
@@ -1312,10 +1323,23 @@ pub(super) fn sampling_parameters(
 
 /// Resolves a request's effective sampling parameters and reports which explicit finite
 /// values lay outside the core's declared bound.
+#[cfg(test)]
 fn sampling_parameters_clamped(
     object: &Map<String, Value>,
     defaults: &SamplingParameters,
     ranges: &SamplingRanges,
+) -> Result<(SamplingParameters, SamplingClamps)> {
+    sampling_parameters_with_policy(object, defaults, ranges, false)
+}
+
+/// Resolves a request's effective sampling parameters, either enforcing publisher
+/// `sampling_ranges` (`allow_unclamped == false`, the default) or passing explicit valid
+/// values (including exact greedy `temperature=0.0, top_k=1`) through unclamped when opted in.
+fn sampling_parameters_with_policy(
+    object: &Map<String, Value>,
+    defaults: &SamplingParameters,
+    ranges: &SamplingRanges,
+    allow_unclamped: bool,
 ) -> Result<(SamplingParameters, SamplingClamps)> {
     ranges.validate(defaults)?;
     let top_k = ranges
@@ -1324,76 +1348,87 @@ fn sampling_parameters_clamped(
     let mut clamps = SamplingClamps::default();
     let sampling = SamplingParameters {
         seed: integer(object, "seed", defaults.seed)?,
-        temperature: sampling_number(
+        temperature: sampling_number_with_policy(
             object,
             SamplingParameter::Temperature,
             defaults.temperature,
             ranges.temperature,
+            allow_unclamped,
             &mut clamps,
         )?,
-        top_p: sampling_number(
+        top_p: sampling_number_with_policy(
             object,
             SamplingParameter::TopP,
             defaults.top_p,
             ranges.top_p,
+            allow_unclamped,
             &mut clamps,
         )?,
-        min_p: sampling_number(
+        min_p: sampling_number_with_policy(
             object,
             SamplingParameter::MinP,
             defaults.min_p,
             ranges.min_p,
+            allow_unclamped,
             &mut clamps,
         )?,
-        repetition_penalty: sampling_number(
+        repetition_penalty: sampling_number_with_policy(
             object,
             SamplingParameter::RepetitionPenalty,
             defaults.repetition_penalty,
             ranges.repetition_penalty,
+            allow_unclamped,
             &mut clamps,
         )?,
-        presence_penalty: sampling_number(
+        presence_penalty: sampling_number_with_policy(
             object,
             SamplingParameter::PresencePenalty,
             defaults.presence_penalty,
             ranges.presence_penalty,
+            allow_unclamped,
             &mut clamps,
         )?,
-        frequency_penalty: sampling_number(
+        frequency_penalty: sampling_number_with_policy(
             object,
             SamplingParameter::FrequencyPenalty,
             defaults.frequency_penalty,
             ranges.frequency_penalty,
+            allow_unclamped,
             &mut clamps,
         )?,
         top_k: object
             .get("top_k")
             .filter(|value| !value.is_null())
             .map(|value| {
-                value
+                let raw = value
                     .as_i64()
                     .map(i128::from)
                     .or_else(|| value.as_u64().map(i128::from))
-                    .map(|v| {
-                        if !(i128::from(top_k.min)..=i128::from(top_k.max)).contains(&v) {
-                            clamps.insert(SamplingParameter::TopK);
-                        }
-                        v.clamp(i128::from(top_k.min), i128::from(top_k.max)) as i32
+                    .ok_or_else(|| Error::from("top_k must be an integer"))?;
+                if allow_unclamped {
+                    i32::try_from(raw).map_err(|_| {
+                        Error::admission(AdmissionError::Invalid, "top_k out of range")
                     })
-                    .ok_or("top_k must be an integer")
+                } else {
+                    if !(i128::from(top_k.min)..=i128::from(top_k.max)).contains(&raw) {
+                        clamps.insert(SamplingParameter::TopK);
+                    }
+                    Ok(raw.clamp(i128::from(top_k.min), i128::from(top_k.max)) as i32)
+                }
             })
             .transpose()?
             .unwrap_or(defaults.top_k),
     };
-    sampling.validate()?;
+    sampling.validate_with_policy(allow_unclamped)?;
     Ok((sampling, clamps))
 }
 
-fn sampling_number(
+fn sampling_number_with_policy(
     object: &Map<String, Value>,
     parameter: SamplingParameter,
     default: f32,
     range: Option<SamplingRange<f32>>,
+    allow_unclamped: bool,
     clamps: &mut SamplingClamps,
 ) -> Result<f32> {
     let range = range.unwrap_or_else(|| SamplingRange::fixed(default));
@@ -1406,13 +1441,18 @@ fn sampling_number(
                 .as_f64()
                 .filter(|v| v.is_finite())
                 .map(|v| {
-                    let effective = v.clamp(min, max) as f32;
-                    // JSON decimals can differ from their FP32 bound on widening.
-                    // Count policy changes, not ordinary FP32 representation loss.
-                    if effective != v as f32 {
-                        clamps.insert(parameter);
+                    if allow_unclamped {
+                        let narrowed = v as f32;
+                        if narrowed == 0.0 { 0.0 } else { narrowed }
+                    } else {
+                        let effective = v.clamp(min, max) as f32;
+                        // JSON decimals can differ from their FP32 bound on widening.
+                        // Count policy changes, not ordinary FP32 representation loss.
+                        if effective != v as f32 {
+                            clamps.insert(parameter);
+                        }
+                        effective
                     }
-                    effective
                 })
                 .ok_or_else(|| {
                     Error::admission(

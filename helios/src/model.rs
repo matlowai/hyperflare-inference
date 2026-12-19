@@ -149,6 +149,10 @@ pub struct ModelConfig {
     /// populated from `ExecutionManifest.vision_feature_arena`. `None` when the core lacks a
     /// verified continuous embedding injection arena.
     pub vision_feature_hidden_size: Option<usize>,
+    /// Opt-in operator flag (`--allow-unclamped-sampling`, default `false`) allowing explicit
+    /// per-request sampling parameters (including exact greedy `temperature=0.0, top_k=1`) to
+    /// bypass publisher `sampling_ranges` clamping.
+    pub allow_unclamped_sampling: bool,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -265,13 +269,18 @@ impl SamplingParameters {
         ]
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_policy(false)
+    }
+
+    pub fn validate_with_policy(&self, allow_greedy_zero_temperature: bool) -> Result<()> {
         if self.temperature == 0. {
-            return Err(crate::Error::admission(
-                crate::AdmissionError::Invalid,
-                "temperature=0 is unsupported because greedy decoding incorrectly collapses the model’s probability distribution, and is not appropriate for most use cases",
-            ));
-        }
-        if !self.temperature.is_finite() || self.temperature < f32::MIN_POSITIVE {
+            if !allow_greedy_zero_temperature {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::Invalid,
+                    "temperature=0 is unsupported because greedy decoding incorrectly collapses the model’s probability distribution, and is not appropriate for most use cases",
+                ));
+            }
+        } else if !self.temperature.is_finite() || self.temperature < f32::MIN_POSITIVE {
             return Err(crate::Error::admission(
                 crate::AdmissionError::Invalid,
                 "temperature must be a positive normal FP32 value",

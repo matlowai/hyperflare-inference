@@ -119,5 +119,6 @@ pub fn model_config(contract: crate::model::PreparedContract) -> crate::model::M
         decode_weight_bytes: 0,
         device_pages: None,
         vision_feature_hidden_size: None,
+        allow_unclamped_sampling: false,
     }
 }

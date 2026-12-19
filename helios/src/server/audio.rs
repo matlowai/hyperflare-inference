@@ -1310,6 +1310,7 @@ async fn handle_speech(
         kvlink_tail_cache: false,
         kvlink_agent_id: None,
         explicit_output_limit: false,
+        max_speculative_width: None,
     };
 
     let mut generation = runtime.generate(prompt)?;
@@ -1754,6 +1755,7 @@ mod tests {
             kvlink_tail_cache: false,
             kvlink_agent_id: None,
             explicit_output_limit: false,
+            max_speculative_width: None,
         };
 
         // Ordinary non-speech salt borrows without allocation.
@@ -2344,6 +2346,7 @@ mod tests {
             decode_weight_bytes: 0,
             device_pages: None,
             vision_feature_hidden_size: None,
+            allow_unclamped_sampling: false,
         };
         cfg.contract.vocabulary = 128;
         cfg.contract.input_vocabulary = 128;

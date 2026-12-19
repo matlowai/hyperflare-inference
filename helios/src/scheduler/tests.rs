@@ -718,6 +718,7 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         skip_host_prefix_offload: false,
         synthetic_checkpoint: None,
         synthetic_tail_cache: false,
+        max_speculative_width: None,
         message_boundaries: vec![],
         prompt: (0..tokens as u32).collect(),
         conditioning: vec![],
@@ -2381,6 +2382,50 @@ fn speculative_rounds_allow_lookahead_and_use_actual_counts() {
     assert_eq!(s.request(h).unwrap().scheduled_consumed, 68);
     assert_eq!(s.request(h).unwrap().tokens().last(), Some(&12));
 }
+
+#[test]
+fn per_request_mtp_draft_tokens_clamps_width_without_affecting_siblings() {
+    // 1. Concurrent requests in an MTP-7 (width 8) scheduler:
+    //    - sibling_default (`max_speculative_width: None`) keeps full server width 8
+    //    - clamped_zero (`mtp_draft_tokens: Some(0)` -> `Some(1)`) clamps to exact width 1
+    //    - clamped_high (`mtp_draft_tokens: Some(99)` -> `Some(100)`) clamps fail-closed to server max 8
+    let mut s = scheduler(4, 128, 8);
+    s.enable_speculation(&[1, 2, 4, 8]).unwrap();
+    let graphs = duration_graphs(4);
+    s.measured_graph_durations(&graphs).unwrap();
+
+    let default_h = s.admit(spec(65, 32)).unwrap();
+    let mut zero_spec = spec(65, 32);
+    zero_spec.max_speculative_width = Some(1);
+    let zero_h = s.admit(zero_spec).unwrap();
+    let mut high_spec = spec(65, 32);
+    high_spec.max_speculative_width = Some(100);
+    let high_h = s.admit(high_spec).unwrap();
+
+    assert_eq!(s.speculative_limit_for(default_h, 8).unwrap(), 8);
+    assert_eq!(s.speculative_limit_for(zero_h, 8).unwrap(), 1);
+    assert_eq!(s.speculative_limit_for(high_h, 8).unwrap(), 8);
+    assert_eq!(s.speculative_limit_for(zero_h, 4).unwrap(), 1);
+    assert_eq!(s.speculative_limit_for(high_h, 4).unwrap(), 4);
+
+    // 2. Live single-request decode planning under MTP-7 graphs:
+    //    `max_speculative_width: Some(1)` schedules lane.tokens == 1 (zero drafts)
+    //    while `None` schedules full width-8 MTP-7.
+    let (s_default, _) = speculative_scheduler(65, 32);
+    let default_step = s_default.plan().unwrap();
+    assert_eq!(default_step.kind, GraphKind::Speculative);
+    assert_eq!(default_step.lanes[0].tokens, 8);
+
+    let (mut s_zero, h_zero) = speculative_scheduler(65, 32);
+    s_zero.slots[h_zero.slot as usize]
+        .request
+        .as_mut()
+        .unwrap()
+        .max_speculative_width = Some(1);
+    let zero_step = s_zero.plan().unwrap();
+    assert_eq!(zero_step.kind, GraphKind::Speculative);
+    assert_eq!(zero_step.lanes[0].tokens, 1);
+}
 #[test]
 fn speculative_output_limit_masks_rows_without_queueing_terminal_work() {
     let (mut s, h) = speculative_scheduler(60, 2);
@@ -2997,6 +3042,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
             message_boundaries: vec![],
             prompt: vec![7; 4],
             conditioning: vec![],

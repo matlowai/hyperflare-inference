@@ -5189,6 +5189,7 @@ mod omni_tests {
             skip_host_prefix_offload: false,
             synthetic_checkpoint: None,
             synthetic_tail_cache: false,
+            max_speculative_width: None,
         }
     }
 

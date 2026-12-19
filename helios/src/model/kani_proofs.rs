@@ -105,6 +105,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
         decode_weight_bytes: 0,
         device_pages: None,
         vision_feature_hidden_size: None,
+        allow_unclamped_sampling: false,
     };
     let vector = TokenVector {
         tokens,

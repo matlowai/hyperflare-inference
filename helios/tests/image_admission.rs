@@ -80,6 +80,7 @@ fn jpeg_and_oriented_png_use_actual_checkpoint_request_preparation() {
         decode_weight_bytes: 0,
         device_pages: None,
         vision_feature_hidden_size: None,
+        allow_unclamped_sampling: false,
     };
     let compiler = flare_helios::grammar::GrammarCompiler::new(
         frontend.tokenizer(),
