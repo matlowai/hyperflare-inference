@@ -155,9 +155,36 @@ pub(crate) fn validate_conditioned_inputs(
     config: &ModelConfig, tokens: &[u32], data: &PromptData,
     inputs: &[crate::frontend::images::PreparedImageInput],
 ) -> Result<()> {
+    let vision = &config.contract.vision;
+    if let Some(embeds) = &data.external_embeds {
+        if !inputs.is_empty() {
+            return Err("external embeddings cannot be combined with conditioned image inputs".into());
+        }
+        if !vision.enabled()
+            || embeds.num_tokens == 0
+            || embeds.num_tokens > vision.features_per_request
+            || embeds.num_tokens > tokens.len()
+            || embeds.num_tokens > i32::MAX as usize
+        {
+            return Err("external embeddings violate prepared vision feature geometry".into());
+        }
+        let mut seen = vec![false; embeds.num_tokens];
+        for index in data.vision_token_indices.iter().copied().filter(|index| *index >= 0) {
+            let local = index as usize;
+            if local >= seen.len() {
+                return Err("external embedding feature index exceeds payload length".into());
+            }
+            if std::mem::replace(&mut seen[local], true) {
+                return Err("external embedding feature appears more than once in the prompt".into());
+            }
+        }
+        if seen.iter().any(|seen| !seen) {
+            return Err("external embedding features are absent from prompt indices".into());
+        }
+        return Ok(());
+    }
     let mut token_end = 0;
     let mut feature_end = 0;
-    let vision = &config.contract.vision;
     for input in inputs {
         if input.token_span.start < token_end || input.token_span.start >= input.token_span.end
             || input.token_span.end > tokens.len() || input.feature_range.start != feature_end

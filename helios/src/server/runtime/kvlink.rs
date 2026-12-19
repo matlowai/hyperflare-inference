@@ -2292,6 +2292,7 @@ impl<'a> Worker<'a> {
         immutable: bool,
         started: std::time::Instant,
         live_tokens: &[u32],
+        conditioning: &[crate::cache::ConditioningEvent],
     ) -> Result<crate::kvlink::KvExtractResponse> {
         let page_tokens = self.config.contract.cache.page_tokens.max(1);
         let endpoint_len = primer_len + body_tokens.len();
@@ -2308,7 +2309,12 @@ impl<'a> Worker<'a> {
             .filter_map(|p| core_parameters.get(&p.name).map(|&v| (p.name.as_str(), v)));
         let mut history =
             crate::cache::PrefixHistory::with_core_parameters(self.config.identity, param_values);
-        history.append(prefix_slice, &[])?;
+        let prefix_conditioning: Vec<_> = conditioning
+            .iter()
+            .filter(|e| (e.position as usize) < endpoint_len)
+            .copied()
+            .collect();
+        history.append(prefix_slice, &prefix_conditioning)?;
         let lookup = self.scheduler.cache().lookup(&history)?;
         let Some(cp_id) = lookup.checkpoint else {
             return Err("kv/extract terminal checkpoint was not published in cache".into());
@@ -3916,7 +3922,27 @@ pub fn splice_kvlink_synthetic_prompt(
         for boundary in &mut prompt.message_boundaries {
             *boundary += consumed;
         }
-        crate::model::prompt_metadata(&mut prompt.data).resize_text(combined.len())?;
+        if prompt.data.external_embeds.is_some() && prompt.conditioned_inputs.is_empty() {
+            let end = i64::try_from(combined.len())
+                .map_err(|_| "kvlink external-embed splice length exceeds position range")?;
+            if !prompt.data.positions.is_empty() {
+                prompt.data.positions = (0..end).map(|position| [position; 3]).collect();
+            }
+            if !prompt.data.vision_token_indices.is_empty() {
+                let mut shifted = Vec::with_capacity(combined.len());
+                shifted.resize(consumed, -1i32);
+                shifted.extend_from_slice(&prompt.data.vision_token_indices);
+                prompt.data.vision_token_indices = shifted;
+            }
+            for event in &mut prompt.conditioning {
+                event.position = event
+                    .position
+                    .checked_add(consumed as u64)
+                    .ok_or("kvlink conditioning event position overflow")?;
+            }
+        } else {
+            crate::model::prompt_metadata(&mut prompt.data).resize_text(combined.len())?;
+        }
         prompt.tokens = combined;
         prompt.kvlink_tail_only = false;
     } else if !prompt.kvlink_tail_only && prompt.tokens.len() < consumed {

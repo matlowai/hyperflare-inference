@@ -6589,6 +6589,11 @@ impl<'a> Worker<'a> {
                     }
                     let handle = request.request;
                     let pending_extract = request.incoming.pending_extract.take();
+                    let extract_conditioning = if pending_extract.is_some() {
+                        request.incoming.prompt.conditioning.clone()
+                    } else {
+                        Vec::new()
+                    };
                     let (extract_error, extract_tokens) = if pending_extract.is_some() {
                         let live = self.scheduler.request(handle)?;
                         (
@@ -6612,6 +6617,7 @@ impl<'a> Worker<'a> {
                                 extract.immutable,
                                 extract.started,
                                 extract_tokens.as_deref().unwrap_or(&[]),
+                                &extract_conditioning,
                             )
                         };
                         self.scheduler.finish(handle)?;

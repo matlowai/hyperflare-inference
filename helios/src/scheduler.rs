@@ -468,6 +468,9 @@ impl LiveRequest {
         if canonical < 0 {
             return Ok(i64::from(canonical));
         }
+        if self.external_image_slot_only {
+            return Ok(i64::from(canonical));
+        }
         let Some(ranges) = &self.conditioned_features else {
             return Ok(i64::from(canonical));
         };
