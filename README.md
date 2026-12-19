@@ -1,10 +1,10 @@
 > [!WARNING]
 > **Experimental Engine Fork (`MATLOWAI / KVDeck & KVLink`):**
-> This repository (`matlowai/hyperflare-inference`) is an active, drastic experimental research fork of [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) (synced through upstream v0.7.6+ `f8be69c0`, with **69 changed files / `+37,900` insertions**) exploring composable virtual-memory KV bricks (`.kvb` / `KVB3`), mid-bus copy-on-write patching/eviction/rewind, Löwdin-orthonormalized recurrent GDN state composition, `Keystone-KVB`, `Lightning-5M` sparse memory scanning, multi-architecture profiles (`Qwen4`, `Inkling 2`, `Mistral5NoPeGdp`), in-place VRAM PEFT LoRA patching, and upcoming zero-ASR Project Chimera multimodal seams.
+> This repository (`matlowai/hyperflare-inference`) is an active, drastic experimental research fork of [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) (synced through upstream v0.7.6+ `f8be69c0`, with **~91 changed files / `+40.0k` insertions**) exploring composable virtual-memory KV bricks (`.kvb` / `KVB3`), mid-bus copy-on-write patching/eviction/rewind, Löwdin-orthonormalized recurrent GDN state composition, `Keystone-KVB`, `Lightning-5M` sparse memory scanning (`5M`-token parity verified), multi-architecture profiles (`Qwen4`, `Inkling 2`, `Mistral5NoPeGdp`), in-place VRAM PEFT LoRA patching, and the landed Zero-ASR Project Chimera `audio_embeds_spans` continuous audio-embedding ingest seam (`VisionFeatureState.arena`, zero core re-export, zero extra VRAM).
 >
 > - **Not affiliated with or endorsed by NVIDIA.** All upstream copyrights, [Apache 2.0](LICENSE), and [NOTICE](NOTICE) / [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) attributions remain intact.
 > - **Not ready for upstreaming:** This is a fast-moving, invasive engine research branch. APIs, wire formats, and kernel layouts will continue to evolve and **will not be ready for upstreaming into mainline Hyperflare for quite some time until the architecture stabilizes**.
-> - See **[KVDECK_FORK_CHANGES.md](KVDECK_FORK_CHANGES.md)** for the full inventory of fork additions, HTTP endpoints, architecture profiles, and known rough edges.
+> - See **[KVDECK_FORK_CHANGES.md](KVDECK_FORK_CHANGES.md)** for the full inventory of fork additions, HTTP endpoints, architecture profiles, live Blackwell verification receipts, and known rough edges.
 
 ---
 
