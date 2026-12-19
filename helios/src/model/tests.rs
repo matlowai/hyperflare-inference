@@ -4034,3 +4034,111 @@ fn audio_embeds_multichunk_4096_packing_and_slot_lifecycle() {
     scheduler.cancel(handle2).unwrap();
     assert_eq!(scheduler.free_image_slot_count(), 4);
 }
+
+#[test]
+fn packing_lowers_greedy_zero_temperature_to_device_unit_temp_and_top_k_one() {
+    let mut config = config();
+    config.allow_unclamped_sampling = true;
+    let mut scheduler = RequestScheduler::new(
+        config.identity,
+        config.limits,
+        scheduler_capabilities(&config),
+    )
+    .unwrap();
+    scheduler
+        .measured_graph_durations(&self::manifest(&config).graphs)
+        .unwrap();
+    let handle = scheduler
+        .admit(RequestSpec {
+            force_boundary_snapshots: false,
+            skip_host_prefix_offload: false,
+            synthetic_checkpoint: None,
+            synthetic_tail_cache: false,
+            max_speculative_width: None,
+            message_boundaries: vec![],
+            prompt: vec![7; 65],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            growable_output: false,
+            preserve_message_anchor: false,
+        })
+        .unwrap();
+    let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
+    let make_admission = |temperature: f32, top_k: i32| Admission {
+        handle,
+        sampling: SamplingParameters {
+            seed: 42,
+            temperature,
+            top_p: 0.95,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.5,
+            frequency_penalty: 0.25,
+            top_k,
+        },
+        core_parameters: Default::default(),
+        max_new_tokens: 4,
+        prompt: vec![7; 65],
+        data: PromptData {
+            positions: (0..65).map(|p| [p; 3]).collect(),
+            vision_token_indices: vec![-1; 65],
+            ..Default::default()
+        },
+        grammar: AdmissionGrammar::Disabled,
+        ignore_eos: false,
+        prompt_logprobs: false,
+    };
+
+    let mut inputs = Inputs::new(&config, &manifest(&config)).unwrap();
+    let step = scheduler.plan().unwrap();
+    scheduler.commit(&step, Fence(1)).unwrap();
+
+    // 1. Greedy `temperature == 0.0` (whether `top_k` is 1, 20, or -1) lowers at the GPU packing
+    //    boundary to `device_temperature = 1.0` and `device_top_k = 1`, keeping other fields intact.
+    for requested_top_k in [1, 20, -1] {
+        let adm = make_admission(0.0, requested_top_k);
+        adm.validate(&config).unwrap();
+        admissions[handle.slot as usize] = Some(adm);
+        crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        let uploads = inputs.uploads();
+        let params = uploads
+            .iter()
+            .find(|u| u.buffer == "admission_parameters")
+            .unwrap();
+        let floats: Vec<f32> = params
+            .bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        assert_eq!(floats, vec![1.0, 0.95, 0.0, 1.0, 0.5, 0.25]);
+        let top_k = uploads
+            .iter()
+            .find(|u| u.buffer == "admission_top_k")
+            .unwrap();
+        assert_eq!(i32::from_le_bytes(top_k.bytes[..4].try_into().unwrap()), 1);
+    }
+
+    // 2. Positive `temperature > 0.0` passes both `temperature` and `top_k` through untouched.
+    let stoch = make_admission(0.7, 20);
+    stoch.validate(&config).unwrap();
+    admissions[handle.slot as usize] = Some(stoch);
+    crate::model::pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+    let uploads = inputs.uploads();
+    let params = uploads
+        .iter()
+        .find(|u| u.buffer == "admission_parameters")
+        .unwrap();
+    let floats: Vec<f32> = params
+        .bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect();
+    assert_eq!(floats, vec![0.7, 0.95, 0.0, 1.0, 0.5, 0.25]);
+    let top_k = uploads
+        .iter()
+        .find(|u| u.buffer == "admission_top_k")
+        .unwrap();
+    assert_eq!(i32::from_le_bytes(top_k.bytes[..4].try_into().unwrap()), 20);
+}

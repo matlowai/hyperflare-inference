@@ -816,7 +816,7 @@ impl Inputs {
                     .checked_add(advance)
                     .ok_or("packed token offset overflow")?;
                 if binding.source == ValueSource::SamplingParameters {
-                    let values = admission.sampling.values();
+                    let values = device_sampling_values(&admission.sampling);
                     write_floats(&mut self.staging, input, destination, &values)?;
                     continue;
                 }
@@ -1046,7 +1046,7 @@ impl Inputs {
                     ConsumedTokens => values.push(live.consumed_tokens as i64),
                     SnapshotConsumedTokens => values.push(live.snapshot_consumed() as i64),
                     SamplingSeed => values.push(admission.sampling.seed as i64),
-                    SamplingTopK => values.push(admission.sampling.top_k as i64),
+                    SamplingTopK => values.push(device_sampling_top_k(&admission.sampling) as i64),
                     MaxNewTokens => values.push(admission.max_new_tokens as i64),
                     EosTokenIds => values.extend(
                         frame
@@ -1129,6 +1129,27 @@ impl Inputs {
             }
         }
         Ok(())
+    }
+}
+
+/// Lowers exact greedy `temperature == 0.0` at the GPU packing boundary to
+/// `(device_temperature = 1.0, device_top_k = 1)` so precompiled device kernels that
+/// enforce `temperature >= f32::MIN_POSITIVE` and divide `x / temperature` execute exact
+/// mathematical argmax without device error 5 or float overflow, while leaving API
+/// telemetry (`sampling_clamped == false`) untouched.
+pub(crate) fn device_sampling_values(sampling: &crate::model::SamplingParameters) -> [f32; 6] {
+    let mut values = sampling.values();
+    if sampling.temperature == 0.0 {
+        values[0] = 1.0;
+    }
+    values
+}
+
+pub(crate) fn device_sampling_top_k(sampling: &crate::model::SamplingParameters) -> i32 {
+    if sampling.temperature == 0.0 {
+        1
+    } else {
+        sampling.top_k
     }
 }
 
