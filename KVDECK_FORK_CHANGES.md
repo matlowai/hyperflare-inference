@@ -47,6 +47,28 @@
 
 ---
 
+## How to compile KV bricks so that they do not hide each other (December 22, 2026)
+
+The engine joins the bricks it is given. Whether the answers are right depends on **what stood in front of each brick when it was compiled**. No engine code changed for this; it is a rule for callers of `/v1/kv/extract`.
+
+- **Do:** compile every new file behind the files that are already loaded. After an edit, compile the edited file behind the same front as before.
+- **Do not:** compile every file behind the same opening text only. Then the bricks do not know each other, and one can hide another. An older note in KVDeck ("Law 10") recommended this. It is no longer the rule.
+- **Pages:** the engine works in pages of 64 tokens. Keep each file at a whole number of pages, so that the front is read once and shared, not read again for every brick.
+- **Known fault:** if files that stood in front are taken out, near-identical files can still answer facts, but may copy shared wording wrongly. Send such a file as plain text, or compile it again.
+- **Parking:** `POST /v1/kv/offload` with `strip_state=true` drops the recurrent state. Below 14 GiB of free host memory the engine deletes other parked bricks without a message, so check `GET /v1/kv/bricks` after parking.
+
+Measured on December 22 on whole projects, with files swapped between host memory and GPU, real edits, thinking on, one run each, 120 questions per project:
+
+| Project | This rule | Normal reading | Same opening only |
+|---|---|---|---|
+| Flask | 104 | 106 | 86 |
+| image-to-3dlab | 120 | 120 | 90 |
+| Django core | 106 | 106 | 82 |
+
+These runs used a build from December 18, a few commits before the current `main`. Between the two, the brick code (`kvlink.rs`) differs by one line that sets a sampling field; a repeat on the current build is planned. The story and all limits: [KVDeck journey](https://github.com/matlowai/KVDeck/tree/main/docs/journey).
+
+---
+
 ## Live SM120 Blackwell Verification Receipts (Unified `main` Consolidation)
 
 Verified live on a single RTX PRO 6000 Blackwell (`SM120`, `WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202`, `max_tokens = 262,144`, `SSD=OFF`, `0` leaked pages/bricks/image slots):
