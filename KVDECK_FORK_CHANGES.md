@@ -82,6 +82,8 @@ Verified live on a single RTX PRO 6000 Blackwell (`SM120`, `WARMIND-Qwen4-35B-A3
   - **SM120 CUBIN Live:** `5,000,000`-tok FP8 NoPE Stage-1 Scan in **`7.47 ms`** (`857.28 GB/s`, `max_abs_diff = 1.91e-6`, bit-exact zero-mutation); `K=32` Virtual MRoPE Scatter in **`19.48 µs`** (`1,076.54 GB/s`, bit-exact).
   - **Compiled `kvlink_lightning_5m` (Rolling C8 `256k`):** `8/8 (100%)` needle recall, exact zero-overhead bypass (`0` alloc pages), fail-closed HTTP 400/403; real **`5,013,504`-token SWE-5M** blind MMU `4/4 (100%)` in `2.84 ms` + **`4/4 (100%)`** all-gold file & symbol hits with `enabled=true` (`Cutoffs = 0`).
 
+- **A stored file no longer waits behind a long answer (December 24, 2026):** the closing token of a KV brick could wait 20 to 80 s while others were writing, because a larger, unused prefill graph with a far too small time estimate set the price of that step (`helios/src/scheduler/service.rs`). Taken from upstream 95002af7 (#1113), its first part. Live on one RTX PRO 6000, throughput policy, one long answer beside a series of files of mixed sizes: before 8 of 477 loads took 26 to 59 s, after 0 of 1,318 took more than 0.91 s; the stored files are the same. Writing speed: 1.4 % lower on average in three runs against three, while the old server varies by 7 % between its own runs, so neither shown nor ruled out.
+
 ---
 
 ## Planned / Upcoming Experimental Seams

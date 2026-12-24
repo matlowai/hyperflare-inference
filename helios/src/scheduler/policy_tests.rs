@@ -5698,11 +5698,27 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
     }
     let req = s.request(handle).unwrap();
     assert_eq!(req.phase, RequestPhase::Decode);
-    assert!(req.accounting.service.prefill_rate.is_some());
+    // The stored prefill normalizer is the padded tail's own rate, so entering decode is an
+    // upward rate jump.
+    let tail_rate = req.accounting.service.prefill_rate.unwrap();
+    assert!(
+        (tail_rate - 0.12).abs() < 1e-9,
+        "prefill normalizer should be the 2-token padded tail rate: got {tail_rate}"
+    );
+    // The share accrued before the transition includes the 2 ms the request waited, unserved,
+    // behind its own anchor snapshot, so it can exceed `token_fairness`.
+    let tail_share = req
+        .accounting
+        .service
+        .tokens
+        .unwrap()
+        .log_price(s.policy.token_fairness)
+        .exp()
+        * tail_rate;
     let (decode_rate, _) = s.service_rates(req);
     let decode_rate = decode_rate.unwrap();
     assert!(
-        decode_rate > 0.12,
+        decode_rate > tail_rate,
         "decode feasible rate should exceed 2-token padded tail rate"
     );
     // lane_values must cap upward rate jumps before the first decode commit.
@@ -5712,9 +5728,8 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
         * scale.exp();
     let normalized_share = unscaled_token_price * decode_rate;
     assert!(
-        normalized_share <= s.policy.token_fairness + 1e-6,
-        "lane_values decode transition must not inflate normalized token share: got {normalized_share}, limit {}",
-        s.policy.token_fairness
+        normalized_share <= tail_share + 1e-6,
+        "lane_values decode transition must not inflate normalized token share: got {normalized_share}, limit {tail_share}"
     );
 
     // Committing the first decode step rebases upward in service_participants and clears prefill_rate.
@@ -5728,10 +5743,15 @@ fn short_prefill_tail_caps_service_price_on_decode_transition() {
         - s.policy.output_token_value * (-post_scale).exp())
         * post_scale.exp();
     let post_normalized_share = post_unscaled_price * decode_rate;
+    // After the commit the price also carries the committed step's projected service. Service
+    // over `T` ms raises a normalized price by at most `token_fairness * T / adaptation_ms`, the
+    // unserved growth of `ServicePrice::observe`; an uncapped transition would instead multiply
+    // the share by `decode_rate / tail_rate`.
+    let step_ms = decode_plan.estimated_duration_ns() as f64 / 1e6;
+    let limit = tail_share + s.policy.token_fairness * step_ms / s.policy.adaptation_ms;
     assert!(
-        post_normalized_share <= s.policy.token_fairness + 1e-6,
-        "service_participants decode transition must not inflate normalized token share: got {post_normalized_share}, limit {}",
-        s.policy.token_fairness
+        post_normalized_share <= limit + 1e-6,
+        "service_participants decode transition must not inflate normalized token share: got {post_normalized_share}, limit {limit}"
     );
 }
 
@@ -15270,4 +15290,138 @@ fn disjoint_state_lifecycle_micrographs_chain_behind_text_and_block_following() 
     assert_eq!(s.submissions.len(), 2);
     complete(&mut s, &dec2, f3, 0, false);
     complete(&mut s, &resume, f4, 0, false);
+}
+
+/// Stores a 960-token file (forced boundary snapshot, then a prompt end of one token) while one
+/// request decodes, and returns the milliseconds from admission to retirement and the origin of
+/// the launch that read the last token.
+///
+/// The 4096-token terminal graph has been observed only at large fills. Its fit keeps no
+/// intercept and predicts one token in microseconds, but padding dominance never offers that
+/// graph for one token: the planner offers the 128- and 256-token graphs, which take 20 ms.
+fn store_file_beside_decoder(policy: PolicyConfig) -> (f64, PlanOrigin) {
+    const PREFILL: [usize; 6] = [128, 256, 512, 1024, 2048, 4096];
+    let mut s = RequestScheduler::new(
+        [19; 32],
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 1 << 20,
+            prefill_chunk_size: 4096,
+            pages: 32768,
+            snapshots: 256,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities::disabled(),
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: None,
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    s.prefill_graphs(&PREFILL).unwrap();
+    s.terminal_prefill_graphs(&PREFILL[1..]).unwrap();
+    s.enable_speculation(&[1, 8]).unwrap();
+    let prefill_ns = |work: usize| 20 * MS + work as u64 * 40_000;
+    let mut graphs = super::tests::duration_graphs(4);
+    graphs.retain(|g| g.kind != GraphKind::Prefill || PREFILL.contains(&g.token_capacity));
+    let terminal: Vec<_> = graphs
+        .iter()
+        .filter(|g| g.kind == GraphKind::Prefill && g.token_capacity > 128)
+        .map(|g| crate::execution::GraphDescriptor {
+            kind: GraphKind::TerminalPrefill,
+            name: format!("terminal-{}", g.token_capacity),
+            ..g.clone()
+        })
+        .collect();
+    graphs.extend(terminal);
+    for g in &mut graphs {
+        g.estimated_duration_ns = match g.kind {
+            GraphKind::Prefill | GraphKind::TerminalPrefill => prefill_ns(g.token_capacity),
+            GraphKind::Speculative => 5 * MS + g.token_capacity as u64 * MS / 2,
+            _ => MS / 4,
+        };
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s.configure_policy(policy).unwrap();
+    // Startup estimates are constant per graph; once expired, observations fit the duration model.
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+    let probe = RequestHandle { slot: 0, generation: 0 };
+    for (kind, capacity, tokens, ns) in [
+        (GraphKind::Prefill, 128, 1, prefill_ns(1)),
+        (GraphKind::TerminalPrefill, 256, 1, prefill_ns(1)),
+        (GraphKind::TerminalPrefill, 4096, 4096, 184 * MS),
+        (GraphKind::TerminalPrefill, 4096, 2000, 80 * MS),
+    ] {
+        let observed = ScheduledStep {
+            draft_tokens: 0,
+            kind,
+            batch_capacity: 1,
+            token_capacity: capacity,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane { request: probe, start_position: 0, tokens }],
+            requires_feedback: true,
+        };
+        s.costs.observe(&observed, gpu_time(ns));
+    }
+    let run = |s: &mut RequestScheduler| {
+        let plan = s.plan().expect("a runnable step");
+        let ns = if plan.kind.is_prefill() {
+            prefill_ns(plan.lanes[0].tokens)
+        } else {
+            plan.estimated_duration_ns()
+        };
+        let fence = Fence(s.submitted.0 + 1);
+        s.commit(&plan, fence).unwrap();
+        s.advance_to(s.now_ns + ns).unwrap();
+        complete_timed(s, &plan, fence, 7, true, gpu_time(ns));
+        plan
+    };
+    let decoder = add(&mut s, 3, 256, 200_000);
+    while s.request(decoder).unwrap().generated_tokens < 200 {
+        run(&mut s);
+    }
+    let mut prompt = vec![4; 960];
+    prompt.push(5);
+    let file = s
+        .admit(RequestSpec {
+            prompt,
+            message_boundaries: vec![960],
+            max_new_tokens: 1,
+            growable_output: true,
+            force_boundary_snapshots: true,
+            skip_host_prefix_offload: true,
+            ..super::tests::spec(1, 1)
+        })
+        .unwrap();
+    let arrived = s.now_ns;
+    let mut origin = PlanOrigin::Ordinary;
+    while s.request(file).is_ok() {
+        assert!(s.request(decoder).is_ok(), "the file must be stored before the long answer ends");
+        let plan = run(&mut s);
+        if plan.kind.is_prefill() && plan.lanes[0].start_position == 960 {
+            origin = plan.origin;
+        }
+    }
+    ((s.now_ns - arrived) as f64 / 1e6, origin)
+}
+
+#[test]
+fn storing_a_file_beside_a_long_answer_does_not_wait_for_a_cost_refresh() {
+    for policy in [PolicyConfig::throughput(), PolicyConfig::default()] {
+        let price = policy.decode_age_price;
+        let (ms, origin) = store_file_beside_decoder(policy);
+        println!("decode_age_price {price}: stored after {ms:.0} ms, last token read by {origin:?}");
+        assert!(
+            ms < 1000.0 && origin == PlanOrigin::Ordinary,
+            "decode_age_price {price}: stored after {ms:.0} ms, last token read by {origin:?}"
+        );
+    }
 }
