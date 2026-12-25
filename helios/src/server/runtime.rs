@@ -989,6 +989,13 @@ impl Incoming {
     fn fail(&self, error: Error) {
         self.finish_error(error, GenerationEvent::Error);
     }
+    /// Answers `/v1/kv/extract` with the reason. Without it the caller only hears that the worker closed.
+    fn refuse_extract(&mut self, error: Error) {
+        if let Some(extract) = self.pending_extract.take() {
+            let _ = extract.reply.send(Err(error));
+        }
+        self.outcome.record_failed();
+    }
     fn reject_admission(&self, error: Error) {
         self.finish_error(error, GenerationEvent::AdmissionRejected);
     }
@@ -4525,6 +4532,21 @@ impl<'a> Worker<'a> {
                     }
                     continue;
                 }
+                // Stored bricks and views hold everything, and nobody runs who could give something
+                // back: a file to be stored would wait for good. Say so before its text is read.
+                // One that nobody waits for any more does not wait either.
+                Err(Error::Admission(AdmissionError::Capacity(_)))
+                    if incoming.pending_extract.as_ref().is_some_and(|extract| {
+                        extract.reply.is_closed() || !self.scheduler.work_in_flight()
+                    }) =>
+                {
+                    incoming.refuse_extract(Error::admission(
+                        AdmissionError::Capacity,
+                        "kv/extract: no room for this file and its state. Stored bricks hold it; give some back (/v1/kv/evict) or move them to host memory (/v1/kv/offload)",
+                    ));
+                    progress = true;
+                    continue;
+                }
                 // Pages are short: wait for running requests to finish or yield theirs.
                 Err(Error::Admission(AdmissionError::Capacity(_))) => {
                     incoming.blocked = Some(AdmissionBlock::Capacity(resources));
@@ -4536,7 +4558,11 @@ impl<'a> Worker<'a> {
                 }
                 Err(error) => {
                     self.release_incoming_views(&mut incoming);
-                    incoming.reject_admission(error);
+                    if incoming.pending_extract.is_some() {
+                        incoming.refuse_extract(error);
+                    } else {
+                        incoming.reject_admission(error);
+                    }
                     continue;
                 }
             };

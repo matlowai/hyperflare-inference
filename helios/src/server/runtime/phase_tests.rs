@@ -1163,6 +1163,57 @@ fn prepared_budget_request(
 }
 
 #[test]
+fn a_file_without_room_waits_while_others_run_and_is_refused_when_nobody_does() {
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let extract = |worker: &mut Worker<'_>| {
+        let (mut incoming, generation) = fixture.incoming((0..65).map(|n| n % 5).collect(), 1);
+        let (reply, answer) = oneshot::channel();
+        incoming.prompt.message_boundaries = vec![64];
+        incoming.prompt.force_boundary_snapshots = true;
+        incoming.prompt.skip_host_prefix_offload = true;
+        incoming.host_lookup = false;
+        incoming.pending_extract = Some(PendingKvExtract {
+            brick_id: "file".into(),
+            primer_len: 0,
+            body_tokens: incoming.prompt.tokens[..64].to_vec(),
+            core_parameters: Default::default(),
+            immutable: false,
+            started: std::time::Instant::now(),
+            _events_rx: async_mpsc::channel(1).1,
+            reply,
+        });
+        worker.pending.push_back(incoming);
+        (answer, generation)
+    };
+    // A question runs, stored bricks hold every place for a state.
+    let (question, _answer) = fixture.incoming(vec![0; 8], 4);
+    worker.pending.push_back(question);
+    worker.admit_waiting::<RankExecutor>(None).unwrap();
+    let handle = worker.active.iter().flatten().next().unwrap().request;
+    let free = worker.scheduler.free_snapshot_count();
+    worker.scheduler.allocate_kvlink_storage(0, free).unwrap();
+    let (mut answer, _generation) = extract(&mut worker);
+    worker.admit_waiting::<RankExecutor>(None).unwrap();
+    assert!(answer.try_recv().is_err(), "it waits");
+    assert_eq!(worker.pending.len(), 1);
+    // A second one whose caller has gone does not wait.
+    drop(extract(&mut worker));
+    worker.admit_waiting::<RankExecutor>(None).unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    // The question ends, and nothing else will give a place back.
+    worker.scheduler.cancel(handle).unwrap();
+    let slot = handle.slot as usize;
+    worker.clear_active_slot(slot);
+    worker.admit_waiting::<RankExecutor>(None).unwrap();
+    let error = answer.try_recv().unwrap().unwrap_err();
+    assert!(matches!(error, Error::Admission(AdmissionError::Capacity(_))), "{error}");
+    assert!(error.to_string().contains("/v1/kv/evict"), "{error}");
+    assert!(worker.pending.is_empty() && worker.active.iter().all(Option::is_none));
+}
+
+#[test]
 fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
     use crate::model::contract::{ToolParser, ToolParserKind};
     use crate::server::protocol::Protocol;

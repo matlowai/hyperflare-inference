@@ -412,6 +412,10 @@ pub struct LiveRequest {
     message_boundaries: Vec<usize>,
     checkpoints: CheckpointAccounting,
     anchor_guard: Option<SnapshotId>,
+    /// The state at the forced boundary, once it is there. It stays pinned until the request is
+    /// retired: whoever asked for it looks for it after the last step, and until then another
+    /// request, a cache reset or this request's own next state could have thrown it out.
+    forced_state: Option<CheckpointId>,
     checkpoint_capture: Option<checkpoints::ArmedCapture>,
     checkpoint_copy_ns: u64,
     message_snapshot: Option<SnapshotId>,
@@ -2560,6 +2564,11 @@ impl RequestScheduler {
     }
     /// Whether requests, transfers, or retirement fences may release admission resources.
     pub(crate) fn resources_in_flight(&self) -> bool {
+        self.work_in_flight() || self.cache.has_pins()
+    }
+    /// Like [`Self::resources_in_flight`], without the pins of stored bricks and mounted views:
+    /// those are released by their owner and not by waiting.
+    pub(crate) fn work_in_flight(&self) -> bool {
         self.slots.iter().any(Slot::is_occupied)
             || !self.submissions.is_empty()
             || self
@@ -2569,7 +2578,6 @@ impl RequestScheduler {
             || !self.cache.pending_retirement().is_empty()
             || !self.retired.is_empty()
             || !self.tickets.is_empty()
-            || self.cache.has_pins()
     }
     /// Whether an inbound restore ticket for `key` is already in flight.
     pub(crate) fn has_inbound_ticket(&self, key: &PrefixKey) -> bool {
@@ -3180,7 +3188,24 @@ impl RequestScheduler {
         } else {
             None
         };
-        if let Some(id) = pinned {
+        // The forced state if it is there already. The deepest one, which the request starts from, does not keep it.
+        let forced_state = match forced_end {
+            Some(end) => {
+                let found = self.cache.lookup_up_to(&history, end)?;
+                found.checkpoint.filter(|_| found.consumed_tokens == end)
+            }
+            None => None,
+        };
+        // A request for one token exists only for that state (`/v1/kv/extract`): it gets the place for
+        // it now, or waits, and never reads a whole text in vain. A longer answer is worth more than its state.
+        let place = usize::from(
+            forced_end.is_some()
+                && forced_state.is_none()
+                && spec.max_new_tokens == 1
+                && inbound.is_none()
+                && self.limits.snapshots > 0,
+        );
+        for id in [pinned, forced_state].into_iter().flatten() {
             self.cache.pin(id)?;
         }
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
@@ -3191,7 +3216,7 @@ impl RequestScheduler {
             consumed,
         );
         if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
-            if let Some(id) = pinned {
+            for id in [pinned, forced_state].into_iter().flatten() {
                 self.cache.unpin(id)?;
             }
             return Err(crate::Error::admission(
@@ -3211,8 +3236,11 @@ impl RequestScheduler {
                 "running requests are waiting for KV pages",
             ))
         } else {
-            self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
+            self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots + place)
         } {
+            if let Some(id) = forced_state {
+                self.cache.unpin(id)?;
+            }
             if let Some(id) = pinned {
                 self.cache.unpin(id)?;
                 // A short prefix can pin more shared KV storage than it saves.
@@ -3228,6 +3256,7 @@ impl RequestScheduler {
             }
             return Err(error);
         }
+        let anchor_guard = (place == 1).then(|| self.reserve_snapshot(reserved_count).unwrap());
         let generation = self.slots[slot].generation + 1;
         let handle = RequestHandle {
             slot: slot as u32,
@@ -3353,7 +3382,8 @@ impl RequestScheduler {
             inbound_reused_tokens: consumed - lookup.consumed_tokens,
             message_boundaries,
             checkpoints,
-            anchor_guard: None,
+            anchor_guard,
+            forced_state,
             checkpoint_capture: None,
             checkpoint_copy_ns: 0,
             message_snapshot: None,
@@ -5489,6 +5519,14 @@ impl RequestScheduler {
         if preserve_boundary {
             self.cache.preserve_boundary(result.id())?;
         }
+        let request = self.request(handle)?;
+        if request.force_boundary_snapshots
+            && capture.role == RetentionRole::Anchor
+            && request.forced_state.is_none()
+        {
+            self.cache.pin(result.id())?;
+            self.request_mut(handle)?.forced_state = Some(result.id());
+        }
         if let PublishResult::Created { id, ready } = result {
             if !ready {
                 return Err("completed boundary copy was not GPU-ready".into());
@@ -5833,6 +5871,9 @@ impl RequestScheduler {
         if let Some(guard) = request.anchor_guard.take() {
             self.release_snapshot(guard);
         }
+        if let Some(id) = request.forced_state.take() {
+            self.cache.unpin(id)?;
+        }
         // Any private page transferred into `final_pages` is now owned by `self.cache`;
         // all other private pages (trailing partial page + excised pages) return to `free_pages`.
         let transferred: std::collections::HashSet<PageId> =
@@ -6018,6 +6059,7 @@ impl RequestScheduler {
             self.bump_prefix_topology();
         }
         if let Some(guard) = request.anchor_guard.take() { self.release_snapshot(guard); }
+        if let Some(id) = request.forced_state.take() { self.cache.unpin(id)?; }
         let mut snapshot = request.terminal_snapshot;
         if matches!(result, Some(PublishResult::Created { .. })) {
             if let Some(PublishResult::Created { ready: true, .. }) = result {

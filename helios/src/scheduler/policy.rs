@@ -1430,6 +1430,7 @@ impl RequestScheduler {
             .min(limit);
         if self.policy.prefill_tail_merge
             && !request.preserve_message_anchor
+            && !request.force_boundary_snapshots
             && end < request.prompt_tokens
             && request.prompt_tokens <= start.saturating_add(capacity).min(limit)
             && request.prompt_tokens - end <= Self::prefill_tail_merge_limit(capacity)

@@ -729,6 +729,8 @@ impl RequestScheduler {
             .iter()
             .filter_map(|slot| slot.request.as_ref())
             .filter(|request| request.anchor_guard.is_some())
+            // The place of a forced boundary was promised at admission.
+            .filter(|request| !request.force_boundary_snapshots)
             .min_by_key(|request| {
                 (
                     request.checkpoints.demand_epoch,
@@ -1401,7 +1403,10 @@ impl RequestScheduler {
         } else {
             0
         };
-        let kept = if self.policy.prefill_tail_merge && !request.preserve_message_anchor {
+        let kept = if self.policy.prefill_tail_merge
+            && !request.preserve_message_anchor
+            && !request.force_boundary_snapshots
+        {
             None
         } else {
             request.message_boundaries.last().copied()
@@ -3741,6 +3746,149 @@ mod tests {
         // Now it is there, and the deepest state may be used again.
         assert_eq!(run(&mut scheduler, extract), 193);
         assert_eq!(cached(&scheduler, 192), 192);
+    }
+
+    /// Reads `spec` to its end, but does not finish it, as when `/v1/kv/extract` looks for its state.
+    fn read(scheduler: &mut RequestScheduler, handle: RequestHandle, fence: &mut u64) {
+        while scheduler.request(handle).unwrap().phase != RequestPhase::Finishing {
+            let plan = scheduler.plan().unwrap();
+            *fence += 1;
+            scheduler.commit(&plan, Fence(*fence)).unwrap();
+            complete_test_step(scheduler, &plan, Fence(*fence), 1000);
+        }
+    }
+
+    /// A front of 64 tokens, text up to `tokens` and the closing token, as `/v1/kv/extract` asks for them.
+    fn stored_file(tokens: usize) -> RequestSpec {
+        let mut spec = super::super::tests::spec(tokens + 1, 1);
+        spec.message_boundaries = vec![64, tokens];
+        spec.force_boundary_snapshots = true;
+        spec.skip_host_prefix_offload = true;
+        spec
+    }
+
+    fn state_at(scheduler: &RequestScheduler, tokens: usize) -> bool {
+        let mut history = PrefixHistory::new([9; 32]);
+        history.append(&(0..tokens as u32).collect::<Vec<_>>(), &[]).unwrap();
+        scheduler.cache.lookup(&history).unwrap().consumed_tokens == tokens as u64
+    }
+
+    #[test]
+    fn a_stored_file_has_a_place_for_its_state_before_its_text_is_read() {
+        // Others take every place that is free after the admission: a mounted view, other files.
+        let mut scheduler = super::super::tests::scheduler(2, 128, 4);
+        let handle = scheduler.admit(stored_file(192)).unwrap();
+        let (_, taken) = {
+            let free = scheduler.free_snapshot_count();
+            scheduler.allocate_kvlink_storage(0, free).unwrap()
+        };
+        assert!(scheduler.allocate_kvlink_storage(0, 1).is_err());
+        let mut fence = 0;
+        read(&mut scheduler, handle, &mut fence);
+        assert!(state_at(&scheduler, 192));
+        scheduler.finish(handle).unwrap();
+
+        // With no place at all it is not admitted, and nothing is read.
+        scheduler.reset_prefix_cache().unwrap();
+        let free = scheduler.free_snapshot_count();
+        let (_, rest) = scheduler.allocate_kvlink_storage(0, free).unwrap();
+        let pages = scheduler.free_page_count();
+        let error = scheduler.admit(stored_file(128)).unwrap_err();
+        assert!(matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_))));
+        assert!(!scheduler.work_in_flight());
+        assert_eq!(scheduler.free_page_count(), pages);
+        // As soon as there is one, it is.
+        scheduler.release_kvlink_storage(vec![], vec![rest[0]]);
+        let handle = scheduler.admit(stored_file(128)).unwrap();
+        read(&mut scheduler, handle, &mut fence);
+        assert!(state_at(&scheduler, 128));
+        scheduler.finish(handle).unwrap();
+        // An ordinary question needs no such place.
+        scheduler.reset_prefix_cache().unwrap();
+        let free = scheduler.free_snapshot_count();
+        scheduler.allocate_kvlink_storage(0, free).unwrap();
+        scheduler.admit(super::super::tests::spec(65, 1)).unwrap();
+        drop(taken);
+    }
+
+    #[test]
+    fn the_state_of_a_stored_file_is_not_thrown_out_before_it_was_fetched() {
+        // Read to the end. Before it is fetched, the cache is emptied or others need all places.
+        for reset in [true, false] {
+            let mut scheduler = super::super::tests::scheduler(2, 128, 6);
+            let (mut fence, free) = (0, scheduler.free_snapshot_count());
+            let handle = scheduler.admit(stored_file(192)).unwrap();
+            read(&mut scheduler, handle, &mut fence);
+            let disturb = |scheduler: &mut RequestScheduler| {
+                if reset {
+                    scheduler.reset_prefix_cache().unwrap();
+                } else {
+                    while scheduler.allocate_kvlink_storage(0, 1).is_ok() {}
+                }
+            };
+            disturb(&mut scheduler);
+            assert!(state_at(&scheduler, 192), "reset {reset}");
+            scheduler.finish(handle).unwrap();
+            if !reset {
+                continue;
+            }
+            // The same text again: it starts from the deeper state behind the closing token.
+            let handle = scheduler.admit(stored_file(192)).unwrap();
+            read(&mut scheduler, handle, &mut fence);
+            disturb(&mut scheduler);
+            assert!(state_at(&scheduler, 192), "again");
+            scheduler.finish(handle).unwrap();
+            // Nothing stays taken.
+            scheduler.reset_prefix_cache().unwrap();
+            assert_eq!(scheduler.free_snapshot_count(), free);
+        }
+    }
+
+    #[test]
+    fn files_that_are_stored_at_the_same_time_all_keep_their_state() {
+        // Three files of different texts and a long answer, with one place for each and one for the front.
+        let mut scheduler = super::super::tests::scheduler(4, 256, 5);
+        let mut fence = 0;
+        let mut files = Vec::new();
+        for file in 0..3u32 {
+            let mut spec = stored_file(192);
+            for token in &mut spec.prompt {
+                *token += 1000 * file;
+            }
+            files.push((spec.prompt[..192].to_vec(), scheduler.admit(spec).unwrap()));
+        }
+        while files.iter().any(|(_, handle)| {
+            scheduler.request(*handle).unwrap().phase != RequestPhase::Finishing
+        }) {
+            let plan = scheduler.plan().unwrap();
+            fence += 1;
+            scheduler.commit(&plan, Fence(fence)).unwrap();
+            complete_test_step(&mut scheduler, &plan, Fence(fence), 1000);
+        }
+        for (tokens, handle) in files {
+            let mut history = PrefixHistory::new([9; 32]);
+            history.append(&tokens, &[]).unwrap();
+            assert_eq!(scheduler.cache.lookup(&history).unwrap().consumed_tokens, 192);
+            scheduler.finish(handle).unwrap();
+        }
+    }
+
+    #[test]
+    fn options_that_join_short_pieces_do_not_join_a_stored_file_with_its_closing_token() {
+        for (merge, rows) in [(true, 0), (true, 256), (false, 256)] {
+            let mut scheduler = super::super::tests::scheduler(1, 128, 6);
+            scheduler
+                .configure_policy(PolicyConfig {
+                    prefill_tail_merge: merge,
+                    prefill_merge_min_rows: rows,
+                    ..Default::default()
+                })
+                .unwrap();
+            let handle = scheduler.admit(stored_file(192)).unwrap();
+            let mut fence = 0;
+            read(&mut scheduler, handle, &mut fence);
+            assert!(state_at(&scheduler, 192), "{merge} {rows}");
+        }
     }
 
     #[test]
