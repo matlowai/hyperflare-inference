@@ -6342,6 +6342,39 @@ impl<'a> Worker<'a> {
                 if live.phase == RequestPhase::Finishing
                     && live.last_use() <= self.scheduler.completed()
                     && !live.paused_for_park()
+                    && let Some(park) = request.pending_grammar_park.take()
+                {
+                    if let Some(error) = live.error_code {
+                        let handle = request.request;
+                        request
+                            .incoming
+                            .fail(ExecutionError::Device { code: error }.into());
+                        self.scheduler.finish(handle)?;
+                        self.clear_active_slot(slot);
+                    } else {
+                        let tokens = live.tokens()[..park.exact_len].to_vec();
+                        self.park_with_tokens_inner(
+                            slot,
+                            tokens,
+                            None,
+                            park.emitted,
+                            park.remaining,
+                            true,
+                            Some(park.speculative_reasoning),
+                            park.drop_reasoning,
+                            false,
+                            None,
+                        )?;
+                    }
+                    progress = true;
+                    continue;
+                }
+            }
+            if let Some(request) = &mut self.active[slot] {
+                let live = self.scheduler.request(request.request)?;
+                if live.phase == RequestPhase::Finishing
+                    && live.last_use() <= self.scheduler.completed()
+                    && !live.paused_for_park()
                     && let Some(park) = request.pending_loop_break.take()
                 {
                     if let Some(error) = live.error_code {

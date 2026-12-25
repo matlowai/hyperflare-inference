@@ -1262,7 +1262,9 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
             token("</function>"),
             token("</tool_call>"),
         ];
-        let park_at = budget;
+        // `<tool_call>` ends the reasoning. Reasoning runs without the grammar's mask, so a constrained
+        // request parks there to get it, also when its budget would have lasted longer.
+        let park_at = if constrained { 2 } else { budget };
         let first = &samples[..park_at];
         budget_pass(&mut worker, &mut sequence, first);
         let (mut tokens, finished, _) = budget_events(&mut generation);

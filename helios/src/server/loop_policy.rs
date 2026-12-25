@@ -1016,7 +1016,7 @@ mod tests {
     }
 
     #[test]
-    fn micro_mlp_synthetic_productive_vs_degenerate_separation() {
+    fn micro_mlp_separates_productive_from_degenerate_reasoning() {
         // Productive unique reasoning stream at t=4096 -> very low loop probability.
         let prod_toks: Vec<u32> = (1000..3048).collect();
         let prod_h20 = vec![0.45f32; 2048];
@@ -1029,35 +1029,56 @@ mod tests {
         let p_prod = score_loop_micro_mlp(&f_prod);
         assert!(p_prod < 0.1, "productive stream prob too high: {p_prod}");
 
-        // Late 256-token paraphrase orbit at t=50000 (recurring 12-token anchors + shared 220-token
-        // orbit vocab, zero verbatim 24-gram repeats) -> high loop probability (>= 0.90).
-        let mut lcg: u64 = 0x9E37_79B9_7F4A_7C15;
-        let loop_toks: Vec<u32> = (0..2048)
-            .map(|i| {
-                let p = i % 256;
-                if p < 12 {
-                    20 + p as u32
-                } else if (64..76).contains(&p) {
-                    40 + (p - 64) as u32
-                } else if (128..140).contains(&p) {
-                    60 + (p - 128) as u32
-                } else if (192..204).contains(&p) {
-                    80 + (p - 192) as u32
-                } else {
-                    lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    100 + ((lcg >> 33) as u32 % 220)
-                }
-            })
-            .collect();
-        let loop_h20: Vec<f32> = (0..2048).map(|i| if i % 2 == 0 { 0.04 } else { 0.72 }).collect();
-        let loop_clp: Vec<f32> = (0..2048).map(|i| if i % 2 == 0 { -0.02 } else { -0.58 }).collect();
-        let loop_t1p: Vec<f32> = (0..2048).map(|i| if i % 2 == 0 { 0.98 } else { 0.78 }).collect();
-        let loop_gap: Vec<f32> = (0..2048).map(|i| if i % 2 == 0 { 8.0 } else { 3.2 }).collect();
-        let f_loop = extract_loop_features(
-            &loop_toks, &loop_h20, &loop_clp, &loop_t1p, &loop_gap, 50_000, 2.6,
-        );
-        let p_loop = score_loop_micro_mlp(&f_loop);
-        assert!(p_loop >= 0.90, "paraphrase spiral prob too low: {p_loop}");
+        // Features of four recorded reasoning streams, and what the scorer of the training code says to
+        // them. A loop made up by hand does not do here: its token mix is unlike all the head was trained
+        // on (a vocabulary 3.7 standard deviations too small), and it gets 0.61.
+        let recorded: [([f32; LOOP_MICRO_FEATURE_DIM], f32); 4] = [
+            // 53632 tokens in: a loop
+            (
+                [
+                    5.7108064, 0.8183594, 0.47070312, 0.28466797, 0.93633693, 0.9823616,
+                    1.0986123, 1.0986123, 0.6931472, 0.2033195, 0.21076234, 0.018556701,
+                    0.025641026, 0.19140625, 0.0032263594, 0.028482893, 0.37477988, 0.140915,
+                    -0.346297, 0.010850626, 0.00390625, -0.026204422, 0.98993874, 9.439453,
+                ],
+                0.98826104,
+            ),
+            // 47488 tokens in: a loop
+            (
+                [
+                    5.5352755, 0.7246094, 0.43554688, 0.29541016, 0.9236043, 0.9862812,
+                    1.3862944, 0.6931472, 0.6931472, 0.30044842, 0.30044842, 0.06223176,
+                    0.06223176, 0.26953125, 0.66345036, 0.42034265, 0.4990616, 0.5411446,
+                    -0.07871895, 0.15801427, 0.16015625, -0.35919312, 0.85431147, 5.1730957,
+                ],
+                0.97459215,
+            ),
+            // 40960 tokens in: none
+            (
+                [
+                    5.321928, 0.625, 0.38476562, 0.26416016, 0.95200783, 0.9735424,
+                    1.0986123, 1.0986123, 1.0986123, 0.2284264, 0.2284264, 0.008403362,
+                    0.008403362, 0.14453125, 0.30035335, 0.3310947, 0.49356613, 0.42945015,
+                    -0.16247141, 0.12940495, 0.08984375, -0.3181969, 0.8723469, 5.090088,
+                ],
+                0.13639696,
+            ),
+            // 3456 tokens in: none
+            (
+                [
+                    1.7548875, 0.052734375, 0.46484375, 0.24365234, 0.88148874, 0.8167565,
+                    1.3862944, 1.7917595, 1.3862944, 0.21428572, 0.31944445, 0.014583333,
+                    0.16267942, 0.19921875, 0.87686664, 0.50451463, 0.3998381, 0.64424884,
+                    0.104676515, 0.19392754, 0.25, -0.43331248, 0.82011986, 5.2036133,
+                ],
+                2.5370398e-06,
+            ),
+        ];
+        for (index, (features, expected)) in recorded.iter().enumerate() {
+            let prob = score_loop_micro_mlp(features);
+            assert!((prob - expected).abs() < 1e-4, "stream {index}: {prob}, reference {expected}");
+            assert_eq!(prob >= LOOP_MICRO_THRESHOLD, index < 2, "stream {index}: {prob}");
+        }
     }
 
     #[test]
