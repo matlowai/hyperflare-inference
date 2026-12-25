@@ -12,7 +12,7 @@
 //! once via `cuMemcpyDtoH_v2`, verifies the MXFP8 `scale_rows <-> scale_mma` swizzle
 //! invariant before writing a single byte, and maintains a fast 2-buffer host cache
 //! (`base_host_bytes` for `scale == 0.0` + `(cached_scale, cached_host_bytes)`) for ~35 ms
-//! idle toggling and bounded-thread (`<= 8` threads for EPYC 9554 stability) arbitrary scale ramps.
+//! idle toggling and bounded-thread ([`crate::kvlink::compute_threads`]) arbitrary scale ramps.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -35,10 +35,6 @@ use crate::{
 pub use crate::kvlink::{LoraScaleRequest, LoraScaleResponse, LoraStatus};
 
 use super::driver::{Driver, Handle};
-
-/// Maximum CPU worker threads used during LoRA `W_base + eff_scale * (B @ A)` recomputation
-/// (strictly capped at 8 for EPYC 9554 thermal/stability safety).
-pub const LORA_MAX_COMPUTE_THREADS: usize = 8;
 
 /// Maximum header bytes accepted when parsing a PEFT `adapter_model.safetensors` file (64 MiB).
 const MAX_SAFETENSORS_HEADER_BYTES: usize = 64 * 1024 * 1024;
@@ -1698,7 +1694,7 @@ impl LoraPatcher {
             let groups = &self.groups;
             let base_bufs = &self.base_buffers;
             let n_groups = groups.len();
-            let n_threads = n_groups.min(LORA_MAX_COMPUTE_THREADS).max(1);
+            let n_threads = n_groups.min(crate::kvlink::compute_threads()).max(1);
             let next_idx = AtomicUsize::new(0);
             let dst_slots: Vec<Mutex<&mut TargetBytes>> =
                 dst_bufs.iter_mut().map(Mutex::new).collect();
@@ -2128,20 +2124,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires FLARE_KVLINK_TEST_CORE (folder of WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202) and FLARE_KVLINK_TEST_LORA (a PEFT adapter for it)"]
     fn warmind_catalog_matches_peft_v4_nomoe_312_of_312_exact_bytes() {
-        let adapter_dir =
-            Path::new("/mnt/weights/ai/kvlink/hf_kvlink_glue_dpo_qwen4_35b_a3b/peft_v4_nomoe");
-        let warmind_dir =
-            Path::new("/mnt/weights/ai/flare/models/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202");
-        if !adapter_dir.exists() || !warmind_dir.exists() {
-            return;
-        }
-        let adapter = load_peft_adapter(adapter_dir).unwrap();
+        let folder = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+        let adapter_dir = folder("FLARE_KVLINK_TEST_LORA");
+        let warmind_dir = folder("FLARE_KVLINK_TEST_CORE");
+        let adapter = load_peft_adapter(&adapter_dir).unwrap();
         assert_eq!(adapter.config.r, 8);
         assert_eq!(adapter.config.lora_alpha, 16.0);
         assert_eq!(adapter.pairs.len(), 312);
 
-        let catalog = read_unverified_prepared_weight_catalog(warmind_dir, 0).unwrap();
+        let catalog = read_unverified_prepared_weight_catalog(&warmind_dir, 0).unwrap();
         let plan = resolve_lora_plan(&adapter, &catalog).unwrap();
         assert_eq!(plan.matched_pairs, 312);
         assert_eq!(plan.total_target_bytes, 1_713_635_328);

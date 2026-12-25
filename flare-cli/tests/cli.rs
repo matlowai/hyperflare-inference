@@ -631,7 +631,7 @@ fn lora_peft_and_scale_cli_validation() {
             "run",
             core_arg,
             "--lora-peft",
-            "/mnt/weights/ai/kvlink/hf_kvlink_glue_dpo_qwen4_35b_a3b/peft_v4_nomoe",
+            "/srv/adapter",
             "--lora-scale",
             scale,
         ]);

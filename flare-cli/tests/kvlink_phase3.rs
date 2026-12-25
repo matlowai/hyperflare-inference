@@ -418,15 +418,17 @@ fn phase3_native_chatml_prefix_and_kvlink_tail_only_framing() {
     );
 }
 
+/// A file or folder that a test needs and that is not part of this repository.
+fn test_data(variable: &str) -> std::path::PathBuf {
+    std::env::var_os(variable)
+        .unwrap_or_else(|| panic!("{variable} is required"))
+        .into()
+}
+
 fn load_warmind_real_frontend() -> Option<(tempfile::TempDir, Frontend)> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let safetensors_path = std::path::Path::new(
-        "/mnt/weights/ai/flare/models/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202/model.safetensors",
-    );
-    if !safetensors_path.exists() {
-        return None;
-    }
+    let safetensors_path = test_data("FLARE_KVLINK_TEST_CORE").join("model.safetensors");
     let mut file = std::fs::File::open(safetensors_path).ok()?;
     let mut len_buf = [0u8; 8];
     file.read_exact(&mut len_buf).ok()?;
@@ -472,6 +474,7 @@ fn load_warmind_real_frontend() -> Option<(tempfile::TempDir, Frontend)> {
 }
 
 #[test]
+#[ignore = "requires FLARE_KVLINK_TEST_CORE (folder of WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202)"]
 fn phase3_bpe_valid_page_padder_all_remainders_1_to_63_on_real_warmind_tokenizer() {
     let (_dir, frontend) = load_warmind_real_frontend()
         .expect("WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202/model.safetensors must be present for real BPE verification");
@@ -830,15 +833,12 @@ fn phase3_learned_micro_mlp_golden_python_parity_and_latency() {
     let p_prod = score_loop_micro_mlp(&f_prod);
     assert!(p_prod < 0.1, "productive synthetic stream prob={p_prod}");
 
+    if std::env::var_os("FLARE_KVLINK_TEST_VECTORS").is_none() {
+        eprintln!("the recorded streams are not here (FLARE_KVLINK_TEST_VECTORS): parts 3 and 4 left out");
+        return;
+    }
     // 3. Exact Python-to-Rust parity across ALL 4 real golden SWE-bench vectors (< 1e-4 on all 24 features + p!).
-    let path = std::path::Path::new(
-        "/mnt/weights/ai/kvlink/traces/flare_h20_swebench_train54_disjoint/rust_parity_golden_vectors.json",
-    );
-    assert!(
-        path.exists(),
-        "golden parity vectors JSON missing at {}",
-        path.display()
-    );
+    let path = test_data("FLARE_KVLINK_TEST_VECTORS");
     let vectors: Vec<serde_json::Value> =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(vectors.len(), 4);
@@ -2579,7 +2579,7 @@ fn p0_3_kvb3_cross_language_wire_parity_with_python_reference() {
     // 1. Standard Castagnoli CRC32C check value (bit-exact with kvb_format.py::crc32c).
     assert_eq!(crc32c(b"123456789", 0), 0xE306_9283);
 
-    // 2. Identity hashes bit-exact with Python `/mnt/work/AI/KVLink/kvlink/kvb_format.py`.
+    // 2. Identity hashes bit-exact with Python `kvlink/kvb_format.py` of KVDeck.
     let arch = hash_identity_tag(b"qwen4-35b-a3b-duo-gb202");
     let primer = compute_token_primer_hash(
         "canon:code_py:v1",
@@ -3692,29 +3692,29 @@ fn stage30_multilang_and_specialist_heads_bit_exact_python_parity() {
     }
 
     // 2. Also cross-check live Stage 30 `weights.json` files directly on disk against embedded
-    //    Rust tables across real SWE-bench golden vectors (`max_prob_err < 1e-6`).
+    //    Rust tables across real SWE-bench golden vectors (`max_prob_err < 1e-6`), if they are here.
     let pack_entries = [
         (
             LoopBreakerProfile::PooledMultilang,
-            "/mnt/weights/ai/kvlink/overnight_2026_12_07/detector_pack/pooled_multilang/model/weights.json",
+            "pooled_multilang/model/weights.json",
         ),
         (
             LoopBreakerProfile::Python,
-            "/mnt/weights/ai/kvlink/overnight_2026_12_07/detector_pack/specialist_python_combined/model/weights.json",
+            "specialist_python_combined/model/weights.json",
         ),
         (
             LoopBreakerProfile::Rust,
-            "/mnt/weights/ai/kvlink/overnight_2026_12_07/detector_pack/specialist_rust/model/weights.json",
+            "specialist_rust/model/weights.json",
         ),
         (
             LoopBreakerProfile::Javascript,
-            "/mnt/weights/ai/kvlink/overnight_2026_12_07/detector_pack/specialist_javascript/model/weights.json",
+            "specialist_javascript/model/weights.json",
         ),
     ];
-    let golden_path = std::path::Path::new(
-        "/mnt/weights/ai/kvlink/traces/flare_h20_swebench_train54_disjoint/rust_parity_golden_vectors.json",
-    );
-    if golden_path.exists() {
+    if let (Some(golden_path), Some(pack)) = (
+        std::env::var_os("FLARE_KVLINK_TEST_VECTORS"),
+        std::env::var_os("FLARE_KVLINK_TEST_DETECTORS"),
+    ) {
         let golden_vals: Vec<serde_json::Value> =
             serde_json::from_str(&std::fs::read_to_string(golden_path).unwrap()).unwrap();
         let golden_feats: Vec<[f32; LOOP_MICRO_FEATURE_DIM]> = golden_vals
@@ -3730,10 +3730,7 @@ fn stage30_multilang_and_specialist_heads_bit_exact_python_parity() {
             .collect();
 
         for (profile, wpath) in pack_entries {
-            let p = std::path::Path::new(wpath);
-            if !p.exists() {
-                continue;
-            }
+            let p = std::path::Path::new(&pack).join(wpath);
             let d: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
             assert_eq!(d["min_fire_t"].as_u64().unwrap() as usize, profile.min_fire_t());
@@ -4223,27 +4220,21 @@ fn lora_patcher_bf16_mxfp8_2buffer_toggle_and_fail_closed_loader() {
 }
 
 #[test]
+#[ignore = "requires FLARE_KVLINK_TEST_CORE (folder of WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202) and FLARE_KVLINK_TEST_LORA (a PEFT adapter for it)"]
 fn lora_patcher_real_peft_v4_nomoe_matches_warmind_catalog_312_of_312_exact_bytes() {
     use flare_helios::runtime_core::lora_patch::{
         load_peft_adapter, read_unverified_prepared_weight_catalog, resolve_lora_plan,
     };
 
-    let adapter_dir = std::path::Path::new(
-        "/mnt/weights/ai/kvlink/hf_kvlink_glue_dpo_qwen4_35b_a3b/peft_v4_nomoe",
-    );
-    let warmind_dir = std::path::Path::new(
-        "/mnt/weights/ai/flare/models/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202",
-    );
-    if !adapter_dir.exists() || !warmind_dir.exists() {
-        return;
-    }
-    let adapter = load_peft_adapter(adapter_dir).unwrap();
+    let adapter_dir = test_data("FLARE_KVLINK_TEST_LORA");
+    let warmind_dir = test_data("FLARE_KVLINK_TEST_CORE");
+    let adapter = load_peft_adapter(&adapter_dir).unwrap();
     assert_eq!(adapter.config.r, 8);
     assert_eq!(adapter.config.lora_alpha, 16.0);
     assert!((adapter.config.effective_scale(0.35) - 0.70).abs() < 1e-6);
     assert_eq!(adapter.pairs.len(), 312);
 
-    let catalog = read_unverified_prepared_weight_catalog(warmind_dir, 0).unwrap();
+    let catalog = read_unverified_prepared_weight_catalog(&warmind_dir, 0).unwrap();
     let plan = resolve_lora_plan(&adapter, &catalog).unwrap();
     assert_eq!(plan.matched_pairs, 312);
     assert_eq!(plan.total_target_bytes, 1_713_635_328);

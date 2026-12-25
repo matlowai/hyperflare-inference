@@ -105,8 +105,11 @@ const EM_CUDA: u16 = 190;
 pub const KVB2_OFFLOAD_MAGIC: &[u8; 8] = b"KVB2OFFL";
 /// Binary container format version for `.kvb2` offloaded brick files.
 pub const KVB2_OFFLOAD_VERSION: u32 = 1;
-/// Default rolling 24h SSD write cap (`20 GiB`) when Selene disk cache cap is not configured.
+/// Rolling 24h SSD write cap (`20 GiB`) for offloaded bricks when
+/// `--prefix-cache-disk-max-write-gb-per-day` is not given.
 pub const DEFAULT_NVME_TBW_24H_CAP_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+/// That option; `u64::MAX` when it was not given. A prefix store knows it too, but not every server has one.
+static NVME_TBW_24H_CAP_OPTION: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The host memory that brick offloads leave free unless `--kvlink-ram-reserve` says otherwise: this
 /// share of the total, and never more than the maximum. KVDeck reckons the same (`kvlink/host_memory.py`).
 pub const RAM_RESERVE_SHARE: f64 = 0.16;
@@ -259,17 +262,8 @@ const JEPA_GDN_LOWDIN_EIG_TOL: f64 = 1e-6;
 fn jepa_gdn_ortho_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let env_threads = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0);
-        let default_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        // Strictly cap at 8 threads to preserve EPYC 9554 host stability.
-        let threads = env_threads.unwrap_or(default_threads).clamp(1, 8);
         rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
+            .num_threads(compute_threads())
             .thread_name(|idx| format!("kvlink-gdn-ortho-{idx}"))
             .build()
             .ok()
@@ -2580,8 +2574,9 @@ impl EphemeralViewTracker {
     }
 }
 
-/// Default bounded LRU capacity for cached inline `H_bus` manifest root views backing
-/// `(H_bus, tail_token_ids)` linear prefix caching behind `kvlink_brick_ids`.
+/// Bounded LRU capacity for cached inline `H_bus` manifest root views backing
+/// `(H_bus, tail_token_ids)` linear prefix caching behind `kvlink_brick_ids`. A server that
+/// answers more requests at once keeps one for each.
 pub const DEFAULT_MAX_CACHED_MANIFEST_VIEWS: usize = 16;
 
 /// Computes the deterministic, collision-free 256-bit manifest fingerprint `H_bus` over:
@@ -2955,6 +2950,35 @@ pub fn validate_mount_states(bricks: &[BrickRecord], mode: ComposeMode) -> Resul
         }
     }
     Ok(())
+}
+
+/// Sets the daily SSD write cap that the person chose; `None` for the default.
+pub fn set_nvme_tbw_24h_cap_bytes(bytes: Option<u64>) {
+    NVME_TBW_24H_CAP_OPTION.store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// The daily SSD write cap for offloaded bricks: that of the prefix store if it has one, else the option.
+pub fn nvme_tbw_24h_cap_bytes(store_cap: Option<u64>) -> u64 {
+    store_cap.unwrap_or_else(|| match NVME_TBW_24H_CAP_OPTION.load(Ordering::Relaxed) {
+        u64::MAX => DEFAULT_NVME_TBW_24H_CAP_BYTES,
+        bytes => bytes,
+    })
+}
+
+/// Threads for matrix work on the processor (LoRA patches, orthonormal states): `RAYON_NUM_THREADS`,
+/// or else the processor's, at most 8, so that the threads that serve requests keep room.
+pub fn compute_threads() -> usize {
+    compute_threads_from(
+        std::env::var("RAYON_NUM_THREADS").ok().as_deref(),
+        std::thread::available_parallelism().map_or(4, |n| n.get()),
+    )
+}
+
+fn compute_threads_from(chosen: Option<&str>, available: usize) -> usize {
+    chosen
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&threads| threads > 0)
+        .unwrap_or(available.min(8))
 }
 
 /// Rolling 24-hour SSD write budget tracker for direct KVLink `.kvb2` NVMe offloads.
@@ -7884,6 +7908,25 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &linked).unwrap();
         let moved = create_nvme_offload_dir(&linked, &linked.join("project")).unwrap();
         assert_eq!(moved, std::fs::canonicalize(&outside).unwrap().join("project"));
+    }
+
+    // The only test that sets the cap, which is one for the process.
+    #[test]
+    fn the_daily_write_cap_follows_the_option_without_a_prefix_store() {
+        assert_eq!(nvme_tbw_24h_cap_bytes(None), DEFAULT_NVME_TBW_24H_CAP_BYTES);
+        set_nvme_tbw_24h_cap_bytes(Some(100 << 30));
+        assert_eq!(nvme_tbw_24h_cap_bytes(None), 100 << 30);
+        assert_eq!(nvme_tbw_24h_cap_bytes(Some(5)), 5);
+        set_nvme_tbw_24h_cap_bytes(None);
+    }
+
+    #[test]
+    fn a_chosen_number_of_threads_is_kept() {
+        assert_eq!(compute_threads_from(None, 4), 4);
+        assert_eq!(compute_threads_from(None, 128), 8);
+        assert_eq!(compute_threads_from(Some("32"), 128), 32);
+        assert_eq!(compute_threads_from(Some("0"), 4), 4);
+        assert_eq!(compute_threads_from(Some("many"), 4), 4);
     }
 
     #[test]

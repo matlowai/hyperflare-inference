@@ -194,6 +194,8 @@ pub struct ServerConfig {
     pub wake_on_request: bool,
     /// Host memory that KVLink bricks moved to RAM leave free (`None` = the share that fits the computer).
     pub kvlink_ram_reserve_bytes: Option<u64>,
+    /// Daily SSD write cap for KVLink bricks moved to disk (`None` = the prefix store's, else 20 GiB).
+    pub kvlink_disk_write_bytes_per_day: Option<u64>,
     /// Opt-in NVMe offload directory for KVLink immutable `.kvb2` bricks (default `None` = SSD OFF).
     /// Requests may name folders below it and no others.
     pub kvlink_nvme_offload_dir: Option<std::path::PathBuf>,
@@ -223,6 +225,7 @@ impl Default for ServerConfig {
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
             kvlink_ram_reserve_bytes: None,
+            kvlink_disk_write_bytes_per_day: None,
             kvlink_nvme_offload_dir: None,
             #[cfg(feature = "runtime-core")]
             lora_patcher: None,
@@ -750,6 +753,9 @@ impl Server {
         config.validate_thinking_budget(&frontend, &model)?;
         if let Some(bytes) = config.kvlink_ram_reserve_bytes {
             crate::kvlink::set_ram_reserve_bytes(Some(bytes));
+        }
+        if let Some(bytes) = config.kvlink_disk_write_bytes_per_day {
+            crate::kvlink::set_nvme_tbw_24h_cap_bytes(Some(bytes));
         }
         let ingress_capacity = config
             .queue_capacity

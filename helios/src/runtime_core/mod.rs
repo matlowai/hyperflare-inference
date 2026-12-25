@@ -9009,17 +9009,15 @@ mod persisting_l2_limit_tests {
     }
 
     #[test]
+    #[ignore = "requires FLARE_KVLINK_TEST_CORE (folder of WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202)"]
     fn vision_arena_probe_resolves_real_warmind_core_on_cpu() {
         use super::{
             Publisher, VisionArenaProbe, format, payload::Files as _, protection, protobuf,
         };
         use std::collections::HashMap;
 
-        let model_dir =
-            std::path::Path::new("/mnt/weights/ai/flare/models/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202");
-        if !model_dir.exists() {
-            return;
-        }
+        let model_dir = std::env::var_os("FLARE_KVLINK_TEST_CORE").unwrap();
+        let model_dir = std::path::Path::new(&model_dir);
         let pub_bytes = std::fs::read_to_string(model_dir.join("publisher.json"))
             .expect("read WARMIND publisher.json");
         let pubs: Vec<Publisher> =

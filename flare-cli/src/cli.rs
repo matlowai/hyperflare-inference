@@ -1479,7 +1479,7 @@ pub struct ServingOptions {
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Prefix cache options")]
     pub prefix_cache_disk_limit: Option<u64>,
 
-    /// Rolling 24-hour SSD write budget in GiB for prefix cache disk spills; 0 routes all new checkpoints to DRAM-only [default: unlimited].
+    /// Rolling 24-hour SSD write budget in GiB for prefix cache disk spills; 0 routes all new checkpoints to DRAM-only [default: unlimited]. KVLink bricks moved to disk keep to it too [default for them: 20].
     #[arg(long, value_name = "GB", value_parser = parse_daily_write_gb, help_heading = "Prefix cache options")]
     pub prefix_cache_disk_max_write_gb_per_day: Option<u64>,
 

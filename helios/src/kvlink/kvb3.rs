@@ -6,7 +6,7 @@
 
 //! Pure-Rust standard KVB3 v3.0 container parser, validator, and Flare KVB2-FP8 encoder.
 //!
-//! Bit-exact wire parity with `/mnt/work/AI/KVLink/kvlink/kvb_format.py`:
+//! Bit-exact wire parity with `kvlink/kvb_format.py` of KVDeck:
 //! - 4,096-byte little-endian `Kvb3Superblock` (`136` B header + `3,960` B zero pad)
 //! - 64-byte fixed `Kvb3Section` table (4 KiB-aligned) with per-section 4 KiB offsets
 //! - Castagnoli CRC32C (`0x82F63B78`) over superblock+table and each section payload

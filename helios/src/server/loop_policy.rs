@@ -1061,13 +1061,9 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires FLARE_KVLINK_TEST_VECTORS (JSON file of the four recorded streams)"]
     fn golden_vectors_python_to_rust_parity() {
-        let path = std::path::Path::new(
-            "/mnt/weights/ai/kvlink/traces/flare_h20_swebench_train54_disjoint/rust_parity_golden_vectors.json",
-        );
-        if !path.exists() {
-            return;
-        }
+        let path = std::env::var_os("FLARE_KVLINK_TEST_VECTORS").unwrap();
         let text = std::fs::read_to_string(path).unwrap();
         let vectors: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
         assert_eq!(vectors.len(), 4);

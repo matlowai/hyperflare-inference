@@ -821,6 +821,9 @@ impl<'a> Worker<'a> {
     ) {
         self.kvlink.receiver = Some(kv_receiver);
         self.kvlink.nvme_offload_dir = nvme_offload_dir;
+        self.kvlink.manifest_views = crate::kvlink::ManifestViewCache::with_capacity(
+            crate::kvlink::DEFAULT_MAX_CACHED_MANIFEST_VIEWS.max(self.config.limits.max_active),
+        );
         #[cfg(feature = "runtime-core")]
         {
             self.kvlink.lora_patcher = lora_patcher;
@@ -1806,7 +1809,7 @@ impl<'a> Worker<'a> {
             })
             .unwrap_or((0, None));
         let used = selene_written.saturating_add(self.kvlink.tbw.bytes_24h());
-        let cap = selene_cap.unwrap_or(crate::kvlink::DEFAULT_NVME_TBW_24H_CAP_BYTES);
+        let cap = crate::kvlink::nvme_tbw_24h_cap_bytes(selene_cap);
         (used, cap)
     }
 
@@ -1970,11 +1973,11 @@ impl<'a> Worker<'a> {
                     .as_ref()
                     .map(|s| s.stats().daily_bytes_written)
                     .unwrap_or(0);
-                let cap = self
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.stats().daily_write_budget_bytes)
-                    .unwrap_or(crate::kvlink::DEFAULT_NVME_TBW_24H_CAP_BYTES);
+                let cap = crate::kvlink::nvme_tbw_24h_cap_bytes(
+                    self.store
+                        .as_ref()
+                        .and_then(|s| s.stats().daily_write_budget_bytes),
+                );
                 self.kvlink.tbw.check_budget(
                     selene_daily,
                     est_bytes.saturating_add(4096),

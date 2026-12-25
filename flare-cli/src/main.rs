@@ -458,6 +458,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(bytes) = args.serving.kvlink_ram_reserve {
         config["kvlink_ram_reserve_bytes"] = bytes.into();
     }
+    if let Some(bytes) = args.serving.prefix_cache_disk_max_write_gb_per_day {
+        config["kvlink_disk_write_bytes_per_day"] = bytes.into();
+    }
     if let Some(dir) = &args.serving.kvlink_nvme_offload_dir {
         config["kvlink_nvme_offload_dir"] = dir.to_string_lossy().into();
     }
