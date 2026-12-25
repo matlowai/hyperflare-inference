@@ -612,6 +612,15 @@ impl Bootstrap {
             wake_from_config,
             model.contract.is_diffusion_only(),
         )?;
+        let kvlink_ram_reserve_bytes = object
+            .get("kvlink_ram_reserve_bytes")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_u64()
+                    .ok_or("server configuration kvlink_ram_reserve_bytes must be a number of bytes")
+            })
+            .transpose()?;
         let kvlink_nvme_offload_dir = object
             .get("kvlink_nvme_offload_dir")
             .filter(|value| !value.is_null())
@@ -629,6 +638,7 @@ impl Bootstrap {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            kvlink_ram_reserve_bytes,
             kvlink_nvme_offload_dir,
             #[cfg(feature = "runtime-core")]
             lora_patcher: None,

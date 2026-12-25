@@ -240,6 +240,11 @@ pub fn memory_room_bytes(available: u64, total: u64) -> u64 {
     available.min(total)
 }
 
+/// [`memory_room_bytes`] and the limit it comes from; Windows has no Linux cgroup hierarchy.
+pub fn memory_room_and_limit(available: u64, total: u64) -> (u64, u64) {
+    (available.min(total), total)
+}
+
 /// Total physical host memory in bytes, when reportable by the operating system.
 pub fn total_host_memory() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

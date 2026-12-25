@@ -1479,6 +1479,11 @@ pub struct ServingOptions {
     #[arg(long, value_name = "GB", value_parser = parse_daily_write_gb, help_heading = "Prefix cache options")]
     pub prefix_cache_disk_max_write_gb_per_day: Option<u64>,
 
+    /// Host memory that stays free when KVLink bricks move from the card to it, e.g. 8G
+    /// [default: 16% of the total, at most 14G].
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Prefix cache options")]
+    pub kvlink_ram_reserve: Option<u64>,
+
     /// Opt-in directory under `/mnt/weights` for immutable KVLink `.kvb2` NVMe brick offload
     /// (disabled by default to guarantee 0 B/day consumer SSD wear).
     #[arg(long, value_name = "DIR", value_parser = parse_kvlink_nvme_offload_dir, help_heading = "Prefix cache options")]
@@ -1624,6 +1629,7 @@ impl Run {
                 prefix_cache_disk: None,
                 prefix_cache_disk_limit: None,
                 prefix_cache_disk_max_write_gb_per_day: None,
+                kvlink_ram_reserve: None,
                 kvlink_nvme_offload_dir: None,
                 lora_peft: None,
                 lora_scale: 1.0,
@@ -1769,6 +1775,9 @@ impl ServingOptions {
                 (bytes as f64 / (1u64 << 30) as f64).to_string()
             };
             options.extend(["--prefix-cache-disk-max-write-gb-per-day".into(), value]);
+        }
+        if let Some(bytes) = self.kvlink_ram_reserve {
+            options.extend(["--kvlink-ram-reserve".into(), bytes.to_string()]);
         }
         if let Some(directory) = &self.kvlink_nvme_offload_dir {
             options.extend([
@@ -3027,6 +3036,14 @@ mod tests {
                 .rank_options()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_ram_reserve_for_bricks_is_a_size_and_reaches_every_rank() {
+        let args = run(&["flare", "run", "model.safetensors", "--kvlink-ram-reserve", "8G"]);
+        assert_eq!(args.kvlink_ram_reserve, Some(8 << 30));
+        assert_eq!(args.rank_options(), ["--kvlink-ram-reserve", "8589934592"]);
+        assert_eq!(run(&["flare", "run", "model.safetensors"]).kvlink_ram_reserve, None);
     }
 
     #[test]

@@ -1774,7 +1774,7 @@ impl Metrics {
                 &mut text,
                 "kvlink_ram_room_bytes",
                 "gauge",
-                "Host memory that offloaded KVLink bricks may still take, below the host's floor and this process's cgroup limits.",
+                "Host memory that offloaded KVLink bricks may still take, above the host's reserve (--kvlink-ram-reserve) and below this process's cgroup limits.",
                 room,
             );
         }
@@ -1981,6 +1981,24 @@ mod tests {
         ));
         assert!(!text.contains("rank=\"1\""));
         assert!(!text.contains("rank=\"2\""));
+    }
+
+    // The only test that sets the reserve, which is one for the process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_room_for_bricks_in_host_memory_follows_the_chosen_reserve() {
+        let room = || {
+            let text = Metrics::new(0, 0, 0, 16).render();
+            let (_, value) = text.split_once("\nflare_kvlink_ram_room_bytes ").unwrap();
+            value.lines().next().unwrap().parse::<u64>().unwrap()
+        };
+        crate::kvlink::set_ram_reserve_bytes(Some(1 << 60)); // more than any computer has
+        assert_eq!(crate::kvlink::ram_reserve_bytes(), 1 << 60);
+        assert_eq!(room(), 0);
+        crate::kvlink::set_ram_reserve_bytes(Some(0));
+        assert!(room() > 0);
+        crate::kvlink::set_ram_reserve_bytes(None);
+        assert!(crate::kvlink::ram_reserve_bytes() <= crate::kvlink::MAX_RAM_RESERVE_BYTES);
     }
 
     #[test]

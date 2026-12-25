@@ -28,9 +28,9 @@ use flare_helios::{
         KvArenaStats, KvBrickInfo, KvBricksInventoryResponse, KvEvictRequest, KvEvictResponse,
         KvExtractRequest, KvOffloadBrickResult, KvOffloadRequest, KvOffloadResponse,
         KvRegisterKvb3Request, KvReloadRequest, KvReloadResponse, Kvb3Identity, Kvb3SectionSpec,
-        Kvb3Superblock, KvbSectionKind, MIN_RAM_AVAILABLE_BYTES, OffloadedBrickPayload,
-        RollingTbwTracker, StateRowKvLinkLayout, bind_extracted_brick_synthetic_handle,
-        check_ram_offload_headroom, compose_gdn_state_host, compose_state_row_bytes_host,
+        Kvb3Superblock, KvbSectionKind, MAX_RAM_RESERVE_BYTES, OffloadedBrickPayload,
+        RamOffloadRoom, RollingTbwTracker, StateRowKvLinkLayout, bind_extracted_brick_synthetic_handle,
+        compose_gdn_state_host, compose_state_row_bytes_host,
         compute_token_primer_hash, crc32c, decay_blend_batch_weights, encode_flare_kvb3,
         encode_kvb2_offload_file, encode_kvb3_bytes, evict_bricks_with_disk_policy,
         find_contiguous_idx_k_range, gdsf_priority, hash_identity_tag, hex_digest16,
@@ -1422,14 +1422,19 @@ fn phase3_tiered_offload_ram_nvme_reload_guards_and_409_conflict() {
     assert!(validate_nvme_offload_dir("/mnt/weights/../work/bad").is_err());
     assert!(validate_nvme_offload_dir("relative/path").is_err());
 
-    // 4. Host RAM `MemAvailable >= 14 GiB` safety floor (`507 Insufficient Storage`).
+    // 4. The reserve of host RAM (`507 Insufficient Storage`).
     let sample_meminfo = "MemTotal:       96000000 kB\nMemFree:        10000000 kB\nMemAvailable:   15728640 kB\n";
     let avail = parse_proc_mem_available_bytes(sample_meminfo).unwrap();
     assert_eq!(avail, 15 * 1024 * 1024 * 1024);
-    assert!(check_ram_offload_headroom(avail, 512 * 1024 * 1024, MIN_RAM_AVAILABLE_BYTES).is_ok());
-    let oom_err =
-        check_ram_offload_headroom(avail, 2 * 1024 * 1024 * 1024, MIN_RAM_AVAILABLE_BYTES)
-            .unwrap_err();
+    let room = RamOffloadRoom {
+        available: avail,
+        reserve: MAX_RAM_RESERVE_BYTES,
+        process_room: u64::MAX,
+        process_limit: u64::MAX,
+    };
+    assert_eq!(room.missing_bytes(512 * 1024 * 1024), 0);
+    assert_eq!(room.missing_bytes(2 * 1024 * 1024 * 1024), 1024 * 1024 * 1024);
+    let oom_err = room.refusal(2 * 1024 * 1024 * 1024);
     assert!(
         matches!(oom_err, Error::Admission(AdmissionError::InsufficientStorage(_))),
         "expected 507 InsufficientStorage, got {oom_err:?}"
@@ -2881,14 +2886,19 @@ fn p0_3_register_kvb3_round_trip_stripped_host_ram_zero_snap_and_evict() {
 
     let mut registry = BrickRegistry::new();
     let mut gdsf_clock = 0.0f64;
-    let fake_mem_avail = MIN_RAM_AVAILABLE_BYTES + 16 * 1024 * 1024 * 1024;
+    let mut room = RamOffloadRoom {
+        available: MAX_RAM_RESERVE_BYTES + 16 * 1024 * 1024 * 1024,
+        reserve: MAX_RAM_RESERVE_BYTES,
+        process_room: u64::MAX,
+        process_limit: u64::MAX,
+    };
     let (resp, prev_vram) = register_kvb3_into_registry(
         &mut registry,
         &mut gdsf_clock,
         None,
         &req,
         params.clone(),
-        fake_mem_avail,
+        &room,
     )
     .unwrap();
     assert!(prev_vram.is_none());
@@ -2944,7 +2954,7 @@ fn p0_3_register_kvb3_round_trip_stripped_host_ram_zero_snap_and_evict() {
             None,
             &bad_primer_req,
             params.clone(),
-            fake_mem_avail,
+            &room,
         )
         .unwrap_err(),
         Error::Admission(AdmissionError::Conflict(_))
@@ -2982,20 +2992,21 @@ fn p0_3_register_kvb3_round_trip_stripped_host_ram_zero_snap_and_evict() {
         None,
         &ggml_req,
         params.clone(),
-        fake_mem_avail,
+        &room,
     )
     .unwrap_err();
     assert!(matches!(ggml_err, Error::Admission(AdmissionError::Conflict(_))));
     assert!(ggml_err.to_string().contains("incompatible encoding_id"));
 
-    // Fail-closed 507 when MemAvailable < 14 GiB and no GDSF victims exist.
+    // Fail-closed 507 when MemAvailable is below the reserve and no GDSF victims exist.
+    room.available = MAX_RAM_RESERVE_BYTES - 1024;
     let low_mem_err = register_kvb3_into_registry(
         &mut registry,
         &mut gdsf_clock,
         None,
         &req,
         params,
-        MIN_RAM_AVAILABLE_BYTES - 1024,
+        &room,
     )
     .unwrap_err();
     assert!(matches!(
@@ -3258,7 +3269,12 @@ fn audit160_evict_delete_files_never_unlinks_external_kvb3_but_unlinks_owned_kvb
 
     let mut registry = BrickRegistry::new();
     let mut gdsf_clock = 0.0f64;
-    let fake_mem_avail = MIN_RAM_AVAILABLE_BYTES + 16 * 1024 * 1024 * 1024;
+    let room = RamOffloadRoom {
+        available: MAX_RAM_RESERVE_BYTES + 16 * 1024 * 1024 * 1024,
+        reserve: MAX_RAM_RESERVE_BYTES,
+        process_room: u64::MAX,
+        process_limit: u64::MAX,
+    };
     let req: KvRegisterKvb3Request = serde_json::from_value(json!({
         "brick_id": "ext_kvb3_brick",
         "path": ext_kvb3_path.to_str().unwrap(),
@@ -3273,7 +3289,7 @@ fn audit160_evict_delete_files_never_unlinks_external_kvb3_but_unlinks_owned_kvb
         None,
         &req,
         params.clone(),
-        fake_mem_avail,
+        &room,
     )
     .unwrap();
     let ext_rec = registry.get("ext_kvb3_brick").unwrap();
@@ -3384,13 +3400,18 @@ fn audit160_gdsf_evicted_kvb3_reloads_cleanly_from_nvme_with_byte_exact_planes()
         None,
         &req_a,
         params.clone(),
-        MIN_RAM_AVAILABLE_BYTES + 4096,
+        &RamOffloadRoom {
+            available: MAX_RAM_RESERVE_BYTES + 4096,
+            reserve: MAX_RAM_RESERVE_BYTES,
+            process_room: u64::MAX,
+            process_limit: u64::MAX,
+        },
     )
     .unwrap();
     assert_eq!(registry.get("kvb3_victim").unwrap().tier, BrickTier::Ram);
     assert!(registry.get_ram_payload("kvb3_victim").is_some());
 
-    // 2. Register `kvb3_admit` (1024 B) when only 600 B above the 14 GiB floor remain ->
+    // 2. Register `kvb3_admit` (1024 B) when only 600 B above the reserve remain ->
     //    forces GDSF eviction of `kvb3_victim` (512 B) to `BrickTier::Nvme`!
     let req_b: KvRegisterKvb3Request = serde_json::from_value(json!({
         "brick_id": "kvb3_admit",
@@ -3406,7 +3427,12 @@ fn audit160_gdsf_evicted_kvb3_reloads_cleanly_from_nvme_with_byte_exact_planes()
         None,
         &req_b,
         params,
-        MIN_RAM_AVAILABLE_BYTES + 600,
+        &RamOffloadRoom {
+            available: MAX_RAM_RESERVE_BYTES + 600,
+            reserve: MAX_RAM_RESERVE_BYTES,
+            process_room: u64::MAX,
+            process_limit: u64::MAX,
+        },
     )
     .unwrap();
 

@@ -1074,7 +1074,7 @@ pub fn register_kvb3_into_registry(
     geometry: Option<&flare_selene::CacheGeometry>,
     request: &KvRegisterKvb3Request,
     core_parameters: crate::model::CoreParameters,
-    mem_available_bytes: u64,
+    room: &super::RamOffloadRoom,
 ) -> Result<(KvRegisterKvb3Response, Option<BrickRecord>)> {
     if request.brick_id.trim().is_empty() {
         return Err(Error::admission(
@@ -1159,37 +1159,9 @@ pub fn register_kvb3_into_registry(
         }
     }
 
-    // Honor the 14 GiB Host RAM floor + GDSF Host RAM eviction before admitting payload.
+    // Honor the Host RAM reserve + GDSF Host RAM eviction before admitting payload.
     let ram_bytes = payload.byte_len();
-    let mut freed_ram_bytes = 0u64;
-    if mem_available_bytes.saturating_sub(ram_bytes) < super::MIN_RAM_AVAILABLE_BYTES {
-        let shortfall = super::MIN_RAM_AVAILABLE_BYTES
-            .saturating_sub(mem_available_bytes.saturating_sub(ram_bytes));
-        let ram_refs: Vec<&BrickRecord> = registry
-            .iter()
-            .filter(|b| b.tier == super::BrickTier::Ram && b.brick_id != request.brick_id)
-            .collect();
-        let (victims, next_clock) = super::select_gdsf_victims(&ram_refs, *ram_gdsf_clock, shortfall);
-        *ram_gdsf_clock = next_clock;
-        for victim_id in victims {
-            if let Some(evicted_payload) = registry.take_ram_payload(&victim_id) {
-                freed_ram_bytes = freed_ram_bytes.saturating_add(evicted_payload.byte_len());
-            }
-            if let Some(rec) = registry.get_mut(&victim_id) {
-                if rec.nvme_path.is_some() {
-                    rec.tier = super::BrickTier::Nvme;
-                    rec.ram_bytes = 0;
-                } else {
-                    registry.remove(&victim_id);
-                }
-            }
-        }
-    }
-    super::check_ram_offload_headroom(
-        mem_available_bytes.saturating_add(freed_ram_bytes),
-        ram_bytes,
-        super::MIN_RAM_AVAILABLE_BYTES,
-    )?;
+    super::make_ram_room(registry, ram_gdsf_clock, &request.brick_id, ram_bytes, room)?;
 
     let prev_vram = registry
         .get(&request.brick_id)

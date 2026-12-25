@@ -1957,42 +1957,13 @@ impl<'a> Worker<'a> {
 
             if target == crate::kvlink::BrickTier::Ram {
                 // As `MemAvailable`, but not more than the cgroup limits of this process leave.
-                let mem_avail = crate::kvlink::read_ram_offload_room_bytes()?
-                    .saturating_add(crate::kvlink::MIN_RAM_AVAILABLE_BYTES);
-                let mut freed_ram_bytes = 0u64;
-                if mem_avail.saturating_sub(est_bytes) < crate::kvlink::MIN_RAM_AVAILABLE_BYTES {
-                    let shortfall = crate::kvlink::MIN_RAM_AVAILABLE_BYTES
-                        .saturating_sub(mem_avail.saturating_sub(est_bytes));
-                    let ram_refs: Vec<&crate::kvlink::BrickRecord> = self
-                        .kvlink
-                        .bricks
-                        .iter()
-                        .filter(|b| b.tier == crate::kvlink::BrickTier::Ram && b.brick_id != *brick_id)
-                        .collect();
-                    let (victims, next_clock) = crate::kvlink::select_gdsf_victims(
-                        &ram_refs,
-                        self.kvlink.ram_gdsf_clock,
-                        shortfall,
-                    );
-                    self.kvlink.ram_gdsf_clock = next_clock;
-                    for victim_id in victims {
-                        if let Some(payload) = self.kvlink.bricks.take_ram_payload(&victim_id) {
-                            freed_ram_bytes = freed_ram_bytes.saturating_add(payload.byte_len());
-                        }
-                        if let Some(rec) = self.kvlink.bricks.get_mut(&victim_id) {
-                            if rec.nvme_path.is_some() {
-                                rec.tier = crate::kvlink::BrickTier::Nvme;
-                                rec.ram_bytes = 0;
-                            } else {
-                                self.kvlink.bricks.remove(&victim_id);
-                            }
-                        }
-                    }
-                }
-                crate::kvlink::check_ram_offload_headroom(
-                    mem_avail.saturating_add(freed_ram_bytes),
+                let room = crate::kvlink::RamOffloadRoom::read()?;
+                crate::kvlink::make_ram_room(
+                    &mut self.kvlink.bricks,
+                    &mut self.kvlink.ram_gdsf_clock,
+                    brick_id,
                     est_bytes,
-                    crate::kvlink::MIN_RAM_AVAILABLE_BYTES,
+                    &room,
                 )?;
             } else {
                 let selene_daily = self
@@ -2262,15 +2233,14 @@ impl<'a> Worker<'a> {
         request: crate::kvlink::KvRegisterKvb3Request,
         core_parameters: crate::model::CoreParameters,
     ) -> Result<crate::kvlink::KvRegisterKvb3Response> {
-        let mem_avail = crate::kvlink::read_ram_offload_room_bytes()?
-            .saturating_add(crate::kvlink::MIN_RAM_AVAILABLE_BYTES);
+        let room = crate::kvlink::RamOffloadRoom::read()?;
         let (resp, replaced_vram) = crate::kvlink::register_kvb3_into_registry(
             &mut self.kvlink.bricks,
             &mut self.kvlink.ram_gdsf_clock,
             self.kvlink.geometry.as_ref(),
             &request,
             core_parameters,
-            mem_avail,
+            &room,
         )?;
         self.invalidate_mounted_views_for_brick(&request.brick_id);
         self.invalidate_manifest_views_for_bricks(std::slice::from_ref(&request.brick_id));

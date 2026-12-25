@@ -109,8 +109,12 @@ pub const KVB2_OFFLOAD_VERSION: u32 = 1;
 pub const DEFAULT_NVME_OFFLOAD_DIR: &str = "/mnt/weights/ai/kvlink/offload_bricks";
 /// Default rolling 24h SSD write cap (`20 GiB`) when Selene disk cache cap is not configured.
 pub const DEFAULT_NVME_TBW_24H_CAP_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-/// Minimum host `MemAvailable` floor (`14 GiB`) enforced before accepting RAM brick offloads.
-pub const MIN_RAM_AVAILABLE_BYTES: u64 = 14 * 1024 * 1024 * 1024;
+/// The host memory that brick offloads leave free unless `--kvlink-ram-reserve` says otherwise: this
+/// share of the total, and never more than the maximum. KVDeck reckons the same (`kvlink/host_memory.py`).
+pub const RAM_RESERVE_SHARE: f64 = 0.16;
+pub const MAX_RAM_RESERVE_BYTES: u64 = 14 * 1024 * 1024 * 1024;
+/// `--kvlink-ram-reserve`; `u64::MAX` when it was not given. One for the process, as the memory is one.
+static RAM_RESERVE_OPTION: AtomicU64 = AtomicU64::new(u64::MAX);
 const TBW_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 static OFFLOAD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -3034,8 +3038,12 @@ pub fn brick_geometry_bytes(geometry: &CacheGeometry, n_pages: usize) -> (u64, u
 
 /// Parses `MemAvailable:` (in bytes) from Linux `/proc/meminfo` text.
 pub fn parse_proc_mem_available_bytes(meminfo: &str) -> Option<u64> {
+    parse_proc_meminfo_bytes(meminfo, "MemAvailable:")
+}
+
+fn parse_proc_meminfo_bytes(meminfo: &str, field: &str) -> Option<u64> {
     for line in meminfo.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+        if let Some(rest) = line.strip_prefix(field) {
             let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
             return kb.checked_mul(1024);
         }
@@ -3051,43 +3059,149 @@ pub fn read_proc_mem_available_bytes() -> Result<u64> {
         .ok_or_else(|| "MemAvailable not found in /proc/meminfo".into())
 }
 
+/// The reserve that fits a computer with so much memory, in whole tenths of a GiB as in KVDeck.
+/// The maximum when the total is not known.
+pub fn default_ram_reserve_bytes(mem_total_bytes: Option<u64>) -> u64 {
+    const GIB: f64 = (1u64 << 30) as f64;
+    let Some(total) = mem_total_bytes.filter(|&total| total > 0) else {
+        return MAX_RAM_RESERVE_BYTES;
+    };
+    let tenths = (total as f64 / GIB * RAM_RESERVE_SHARE * 10.0).round();
+    ((tenths / 10.0 * GIB) as u64).min(MAX_RAM_RESERVE_BYTES)
+}
+
+/// Sets the reserve that the person chose; `None` for the one that fits the computer.
+pub fn set_ram_reserve_bytes(bytes: Option<u64>) {
+    RAM_RESERVE_OPTION.store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+}
+
+/// Host memory that brick offloads leave free on this computer.
+pub fn ram_reserve_bytes() -> u64 {
+    match RAM_RESERVE_OPTION.load(Ordering::Relaxed) {
+        u64::MAX => default_ram_reserve_bytes(
+            std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|text| parse_proc_meminfo_bytes(&text, "MemTotal:")),
+        ),
+        bytes => bytes,
+    }
+}
+
 /// Kept free under a cgroup memory limit when bricks move to host RAM: room for the engine's own work.
 pub const CGROUP_SPARE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Bytes that offloaded bricks may still take: what is left above the host's safety floor and,
+/// Bytes that offloaded bricks may still take: what is left above the host's reserve and,
 /// if this process has cgroup limits, below the nearest of them.
-pub fn ram_offload_room_bytes(mem_available_bytes: u64, cgroup_room_bytes: u64) -> u64 {
+pub fn ram_offload_room_bytes(
+    mem_available_bytes: u64,
+    cgroup_room_bytes: u64,
+    ram_reserve_bytes: u64,
+) -> u64 {
     mem_available_bytes
-        .saturating_sub(MIN_RAM_AVAILABLE_BYTES)
+        .saturating_sub(ram_reserve_bytes)
         .min(cgroup_room_bytes.saturating_sub(CGROUP_SPARE_BYTES))
+}
+
+/// What decides how much host memory offloaded bricks may still take.
+#[derive(Clone, Copy, Debug)]
+pub struct RamOffloadRoom {
+    /// `MemAvailable` of the computer.
+    pub available: u64,
+    pub reserve: u64,
+    /// What the nearest cgroup limit of this process leaves, and that limit.
+    pub process_room: u64,
+    pub process_limit: u64,
+}
+
+impl RamOffloadRoom {
+    pub fn read() -> Result<Self> {
+        let available = read_proc_mem_available_bytes()?;
+        let (process_room, process_limit) = flare_eos::memory_room_and_limit(available, u64::MAX);
+        Ok(Self { available, reserve: ram_reserve_bytes(), process_room, process_limit })
+    }
+
+    pub fn bytes(&self) -> u64 {
+        ram_offload_room_bytes(self.available, self.process_room, self.reserve)
+    }
+
+    /// How much has to be freed before `bytes` more may be taken; 0 if they fit.
+    pub fn missing_bytes(&self, bytes: u64) -> u64 {
+        let computer = bytes.saturating_add(self.reserve).saturating_sub(self.available);
+        let process = bytes.saturating_add(CGROUP_SPARE_BYTES).saturating_sub(self.process_room);
+        computer.max(process)
+    }
+
+    /// Why `offload_bytes` have no room, with the limit that is nearer.
+    pub fn refusal(&self, offload_bytes: u64) -> Error {
+        let mib = |bytes: u64| bytes / (1024 * 1024);
+        let why = if self.process_room.saturating_sub(CGROUP_SPARE_BYTES)
+            < self.available.saturating_sub(self.reserve)
+        {
+            let has = match self.process_limit {
+                u64::MAX => "the computer has".to_string(),
+                limit => format!("the memory limit of this process ({} MiB) leaves", mib(limit)),
+            };
+            format!(
+                "{has} {} MiB, and {} MiB of them stay free for the server's own work",
+                mib(self.process_room),
+                mib(CGROUP_SPARE_BYTES),
+            )
+        } else {
+            format!(
+                "the computer has {} MiB of host memory available, and {} MiB of them stay free (--kvlink-ram-reserve)",
+                mib(self.available),
+                mib(self.reserve),
+            )
+        };
+        Error::admission(
+            AdmissionError::InsufficientStorage,
+            format!("ram offload rejected: no room for {} MiB: {why}", mib(offload_bytes)),
+        )
+    }
 }
 
 /// [`ram_offload_room_bytes`] at this moment.
 pub fn read_ram_offload_room_bytes() -> Result<u64> {
-    let available = read_proc_mem_available_bytes()?;
-    Ok(ram_offload_room_bytes(
-        available,
-        flare_eos::memory_room_bytes(available, u64::MAX),
-    ))
+    Ok(RamOffloadRoom::read()?.bytes())
 }
 
-/// Enforces the `MemAvailable >= 14 GiB` safety floor before allocating host RAM for offloaded bricks.
-pub fn check_ram_offload_headroom(
-    mem_available_bytes: u64,
-    offload_bytes: u64,
-    min_floor_bytes: u64,
+/// Makes sure that `bytes` more of host memory may be taken for `brick_id`. If they do not fit, the
+/// moved-out bricks that are needed least go first, but only if that is enough.
+pub fn make_ram_room(
+    registry: &mut BrickRegistry,
+    ram_gdsf_clock: &mut f64,
+    brick_id: &str,
+    bytes: u64,
+    room: &RamOffloadRoom,
 ) -> Result<()> {
-    let remaining = mem_available_bytes.saturating_sub(offload_bytes);
-    if remaining < min_floor_bytes {
-        return Err(Error::admission(
-            AdmissionError::InsufficientStorage,
-            format!(
-                "ram offload rejected: MemAvailable ({} MiB) minus offload ({} MiB) would drop below {} MiB safety floor",
-                mem_available_bytes / (1024 * 1024),
-                offload_bytes / (1024 * 1024),
-                min_floor_bytes / (1024 * 1024),
-            ),
-        ));
+    let missing = room.missing_bytes(bytes);
+    if missing == 0 {
+        return Ok(());
+    }
+    let others: Vec<&BrickRecord> = registry
+        .iter()
+        .filter(|brick| brick.tier == BrickTier::Ram && brick.brick_id != brick_id)
+        .collect();
+    let (victims, next_clock) = select_gdsf_victims(&others, *ram_gdsf_clock, missing);
+    let freed: u64 = victims
+        .iter()
+        .filter_map(|id| registry.get_ram_payload(id))
+        .map(OffloadedBrickPayload::byte_len)
+        .sum();
+    if freed < missing {
+        return Err(room.refusal(bytes));
+    }
+    *ram_gdsf_clock = next_clock;
+    for victim in victims {
+        registry.take_ram_payload(&victim);
+        if let Some(brick) = registry.get_mut(&victim) {
+            if brick.nvme_path.is_some() {
+                brick.tier = BrickTier::Nvme;
+                brick.ram_bytes = 0;
+            } else {
+                registry.remove(&victim);
+            }
+        }
     }
     Ok(())
 }
@@ -7523,11 +7637,149 @@ mod tests {
     #[test]
     fn moved_out_bricks_stay_under_the_nearest_limit() {
         let gib = 1u64 << 30;
-        let room = ram_offload_room_bytes;
-        assert_eq!(room(50 * gib, 50 * gib), 36 * gib); // no limit: the floor of the computer
+        let room = |available, limit| ram_offload_room_bytes(available, limit, 14 * gib);
+        assert_eq!(room(50 * gib, 50 * gib), 36 * gib); // no limit: the reserve of the computer
         assert_eq!(room(50 * gib, 5 * gib), 3 * gib); // a limit of this process is nearer
         assert_eq!(room(50 * gib, gib), 0);
         assert_eq!(room(10 * gib, 50 * gib), 0);
+    }
+
+    #[test]
+    fn a_refused_move_to_host_memory_names_the_nearer_limit() {
+        let gib = 1u64 << 30;
+        let room = |available, process_room, process_limit| RamOffloadRoom {
+            available: available * gib,
+            reserve: 14 * gib,
+            process_room: process_room * gib,
+            process_limit,
+        };
+        // 36 GiB are available, but this process may take 8 and has taken 6.
+        let limited = room(36, 2, 8 * gib);
+        assert_eq!(limited.bytes(), 0);
+        assert_eq!(
+            limited.refusal(120 << 20).to_string(),
+            "ram offload rejected: no room for 120 MiB: the memory limit of this process (8192 MiB) \
+             leaves 2048 MiB, and 2048 MiB of them stay free for the server's own work"
+        );
+        // No reserve and no limit of its own: what the server needs for its work still stays.
+        let unreserved = RamOffloadRoom { reserve: 0, ..room(2, 2, u64::MAX) };
+        assert_eq!(
+            unreserved.refusal(120 << 20).to_string(),
+            "ram offload rejected: no room for 120 MiB: the computer has 2048 MiB, \
+             and 2048 MiB of them stay free for the server's own work"
+        );
+        // No limit of its own: the reserve of the computer.
+        let full = room(14, 14, u64::MAX);
+        assert_eq!(full.bytes(), 0);
+        assert_eq!(
+            full.refusal(120 << 20).to_string(),
+            "ram offload rejected: no room for 120 MiB: the computer has 14336 MiB of host memory available, \
+             and 14336 MiB of them stay free (--kvlink-ram-reserve)"
+        );
+        let refusal = full.refusal(1);
+        assert!(matches!(refusal, Error::Admission(AdmissionError::InsufficientStorage(_))));
+    }
+
+    #[test]
+    fn a_brick_takes_no_more_host_memory_than_there_is_room() {
+        let (gib, need) = (1u64 << 30, 96u64); // a payload of 96 bytes, as below
+        // Every limit alone: the computer's reserve, the limit of the process, and no reserve at all.
+        for (reserve, process_room) in [(14 * gib, u64::MAX), (0, 3 * gib), (0, 2 * gib), (0, 0), (14 * gib, 0)] {
+            for available in [0, reserve, reserve + need - 1, reserve + need, 36 * gib] {
+                let room = RamOffloadRoom { available, reserve, process_room, process_limit: 8 * gib };
+                let usable = room.bytes();
+                for bytes in [1, need, usable, usable + 1] {
+                    if bytes > 0 {
+                        assert_eq!(room.missing_bytes(bytes) == 0, bytes <= usable, "{room:?} {bytes}");
+                    }
+                }
+            }
+        }
+        let brick = |id: &str, page: u32| {
+            let payload = OffloadedBrickPayload {
+                plane_unit_bytes: vec![need],
+                pages_blob: vec![7; need as usize],
+                state_row_blob: Vec::new(),
+                row_unit_bytes: 0,
+                state_stripped: true,
+            };
+            assert_eq!(payload.byte_len(), need);
+            let mut brick = BrickRecord::new(
+                id, vec![PageId(page)], StateSlotId(0), None, 0, 64, vec![1; 64], CoreParameters::new(),
+            );
+            (brick.tier, brick.ram_bytes) = (BrickTier::Ram, need);
+            (brick, payload)
+        };
+        // `usable` bytes are left above a reserve of zero, by the limit of the process.
+        let room = |usable: u64| RamOffloadRoom {
+            available: 36 * gib,
+            reserve: 0,
+            process_room: CGROUP_SPARE_BYTES + usable,
+            process_limit: 8 * gib,
+        };
+        let refused = |result: Result<()>| {
+            matches!(result, Err(Error::Admission(AdmissionError::InsufficientStorage(_))))
+        };
+        // Nothing to throw out: exactly what fits is taken, one byte more is not.
+        let (mut empty, mut clock) = (BrickRegistry::new(), 0.0);
+        assert!(make_ram_room(&mut empty, &mut clock, "new", need, &room(need)).is_ok());
+        assert!(refused(make_ram_room(&mut empty, &mut clock, "new", need + 1, &room(need))));
+        assert!(refused(make_ram_room(&mut empty, &mut clock, "new", need, &room(0))));
+        // Two others lie there. One leaves if that is enough; if both are not enough, both stay.
+        let mut two = BrickRegistry::new();
+        for (id, page) in [("a", 1), ("b", 2)] {
+            let (record, payload) = brick(id, page);
+            two.register(record).unwrap();
+            two.set_ram_payload(id.into(), payload);
+        }
+        assert!(refused(make_ram_room(&mut two, &mut clock, "new", 2 * need + 1, &room(0))));
+        assert_eq!(two.len(), 2);
+        assert!(make_ram_room(&mut two, &mut clock, "new", need, &room(0)).is_ok());
+        assert_eq!(two.len(), 1);
+        assert!(make_ram_room(&mut two, &mut clock, "new", need, &room(need)).is_ok());
+        assert_eq!(two.len(), 1);
+        // The other way in, `/v1/kv/register_kvb3`, reckons the same.
+        let (mut record, payload) = brick("file", 3);
+        record.tier = BrickTier::Vram;
+        let file = std::env::temp_dir().join(format!("flare-ram-room-{}.kvb3", std::process::id()));
+        let bytes = encode_flare_kvb3(&record, &payload, &[], [1; 16], [2; 16], [3; 16]).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let request: KvRegisterKvb3Request = serde_json::from_value(serde_json::json!({
+            "brick_id": "file", "path": file, "state_stripped": true, "snapshot_slots": 0
+        }))
+        .unwrap();
+        let register = |usable| {
+            register_kvb3_into_registry(
+                &mut BrickRegistry::new(), &mut 0.0, None, &request, CoreParameters::new(), &room(usable),
+            )
+            .map(|_| ())
+        };
+        assert!(refused(register(0)));
+        assert!(refused(register(need - 1)));
+        register(need).unwrap();
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn the_ram_reserve_fits_the_computer_as_in_kvdeck() {
+        let gib = 1u64 << 30;
+        // (MemTotal in kB, `host_memory.ram_floor_gib()` of KVDeck for it, in tenths of a GiB)
+        for (total_kb, tenths) in [
+            (7_900_000u64, 12u64),
+            (16_300_000, 25),
+            (32_700_000, 50),
+            (49_200_000, 75),
+            (65_600_000, 100),
+            (96_000_000, 140),
+            (131_800_000, 140),
+        ] {
+            let reserve = default_ram_reserve_bytes(Some(total_kb * 1024));
+            assert_eq!((reserve as f64 / gib as f64 * 10.0).round() as u64, tenths);
+        }
+        assert_eq!(default_ram_reserve_bytes(None), 14 * gib);
+        // 32 GB with half of it free: a stored file finds room. With 14 GiB for everybody it found 1.
+        let reserve = default_ram_reserve_bytes(Some(32_700_000 * 1024));
+        assert_eq!(ram_offload_room_bytes(15 * gib, u64::MAX, reserve), 10 * gib);
     }
 
     #[test]

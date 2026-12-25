@@ -192,6 +192,8 @@ pub struct ServerConfig {
     pub sleep_on_idle_level: IdleSleepLevel,
     /// Automatically wake a sleeping server when an inference HTTP request arrives.
     pub wake_on_request: bool,
+    /// Host memory that KVLink bricks moved to RAM leave free (`None` = the share that fits the computer).
+    pub kvlink_ram_reserve_bytes: Option<u64>,
     /// Opt-in NVMe offload directory for KVLink immutable `.kvb2` bricks (default `None` = SSD OFF).
     pub kvlink_nvme_offload_dir: Option<std::path::PathBuf>,
     /// Optional post-load in-place VRAM LoRA patcher attached from `NativeModel`.
@@ -219,6 +221,7 @@ impl Default for ServerConfig {
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
+            kvlink_ram_reserve_bytes: None,
             kvlink_nvme_offload_dir: None,
             #[cfg(feature = "runtime-core")]
             lora_patcher: None,
@@ -744,6 +747,9 @@ impl Server {
             None
         };
         config.validate_thinking_budget(&frontend, &model)?;
+        if let Some(bytes) = config.kvlink_ram_reserve_bytes {
+            crate::kvlink::set_ram_reserve_bytes(Some(bytes));
+        }
         let ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
