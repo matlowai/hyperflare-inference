@@ -917,6 +917,8 @@ impl Slot {
 pub struct AdmissionPlan {
     history: PrefixHistory,
     lookup: Lookup,
+    /// The last boundary whose state the request has to leave behind (`force_boundary_snapshots`).
+    forced_end: Option<u64>,
     core_parameters: crate::model::CoreParameters,
 }
 
@@ -2938,6 +2940,11 @@ impl RequestScheduler {
                 "text generation is not enabled on this scheduler",
             ));
         }
+        let forced_end = spec
+            .message_boundaries
+            .last()
+            .filter(|_| spec.force_boundary_snapshots)
+            .map(|&end| end as u64);
         let parameters = &self.capabilities.core_parameters;
         if spec.prompt.is_empty()
             || spec.message_boundaries.first() == Some(&0)
@@ -3053,21 +3060,42 @@ impl RequestScheduler {
             let lookup = if spec.prompt_logprobs {
                 Lookup::default()
             } else {
-                self.cache.lookup(&history)?
+                self.lookup_with_forced_end(&history, forced_end)?
             };
             (history, lookup)
         };
         Ok(AdmissionPlan {
             history,
             lookup,
+            forced_end,
             core_parameters: core_parameters.clone(),
         })
+    }
+
+    /// The deepest cached state, except that a request which has to leave a state at `forced_end`
+    /// does not start behind it while there is none: that state would never be made, and
+    /// `/v1/kv/extract` would be refused at every try until the cache is emptied.
+    fn lookup_with_forced_end(
+        &self,
+        history: &PrefixHistory,
+        forced_end: Option<u64>,
+    ) -> Result<Lookup> {
+        let deepest = self.cache.lookup(history)?;
+        if let Some(end) = forced_end
+            && deepest.consumed_tokens > end
+        {
+            let before = self.cache.lookup_up_to(history, end)?;
+            if before.consumed_tokens < end {
+                return Ok(before);
+            }
+        }
+        Ok(deepest)
     }
 
     /// Recheck GPU residency in place without cloning the queued history or core parameters.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn refresh_admission_plan_in_place(&mut self, plan: &mut AdmissionPlan) -> Result<()> {
-        plan.lookup = self.cache.lookup(&plan.history)?;
+        plan.lookup = self.lookup_with_forced_end(&plan.history, plan.forced_end)?;
         Ok(())
     }
 
@@ -3120,6 +3148,7 @@ impl RequestScheduler {
         let AdmissionPlan {
             history,
             lookup,
+            forced_end,
             core_parameters,
         } = plan;
         // Lookups count once per admitted request, not per attempt of a waiting one.
@@ -3193,7 +3222,7 @@ impl RequestScheduler {
                     && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
                     && !self.resources_in_flight()
                 {
-                    let cold = AdmissionPlan { history, lookup: Lookup::default(), core_parameters };
+                    let cold = AdmissionPlan { history, lookup: Lookup::default(), forced_end, core_parameters };
                     return self.admit_planned_with_checkpoint_accounting(spec, cold, None, accounting);
                 }
             }

@@ -3703,6 +3703,47 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_boundary_is_saved_although_a_state_behind_it_is_cached() {
+        let mut scheduler = super::super::tests::scheduler(1, 128, 16);
+        let mut fence = 0u64;
+        let mut run = |scheduler: &mut RequestScheduler, spec: RequestSpec| {
+            let handle = scheduler.admit(spec).unwrap();
+            let start = scheduler.request(handle).unwrap().prefix_tokens;
+            while scheduler.request(handle).unwrap().phase != RequestPhase::Finishing {
+                let plan = scheduler.plan().unwrap();
+                fence += 1;
+                scheduler.commit(&plan, Fence(fence)).unwrap();
+                complete_test_step(scheduler, &plan, Fence(fence), 1000);
+            }
+            scheduler.finish(handle).unwrap();
+            start
+        };
+        let cached = |scheduler: &RequestScheduler, tokens: usize| {
+            let mut history = PrefixHistory::new([9; 32]);
+            history
+                .append(&(0..tokens as u32).collect::<Vec<_>>(), &[])
+                .unwrap();
+            scheduler.cache.lookup(&history).unwrap().consumed_tokens
+        };
+
+        // Ordinary text leaves a state at its end, 193, and none at 192.
+        run(&mut scheduler, super::super::tests::spec(193, 1));
+        assert_eq!((cached(&scheduler, 192), cached(&scheduler, 193)), (0, 193));
+
+        // The same tokens as a stored file: 192 and the sentinel. The state at 192 is what is asked for.
+        let mut extract = super::super::tests::spec(193, 1);
+        extract.message_boundaries = vec![192];
+        extract.force_boundary_snapshots = true;
+        extract.skip_host_prefix_offload = true;
+        assert_eq!(run(&mut scheduler, extract.clone()), 0);
+        assert_eq!(cached(&scheduler, 192), 192);
+
+        // Now it is there, and the deepest state may be used again.
+        assert_eq!(run(&mut scheduler, extract), 193);
+        assert_eq!(cached(&scheduler, 192), 192);
+    }
+
+    #[test]
     fn zero_fraction_falls_back_to_prompt_end_when_interior_anchor_splits_prefill() {
         let template = super::super::tests::scheduler(1, 128, 16);
         let mut scheduler = RequestScheduler::new(
