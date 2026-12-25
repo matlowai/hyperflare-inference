@@ -217,6 +217,39 @@ pub struct SchedulerStats {
     pub checkpoint_anchor_guards: usize,
 }
 
+/// Who holds the KV pages. Every page is counted once, so the holders add up to all pages.
+/// `unnamed` is what is left: anything but zero is a page that was lost, or a holder missing here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageHolders {
+    pub free: usize,
+    /// Under states (`STATE_ROWS` snapshots), of cached texts and of running requests.
+    pub states: usize,
+    /// Text of checkpoints: stored bricks, joined views, prefix cache.
+    pub cached: usize,
+    /// Text of running requests that is not cached yet, and of restores under way.
+    pub requests: usize,
+    pub reserved: usize,
+    /// Given back, until the card has finished with them.
+    pub retiring: usize,
+    /// Bricks that came back from host memory or a disk and have no checkpoint.
+    pub bricks: usize,
+    pub unnamed: isize,
+}
+
+impl PageHolders {
+    pub fn named(&self) -> [(&'static str, usize); 7] {
+        [
+            ("free", self.free),
+            ("state", self.states),
+            ("cached", self.cached),
+            ("request", self.requests),
+            ("reserved", self.reserved),
+            ("retiring", self.retiring),
+            ("brick", self.bricks),
+        ]
+    }
+}
+
 /// Minimum tail tokens after a synthetic KVLink checkpoint attach before full
 /// DFlash2 multi-draft speculation is enabled immediately without refresh clamping.
 pub const KVLINK_DFLASH_REFRESH_TAIL_THRESHOLD: usize = 16;
@@ -2017,6 +2050,70 @@ impl RequestScheduler {
             debug_assert!(request_kv_pages + reserved_pages <= self.limits.pages as usize);
         }
         (request_kv_pages, reserved_pages)
+    }
+
+    /// `bricks`: the pages of bricks without a checkpoint, which only the caller knows.
+    pub fn page_holders(&self, bricks: usize) -> PageHolders {
+        let requests = self.slots.iter().filter_map(|slot| slot.request.as_ref());
+        let (held, reserved) = requests.fold((0, 0), |(held, reserved), request| {
+            (held + request.private_pages.len(), reserved + request.reserved_pages.len())
+        });
+        let mut holders = PageHolders {
+            free: self.free_pages.len(),
+            states: self.stats.snapshot_backing_pages,
+            cached: self.cache.distinct_pages(),
+            requests: held + self.tickets.values().map(|ticket| ticket.pages.len()).sum::<usize>(),
+            reserved,
+            retiring: self.cache.pending_retirement().iter().map(|gone| gone.pages.len()).sum::<usize>()
+                + self.retired.iter().map(|gone| gone.pages.len()).sum::<usize>(),
+            bricks,
+            unnamed: 0,
+        };
+        let named: usize = holders.named().iter().map(|(_, pages)| pages).sum();
+        holders.unnamed = self.limits.pages as isize - named as isize;
+        holders
+    }
+
+    /// Every page has exactly one holder. `bricks`: the pages of bricks without a checkpoint.
+    #[cfg(test)]
+    pub(crate) fn assert_every_page_is_held_once(&self, bricks: &[PageId]) {
+        let mut holder = vec![None; self.limits.pages as usize];
+        let mut hold = |name: &'static str, page: PageId| {
+            let before = holder[page.0 as usize].replace(name);
+            assert_eq!(before, None, "page {} is held by {name} too", page.0);
+        };
+        self.free_pages.iter().for_each(|&page| hold("free", page));
+        for (page, &states) in self.page_snapshot_refs.iter().enumerate() {
+            if states > 0 {
+                hold("state", PageId(page as u32));
+            }
+        }
+        for page in self.cache.held_pages() {
+            hold("cached", page);
+        }
+        for request in self.slots.iter().filter_map(|slot| slot.request.as_ref()) {
+            request.private_pages.iter().for_each(|&page| hold("request", page));
+            request.reserved_pages.iter().for_each(|&page| hold("reserved", page));
+        }
+        let gone = self.cache.pending_retirement().iter().map(|gone| &gone.pages);
+        for page in gone.chain(self.retired.iter().map(|gone| &gone.pages)).flatten() {
+            hold("retiring", *page);
+        }
+        bricks.iter().for_each(|&page| hold("brick", page));
+        let lost: Vec<_> = (0..holder.len()).filter(|&page| holder[page].is_none()).collect();
+        assert!(lost.is_empty(), "nobody holds pages {lost:?}");
+        assert_eq!(self.page_holders(bricks.len()).unnamed, 0);
+    }
+
+    /// Pages the server frees by itself when it needs them: text AND states of everything cached that
+    /// nobody holds.
+    pub fn evictable_page_count(&self) -> usize {
+        let idle = self.cache.reclaimable_unpinned();
+        let all = {
+            let mut scratch = self.projection_scratch.borrow_mut();
+            self.fill_pending_backing(&idle, &mut scratch)
+        };
+        all - self.pending_page_count()
     }
 
     pub fn stats(&self) -> SchedulerStats {
@@ -4563,15 +4660,13 @@ impl RequestScheduler {
                 }
             }
             for page in chosen {
-                self.free_pages.remove(&page);
+                self.remove_free_page(page);
                 allocated_pages.push(page);
             }
         }
         while allocated_pages.len() < pages {
-            let Some(page) = self.free_pages.pop_first() else {
-                for p in allocated_pages {
-                    self.free_pages.insert(p);
-                }
+            let Some(page) = self.pop_free_page() else {
+                self.extend_free_pages(allocated_pages);
                 for s in allocated_snapshots {
                     self.release_snapshot(s);
                 }
@@ -4589,9 +4684,7 @@ impl RequestScheduler {
     /// releasing each snapshot through [`Self::release_snapshot`] to maintain exact
     /// `page_snapshot_refs` / `snapshot_backing_pages` ownership.
     pub fn release_kvlink_storage(&mut self, pages: Vec<PageId>, snapshots: Vec<SnapshotId>) {
-        for page in pages {
-            self.free_pages.insert(page);
-        }
+        self.extend_free_pages(pages);
         for snap in snapshots {
             self.release_snapshot(snap);
         }

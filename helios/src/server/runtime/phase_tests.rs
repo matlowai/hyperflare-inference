@@ -1162,6 +1162,272 @@ fn prepared_budget_request(
     (incoming, generation, decoder, prompt_tokens)
 }
 
+/// Files are stored, joined, asked about, taken away and broken off in every order. After each step
+/// every page has one holder, and in the end all are free again.
+#[test]
+fn no_page_is_lost_whatever_happens_to_stored_files() {
+    // The same walk every time (xorshift).
+    struct Dice(u64);
+    impl Dice {
+        fn from(&mut self, range: std::ops::Range<u64>) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            range.start + (self.0 >> 11) % (range.end - range.start)
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.from(0..100) < percent
+        }
+    }
+    let (mut stored, mut joined, mut asked, mut answered, mut broken_off) = (0, 0, 0, 0, 0);
+    for seed in 0..PAGE_WALKS {
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ (seed + 1));
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_sequence_tokens = 1024;
+        fixture.config.limits.pages = 320;
+        fixture.config.limits.snapshots = 24;
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        // A state lies over pages as on the card, and shares the last one with its neighbour.
+        let states: Vec<_> = (0..24).map(|id| id * 6..id * 6 + 7).collect();
+        worker.scheduler.share_snapshot_pages(&states).unwrap();
+        let (commands, inbox) = mpsc::channel();
+        worker.kvlink.receiver = Some(inbox);
+        let free = (worker.scheduler.free_page_count(), worker.scheduler.free_snapshot_count());
+        let held_once = |worker: &Worker<'_>, what: &str| {
+            let bricks: Vec<_> = worker
+                .kvlink
+                .bricks
+                .iter()
+                .filter(|b| b.tier == crate::kvlink::BrickTier::Vram && b.checkpoint_id.is_none())
+                .flat_map(|b| b.page_ids.iter().copied())
+                .collect();
+            eprintln!("seed {seed}: {what}");
+            worker.scheduler.assert_every_page_is_held_once(&bricks);
+        };
+        let front: Vec<u32> = vec![0; 64];
+        let body = |file: u32| -> Vec<u32> {
+            (0..64 * (1 + file % 3)).map(|n| (file >> (2 * (n % 4))) % 4 + u32::from(n % 7 == 0)).collect()
+        };
+        let mut sequence = 0;
+        let mut running: Option<(ScheduledPlan, u64)> = None;
+        // The server keeps a view until the answer that reads it has ended or its caller has gone.
+        let mut generations: Vec<(Generation, Option<(String, bool)>)> = Vec::new();
+        let mut views: Vec<(String, bool)> = Vec::new();
+        let give_back = |(checkpoint_handle, manifest): (String, bool)| {
+            commands
+                .send(if manifest {
+                    KvControlCommand::ReleaseManifestView { checkpoint_handle }
+                } else {
+                    KvControlCommand::ReleaseView { checkpoint_handle }
+                })
+                .unwrap();
+        };
+        let mut step = |worker: &mut Worker<'_>, running: &mut Option<(ScheduledPlan, u64)>| {
+            if let Some((plan, fence)) = running.take() {
+                let mut frame = completion(worker, &plan, fence, None);
+                for lane in &plan.lanes {
+                    let live = worker.scheduler.request(lane.request);
+                    let generates = matches!(plan.kind, GraphKind::Decode | GraphKind::Resume)
+                        || (matches!(plan.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            && live.is_ok_and(|live| {
+                                lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64
+                            }));
+                    if generates {
+                        let record = &mut frame.records[lane.request.slot as usize];
+                        record.generated_tokens += 1;
+                        record.token_id = 1;
+                    }
+                }
+                worker.complete(plan.kind, frame).unwrap();
+                worker.publish().unwrap();
+                return true;
+            }
+            let _ = worker.drain_and_reap().unwrap();
+            worker.admit_waiting::<RankExecutor>(None).unwrap();
+            let Some(plan) = worker.plan().unwrap().0 else { return false };
+            sequence += 1;
+            worker.reserve_and_pack(&plan, Fence(sequence)).unwrap();
+            *running = Some((plan, sequence));
+            true
+        };
+        for _ in 0..160 {
+            let what = match dice.from(0..100) {
+                0..12 => {
+                    let file = dice.from(1..12) as u32;
+                    let front = if dice.chance(70) { front.clone() } else { Vec::new() };
+                    let mut tokens = front.clone();
+                    tokens.extend(body(file));
+                    let end = tokens.len();
+                    tokens.push(0);
+                    let data = PromptData {
+                        positions: (0..tokens.len()).map(|n| [n as i64; 3]).collect(),
+                        vision_token_indices: vec![-1; tokens.len()],
+                        ..Default::default()
+                    };
+                    let mut prompt = Fixture::prompt_for(tokens, 1, data);
+                    prompt.message_boundaries = [front.len(), end].into_iter().filter(|&n| n > 0).collect();
+                    prompt.force_boundary_snapshots = true;
+                    prompt.skip_host_prefix_offload = true;
+                    prompt.ignore_eos = true;
+                    let (reply, answer) = oneshot::channel();
+                    commands
+                        .send(KvControlCommand::Extract {
+                            brick_id: format!("file{file}"),
+                            primer_len: front.len(),
+                            body_tokens: body(file),
+                            immutable: false,
+                            prompt,
+                            started: std::time::Instant::now(),
+                            reply,
+                        })
+                        .unwrap();
+                    if dice.chance(20) {
+                        drop(answer); // the caller has gone
+                    } else {
+                        std::mem::forget(answer);
+                    }
+                    "store a file"
+                }
+                12..22 => {
+                    let mut files: Vec<_> = worker.kvlink.bricks.iter().map(|b| b.brick_id.clone()).collect();
+                    files.sort();
+                    files.retain(|_| dice.chance(40));
+                    let manifest = dice.chance(40);
+                    if !files.is_empty() {
+                        let (reply, mut answer) = oneshot::channel();
+                        commands
+                            .send(KvControlCommand::Mount {
+                                request: serde_json::from_value(serde_json::json!({ "brick_ids": files })).unwrap(),
+                                core_parameters: Default::default(),
+                                ephemeral: !manifest,
+                                cache_manifest: manifest,
+                                started: std::time::Instant::now(),
+                                reply,
+                            })
+                            .unwrap();
+                        worker.drain_kv_commands().unwrap();
+                        if let Ok(Ok(view)) = answer.try_recv() {
+                            joined += 1;
+                            views.push((view.checkpoint_id, manifest));
+                        }
+                    }
+                    "join files"
+                }
+                22..32 if !views.is_empty() => {
+                    // The view is asked about and given back, or only given back: its question never came.
+                    let (view, manifest) = views.swap_remove(dice.from(0..views.len() as u64) as usize);
+                    if dice.chance(80) {
+                        let length = dice.from(1..150) as usize;
+                        let (mut incoming, generation) =
+                            fixture.incoming(vec![2; length], dice.from(1..80) as u32);
+                        incoming.prompt.kvlink_checkpoint_id = Some(view.clone());
+                        incoming.prompt.kvlink_tail_only = true;
+                        incoming.prompt.kvlink_tail_cache = manifest;
+                        incoming.prompt.kvlink_agent_id = Some(format!("a{length}"));
+                        worker.pending.push_back(incoming);
+                        generations.push((generation, Some((view, manifest))));
+                        asked += 1;
+                    } else {
+                        give_back((view, manifest));
+                    }
+                    "ask about joined files"
+                }
+                32..38 => {
+                    let mut tokens = front.clone();
+                    tokens.extend(body(dice.from(1..12) as u32));
+                    tokens.extend(vec![3; dice.from(1..100) as usize]);
+                    let (incoming, generation) = fixture.incoming(tokens, dice.from(1..80) as u32);
+                    worker.pending.push_back(incoming);
+                    generations.push((generation, None));
+                    asked += 1;
+                    "ask without files"
+                }
+                38..44 if !generations.is_empty() => {
+                    let (one, view) = generations.swap_remove(dice.from(0..generations.len() as u64) as usize);
+                    one.cancelled.store(true, Ordering::Release);
+                    view.into_iter().for_each(&give_back);
+                    broken_off += 1;
+                    "break off"
+                }
+                44..50 => {
+                    let ids = (1..12).filter(|_| dice.chance(40)).map(|f| format!("file{f}")).collect::<Vec<_>>();
+                    let (reply, _) = oneshot::channel();
+                    commands
+                        .send(KvControlCommand::Evict {
+                            request: serde_json::from_value(serde_json::json!({ "brick_ids": ids })).unwrap(),
+                            reply,
+                        })
+                        .unwrap();
+                    "take files away"
+                }
+                50..52 => {
+                    worker.scheduler.reset_prefix_cache().unwrap();
+                    "empty the cache"
+                }
+                _ => {
+                    for _ in 0..dice.from(1..12) {
+                        if !step(&mut worker, &mut running) {
+                            break;
+                        }
+                    }
+                    "go on"
+                }
+            };
+            worker.drain_kv_commands().unwrap();
+            held_once(&worker, what);
+            stored = stored.max(worker.kvlink.bricks.len());
+            generations.retain_mut(|(generation, view)| {
+                let mut over = false;
+                while let Ok(event) = generation.events.try_recv() {
+                    answered += usize::from(matches!(event, GenerationEvent::Finished { .. }));
+                    over |= matches!(
+                        event,
+                        GenerationEvent::Finished { .. }
+                            | GenerationEvent::Error(_)
+                            | GenerationEvent::AdmissionRejected(_)
+                    );
+                }
+                if over {
+                    view.take().into_iter().for_each(&give_back);
+                }
+                !over
+            });
+        }
+        // What the server says it can free, it can free.
+        while step(&mut worker, &mut running) {
+            held_once(&worker, "end");
+        }
+        let obtainable = worker.scheduler.free_page_count() + worker.scheduler.evictable_page_count();
+        let (pages, _) = worker.scheduler.allocate_kvlink_storage(obtainable, 0).unwrap();
+        assert!(worker.scheduler.allocate_kvlink_storage(1, 0).is_err());
+        worker.scheduler.release_kvlink_storage(pages, vec![]);
+        views.into_iter().chain(generations.iter_mut().filter_map(|(_, view)| view.take())).for_each(&give_back);
+        let (reply, _) = oneshot::channel();
+        commands
+            .send(KvControlCommand::Evict {
+                request: serde_json::from_value(serde_json::json!({ "all": true })).unwrap(),
+                reply,
+            })
+            .unwrap();
+        worker.drain_kv_commands().unwrap();
+        while step(&mut worker, &mut running) {}
+        worker.scheduler.reset_prefix_cache().unwrap();
+        assert_eq!(
+            (worker.scheduler.free_page_count(), worker.scheduler.free_snapshot_count()),
+            free,
+            "seed {seed}: {:?}",
+            worker.scheduler.page_holders(0)
+        );
+        assert!(!worker.scheduler.has_pinned_checkpoints());
+    }
+    eprintln!("files at once {stored}, joined {joined}, asked {asked}, answered {answered}, broken off {broken_off}");
+    assert!(stored > 3 && joined > 50 && answered > 50 && broken_off > 20);
+}
+
+/// How many walks: few in the suite, more by hand.
+const PAGE_WALKS: u64 = 60;
+
 #[test]
 fn a_file_without_room_waits_while_others_run_and_is_refused_when_nobody_does() {
     let fixture = Fixture::new();

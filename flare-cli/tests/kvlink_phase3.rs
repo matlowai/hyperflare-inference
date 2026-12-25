@@ -1314,6 +1314,7 @@ fn phase3_studio_m2_bricks_inventory_and_arena_schema() {
         arena: KvArenaStats {
             total_pages: 109_888,
             free_pages: 40_000,
+            obtainable_pages: 41_000,
             prefix_cached_pages: 1_000,
             snapshot_backing_pages: 5_000,
             kvlink_brick_pages: 32,

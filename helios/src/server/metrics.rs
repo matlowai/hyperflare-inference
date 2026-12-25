@@ -338,6 +338,10 @@ pub(super) struct Metrics {
     /// `request_kv_tokens`, `reserved_kv_pages`, and `kv_cache_usage_ratio` are
     /// always read consistently in one load.
     request_and_reserved_pages: AtomicU64,
+    /// Written and read as a whole, so that the holders always add up to all pages.
+    page_holders: std::sync::Mutex<(crate::scheduler::PageHolders, usize)>,
+    /// Somebody asked for the metrics: the worker counts the evictable pages again.
+    evictable_wanted: AtomicBool,
     pub pending: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
@@ -881,8 +885,33 @@ impl Metrics {
         }
     }
 
+    /// `evictable`: None, as before.
+    pub fn pages(&self, holders: crate::scheduler::PageHolders, evictable: Option<usize>) {
+        let mut known = self.page_holders.lock().unwrap_or_else(|e| e.into_inner());
+        *known = (holders, evictable.unwrap_or(known.1));
+    }
+
+    pub fn take_evictable_wanted(&self) -> bool {
+        self.evictable_wanted.swap(false, Ordering::Relaxed)
+    }
+
     pub fn render(&self) -> String {
         let mut text = String::with_capacity(4096);
+        let (holders, evictable) = *self.page_holders.lock().unwrap_or_else(|e| e.into_inner());
+        self.evictable_wanted.store(true, Ordering::Relaxed);
+        let _ = writeln!(text, "# HELP flare_kv_pages KV pages by who holds them; together all pages. \"unnamed\" has no holder and must be 0.");
+        let _ = writeln!(text, "# TYPE flare_kv_pages gauge");
+        for (holder, pages) in holders.named() {
+            let _ = writeln!(text, "flare_kv_pages{{holder=\"{holder}\"}} {pages}");
+        }
+        let _ = writeln!(text, "flare_kv_pages{{holder=\"unnamed\"}} {}", holders.unnamed);
+        metric(
+            &mut text,
+            "obtainable_kv_pages",
+            "gauge",
+            "Free KV pages and those the server frees by itself when it needs them: text and states of everything cached that nobody holds. Under load the second part is as of the scrape before.",
+            holders.free + evictable,
+        );
         use crate::offload::KvCompression;
         if let Some(build) = self.build.get() {
             let labels: Vec<_> = build
@@ -2707,6 +2736,26 @@ fn core_capacity_sizes_metrics_to_declared_draft_depth() {
         assert_eq!(metrics.draft_sources.len(), drafts);
         assert_eq!(metrics.draft_sources[drafts - 1][1].load(Ordering::Relaxed), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_holders_of_the_pages_add_up_to_all_pages() {
+    let metrics = Metrics::new(100, 64, 0, 16);
+    let holders = crate::scheduler::PageHolders {
+        free: 40, states: 30, cached: 12, requests: 8, reserved: 5, retiring: 3, bricks: 2, unnamed: 0,
+    };
+    assert!(!metrics.take_evictable_wanted());
+    metrics.pages(holders, Some(25));
+    let text = metrics.render();
+    let pages = text.lines().filter_map(|line| line.strip_prefix("flare_kv_pages{holder=")?.split_once("} "));
+    assert_eq!(pages.map(|(_, pages)| pages.parse::<i64>().unwrap()).sum::<i64>(), 100);
+    assert!(text.contains("\nflare_kv_pages{holder=\"unnamed\"} 0\n"));
+    assert!(text.contains("\nflare_obtainable_kv_pages 65\n"));
+    // Whoever asks gets the pages counted anew, once.
+    assert!(metrics.take_evictable_wanted() && !metrics.take_evictable_wanted());
+    metrics.pages(holders, None);
+    assert!(metrics.render().contains("\nflare_obtainable_kv_pages 65\n"));
 }
 
 #[cfg(test)]

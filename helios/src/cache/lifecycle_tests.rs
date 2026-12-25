@@ -102,6 +102,8 @@ impl Fixture {
                 tail_pages: cache.tail_pages,
                 ready_tail_pages: cache.ready_tail_pages,
                 pinned_tail_pages: cache.pinned_tail_pages,
+                shared_again: cache.shared_again,
+                changes: cache.changes,
                 direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
                 inflation_l: cache.inflation_l,
             },

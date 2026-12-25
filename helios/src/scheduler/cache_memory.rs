@@ -1008,7 +1008,7 @@ impl RequestScheduler {
     /// Populate `scratch` with pages free now or once every retired owner and `extra`
     /// reaches its fence, together with the snapshots those owners release. Returns the
     /// exact count of `true` entries in `scratch.available`.
-    fn fill_pending_backing(&self, extra: &Reclaimable, scratch: &mut ProjectionScratch) -> usize {
+    pub(super) fn fill_pending_backing(&self, extra: &Reclaimable, scratch: &mut ProjectionScratch) -> usize {
         let num_pages = self.limits.pages as usize;
         scratch.available.clear();
         scratch.available.reserve_exact(num_pages);

@@ -2983,6 +2983,8 @@ struct Worker<'a> {
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
     kvlink: KvLinkWorkerState,
+    /// `PrefixCache::changes` when the evictable pages were counted last.
+    evictable_counted: std::cell::Cell<u64>,
     grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
     async_grammar_covers_standard: bool,
     async_grammar_covers_scored: bool,
@@ -3150,6 +3152,7 @@ impl<'a> Worker<'a> {
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
             kvlink: KvLinkWorkerState::default(),
+            evictable_counted: std::cell::Cell::new(u64::MAX),
             grammar_delivery: None,
             async_grammar_covers_standard: false,
             async_grammar_covers_scored: false,
@@ -3171,6 +3174,17 @@ impl<'a> Worker<'a> {
 
     fn update_metrics(&self) {
         let stats = self.scheduler.stats();
+        let bricks = self.kvlink.bricks.pages_without_checkpoint();
+        // Counting what eviction would free walks over the whole cache: when nobody waits for an answer, or
+        // when somebody has asked, and only if something changed.
+        let changes = self.scheduler.cache().changes();
+        let evictable = ((stats.active_requests == 0 && self.evictable_counted.get() != changes)
+            || self.metrics.take_evictable_wanted())
+        .then(|| {
+            self.evictable_counted.set(changes);
+            self.scheduler.evictable_page_count()
+        });
+        self.metrics.pages(self.scheduler.page_holders(bricks), evictable);
         let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
         self.metrics.scheduler(stats);
         self.metrics.pending.store(pending as u64, Ordering::Relaxed);

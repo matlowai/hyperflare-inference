@@ -1872,6 +1872,7 @@ impl<'a> Worker<'a> {
             arena: crate::kvlink::KvArenaStats {
                 total_pages: self.scheduler.total_pages(),
                 free_pages: sched_stats.free_pages,
+                obtainable_pages: sched_stats.free_pages + self.scheduler.evictable_page_count(),
                 prefix_cached_pages: sched_stats.cached_pages.saturating_sub(kvlink_brick_pages),
                 snapshot_backing_pages: self.scheduler.snapshot_backing_pages_count(),
                 kvlink_brick_pages,

@@ -3760,6 +3760,15 @@ impl BrickRegistry {
         Self::default()
     }
 
+    /// Pages on the card that only this registry knows: bricks brought back without a checkpoint.
+    pub fn pages_without_checkpoint(&self) -> usize {
+        self.bricks
+            .values()
+            .filter(|brick| brick.tier == BrickTier::Vram && brick.checkpoint_id.is_none())
+            .map(|brick| brick.page_ids.len())
+            .sum()
+    }
+
     pub fn set_page_tokens(&mut self, page_tokens: usize) {
         self.page_tokens = page_tokens.max(1);
     }
@@ -7576,6 +7585,9 @@ pub struct KvBrickInfo {
 pub struct KvArenaStats {
     pub total_pages: usize,
     pub free_pages: usize,
+    /// Free pages, and those the server gets by throwing out what nobody holds, states included.
+    #[serde(default)]
+    pub obtainable_pages: usize,
     pub prefix_cached_pages: usize,
     pub snapshot_backing_pages: usize,
     pub kvlink_brick_pages: usize,

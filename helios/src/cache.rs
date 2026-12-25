@@ -272,6 +272,10 @@ pub struct PrefixCheckpointCache {
     tail_pages: usize,
     ready_tail_pages: usize,
     pinned_tail_pages: usize,
+    /// How often `tail_pages` counts a page again that several checkpoints share.
+    shared_again: usize,
+    /// Changes whenever eviction could free other pages than before.
+    changes: u64,
     direct_pinned_checkpoints: usize,
     /// Monotonic GDSF inflation clock (ns per freed VRAM page) advanced on leaf
     /// evictions so recomputation value and recency unify without turnover cliffs.
@@ -309,6 +313,8 @@ impl PrefixCheckpointCache {
             tail_pages: 0,
             ready_tail_pages: 0,
             pinned_tail_pages: 0,
+            shared_again: 0,
+            changes: 0,
             direct_pinned_checkpoints: 0,
             inflation_l: 0,
         })
@@ -316,6 +322,7 @@ impl PrefixCheckpointCache {
 
     /// Add a checkpoint entering `nodes` to the counts `stats` reports.
     fn count(&mut self, node: &Checkpoint) {
+        self.changes += 1;
         debug_assert_eq!(node.pins, 0);
         if node.ready {
             self.ready_checkpoints += 1;
@@ -328,6 +335,7 @@ impl PrefixCheckpointCache {
 
     /// Remove a checkpoint leaving `nodes` from the counts `stats` reports.
     fn uncount(&mut self, node: &Checkpoint) {
+        self.changes += 1;
         debug_assert_eq!(node.direct_pins, 0);
         if node.ready {
             self.ready_checkpoints -= 1;
@@ -880,6 +888,7 @@ impl PrefixCheckpointCache {
                 max_fence: Fence(0),
             });
             entry.refs += 1;
+            self.shared_again += 1;
         }
         let node = Checkpoint {
             id,
@@ -1265,6 +1274,7 @@ impl PrefixCheckpointCache {
                 max_fence: Fence(0),
             });
             entry.refs += 1;
+            self.shared_again += 1;
         }
         let node = Checkpoint {
             id,
@@ -1326,6 +1336,7 @@ impl PrefixCheckpointCache {
             self.direct_pinned_checkpoints += 1;
         }
         node.direct_pins += 1;
+        self.changes += 1;
         for ancestor in chain {
             let ancestor_node = self.nodes.get_mut(&ancestor).unwrap();
             if ancestor_node.pins == 0 {
@@ -1343,6 +1354,7 @@ impl PrefixCheckpointCache {
         let chain = self.chain(id)?;
         let node = self.nodes.get_mut(&id).unwrap();
         node.direct_pins -= 1;
+        self.changes += 1;
         if node.direct_pins == 0 {
             self.direct_pinned_checkpoints -= 1;
         }
@@ -1615,6 +1627,8 @@ impl PrefixCheckpointCache {
                     retire_after = retire_after.max(shared.max_fence);
                     self.shared_pages.remove(&page);
                     retired_pages.push(page);
+                } else {
+                    self.shared_again -= 1;
                 }
             } else {
                 retired_pages.push(page);
@@ -2106,6 +2120,7 @@ impl PrefixCheckpointCache {
         for node in self.nodes.values_mut() {
             if !node.ready && node.ready_after <= completed {
                 node.ready = true;
+                self.changes += 1;
                 self.ready_tail_pages += node.tail_pages.len();
                 update.published.push(node.id);
             }
@@ -2134,6 +2149,27 @@ impl PrefixCheckpointCache {
             && self.owned_pages.is_empty()
             && self.owned_snapshots.is_empty()
             && self.retirement.is_empty()
+    }
+
+    /// Pages that checkpoints hold, each once: a joined view shares those of its bricks.
+    pub fn distinct_pages(&self) -> usize {
+        let pages = self.tail_pages - self.shared_again;
+        #[cfg(test)]
+        assert_eq!(
+            pages,
+            self.nodes.values().flat_map(|node| &node.tail_pages).collect::<HashSet<_>>().len(),
+            "shared pages drifted from the checkpoints that share them"
+        );
+        pages
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_pages(&self) -> HashSet<PageId> {
+        self.nodes.values().flat_map(|node| node.tail_pages.iter().copied()).collect()
+    }
+
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub fn stats(&self) -> CacheStats {
