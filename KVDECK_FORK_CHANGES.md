@@ -2,7 +2,7 @@
 
 > **Status:** Active Experimental Engine Research Fork (Alpha / Unstable)
 > **Upstream Base:** `NVIDIA/hyperflare-inference` through v0.7.6+ (`f8be69c0`)
-> **Scope:** ~91 files changed (`~40.0k` insertions) across `helios/` and `selene/`
+> **Scope:** 97 files changed (about 41,000 added lines) across `helios/` and `selene/`
 > **Upstream Policy:** This fork deliberately makes deep, invasive runtime and scheduler modifications to prototype virtual-memory KV composition and Project Chimera seams. It is **not** intended or ready to upstream to mainline Hyperflare until these interfaces stabilize.
 
 ---
@@ -55,7 +55,7 @@ The engine joins the bricks it is given. Whether the answers are right depends o
 - **Do not:** compile every file behind the same opening text only. Then the bricks do not know each other, and one can hide another. An older note in KVDeck ("Law 10") recommended this. It is no longer the rule.
 - **Pages:** the engine works in pages of 64 tokens. Keep each file at a whole number of pages, so that the front is read once and shared, not read again for every brick.
 - **Known fault:** if files that stood in front are taken out, near-identical files can still answer facts, but may copy shared wording wrongly. Send such a file as plain text, or compile it again.
-- **Parking:** `POST /v1/kv/offload` with `strip_state=true` drops the recurrent state. Below 14 GiB of free host memory the engine deletes other parked bricks without a message, so check `GET /v1/kv/bricks` after parking.
+- **Parking:** `POST /v1/kv/offload` with `strip_state=true` drops the recurrent state. At least 14 GiB of host memory stay free (`MIN_RAM_AVAILABLE_BYTES` in `helios/src/kvlink.rs`), and 2 GiB below a cgroup limit. If the brick to be parked does not fit above that, the engine deletes other parked bricks to make room, or moves them back to their copy on disk if they have one, and the answer to the request does not name them. If there is still no room, the request is refused. So check `GET /v1/kv/bricks` after parking, and look at `flare_kvlink_ram_room_bytes` in `/metrics` before it.
 
 Measured on December 22 on whole projects, with files swapped between host memory and GPU, real edits, thinking on, one run each, 120 questions per project:
 
@@ -65,7 +65,7 @@ Measured on December 22 on whole projects, with files swapped between host memor
 | image-to-3dlab | 120 | 120 | 90 |
 | Django core | 106 | 106 | 82 |
 
-These runs used a build from December 18, a few commits before the current `main`. Between the two, the brick code (`kvlink.rs`) differs by one line that sets a sampling field; a repeat on the current build is planned. The story and all limits: [KVDeck journey](https://github.com/matlowai/KVDeck/tree/main/docs/journey).
+These runs used a build from December 18. Flask was repeated the same day on `3cde48d7`: 105 with this rule, 106 with normal reading. The brick code has changed since (December 24 and 25, see below), and these three projects have not been run again on it. The story and all limits: [KVDeck journey](https://github.com/matlowai/KVDeck/tree/main/docs/journey).
 
 ---
 

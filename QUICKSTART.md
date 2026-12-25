@@ -15,6 +15,8 @@ For Docker, see [the serving container](docs/packaging-and-release.md#serving-co
 
 ## Before you start
 
+> **For KVDeck, build this fork from source:** see [Run KVDeck on this fork](README.md#run-kvdeck-on-this-fork). The binary releases below are NVIDIA's Flare, which has no `/v1/kv/*` routes. This fork publishes none.
+
 1. Download Flare for your CPU architecture from a
    [binary release](docs/packaging-and-release.md#binary-releases), extract the
    archive, and put its `flare` executable on your `PATH`. Alternatively, install a

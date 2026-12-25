@@ -1,10 +1,65 @@
 > [!WARNING]
 > **Experimental Engine Fork (`MATLOWAI / KVDeck & KVLink`):**
-> This repository (`matlowai/hyperflare-inference`) is an active, drastic experimental research fork of [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) (synced through upstream v0.7.6+ `f8be69c0`, with **~91 changed files / `+40.0k` insertions**) exploring composable virtual-memory KV bricks (`.kvb` / `KVB3`), mid-bus copy-on-write patching/eviction/rewind, Löwdin-orthonormalized recurrent GDN state composition, `Keystone-KVB`, `Lightning-5M` sparse memory scanning (`5M`-token parity verified), multi-architecture profiles (`Qwen4`, `Inkling 2`, `Mistral5NoPeGdp`), in-place VRAM PEFT LoRA patching, and the landed Zero-ASR Project Chimera `audio_embeds_spans` continuous audio-embedding ingest seam (`VisionFeatureState.arena`, zero core re-export, zero extra VRAM).
+> This repository (`matlowai/hyperflare-inference`) is an active, drastic experimental research fork of [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference) (synced through upstream v0.7.6+ `f8be69c0`, with 97 changed files and about 41,000 added lines) exploring composable virtual-memory KV bricks (`.kvb` / `KVB3`), mid-bus copy-on-write patching/eviction/rewind, Löwdin-orthonormalized recurrent GDN state composition, `Keystone-KVB`, `Lightning-5M` sparse memory scanning (`5M`-token parity verified), multi-architecture profiles (`Qwen4`, `Inkling 2`, `Mistral5NoPeGdp`), in-place VRAM PEFT LoRA patching, and the landed Zero-ASR Project Chimera `audio_embeds_spans` continuous audio-embedding ingest seam (`VisionFeatureState.arena`, zero core re-export, zero extra VRAM).
 >
 > - **Not affiliated with or endorsed by NVIDIA.** All upstream copyrights, [Apache 2.0](LICENSE), and [NOTICE](NOTICE) / [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) attributions remain intact.
 > - **Not ready for upstreaming:** This is a fast-moving, invasive engine research branch. APIs, wire formats, and kernel layouts will continue to evolve and **will not be ready for upstreaming into mainline Hyperflare for quite some time until the architecture stabilizes**.
 > - See **[KVDECK_FORK_CHANGES.md](KVDECK_FORK_CHANGES.md)** for the full inventory of fork additions, HTTP endpoints, architecture profiles, live Blackwell verification receipts, and known rough edges.
+
+---
+
+## Run KVDeck on this fork
+
+[KVDeck](https://github.com/matlowai/KVDeck) stores each file of a project as a piece of KV cache and joins the pieces for a question. That needs the `/v1/kv/*` routes of this fork. NVIDIA's own Flare does not have them, and this fork has no binary releases, so build it from source.
+
+**What it was tested with**
+
+| | Tested | Not tested |
+|---|---|---|
+| Card | RTX PRO 6000 Blackwell, 96 GB (450 W and Max-Q) | RTX 5090 and other Blackwell cards. The kernels that join files are built for SM120 only. On SM103, SM121 and older cards they do not run |
+| Model | [WARMIND-Qwen4-35B-A3B-DUO](https://huggingface.co/jcartu/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202), revision `v2`, a community build of Qwen4-35B-A3B (43.8 GB, Apache-2.0, not gated) | Other models with KVDeck as it is today |
+| System | Linux x86-64 | Windows, ARM |
+
+**Build** (Rust 1.88 or newer; no CUDA toolkit; Ubuntu package names):
+
+```sh
+sudo apt install build-essential cmake ninja-build nasm \
+  pkg-config protobuf-compiler libssl-dev liburing-dev
+git clone https://github.com/matlowai/hyperflare-inference
+cd hyperflare-inference
+cargo build --release --locked \
+  --manifest-path flare-cli/Cargo.toml --bin flare
+```
+
+Checked on December 25, 2026 from a fresh archive of this fork with an empty crate cache (Linux x86-64, Rust 1.98): the build ran through in 1 minute 47 seconds on a processor with 128 threads. That is 18 minutes of processor time, so expect several minutes on a smaller one. It needs 1.5 GB of disk.
+
+**Start.** The first start downloads the model (44 GB, into `~/.cache/flare`), shows who published it and asks you to approve the publisher (`jcartu`).
+
+```sh
+./flare-cli/target/release/flare run \
+  jcartu/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202 \
+  --revision v2 --gpus 0 --max-concurrency 8 \
+  --mtp-draft-tokens 7 --scheduler-policy throughput \
+  --embedding-table-storage ram --port 8010
+```
+
+**Not run in this form.** We checked the build and that the download begins. Our own server runs the same code with the same model from a local folder and the same settings, with some caches limited by hand.
+
+**Memory.** The model takes about 23 GB on the card, and the rest of the card holds stored files. `--embedding-table-storage ram` keeps a table of 20.5 GB in the computer's memory. With `--embedding-table-storage hybrid --embedding-table-cache-size 4G` most of it stays on the disk, and new text is read more slowly.
+
+**Two limits you may meet:**
+
+- A file that leaves the card moves to the computer's memory only while more than 14 GiB stay free there. The number is fixed in the code. With 32 GB of memory and the table in memory, expect that files cannot be moved out, and are read again when they are needed.
+- Moving files to a disk works only below `/mnt/weights`. That path is fixed in the code too.
+
+**KVDeck**, in a second terminal and in your project's folder. It looks for the server on port 8010:
+
+```sh
+pip install "git+https://github.com/matlowai/KVDeck.git"
+kvlink-studio --workspace .
+```
+
+Then open `http://127.0.0.1:8770`. `flare --version` says `0.0.0` for a build from source, so please name the commit when you report a fault. KVDeck's tests with the real model ran on commit `de740725` with the three repairs that came after it.
 
 ---
 
