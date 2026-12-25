@@ -3614,6 +3614,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_file_keeps_one_state_and_not_that_of_its_sentinel() {
+        // Three files behind each other, as `/v1/kv/extract` stores them: 128 tokens each and the sentinel.
+        let mut scheduler = super::super::tests::scheduler(1, 128, 12);
+        let (mut fence, mut boundaries) = (0u64, Vec::<usize>::new());
+        let free = scheduler.free_snapshot_count();
+        for file in 1..=3usize {
+            let end = file * 128;
+            boundaries.push(end);
+            let mut spec = super::super::tests::spec(end + 1, 1);
+            spec.prompt[end] = 9_000;
+            spec.message_boundaries = boundaries.split_off(boundaries.len().saturating_sub(2));
+            boundaries = vec![end];
+            spec.force_boundary_snapshots = true;
+            spec.skip_host_prefix_offload = true;
+            let handle = scheduler.admit(spec).unwrap();
+            while scheduler.request(handle).unwrap().phase != RequestPhase::Finishing {
+                let plan = scheduler.plan().unwrap();
+                fence += 1;
+                scheduler.commit(&plan, Fence(fence)).unwrap();
+                complete_test_step(&mut scheduler, &plan, Fence(fence), 1000);
+            }
+            let mut history = PrefixHistory::new([9; 32]);
+            history.append(&(0..end as u32).collect::<Vec<_>>(), &[]).unwrap();
+            let found = scheduler.cache.lookup(&history).unwrap();
+            assert_eq!(found.consumed_tokens, end as u64);
+            let stored = found.checkpoint.unwrap();
+            scheduler.pin_checkpoint(stored).unwrap();
+            scheduler.finish(handle).unwrap();
+            assert_eq!(free - scheduler.free_snapshot_count(), file + 1);
+            assert!(scheduler.reclaim_leaf_child_within(stored, 1).unwrap());
+            assert!(!scheduler.reclaim_leaf_child_within(stored, 1).unwrap());
+            assert_eq!(free - scheduler.free_snapshot_count(), file);
+        }
+    }
+
+    #[test]
     fn zero_snapshot_capacity_produces_no_cuts_and_never_splits_prefill() {
         let mut scheduler = super::super::tests::scheduler(1, 128, 0);
         let mut spec = super::super::tests::spec(67, 2);

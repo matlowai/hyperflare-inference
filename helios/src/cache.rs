@@ -763,6 +763,25 @@ impl PrefixCheckpointCache {
         None
     }
 
+    /// An unpinned, ready leaf child of `parent` that ends at most `tokens` after it.
+    pub fn unpinned_ready_leaf_child_within(
+        &self,
+        parent: CheckpointId,
+        tokens: u64,
+    ) -> Option<CheckpointId> {
+        let end = self.nodes.get(&parent)?.prefix.consumed_tokens + tokens;
+        self.nodes
+            .values()
+            .find(|node| {
+                node.parent == Some(parent)
+                    && node.ready
+                    && node.pins == 0
+                    && node.child_count == 0
+                    && node.prefix.consumed_tokens <= end
+            })
+            .map(|node| node.id)
+    }
+
     pub fn page_chain(&self, id: CheckpointId) -> Result<Vec<PageId>> {
         let mut pages = Vec::new();
         for ancestor in self.chain(id)?.into_iter().rev() {

@@ -2410,9 +2410,11 @@ impl<'a> Worker<'a> {
         }
         self.invalidate_mounted_views_for_brick(&brick_id_for_inval);
         self.invalidate_manifest_views_for_bricks(std::slice::from_ref(&brick_id));
-        if let Some(old_cp) = replaced_cp
-            && old_cp != cp_id
-        {
+        if replaced_cp == Some(cp_id) {
+            // The same text behind the same primer again: the checkpoint is pinned twice now, and
+            // evicting the brick lets go of one pin only. Its pages would stay taken for good.
+            let _ = self.scheduler.unpin_checkpoint(cp_id);
+        } else if let Some(old_cp) = replaced_cp {
             let _ = self.scheduler.unpin_checkpoint(old_cp);
             let (_, reclaimed) = self
                 .scheduler
@@ -2435,6 +2437,14 @@ impl<'a> Worker<'a> {
             n_pages,
             extract_ms,
         })
+    }
+
+    /// Gives back the state behind the one-token sentinel of a finished `/v1/kv/extract`. Nothing
+    /// ever reads it, and it takes as many pages as the state of the brick itself.
+    pub(super) fn drop_extract_sentinel(&mut self, brick_id: &str) {
+        if let Some(cp_id) = self.kvlink.bricks.get(brick_id).and_then(|b| b.checkpoint_id) {
+            let _ = self.scheduler.reclaim_leaf_child_within(cp_id, 1);
+        }
     }
 
     pub(super) fn execute_loop_break(

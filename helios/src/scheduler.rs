@@ -4646,6 +4646,28 @@ impl RequestScheduler {
         Ok((total_reclaimed_pages, true))
     }
 
+    /// Evicts an unpinned, ready leaf child of `id` that ends at most `tokens` after it. Returns
+    /// whether there was one.
+    pub fn reclaim_leaf_child_within(&mut self, id: CheckpointId, tokens: u64) -> Result<bool> {
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        let Some(leaf) = self.cache.unpinned_ready_leaf_child_within(id, tokens) else {
+            return Ok(false);
+        };
+        let retired = self.cache.evict_checkpoint(leaf)?;
+        let report = EvictionReport {
+            pages_scheduled: retired.pages.len(),
+            snapshots_scheduled: 1,
+            retired: vec![retired],
+        };
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += 1;
+        self.skip_host_offload_checkpoints.remove(&leaf);
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        Ok(true)
+    }
+
     /// Total physical KV pages in the scheduler's unified arena.
     pub fn total_pages(&self) -> usize {
         self.limits.pages as usize

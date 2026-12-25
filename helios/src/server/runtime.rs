@@ -6625,6 +6625,9 @@ impl<'a> Worker<'a> {
                             )
                         };
                         self.scheduler.finish(handle)?;
+                        if let Ok(stored) = &result {
+                            self.drop_extract_sentinel(&stored.brick_id);
+                        }
                         let _ = reply.send(result);
                     } else {
                         self.scheduler.finish(handle)?;
