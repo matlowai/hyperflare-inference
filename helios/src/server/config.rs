@@ -654,6 +654,13 @@ impl Bootstrap {
                     .filter(|&value| value > 0)
                     .ok_or("server configuration thinking_token_budget must be a positive 32-bit integer"))
                 .transpose()?,
+            build: object
+                .get("build")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+                .collect(),
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
             served_names,
             context_hint: optional_text("context_hint")?,

@@ -454,6 +454,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         config["served_names"] = serde_json::json!([name]);
     }
     config["api_key"] = key.into();
+    config["build"] = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "fork": env!("FLARE_FORK"),
+        "commit": env!("FLARE_BUILD_COMMIT"),
+        "commit_time": env!("FLARE_BUILD_COMMIT_TIME"),
+    });
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     if let Some(bytes) = args.serving.kvlink_ram_reserve {
         config["kvlink_ram_reserve_bytes"] = bytes.into();

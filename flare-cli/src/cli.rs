@@ -45,7 +45,7 @@ fn parse_lora_scale(raw: &str) -> std::result::Result<f32, String> {
 #[derive(Debug, Parser)]
 #[command(
     name = "flare",
-    version,
+    version = env!("FLARE_VERSION_TEXT"),
     about = "Serve prepared models on NVIDIA GPUs"
 )]
 pub struct Cli {

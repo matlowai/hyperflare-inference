@@ -560,6 +560,18 @@ fn prestaged_requires_local_files_before_download_or_rendezvous() {
 }
 
 #[test]
+fn version_names_the_fork_and_the_commit_of_a_source_build() {
+    let output = flare(&["--version"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    if env!("CARGO_PKG_VERSION") == "0.0.0" {
+        assert!(text.starts_with("flare 0.0.0 (matlowai/hyperflare-inference, commit "), "{text}");
+    } else {
+        assert_eq!(text.trim(), concat!("flare ", env!("CARGO_PKG_VERSION")));
+    }
+}
+
+#[test]
 fn kvlink_nvme_offload_dir_cli_validation() {
     let temp = tempfile::tempdir().unwrap();
     let core = temp.path().join("missing.safetensors");

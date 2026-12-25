@@ -374,6 +374,8 @@ pub(super) struct Metrics {
     host_dropped: [AtomicU64; 8],
     decode: std::sync::Mutex<flare_selene::codec_copy::DecodeStats>,
     codec_state: std::sync::OnceLock<crate::offload::KvCompression>,
+    /// Labels of `flare_build_info`.
+    pub build: std::sync::OnceLock<Vec<(String, String)>>,
     pub(super) copy_gate: Option<std::sync::Arc<crate::offload::CopyEngineGate>>,
     host_refusal_drops: [AtomicU64; 5],
     pub(super) host_reoffer_calls: AtomicU64,
@@ -882,6 +884,15 @@ impl Metrics {
     pub fn render(&self) -> String {
         let mut text = String::with_capacity(4096);
         use crate::offload::KvCompression;
+        if let Some(build) = self.build.get() {
+            let labels: Vec<_> = build
+                .iter()
+                .map(|(name, value)| format!("{name}=\"{}\"", escape_prometheus_label(value)))
+                .collect();
+            let _ = writeln!(text, "# HELP flare_build_info Version, fork, commit and commit time (UTC) of this server; \"unknown\" for a build without the Git folder.");
+            let _ = writeln!(text, "# TYPE flare_build_info gauge");
+            let _ = writeln!(text, "flare_build_info{{{}}} 1", labels.join(","));
+        }
         let placement = self.codec_state.get().copied().unwrap_or_default();
         if placement != KvCompression::Off {
             let _ = writeln!(text, "# HELP flare_kv_codec_active Active lossless KV checkpoint codec placement.");
@@ -1999,6 +2010,22 @@ mod tests {
         assert!(room() > 0);
         crate::kvlink::set_ram_reserve_bytes(None);
         assert!(crate::kvlink::ram_reserve_bytes() <= crate::kvlink::MAX_RAM_RESERVE_BYTES);
+    }
+
+    #[test]
+    fn the_build_is_named_once_it_is_known() {
+        let metrics = Metrics::new(0, 0, 0, 16);
+        assert!(!metrics.render().contains("flare_build_info"));
+        let label = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        metrics
+            .build
+            .set(vec![label("fork", "owner/name"), label("commit", "unknown")])
+            .unwrap();
+        assert!(
+            metrics
+                .render()
+                .contains("\nflare_build_info{fork=\"owner/name\",commit=\"unknown\"} 1\n")
+        );
     }
 
     #[test]

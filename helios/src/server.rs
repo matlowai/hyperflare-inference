@@ -169,6 +169,8 @@ pub struct ServerConfig {
     /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
     /// are unauthenticated.
     pub api_key: Option<String>,
+    /// What `/metrics` says about this build as labels of `flare_build_info`, e.g. fork and commit.
+    pub build: Vec<(String, String)>,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
     /// Default reasoning-token cap for conversational requests without a budget.
@@ -213,6 +215,7 @@ impl Default for ServerConfig {
             frontend_workers: 2,
             max_body_bytes: 32 * 1024 * 1024,
             api_key: None,
+            build: Vec::new(),
             served_names: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
@@ -815,6 +818,9 @@ impl Server {
                 grammar,
             }
         };
+        if !config.build.is_empty() {
+            let _ = runtime.metrics().build.set(config.build.clone());
+        }
         let (shutdown_watch_tx, _) = watch::channel(false);
         let state = Arc::new(HttpState {
             first_response: Arc::new(latency::FirstResponseSamples::default()),
