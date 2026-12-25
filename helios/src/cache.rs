@@ -798,6 +798,20 @@ impl PrefixCheckpointCache {
         Ok(pages)
     }
 
+    /// Whether everything `id` holds is free the moment it is evicted: nobody uses it, goes on from it, or
+    /// has work on the card that still reads it.
+    pub(crate) fn retires_at_once(&self, id: CheckpointId) -> bool {
+        self.nodes.get(&id).is_some_and(|node| {
+            node.ready
+                && node.pins == 0
+                && node.child_count == 0
+                && node.last_use.max(node.ready_after) <= self.completed
+                && node.tail_pages.iter().all(|page| {
+                    self.shared_pages.get(page).is_none_or(|shared| shared.max_fence <= self.completed)
+                })
+        })
+    }
+
     /// Whether `page` is currently shared copy-on-write across multiple live checkpoints.
     pub fn is_page_shared(&self, page: PageId) -> bool {
         self.shared_pages.get(&page).is_some_and(|s| s.refs > 1)

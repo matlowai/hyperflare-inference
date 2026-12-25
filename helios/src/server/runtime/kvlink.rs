@@ -1776,6 +1776,7 @@ impl<'a> Worker<'a> {
         self.invalidate_manifest_views_for_bricks(&evicted_ids);
         for brick in removed {
             self.invalidate_mounted_views_for_brick(&brick.brick_id);
+            self.drop_front_checkpoint(brick.front_checkpoint);
             if let Some(cp_id) = brick.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
                 let (_, reclaimed) = self
@@ -2019,6 +2020,7 @@ impl<'a> Worker<'a> {
             updated.page_ids.clear();
             updated.checkpoint_id = None;
             updated.checkpoint_handle = None;
+            updated.front_checkpoint = None;
 
             let mut new_nvme_path: Option<std::path::PathBuf> = None;
             if target == crate::kvlink::BrickTier::Ram {
@@ -2053,6 +2055,7 @@ impl<'a> Worker<'a> {
             }
             self.invalidate_manifest_views_for_bricks(std::slice::from_ref(brick_id));
 
+            self.drop_front_checkpoint(snapshot.front_checkpoint);
             if let Some(cp_id) = snapshot.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
                 let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
@@ -2248,6 +2251,7 @@ impl<'a> Worker<'a> {
         self.invalidate_mounted_views_for_brick(&request.brick_id);
         self.invalidate_manifest_views_for_bricks(std::slice::from_ref(&request.brick_id));
         if let Some(old_vram) = replaced_vram {
+            self.drop_front_checkpoint(old_vram.front_checkpoint);
             if let Some(cp_id) = old_vram.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
                 let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
@@ -2333,6 +2337,7 @@ impl<'a> Worker<'a> {
             }
             _ => (None, None, Vec::new()),
         };
+        let replaced_front = self.kvlink.bricks.get(&brick_id).and_then(|b| b.front_checkpoint);
         let state_slot = self.scheduler.snapshot_slot(snapshot);
         let vram_bytes = self
             .kvlink
@@ -2406,6 +2411,7 @@ impl<'a> Worker<'a> {
             self.scheduler
                 .release_kvlink_storage(replaced_raw_pages, Vec::new());
         }
+        self.drop_front_checkpoint(replaced_front.filter(|&front| front != cp_id));
         Ok(crate::kvlink::KvExtractResponse {
             brick_id,
             orig_pos_offset: primer_len as u64,
@@ -2413,6 +2419,88 @@ impl<'a> Worker<'a> {
             n_pages,
             extract_ms,
         })
+    }
+
+    /// A file that was stored behind others holds the text of all of them, because its checkpoint ends
+    /// there. Joining and answering read only its own pages and its state, so it gets a checkpoint over
+    /// just those. The old one becomes ordinary cache.
+    pub(super) fn hold_only_own_pages(&mut self, brick_id: &str) -> Result<()> {
+        let Some(brick) = self.kvlink.bricks.get(brick_id) else { return Ok(()) };
+        let (Some(whole), Some(from)) = (brick.checkpoint_id, brick.state.slot()) else { return Ok(()) };
+        if !self.holds_front(brick) {
+            return Ok(());
+        }
+        let (pages, consumed_tokens) = (brick.page_ids.clone(), brick.n_tokens);
+        let digest = brick.core_parameters_digest;
+        let id = match self.scheduler.allocate_kvlink_storage(0, 1) {
+            Ok((_, places)) => {
+                let slot = self.scheduler.snapshot_slot(places[0]);
+                if let (Some(geometry), Some(composer)) = (&self.kvlink.geometry, &mut self.kvlink.composer)
+                    && let Err(error) = unsafe { composer.copy_state_dtod(geometry, from, slot) }
+                {
+                    self.scheduler.release_kvlink_storage(Vec::new(), places);
+                    return Err(error);
+                }
+                self.scheduler.unpin_checkpoint(whole)?;
+                places[0]
+            }
+            // Not one place more on the card: the file takes over the state it has. Its front is not kept then.
+            Err(Error::Admission(AdmissionError::Capacity(_))) => {
+                let place = self.scheduler.cache().checkpoint(whole)?.snapshot();
+                self.scheduler.unpin_checkpoint(whole)?;
+                if !self.scheduler.take_over_kvlink_storage(whole, &pages, place)? {
+                    return self.scheduler.pin_checkpoint(whole);
+                }
+                place
+            }
+            Err(error) => return Err(error),
+        };
+        let state = crate::cache::StateSnapshot { id, consumed_tokens };
+        let (own, _) = self.scheduler.publish_synthetic_checkpoint(None, &pages, state, digest)?;
+        self.scheduler.pin_checkpoint(own)?;
+        let slot = self.scheduler.snapshot_slot(id);
+        if let Some(brick) = self.kvlink.bricks.get_mut(brick_id) {
+            brick.checkpoint_id = Some(own);
+            brick.front_checkpoint = Some(whole);
+            brick.state_slot_id = slot;
+            brick.state = crate::kvlink::BrickState::Present(slot);
+        }
+        Ok(())
+    }
+
+    fn holds_front(&self, brick: &crate::kvlink::BrickRecord) -> bool {
+        brick.orig_pos_offset > 0
+            && brick
+                .checkpoint_id
+                .and_then(|id| self.scheduler.cache().checkpoint(id).ok())
+                .is_some_and(|node| node.prefix().consumed_tokens > brick.n_tokens)
+    }
+
+    /// Pages that stay taken only because stored files hold the text in front of them.
+    pub(super) fn held_front_pages(&self) -> usize {
+        let bricks = || self.kvlink.bricks.iter().filter(|brick| brick.checkpoint_id.is_some());
+        let holding: Vec<_> = bricks().filter(|brick| self.holds_front(brick)).collect();
+        if holding.is_empty() {
+            return 0;
+        }
+        let mut pages: HashSet<_> = holding
+            .into_iter()
+            .filter_map(|brick| self.scheduler.cache().page_chain(brick.checkpoint_id?).ok())
+            .flatten()
+            .collect();
+        bricks().flat_map(|brick| &brick.page_ids).for_each(|page| {
+            pages.remove(page);
+        });
+        pages.len()
+    }
+
+    /// The text of a file that is taken away does not stay behind in the cache, unless another text goes on from it.
+    fn drop_front_checkpoint(&mut self, front: Option<crate::cache::CheckpointId>) {
+        if let Some(id) = front
+            && self.scheduler.cache().checkpoint(id).is_ok_and(|node| node.child_count() == 0)
+        {
+            let _ = self.scheduler.try_reclaim_unpinned_checkpoint(id);
+        }
     }
 
     /// Gives back the state behind the one-token sentinel of a finished `/v1/kv/extract`. Nothing

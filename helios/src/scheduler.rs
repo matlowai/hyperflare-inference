@@ -4690,6 +4690,28 @@ impl RequestScheduler {
         }
     }
 
+    /// Retires `id` and takes `pages` and `place` out of what it leaves, with everything in them. For the case
+    /// that a file has to go on with the state it has, because no other place is free. False, and nothing has
+    /// changed, if somebody still uses or continues `id`.
+    pub(crate) fn take_over_kvlink_storage(
+        &mut self,
+        id: CheckpointId,
+        pages: &[PageId],
+        place: SnapshotId,
+    ) -> Result<bool> {
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        if !self.cache.retires_at_once(id) {
+            return Ok(false);
+        }
+        self.try_reclaim_unpinned_checkpoint(id)?;
+        self.reserve_snapshot_id(place);
+        for &page in pages {
+            self.remove_free_page(page); // one that another checkpoint holds too was not freed
+        }
+        Ok(true)
+    }
+
     /// Publishes a GPU-synchronized synthetic checkpoint into the scheduler's cache and
     /// returns its `(CheckpointId, kvlink_checkpoint_id)` handle.
     pub fn publish_synthetic_checkpoint(

@@ -1428,6 +1428,288 @@ fn no_page_is_lost_whatever_happens_to_stored_files() {
 /// How many walks: few in the suite, more by hand.
 const PAGE_WALKS: u64 = 60;
 
+/// A worker that stores files and joins them, one after the other, without a card. States lie over the pages
+/// from the top down, requests take them from the bottom up, as on a card.
+struct Shelf<'a> {
+    worker: Worker<'a>,
+    commands: mpsc::Sender<KvControlCommand>,
+    running: Option<(ScheduledPlan, u64)>,
+    sequence: u64,
+}
+
+const STATE_PAGES: u32 = 6;
+
+impl<'a> Shelf<'a> {
+    fn limits(fixture: &mut Fixture, pages: u32, states: u32) {
+        fixture.config.limits.max_sequence_tokens = 64 * 1024;
+        fixture.config.limits.pages = pages;
+        fixture.config.limits.snapshots = states;
+    }
+
+    fn new(fixture: &'a Fixture) -> Self {
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let limits = fixture.config.limits;
+        let states: Vec<_> = (0..limits.snapshots)
+            .map(|id| limits.pages - STATE_PAGES * (id + 1)..limits.pages - STATE_PAGES * id)
+            .collect();
+        worker.scheduler.share_snapshot_pages(&states).unwrap();
+        let (commands, inbox) = mpsc::channel();
+        worker.kvlink.receiver = Some(inbox);
+        Self { worker, commands, running: None, sequence: 0 }
+    }
+
+    /// One step of the worker. False if there is nothing to do.
+    fn step(&mut self) -> bool {
+        let worker = &mut self.worker;
+        if let Some((plan, fence)) = self.running.take() {
+            let mut frame = completion(worker, &plan, fence, None);
+            for lane in &plan.lanes {
+                let live = worker.scheduler.request(lane.request);
+                let generates = matches!(plan.kind, GraphKind::Decode | GraphKind::Resume)
+                    || (matches!(plan.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                        && live.is_ok_and(|live| {
+                            lane.start_position + lane.tokens as u64 == live.prompt_tokens as u64
+                        }));
+                if generates {
+                    let record = &mut frame.records[lane.request.slot as usize];
+                    record.generated_tokens += 1;
+                    record.token_id = 1;
+                }
+            }
+            worker.complete(plan.kind, frame).unwrap();
+            worker.publish().unwrap();
+            return true;
+        }
+        worker.drain_kv_commands().unwrap();
+        let _ = worker.drain_and_reap().unwrap();
+        worker.admit_waiting::<RankExecutor>(None).unwrap();
+        let Some(plan) = worker.plan().unwrap().0 else { return false };
+        self.sequence += 1;
+        worker.reserve_and_pack(&plan, Fence(self.sequence)).unwrap();
+        self.running = Some((plan, self.sequence));
+        true
+    }
+
+    fn begin_to_store(
+        &mut self,
+        name: &str,
+        front: &[u32],
+        body: &[u32],
+    ) -> oneshot::Receiver<Result<crate::kvlink::KvExtractResponse>> {
+        let tokens: Vec<u32> = front.iter().chain(body).copied().chain([0]).collect();
+        let data = PromptData {
+            positions: (0..tokens.len()).map(|n| [n as i64; 3]).collect(),
+            vision_token_indices: vec![-1; tokens.len()],
+            ..Default::default()
+        };
+        let end = tokens.len() - 1;
+        let mut prompt = Fixture::prompt_for(tokens, 1, data);
+        prompt.message_boundaries = [front.len(), end].into_iter().filter(|&n| n > 0).collect();
+        prompt.force_boundary_snapshots = true;
+        prompt.skip_host_prefix_offload = true;
+        prompt.ignore_eos = true;
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(KvControlCommand::Extract {
+                brick_id: name.into(),
+                primer_len: front.len(),
+                body_tokens: body.to_vec(),
+                immutable: false,
+                prompt,
+                started: std::time::Instant::now(),
+                reply,
+            })
+            .unwrap();
+        answer
+    }
+
+    fn store(&mut self, name: &str, front: &[u32], body: &[u32]) -> Result<crate::kvlink::KvExtractResponse> {
+        let mut answer = self.begin_to_store(name, front, body);
+        while self.step() {}
+        self.held_once();
+        answer.try_recv().unwrap()
+    }
+
+    fn join(&mut self, files: &[&str], manifest: bool) -> Result<crate::kvlink::KvMountResponse> {
+        let (reply, mut answer) = oneshot::channel();
+        self.commands
+            .send(KvControlCommand::Mount {
+                request: serde_json::from_value(serde_json::json!({ "brick_ids": files })).unwrap(),
+                core_parameters: Default::default(),
+                ephemeral: !manifest,
+                cache_manifest: manifest,
+                started: std::time::Instant::now(),
+                reply,
+            })
+            .unwrap();
+        self.worker.drain_kv_commands().unwrap();
+        self.held_once();
+        answer.try_recv().unwrap()
+    }
+
+    fn take_away(&mut self, files: &[&str]) {
+        let (reply, _) = oneshot::channel();
+        self.commands
+            .send(KvControlCommand::Evict {
+                request: serde_json::from_value(serde_json::json!({ "brick_ids": files })).unwrap(),
+                reply,
+            })
+            .unwrap();
+        self.worker.drain_kv_commands().unwrap();
+        self.held_once();
+    }
+
+    fn held_once(&self) {
+        self.worker.scheduler.assert_every_page_is_held_once(&[]);
+    }
+
+    fn free(&self) -> usize {
+        self.worker.scheduler.free_page_count()
+    }
+
+    /// Free pages and those the server frees by itself.
+    fn obtainable(&self) -> usize {
+        self.free() + self.worker.scheduler.evictable_page_count()
+    }
+
+    fn pages_of(&self, file: &str) -> Vec<crate::cache::PageId> {
+        self.worker.kvlink.bricks.get(file).unwrap().page_ids.clone()
+    }
+}
+
+/// `pages` pages of text that no other `text` begins with.
+fn text_of(text: u32, pages: usize) -> Vec<u32> {
+    (0..64 * pages as u32).map(|n| if n < 8 { (text >> (2 * n)) % 4 } else { (n * 7 + text) % 5 }).collect()
+}
+
+#[test]
+fn a_stored_file_holds_its_own_pages_and_not_those_of_the_text_in_front_of_it() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    let all = shelf.free();
+    let mut own = 0;
+    for file in 0..12 {
+        // Each stands behind a text of its own of 40 pages: 12 fronts are more than the card has.
+        let stored = shelf.store(&format!("file{file}"), &text_of(file, 40), &text_of(100 + file, 2)).unwrap();
+        assert_eq!((stored.n_pages, stored.orig_pos_offset), (2, 40 * 64));
+        own += 2 + STATE_PAGES as usize;
+        assert_eq!(shelf.obtainable(), all - own, "after file {file}");
+    }
+    assert_eq!(shelf.worker.held_front_pages(), 0);
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    assert_eq!(shelf.free(), all - own);
+    // Its state and its pages are still there: it can be joined, alone and with others.
+    for files in [&["file3"][..], &["file0", "file7", "file11"]] {
+        let view = shelf.join(files, false).unwrap();
+        assert_eq!(view.total_tokens, 128 * files.len() as u64);
+        shelf.commands.send(KvControlCommand::ReleaseView { checkpoint_handle: view.checkpoint_id }).unwrap();
+        shelf.worker.drain_kv_commands().unwrap();
+    }
+    let names: Vec<_> = (0..12).map(|file| format!("file{file}")).collect();
+    shelf.take_away(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(shelf.free(), all);
+}
+
+#[test]
+fn the_next_file_of_a_chain_starts_from_the_cached_front_until_room_is_needed() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 60);
+    let mut shelf = Shelf::new(&fixture);
+    let read = |shelf: &Shelf<'_>| {
+        let text = shelf.worker.metrics.render();
+        ["cache", "read"].map(|source| {
+            let name = format!("\nflare_kvlink_front_tokens_total{{source=\"{source}\"}} ");
+            text.split_once(&name).unwrap().1.lines().next().unwrap().parse::<usize>().unwrap() / 64
+        })
+    };
+    let mut chain = text_of(0, 30);
+    shelf.store("start", &[], &chain).unwrap();
+    for file in 1..6 {
+        let body = text_of(file, 3);
+        shelf.store(&format!("chain{file}"), &chain, &body).unwrap();
+        chain.extend(body);
+    }
+    // 30, 33, 36, 39, 42 pages in front, none of them read again.
+    assert_eq!(read(&shelf), [180, 0]);
+    // Others need the room. The chain that is in use keeps its front, older texts go first.
+    for file in 0..20 {
+        shelf.store(&format!("other{file}"), &text_of(200 + file, 60), &text_of(300 + file, 1)).unwrap();
+        let body = text_of(50 + file, 1);
+        let [_, before] = read(&shelf);
+        shelf.store(&format!("more{file}"), &chain, &body).unwrap();
+        assert_eq!(read(&shelf)[1], before, "file {file}");
+        chain.extend(body);
+        shelf.take_away(&[&format!("other{file}")]);
+    }
+    // Thrown out, it is read again, and the count says so.
+    let [_, before] = read(&shelf);
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    shelf.store("last", &chain, &text_of(99, 1)).unwrap();
+    assert_eq!(read(&shelf)[1], before + chain.len() / 64 - 30, "the first file has no front and stays");
+}
+
+#[test]
+fn on_a_card_without_another_place_a_file_goes_on_with_the_state_it_has() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 300, 30);
+    let mut shelf = Shelf::new(&fixture);
+    let all = shelf.free();
+    // Everything but the pages for the text, one place, and one for the state behind its closing token is taken.
+    let (front, body) = (text_of(1, 20), text_of(2, 2));
+    let (_, places) = shelf.worker.scheduler.allocate_kvlink_storage(0, 29).unwrap();
+    let rest = shelf.free() - 23 - STATE_PAGES as usize;
+    let (pages, _) = shelf.worker.scheduler.allocate_kvlink_storage(rest, 0).unwrap();
+    let mut answer = shelf.begin_to_store("file", &front, &body);
+    while shelf.step() {}
+    answer.try_recv().unwrap().unwrap();
+    assert_eq!(shelf.worker.held_front_pages(), 0);
+    shelf.worker.scheduler.release_kvlink_storage(pages, places);
+    shelf.held_once();
+    assert_eq!(shelf.obtainable(), all - 2 - STATE_PAGES as usize);
+    shelf.join(&["file"], false).unwrap();
+}
+
+#[test]
+fn an_answer_goes_on_while_the_front_of_its_files_is_thrown_out() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    let front = text_of(1, 30);
+    // Two files behind the same front.
+    shelf.store("a", &front, &text_of(2, 2)).unwrap();
+    shelf.store("b", &front, &text_of(3, 2)).unwrap();
+    let view = shelf.join(&["a", "b"], true).unwrap();
+    let (mut incoming, mut generation) = fixture.incoming(text_of(4, 1), 60);
+    incoming.prompt.kvlink_checkpoint_id = Some(view.checkpoint_id.clone());
+    incoming.prompt.kvlink_tail_only = true;
+    incoming.prompt.kvlink_tail_cache = true;
+    incoming.prompt.kvlink_agent_id = Some("agent".into());
+    shelf.worker.pending.push_back(incoming);
+    let joined = shelf.worker.scheduler.lookup_synthetic_checkpoint(&view.checkpoint_id).unwrap().unwrap();
+    let read = joined.pages;
+    assert_eq!(read.len(), 4);
+    for _ in 0..20 {
+        assert!(shelf.step());
+    }
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    shelf.take_away(&["a"]); // the answer still reads it
+    // Others take every page they can get. None of those that the answer reads is among them.
+    let free = shelf.obtainable();
+    let (taken, _) = shelf.worker.scheduler.allocate_kvlink_storage(free, 0).unwrap();
+    assert!(taken.iter().all(|page| !read.contains(page)));
+    assert!(taken.len() > 300);
+    shelf.worker.scheduler.release_kvlink_storage(taken, vec![]);
+    let mut events = Vec::new();
+    while shelf.step() {
+        while let Ok(event) = generation.events.try_recv() {
+            events.push(event);
+        }
+    }
+    assert!(matches!(events.last(), Some(GenerationEvent::Finished { .. })), "{} events", events.len());
+}
+
 #[test]
 fn a_file_without_room_waits_while_others_run_and_is_refused_when_nobody_does() {
     let fixture = Fixture::new();

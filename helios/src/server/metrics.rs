@@ -340,6 +340,10 @@ pub(super) struct Metrics {
     request_and_reserved_pages: AtomicU64,
     /// Written and read as a whole, so that the holders always add up to all pages.
     page_holders: std::sync::Mutex<(crate::scheduler::PageHolders, usize)>,
+    /// Pages that stored files hold beyond their own.
+    pub(super) held_front_pages: AtomicU64,
+    /// Tokens in front of stored files: found in the cache, and read (again) because they were not there.
+    front_tokens: [AtomicU64; 2],
     /// Somebody asked for the metrics: the worker counts the evictable pages again.
     evictable_wanted: AtomicBool,
     pub pending: AtomicU64,
@@ -891,6 +895,13 @@ impl Metrics {
         *known = (holders, evictable.unwrap_or(known.1));
     }
 
+    /// A file was stored behind `front` tokens, `reused` tokens of its whole text came from the cache.
+    pub fn front_read(&self, reused: u64, front: u64) {
+        let cached = reused.min(front);
+        self.front_tokens[0].fetch_add(cached, Ordering::Relaxed);
+        self.front_tokens[1].fetch_add(front - cached, Ordering::Relaxed);
+    }
+
     pub fn take_evictable_wanted(&self) -> bool {
         self.evictable_wanted.swap(false, Ordering::Relaxed)
     }
@@ -912,6 +923,18 @@ impl Metrics {
             "Free KV pages and those the server frees by itself when it needs them: text and states of everything cached that nobody holds. Under load the second part is as of the scrape before.",
             holders.free + evictable,
         );
+        metric(
+            &mut text,
+            "kvlink_held_front_pages",
+            "gauge",
+            "KV pages that stay taken only because stored files hold the text in front of them. 0, except where the card was too full to separate them.",
+            self.held_front_pages.load(Ordering::Relaxed),
+        );
+        let _ = writeln!(text, "# HELP flare_kvlink_front_tokens_total Tokens in front of stored files (/v1/kv/extract), by where they came from: the cache, or read for this file.");
+        let _ = writeln!(text, "# TYPE flare_kvlink_front_tokens_total counter");
+        for (source, tokens) in ["cache", "read"].iter().zip(&self.front_tokens) {
+            let _ = writeln!(text, "flare_kvlink_front_tokens_total{{source=\"{source}\"}} {}", tokens.load(Ordering::Relaxed));
+        }
         use crate::offload::KvCompression;
         if let Some(build) = self.build.get() {
             let labels: Vec<_> = build

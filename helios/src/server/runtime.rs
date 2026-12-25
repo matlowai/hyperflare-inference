@@ -3185,6 +3185,7 @@ impl<'a> Worker<'a> {
             self.scheduler.evictable_page_count()
         });
         self.metrics.pages(self.scheduler.page_holders(bricks), evictable);
+        self.metrics.held_front_pages.store(self.held_front_pages() as u64, Ordering::Relaxed);
         let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
         self.metrics.scheduler(stats);
         self.metrics.pending.store(pending as u64, Ordering::Relaxed);
@@ -6682,6 +6683,7 @@ impl<'a> Worker<'a> {
                         (None, None)
                     };
                     if let Some(extract) = pending_extract {
+                        let extract_reused = self.scheduler.request(handle)?.reused_prompt_tokens();
                         let reply = extract.reply;
                         let result = if let Some(error) = extract_error {
                             Err(error)
@@ -6698,9 +6700,12 @@ impl<'a> Worker<'a> {
                             )
                         };
                         self.scheduler.finish(handle)?;
-                        if let Ok(stored) = &result {
+                        let result = result.and_then(|stored| {
                             self.drop_extract_sentinel(&stored.brick_id);
-                        }
+                            self.hold_only_own_pages(&stored.brick_id)?;
+                            self.metrics.front_read(extract_reused, stored.orig_pos_offset);
+                            Ok(stored)
+                        });
                         let _ = reply.send(result);
                     } else {
                         self.scheduler.finish(handle)?;

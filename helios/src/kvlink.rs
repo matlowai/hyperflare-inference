@@ -3592,6 +3592,9 @@ pub struct BrickRecord {
     pub state: BrickState,
     pub checkpoint_id: Option<CheckpointId>,
     pub checkpoint_handle: Option<String>,
+    /// The state behind the front and this text, which this brick was made from. It is ordinary cache:
+    /// the next file of the same chain starts from it, and it leaves when its pages are needed.
+    pub front_checkpoint: Option<CheckpointId>,
     /// Starting token position at which this brick was originally prefilled (e.g. primer length).
     pub orig_pos_offset: u64,
     pub n_tokens: u64,
@@ -3660,6 +3663,7 @@ impl BrickRecord {
             state: BrickState::Present(state_slot_id),
             checkpoint_id,
             checkpoint_handle,
+            front_checkpoint: None,
             orig_pos_offset,
             n_tokens,
             vram_bytes: 0,
@@ -5457,6 +5461,29 @@ impl KvLinkGpuComposer {
             }
         }
         Ok(())
+    }
+
+    /// Copies one state as it is, on the card, and waits until it is there.
+    ///
+    /// # Safety
+    /// Both slots must be valid live `STATE_ROWS` allocations in `geometry`.
+    pub unsafe fn copy_state_dtod(
+        &mut self,
+        geometry: &CacheGeometry,
+        src: StateSlotId,
+        dst: StateSlotId,
+    ) -> Result<()> {
+        let unit = geometry.row.unit_bytes;
+        let bytes = usize::try_from(unit).map_err(|_| "state row exceeds host address space")?;
+        let address = |slot: StateSlotId| {
+            geometry.row.address.checked_add(u64::from(slot.0) * unit).ok_or("state row address overflow")
+        };
+        let loaded = self.ensure_loaded()?;
+        unsafe {
+            loaded.stream.copy_dtod_async(address(dst)?, address(src)?, bytes)?;
+        }
+        loaded.stream.record(&loaded.sync_event)?;
+        loaded.sync_event.synchronize()
     }
 
     /// Dispatches `kvb2_shift_main_k_fp8_inplace` on the composer's normal-priority stream.
