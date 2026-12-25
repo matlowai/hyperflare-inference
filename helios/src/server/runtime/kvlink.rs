@@ -1956,7 +1956,9 @@ impl<'a> Worker<'a> {
             };
 
             if target == crate::kvlink::BrickTier::Ram {
-                let mem_avail = crate::kvlink::read_proc_mem_available_bytes()?;
+                // As `MemAvailable`, but not more than the cgroup limits of this process leave.
+                let mem_avail = crate::kvlink::read_ram_offload_room_bytes()?
+                    .saturating_add(crate::kvlink::MIN_RAM_AVAILABLE_BYTES);
                 let mut freed_ram_bytes = 0u64;
                 if mem_avail.saturating_sub(est_bytes) < crate::kvlink::MIN_RAM_AVAILABLE_BYTES {
                     let shortfall = crate::kvlink::MIN_RAM_AVAILABLE_BYTES
@@ -2260,7 +2262,8 @@ impl<'a> Worker<'a> {
         request: crate::kvlink::KvRegisterKvb3Request,
         core_parameters: crate::model::CoreParameters,
     ) -> Result<crate::kvlink::KvRegisterKvb3Response> {
-        let mem_avail = crate::kvlink::read_proc_mem_available_bytes()?;
+        let mem_avail = crate::kvlink::read_ram_offload_room_bytes()?
+            .saturating_add(crate::kvlink::MIN_RAM_AVAILABLE_BYTES);
         let (resp, replaced_vram) = crate::kvlink::register_kvb3_into_registry(
             &mut self.kvlink.bricks,
             &mut self.kvlink.ram_gdsf_clock,

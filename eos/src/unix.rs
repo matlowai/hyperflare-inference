@@ -1275,6 +1275,37 @@ pub fn clamp_cgroup_memory(available: u64, total: u64) -> (u64, u64) {
     (available.min(total), total)
 }
 
+/// Bytes this process may still take: `available` clamped to every cgroup limit above it, the
+/// cgroup v2 soft limit `memory.high` included. Beyond that one nothing is killed, but the kernel
+/// slows every thread down so far that the process seems to hang.
+pub fn memory_room_bytes(available: u64, total: u64) -> u64 {
+    let (room, total) = clamp_cgroup_memory(available, total);
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cgroup_text) = std::fs::read_to_string("/proc/self/cgroup")
+            && let Some(relative) = parse_cgroup_v2_path(&cgroup_text)
+        {
+            return soft_limit_room_at(room, total, relative, Path::new("/sys/fs/cgroup"));
+        }
+    }
+    room.min(total)
+}
+
+#[cfg(target_os = "linux")]
+fn soft_limit_room_at(room: u64, total: u64, relative: &str, cgroup_root: &Path) -> u64 {
+    clamp_cgroup_hierarchy_memory(
+        room,
+        total,
+        cgroup_root,
+        relative,
+        "memory.high",
+        "memory.current",
+        "memory.stat",
+        "inactive_file",
+    )
+    .0
+}
+
 /// Total physical host memory in bytes, clamped to active Linux cgroup memory limits when smaller.
 pub fn total_host_memory() -> Option<u64> {
     // SAFETY: `sysconf` is thread-safe and reads OS configuration constants.

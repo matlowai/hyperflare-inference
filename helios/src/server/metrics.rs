@@ -1769,6 +1769,15 @@ impl Metrics {
         ] {
             metric(&mut text, name, "gauge", help, value);
         }
+        if let Ok(room) = crate::kvlink::read_ram_offload_room_bytes() {
+            metric(
+                &mut text,
+                "kvlink_ram_room_bytes",
+                "gauge",
+                "Host memory that offloaded KVLink bricks may still take, below the host's floor and this process's cgroup limits.",
+                room,
+            );
+        }
         // Load once so request_kv_pages, request_kv_tokens, reserved_kv_pages,
         // and kv_cache_usage_ratio agree atomically within one scrape.
         let (request_kv_pages, reserved_kv_pages) = self.load_request_and_reserved_pages();

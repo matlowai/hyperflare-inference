@@ -3051,6 +3051,26 @@ pub fn read_proc_mem_available_bytes() -> Result<u64> {
         .ok_or_else(|| "MemAvailable not found in /proc/meminfo".into())
 }
 
+/// Kept free under a cgroup memory limit when bricks move to host RAM: room for the engine's own work.
+pub const CGROUP_SPARE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Bytes that offloaded bricks may still take: what is left above the host's safety floor and,
+/// if this process has cgroup limits, below the nearest of them.
+pub fn ram_offload_room_bytes(mem_available_bytes: u64, cgroup_room_bytes: u64) -> u64 {
+    mem_available_bytes
+        .saturating_sub(MIN_RAM_AVAILABLE_BYTES)
+        .min(cgroup_room_bytes.saturating_sub(CGROUP_SPARE_BYTES))
+}
+
+/// [`ram_offload_room_bytes`] at this moment.
+pub fn read_ram_offload_room_bytes() -> Result<u64> {
+    let available = read_proc_mem_available_bytes()?;
+    Ok(ram_offload_room_bytes(
+        available,
+        flare_eos::memory_room_bytes(available, u64::MAX),
+    ))
+}
+
 /// Enforces the `MemAvailable >= 14 GiB` safety floor before allocating host RAM for offloaded bricks.
 pub fn check_ram_offload_headroom(
     mem_available_bytes: u64,
@@ -7499,6 +7519,16 @@ mod tests {
     use flare_selene::{CacheGeometry, Plane, geometry::CodecField};
 
     use super::*;
+
+    #[test]
+    fn moved_out_bricks_stay_under_the_nearest_limit() {
+        let gib = 1u64 << 30;
+        let room = ram_offload_room_bytes;
+        assert_eq!(room(50 * gib, 50 * gib), 36 * gib); // no limit: the floor of the computer
+        assert_eq!(room(50 * gib, 5 * gib), 3 * gib); // a limit of this process is nearer
+        assert_eq!(room(50 * gib, gib), 0);
+        assert_eq!(room(10 * gib, 50 * gib), 0);
+    }
 
     #[test]
     fn embedded_sm120_cubin_contains_all_8_kernels() {
