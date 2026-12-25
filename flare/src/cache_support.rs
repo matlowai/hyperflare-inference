@@ -77,6 +77,11 @@ pub fn default_audio_voices_root(home: &Path) -> PathBuf {
     home.join(".cache/flare/voices")
 }
 
+/// Directory for KVLink bricks when `--kvlink-nvme-offload-dir` is given without one.
+pub fn default_kvlink_offload_root(home: &Path) -> PathBuf {
+    home.join(".cache/flare/kvlink-bricks")
+}
+
 fn cache_key(input: &str) -> Result<String, Failure> {
     flare_helios::core::cache::model_key(input).map_err(|error| error.to_string().into())
 }

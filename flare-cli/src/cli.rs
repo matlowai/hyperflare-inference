@@ -25,6 +25,10 @@ use flare_helios::{
 pub const ROCE_SWITCH_ONLY: &str = "--roce-switch-only";
 
 fn parse_kvlink_nvme_offload_dir(raw: &str) -> std::result::Result<PathBuf, String> {
+    // The configuration step fills in the home folder; empty stands for the default folder in it.
+    if raw.is_empty() || raw.starts_with("~/") {
+        return Ok(raw.into());
+    }
     flare_helios::kvlink::validate_nvme_offload_dir(raw).map_err(|e| e.to_string())
 }
 
@@ -1484,9 +1488,10 @@ pub struct ServingOptions {
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Prefix cache options")]
     pub kvlink_ram_reserve: Option<u64>,
 
-    /// Opt-in directory under `/mnt/weights` for immutable KVLink `.kvb2` NVMe brick offload
-    /// (disabled by default to guarantee 0 B/day consumer SSD wear).
-    #[arg(long, value_name = "DIR", value_parser = parse_kvlink_nvme_offload_dir, help_heading = "Prefix cache options")]
+    /// Opt-in directory for immutable KVLink `.kvb2` NVMe brick offload; without DIR
+    /// ~/.cache/flare/kvlink-bricks. Requests may name folders below it and no others
+    /// [default: disabled, so that bricks never wear the SSD].
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = "", value_parser = parse_kvlink_nvme_offload_dir, help_heading = "Prefix cache options")]
     pub kvlink_nvme_offload_dir: Option<PathBuf>,
 
     /// Optional PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`)

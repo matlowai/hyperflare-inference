@@ -187,6 +187,16 @@ impl Configuration {
                     serving.prefix_cache_disk = nonempty(self.paths.prefix_cache.as_deref())
                         .map(|path| expand(home, Path::new(path)));
                 }
+                if let Some(dir) = serving.kvlink_nvme_offload_dir.take() {
+                    let dir = if dir.as_os_str().is_empty() {
+                        crate::cache_support::default_kvlink_offload_root(home)
+                    } else {
+                        expand(home, &dir)
+                    };
+                    flare_helios::kvlink::validate_nvme_offload_dir(&dir.to_string_lossy())
+                        .map_err(|error| format!("--kvlink-nvme-offload-dir: {error}"))?;
+                    serving.kvlink_nvme_offload_dir = Some(dir);
+                }
                 if serving.prefix_cache_pool.is_none() {
                     if let Some(pool) = self.prefix_cache_pool(home)? {
                         serving.prefix_cache_pool = Some(pool.address);
@@ -640,6 +650,24 @@ namespace = "publisher"
         let options = run.load_options();
         assert_eq!(options.max_concurrency, Some(4));
         assert_eq!(options.memory_limit, Some(MemoryLimit::Reserve(2 << 30)));
+    }
+
+    #[test]
+    fn kvlink_bricks_go_to_disk_only_on_request_and_by_default_into_the_cache_folder() {
+        let dir = |options: &[&str]| {
+            let mut arguments = vec!["flare", "run", "model"];
+            arguments.extend(options);
+            let (_, run) = configured("", &arguments, &["org/model"]);
+            run.kvlink_nvme_offload_dir.clone()
+        };
+        let home = Path::new("/home/test");
+        assert_eq!(dir(&[]), None);
+        assert_eq!(
+            dir(&["--kvlink-nvme-offload-dir"]),
+            Some(home.join(".cache/flare/kvlink-bricks"))
+        );
+        assert_eq!(dir(&["--kvlink-nvme-offload-dir", "~/bricks"]), Some(home.join("bricks")));
+        assert_eq!(dir(&["--kvlink-nvme-offload-dir=/srv/bricks"]), Some("/srv/bricks".into()));
     }
 
     #[test]

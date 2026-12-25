@@ -565,19 +565,22 @@ fn kvlink_nvme_offload_dir_cli_validation() {
     let core = temp.path().join("missing.safetensors");
     let core_arg = core.to_str().unwrap();
 
-    // Valid `/mnt/weights/...` path passes CLI parsing and reaches core loading.
-    let ok = flare(&[
-        "run",
-        core_arg,
-        "--kvlink-nvme-offload-dir",
-        "/mnt/weights/ai/kvlink/bricks",
-    ]);
-    assert!(!ok.status.success());
-    let ok_err = String::from_utf8_lossy(&ok.stderr);
-    assert!(ok_err.contains("cannot access core"), "{ok_err}");
+    // Any folder of the person, or none for the default one, passes CLI parsing and reaches core loading.
+    let folder = temp.path().join("bricks");
+    for options in [
+        vec!["--kvlink-nvme-offload-dir", folder.to_str().unwrap()],
+        vec!["--kvlink-nvme-offload-dir"],
+    ] {
+        let mut arguments = vec!["run", core_arg];
+        arguments.extend(options);
+        let ok = flare(&arguments);
+        assert!(!ok.status.success());
+        let ok_err = String::from_utf8_lossy(&ok.stderr);
+        assert!(ok_err.contains("cannot access core"), "{ok_err}");
+    }
 
-    // Disallowed roots (`/mnt/work`, `/mnt/vault`, root `/mnt/weights`) are rejected at CLI parse time.
-    for bad in ["/mnt/work/AI/kvlink", "/mnt/vault/bricks", "/mnt/weights"] {
+    // A whole file system, a relative path and `..` are rejected at CLI parse time.
+    for bad in ["/", "bricks", "/srv/bricks/../../etc"] {
         let out = flare(&["run", core_arg, "--kvlink-nvme-offload-dir", bad]);
         assert!(!out.status.success(), "expected CLI rejection for {bad}");
         let err = String::from_utf8_lossy(&out.stderr);

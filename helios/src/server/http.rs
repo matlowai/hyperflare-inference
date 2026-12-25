@@ -1520,7 +1520,8 @@ pub(super) async fn kv_hotswap(
 }
 
 /// `POST /v1/kv/offload`: Offloads VRAM-resident bricks to host RAM (above the reserve
-/// of this computer) or immutable atomic `.kvb2` files on `/mnt/weights` (rolling 24h TBW guard).
+/// of this computer) or immutable atomic `.kvb2` files below the
+/// folder of `--kvlink-nvme-offload-dir` (rolling 24h TBW guard).
 pub(super) async fn kv_offload(
     State(state): State<Arc<HttpState>>,
     request: axum::extract::Request,

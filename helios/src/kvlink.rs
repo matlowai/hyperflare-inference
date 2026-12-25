@@ -105,8 +105,6 @@ const EM_CUDA: u16 = 190;
 pub const KVB2_OFFLOAD_MAGIC: &[u8; 8] = b"KVB2OFFL";
 /// Binary container format version for `.kvb2` offloaded brick files.
 pub const KVB2_OFFLOAD_VERSION: u32 = 1;
-/// Default NVMe directory for immutable offloaded `.kvb2` bricks (strictly under `/mnt/weights`).
-pub const DEFAULT_NVME_OFFLOAD_DIR: &str = "/mnt/weights/ai/kvlink/offload_bricks";
 /// Default rolling 24h SSD write cap (`20 GiB`) when Selene disk cache cap is not configured.
 pub const DEFAULT_NVME_TBW_24H_CAP_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 /// The host memory that brick offloads leave free unless `--kvlink-ram-reserve` says otherwise: this
@@ -3206,8 +3204,8 @@ pub fn make_ram_room(
     Ok(())
 }
 
-/// Validates that an NVMe offload directory is an absolute path strictly under `/mnt/weights`
-/// (rejecting `/mnt/work`, `/mnt/vault`, relative paths, or `..` traversal).
+/// Validates the form of an NVMe offload directory: an absolute path without `..` that names a folder,
+/// not a whole file system. Which folders a request may name is up to [`nvme_offload_dir_for_request`].
 pub fn validate_nvme_offload_dir(dir: &str) -> Result<PathBuf> {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
@@ -3220,7 +3218,7 @@ pub fn validate_nvme_offload_dir(dir: &str) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Error::admission(
             AdmissionError::Invalid,
-            format!("nvme_dir {trimmed:?} must be an absolute path under /mnt/weights"),
+            format!("nvme_dir {trimmed:?} must be an absolute path"),
         ));
     }
     let mut normalized = PathBuf::new();
@@ -3236,15 +3234,65 @@ pub fn validate_nvme_offload_dir(dir: &str) -> Result<PathBuf> {
             other => normalized.push(other.as_os_str()),
         }
     }
-    if !normalized.starts_with("/mnt/weights") || normalized == Path::new("/mnt/weights") {
+    if normalized.file_name().is_none() {
         return Err(Error::admission(
             AdmissionError::Invalid,
-            format!(
-                "nvme_dir {trimmed:?} must reside strictly inside a subdirectory of /mnt/weights (never /mnt/work or /mnt/vault)"
-            ),
+            format!("nvme_dir {trimmed:?} must name a folder"),
         ));
     }
     Ok(normalized)
+}
+
+/// The folder for an offload request: `base`, which only the start option sets, or a folder below it
+/// that the request names. Whoever can send a request must not be able to write anywhere else.
+pub fn nvme_offload_dir_for_request(base: &Path, requested: Option<&str>) -> Result<PathBuf> {
+    let Some(requested) = requested else {
+        return Ok(base.to_path_buf());
+    };
+    let dir = validate_nvme_offload_dir(requested)?;
+    if !dir.starts_with(base) {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!(
+                "nvme_dir {requested:?} must be {} or a folder below it (--kvlink-nvme-offload-dir)",
+                base.display()
+            ),
+        ));
+    }
+    Ok(dir)
+}
+
+/// Creates `dir`, which is `base` or below it, and returns its real path. `base` itself may be a
+/// symbolic link, because the person named it; one below it could lead out, so it is refused.
+pub fn create_nvme_offload_dir(base: &Path, dir: &Path) -> Result<PathBuf> {
+    let failed =
+        |path: &Path, e| format!("failed to create nvme offload directory {}: {e}", path.display());
+    std::fs::create_dir_all(base).map_err(|e| failed(base, e))?;
+    let mut real = std::fs::canonicalize(base).map_err(|e| failed(base, e))?;
+    let below = dir.strip_prefix(base).map_err(|_| {
+        format!("nvme offload directory {} is not below {}", dir.display(), base.display())
+    })?;
+    for part in below {
+        real.push(part);
+        match std::fs::create_dir(&real) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let kind = std::fs::symlink_metadata(&real).map_err(|e| failed(&real, e))?;
+                if !kind.is_dir() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "nvme_dir: {} is a link or a file; only real folders below {} are used",
+                            real.display(),
+                            base.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) => return Err(failed(&real, e).into()),
+        }
+    }
+    Ok(real)
 }
 
 /// Generates a collision-free, path-safe filename `<sanitized>_<hash8>.kvb2` for `brick_id`.
@@ -3318,7 +3366,9 @@ pub fn write_kvb2_offload_atomic(
     let tmp_path = dir.join(format!("{filename}.tmp.{}.{seq}", std::process::id()));
     {
         use std::io::Write as _;
-        let mut file = std::fs::File::create(&tmp_path)
+        // A left-over of this name is removed and never written through: it could be a link.
+        let _ = std::fs::remove_file(&tmp_path);
+        let mut file = std::fs::File::create_new(&tmp_path)
             .map_err(|e| format!("failed to create tmp offload file {}: {e}", tmp_path.display()))?;
         file.write_all(&encoded)
             .map_err(|e| format!("failed to write tmp offload file {}: {e}", tmp_path.display()))?;
@@ -7780,6 +7830,60 @@ mod tests {
         // 32 GB with half of it free: a stored file finds room. With 14 GiB for everybody it found 1.
         let reserve = default_ram_reserve_bytes(Some(32_700_000 * 1024));
         assert_eq!(ram_offload_room_bytes(15 * gib, u64::MAX, reserve), 10 * gib);
+    }
+
+    #[test]
+    fn a_request_names_only_folders_below_the_base() {
+        let base = Path::new("/home/test/.cache/flare/kvlink-bricks");
+        let dir = |requested| nvme_offload_dir_for_request(base, requested);
+        assert_eq!(dir(None).unwrap(), base);
+        assert_eq!(dir(Some("/home/test/.cache/flare/kvlink-bricks/")).unwrap(), base);
+        assert_eq!(
+            dir(Some("/home/test/.cache/flare/kvlink-bricks/./project")).unwrap(),
+            base.join("project")
+        );
+        for outside in [
+            "",
+            "/",
+            "project",
+            "/home/test/.cache/flare",
+            "/home/test/.cache/flare/kvlink-bricks2",
+            "/home/test/.cache/flare/kvlink-bricks/../../../.ssh",
+            "/etc",
+        ] {
+            let error = dir(Some(outside)).unwrap_err();
+            assert!(matches!(error, Error::Admission(AdmissionError::Invalid(_))), "{outside}");
+        }
+        // The option itself takes any folder of the person, but not a whole file system.
+        assert!(validate_nvme_offload_dir("/srv/bricks").is_ok());
+        assert!(validate_nvme_offload_dir("/").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_link_below_the_base_leads_out_of_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (base, outside) = (temp.path().join("base"), temp.path().join("outside"));
+        let real = create_nvme_offload_dir(&base, &base.join("a/b")).unwrap();
+        assert_eq!(real, std::fs::canonicalize(&base).unwrap().join("a/b"));
+        assert!(real.is_dir());
+        create_nvme_offload_dir(&base, &base.join("a/b")).unwrap(); // again
+
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("out")).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("nowhere"), base.join("a/dangling")).unwrap();
+        for dir in ["out", "out/new", "a/dangling", "a/dangling/new"] {
+            let error = create_nvme_offload_dir(&base, &base.join(dir)).unwrap_err();
+            assert!(matches!(error, Error::Admission(AdmissionError::Invalid(_))), "{dir}");
+        }
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(!temp.path().join("nowhere").exists());
+
+        // The person may move the base to another disk and leave a link in its place.
+        let linked = temp.path().join("linked");
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+        let moved = create_nvme_offload_dir(&linked, &linked.join("project")).unwrap();
+        assert_eq!(moved, std::fs::canonicalize(&outside).unwrap().join("project"));
     }
 
     #[test]

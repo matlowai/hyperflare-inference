@@ -195,6 +195,7 @@ pub struct ServerConfig {
     /// Host memory that KVLink bricks moved to RAM leave free (`None` = the share that fits the computer).
     pub kvlink_ram_reserve_bytes: Option<u64>,
     /// Opt-in NVMe offload directory for KVLink immutable `.kvb2` bricks (default `None` = SSD OFF).
+    /// Requests may name folders below it and no others.
     pub kvlink_nvme_offload_dir: Option<std::path::PathBuf>,
     /// Optional post-load in-place VRAM LoRA patcher attached from `NativeModel`.
     #[cfg(feature = "runtime-core")]

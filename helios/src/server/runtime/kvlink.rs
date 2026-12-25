@@ -177,7 +177,7 @@ pub(super) struct KvLinkWorkerState {
     pub geometry: Option<flare_selene::CacheGeometry>,
     pub state_layout: crate::kvlink::StateRowKvLinkLayout,
     pub tbw: crate::kvlink::RollingTbwTracker,
-    /// Opt-in NVMe offload directory under `/mnt/weights` (`None` = SSD OFF by default).
+    /// Opt-in NVMe offload directory (`None` = SSD OFF by default). Requests write in it or below it.
     pub nvme_offload_dir: Option<PathBuf>,
     /// Optional post-load in-place VRAM LoRA patcher (mutated only while GPU worker is idle).
     #[cfg(feature = "runtime-core")]
@@ -199,7 +199,7 @@ pub(super) struct KvLinkWorkerState {
     pub synthetic_params: HashMap<String, [u8; 16]>,
 }
 
-const NVME_DISABLED_ERROR_MSG: &str = "KVLink NVMe offload is disabled by default (0 B/day consumer SSD wear); restart flare with --kvlink-nvme-offload-dir <path under /mnt/weights> to opt in";
+const NVME_DISABLED_ERROR_MSG: &str = "KVLink NVMe offload is disabled by default (0 B/day consumer SSD wear); restart flare with --kvlink-nvme-offload-dir (bricks then go to ~/.cache/flare/kvlink-bricks) or --kvlink-nvme-offload-dir <folder> to opt in";
 
 impl ModelRuntime {
     fn send_kv_command(&self, cmd: KvControlCommand) -> Result<()> {
@@ -640,21 +640,19 @@ impl ModelRuntime {
         }
         let target = crate::kvlink::BrickTier::parse_offload_target(&request.target)?;
         if target == crate::kvlink::BrickTier::Nvme {
-            if self.kvlink_nvme_offload_dir.is_none() {
+            let Some(base) = self.kvlink_nvme_offload_dir.as_deref() else {
                 return Err(Error::admission(
                     AdmissionError::Forbidden,
                     NVME_DISABLED_ERROR_MSG,
                 ));
-            }
+            };
             if !request.immutable {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
                     "nvme offload requires immutable=true to protect SSD TBW",
                 ));
             }
-            if let Some(dir) = request.nvme_dir.as_deref() {
-                crate::kvlink::validate_nvme_offload_dir(dir)?;
-            }
+            crate::kvlink::nvme_offload_dir_for_request(base, request.nvme_dir.as_deref())?;
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_kv_command(KvControlCommand::Offload {
@@ -1902,10 +1900,11 @@ impl<'a> Worker<'a> {
                     "nvme offload requires immutable=true to protect SSD TBW",
                 ));
             }
-            match request.nvme_dir.as_deref() {
-                Some(override_dir) => Some(crate::kvlink::validate_nvme_offload_dir(override_dir)?),
-                None => Some(configured_dir),
-            }
+            let dir = crate::kvlink::nvme_offload_dir_for_request(
+                &configured_dir,
+                request.nvme_dir.as_deref(),
+            )?;
+            Some(crate::kvlink::create_nvme_offload_dir(&configured_dir, &dir)?)
         } else {
             None
         };

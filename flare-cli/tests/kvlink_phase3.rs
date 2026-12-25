@@ -22,8 +22,7 @@ use flare_helios::{
     kvlink::{
         BpeValidPagePadder, BrickRecord, BrickRegistry, BrickState, BrickTier,
         CODEC_ENCODING_BFLOAT16, CODEC_ENCODING_BYTES, CODEC_ENCODING_FLOAT32_MATRIX_128,
-        ComposeMode, DEFAULT_DECAY_BLEND_GAMMA, DEFAULT_NVME_OFFLOAD_DIR,
-        DEFAULT_NVME_TBW_24H_CAP_BYTES, ENCODING_FLARE_KVB2_FP8, ENCODING_LLAMA_CPP_GGML,
+        ComposeMode, DEFAULT_DECAY_BLEND_GAMMA, DEFAULT_NVME_TBW_24H_CAP_BYTES, ENCODING_FLARE_KVB2_FP8, ENCODING_LLAMA_CPP_GGML,
         EphemeralViewTracker, IdxKRange, KVB2_FP8_MROPE_SHIFT_CUBIN, KVB3_ALIGN,
         KvArenaStats, KvBrickInfo, KvBricksInventoryResponse, KvEvictRequest, KvEvictResponse,
         KvExtractRequest, KvOffloadBrickResult, KvOffloadRequest, KvOffloadResponse,
@@ -34,7 +33,7 @@ use flare_helios::{
         compute_token_primer_hash, crc32c, decay_blend_batch_weights, encode_flare_kvb3,
         encode_kvb2_offload_file, encode_kvb3_bytes, evict_bricks_with_disk_policy,
         find_contiguous_idx_k_range, gdsf_priority, hash_identity_tag, hex_digest16,
-        load_offloaded_brick_from_disk, order_sections_idx_k_first,
+        load_offloaded_brick_from_disk, nvme_offload_dir_for_request, order_sections_idx_k_first,
         pad_to_page_alignment_bpe_valid, parse_kvb3_bytes, parse_proc_mem_available_bytes,
         read_kvb2_offload_file, register_kvb3_into_registry, select_gdsf_victims,
         validate_cubin_elf, validate_mount_states, validate_nvme_offload_dir,
@@ -1414,12 +1413,10 @@ fn phase3_tiered_offload_ram_nvme_reload_guards_and_409_conflict() {
     assert_eq!(read_back, orig_payload);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
-    // 3. NVMe path safety gate: strictly `/mnt/weights/...`, NEVER `/mnt/work`, `/mnt/vault`, or `..`.
-    assert!(validate_nvme_offload_dir(DEFAULT_NVME_OFFLOAD_DIR).is_ok());
-    assert!(validate_nvme_offload_dir("/mnt/work/AI/kvlink").is_err());
-    assert!(validate_nvme_offload_dir("/mnt/vault/bricks").is_err());
-    assert!(validate_nvme_offload_dir("/mnt/weights").is_err());
-    assert!(validate_nvme_offload_dir("/mnt/weights/../work/bad").is_err());
+    // 3. NVMe path safety gate: a folder by its absolute path, never a whole file system or `..`.
+    assert!(validate_nvme_offload_dir("/srv/bricks").is_ok());
+    assert!(validate_nvme_offload_dir("/").is_err());
+    assert!(validate_nvme_offload_dir("/srv/bricks/../../etc").is_err());
     assert!(validate_nvme_offload_dir("relative/path").is_err());
 
     // 4. The reserve of host RAM (`507 Insufficient Storage`).
@@ -1704,13 +1701,13 @@ fn phase3b_ssd_off_default_and_nvme_opt_in_contract() {
     assert!(!parsed.nvme_enabled);
     assert!(parsed.nvme_dir.is_none());
 
-    // 4. Opt-in dir validation strictly requires `/mnt/weights/<subdir>`.
+    // 4. A request writes below the folder of the start option and nowhere else.
+    let base = std::path::Path::new("/srv/bricks");
     assert_eq!(
-        validate_nvme_offload_dir("/mnt/weights/ai/kvlink/optane").unwrap(),
-        std::path::PathBuf::from("/mnt/weights/ai/kvlink/optane")
+        nvme_offload_dir_for_request(base, Some("/srv/bricks/optane")).unwrap(),
+        std::path::PathBuf::from("/srv/bricks/optane")
     );
-    assert!(validate_nvme_offload_dir("/mnt/work/AI/hq").is_err());
-    assert!(validate_nvme_offload_dir("/mnt/vault/cold").is_err());
+    assert!(nvme_offload_dir_for_request(base, Some("/srv/other")).is_err());
 }
 
 #[test]
