@@ -47,10 +47,7 @@ Checked on December 25, 2026 from a fresh archive of this fork with an empty cra
 
 **Memory.** The model takes about 23 GB on the card, and the rest of the card holds stored files. `--embedding-table-storage ram` keeps a table of 20.5 GB in the computer's memory. With `--embedding-table-storage hybrid --embedding-table-cache-size 4G` most of it stays on the disk, and new text is read more slowly.
 
-**Two limits you may meet:**
-
-- A file that leaves the card moves to the computer's memory only while more than 14 GiB stay free there. The number is fixed in the code. With 32 GB of memory and the table in memory, expect that files cannot be moved out, and are read again when they are needed.
-- Moving files to a disk works only below `/mnt/weights`. That path is fixed in the code too.
+**Moving files to a disk** is off unless you ask for it at the start: `--kvlink-nvme-offload-dir` (they then go to `~/.cache/flare/kvlink-bricks`) or `--kvlink-nvme-offload-dir /a/folder`. A request can name a folder below it and no other. At most 20 GiB a day are written; `--prefix-cache-disk-max-write-gb-per-day` changes that.
 
 **KVDeck**, in a second terminal and in your project's folder. It looks for the server on port 8010:
 
@@ -59,7 +56,7 @@ pip install "git+https://github.com/matlowai/KVDeck.git"
 kvlink-studio --workspace .
 ```
 
-Then open `http://127.0.0.1:8770`. `flare --version` says `0.0.0` for a build from source, so please name the commit when you report a fault. KVDeck's tests with the real model ran on commit `de740725` with the three repairs that came after it.
+Then open `http://127.0.0.1:8770`. `flare --version` names the commit it was built from, and `flare_build_info` in `/metrics` that of a running server; please add it when you report a fault. A build from an archive without the Git folder says `unknown`. KVDeck's tests with the real model ran on commit `de740725` with the three repairs that came after it.
 
 ---
 
