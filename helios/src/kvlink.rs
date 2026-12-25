@@ -5463,6 +5463,13 @@ impl KvLinkGpuComposer {
         Ok(())
     }
 
+    /// Waits until everything that was copied so far is there.
+    pub fn wait_for_copies(&mut self) -> Result<()> {
+        let loaded = self.ensure_loaded()?;
+        loaded.stream.record(&loaded.sync_event)?;
+        loaded.sync_event.synchronize()
+    }
+
     /// Copies one state as it is, on the card, and waits until it is there.
     ///
     /// # Safety
@@ -5482,8 +5489,7 @@ impl KvLinkGpuComposer {
         unsafe {
             loaded.stream.copy_dtod_async(address(dst)?, address(src)?, bytes)?;
         }
-        loaded.stream.record(&loaded.sync_event)?;
-        loaded.sync_event.synchronize()
+        self.wait_for_copies()
     }
 
     /// Dispatches `kvb2_shift_main_k_fp8_inplace` on the composer's normal-priority stream.

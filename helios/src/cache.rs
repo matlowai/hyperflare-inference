@@ -162,7 +162,6 @@ impl Checkpoint {
     pub(crate) fn preserves_boundary(&self) -> bool {
         self.preserve_boundary
     }
-    #[cfg(test)]
     pub(crate) fn last_use_fence(&self) -> Fence {
         self.last_use
     }

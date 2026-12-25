@@ -4547,17 +4547,26 @@ impl<'a> Worker<'a> {
                     }
                     continue;
                 }
+                // What only looks taken gives way before anybody waits or is refused.
+                Err(Error::Admission(AdmissionError::Capacity(_))) if self.give_way(true)? => {
+                    match parked {
+                        Some(parked) => self.parked.insert(position, (incoming, parked)),
+                        None => self.pending.insert(position, incoming),
+                    }
+                    progress = true;
+                    continue;
+                }
                 // Stored bricks and views hold everything, and nobody runs who could give something
                 // back: a file to be stored would wait for good. Say so before its text is read.
                 // One that nobody waits for any more does not wait either.
-                Err(Error::Admission(AdmissionError::Capacity(_)))
+                Err(Error::Admission(AdmissionError::Capacity(short)))
                     if incoming.pending_extract.as_ref().is_some_and(|extract| {
                         extract.reply.is_closed() || !self.scheduler.work_in_flight()
                     }) =>
                 {
                     incoming.refuse_extract(Error::admission(
                         AdmissionError::Capacity,
-                        "kv/extract: no room for this file and its state. Stored bricks hold it; give some back (/v1/kv/evict) or move them to host memory (/v1/kv/offload)",
+                        format!("kv/extract: no room for this file and its state ({short}). Stored bricks hold it; give some back (/v1/kv/evict) or move them to host memory (/v1/kv/offload)"),
                     ));
                     progress = true;
                     continue;

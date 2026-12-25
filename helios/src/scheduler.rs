@@ -2768,10 +2768,99 @@ impl RequestScheduler {
                 }
                 return Err(crate::Error::admission(
                     crate::AdmissionError::Capacity,
-                    "live request resources are exhausted or awaiting GPU retirement",
+                    format!(
+                        "live request resources are exhausted or awaiting GPU retirement: {}",
+                        self.shortage(pages, snapshots)
+                    ),
                 ));
             }
         }
+    }
+
+    /// Which of the two was short, with its numbers. Everything that could be evicted has been.
+    fn shortage(&self, pages: usize, snapshots: usize) -> String {
+        let (free, places) = (self.free_pages.len(), self.free_snapshots.len());
+        if snapshots == 0 || free < pages {
+            return format!("{pages} KV pages needed, {free} can be had");
+        }
+        if places < snapshots {
+            return format!(
+                "no place for a state: all {} are taken ({free} KV pages can be had, {pages} needed)",
+                self.limits.snapshots
+            );
+        }
+        // The pages that a state would take in the free place that shares most with other states.
+        let state = |id: &SnapshotId| {
+            let run = self.snapshot_pages.get(id.0 as usize).cloned().unwrap_or(0..0);
+            run.filter(|&page| self.page_snapshot_refs[page as usize] == 0).count()
+        };
+        let state = self.free_snapshots.iter().map(state).min().unwrap_or(0);
+        if free < pages + state || self.available_snapshot(0).is_some() {
+            format!("{pages} KV pages and {state} for a state needed, {free} can be had")
+        } else {
+            format!(
+                "no place for a state: pages in use lie in each of the {places} free ones ({free} KV pages can be had, {pages} needed)"
+            )
+        }
+    }
+
+    /// Whether evicted pages or states come back by themselves when the card is done with them.
+    pub(crate) fn retirement_pending(&self) -> bool {
+        !self.cache.pending_retirement().is_empty() || !self.retired.is_empty()
+    }
+
+    /// The pages of `id` that can move: its own ones, if only its owner holds it and the card is done with it.
+    pub(crate) fn movable_pages(&self, id: CheckpointId) -> Vec<PageId> {
+        let Ok(node) = self.cache.checkpoint(id) else { return Vec::new() };
+        if !node.ready() || node.pin_count() != 1 || node.direct_pins() != 1 || node.last_use_fence() > self.completed {
+            return Vec::new();
+        }
+        node.tail_pages().iter().copied().filter(|&page| !self.cache.is_page_shared(page)).collect()
+    }
+
+    /// A state lies over a fixed run of pages, and one page in use there takes the place away from all states.
+    /// If that is why there is none, although pages are free: the free place with the fewest pages in the way,
+    /// all of them `movable`, as (from, to). They go to the lowest free pages, away from the states.
+    pub(crate) fn pages_in_the_way_of_a_state(
+        &self,
+        movable: &std::collections::HashSet<PageId>,
+    ) -> Option<Vec<(PageId, PageId)>> {
+        if self.available_snapshot(0).is_some() {
+            return None;
+        }
+        let in_the_way = |run: &std::ops::Range<u32>| {
+            let mut pages = Vec::new();
+            for page in run.clone().map(PageId) {
+                if self.page_snapshot_refs[page.0 as usize] == 0 && !self.free_pages.contains(&page) {
+                    if !movable.contains(&page) {
+                        return None;
+                    }
+                    pages.push(page);
+                }
+            }
+            Some(pages)
+        };
+        let (run, from) = self
+            .free_snapshots
+            .iter()
+            .filter_map(|id| self.snapshot_pages.get(id.0 as usize))
+            .filter_map(|run| Some((run, in_the_way(run)?)))
+            .min_by_key(|(_, pages)| pages.len())?;
+        let to: Vec<_> = self.free_pages.iter().copied().filter(|page| !run.contains(&page.0)).take(from.len()).collect();
+        (to.len() == from.len()).then(|| from.into_iter().zip(to).collect())
+    }
+
+    /// `id` holds the second page of each pair instead of the first from now on; the copies are there.
+    pub(crate) fn move_pages(&mut self, id: CheckpointId, pairs: &[(PageId, PageId)]) -> Result<()> {
+        self.cache.unpin(id)?;
+        let moved = self.cache.remap_tail_pages(id, pairs);
+        self.cache.pin(id)?;
+        moved?;
+        for &(from, to) in pairs {
+            self.remove_free_page(to);
+            self.insert_free_page(from);
+        }
+        Ok(())
     }
 
     fn draft_pages(&self) -> usize {

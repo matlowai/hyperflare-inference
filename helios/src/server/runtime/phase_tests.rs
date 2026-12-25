@@ -1711,6 +1711,63 @@ fn an_answer_goes_on_while_the_front_of_its_files_is_thrown_out() {
 }
 
 #[test]
+fn small_files_are_stored_until_the_pages_are_really_used_up() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 1200, 200);
+    let mut shelf = Shelf::new(&fixture);
+    let (need, mut stored) = (12 + STATE_PAGES as usize, 0);
+    let error = loop {
+        // One page behind a front of ten of its own: what stays lies scattered over the whole card.
+        match shelf.store(&format!("file{stored}"), &text_of(stored, 10), &text_of(1000 + stored, 1)) {
+            Ok(_) => stored += 1,
+            Err(error) => break error,
+        }
+    };
+    let free = shelf.obtainable();
+    assert!(free < need, "{stored} files, {free} pages free: {error}");
+    assert!(stored as usize >= (1200 - need) / (1 + STATE_PAGES as usize), "{stored}: {error}");
+    assert!(error.to_string().contains(&format!("12 KV pages and 6 for a state needed, {free} can be had")) || error.to_string().contains(&format!("12 KV pages needed, {free} can be had")), "{error}");
+    // Each file still has the pages it says, and they are its own.
+    let mut pages: Vec<_> = (0..stored).flat_map(|file| shelf.pages_of(&format!("file{file}"))).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    assert_eq!(pages.len(), stored as usize);
+    for file in 0..stored {
+        let name = format!("file{file}");
+        let id = shelf.worker.kvlink.bricks.get(&name).unwrap().checkpoint_id.unwrap();
+        assert_eq!(shelf.worker.scheduler.cache().page_chain(id).unwrap(), shelf.pages_of(&name));
+    }
+}
+
+#[test]
+fn a_joined_copy_that_nobody_reads_gives_way_to_a_new_file() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    for file in 0..4 {
+        shelf.store(&format!("file{file}"), &[], &text_of(file, 20)).unwrap();
+    }
+    // Old questions: each a copy of all pages but the first file's.
+    let mut views = Vec::new();
+    while let Ok(view) = shelf.join(&["file0", "file1", "file2", "file3"][..4 - views.len()], true) {
+        shelf.commands.send(KvControlCommand::ReleaseManifestView { checkpoint_handle: view.checkpoint_id.clone() }).unwrap();
+        views.push(view);
+        if views.len() == 3 {
+            break;
+        }
+    }
+    shelf.worker.drain_kv_commands().unwrap();
+    let before = shelf.obtainable();
+    let pages = before + 30; // more than there is, less than there is without the copies
+    shelf.store("new", &[], &text_of(9, pages)).unwrap();
+    // One that is read right now does not give way, and the refusal says what is short.
+    let view = shelf.join(&["file0", "file1", "file2"], true).unwrap();
+    let error = shelf.store("newer", &[], &text_of(8, 300)).unwrap_err().to_string();
+    assert!(error.contains("no room for this file and its state (") && error.contains("KV pages needed"), "{error}");
+    assert!(shelf.worker.scheduler.lookup_synthetic_checkpoint(&view.checkpoint_id).unwrap().is_some());
+}
+
+#[test]
 fn a_file_without_room_waits_while_others_run_and_is_refused_when_nobody_does() {
     let fixture = Fixture::new();
     let (_sender, receiver) = mpsc::channel();

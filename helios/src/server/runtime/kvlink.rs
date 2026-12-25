@@ -949,13 +949,18 @@ impl<'a> Worker<'a> {
                     started,
                     reply,
                 } => {
-                    let result = self.handle_kv_mount_inner(
-                        request,
-                        core_parameters,
-                        ephemeral,
-                        cache_manifest,
-                        started,
-                    );
+                    let result = loop {
+                        let result = self.handle_kv_mount_inner(
+                            request.clone(),
+                            core_parameters.clone(),
+                            ephemeral,
+                            cache_manifest,
+                            started,
+                        );
+                        if !matches!(result, Err(Error::Admission(AdmissionError::Capacity(_)))) || !self.give_way(true)? {
+                            break result;
+                        }
+                    };
                     let _ = reply.send(result);
                 }
                 KvControlCommand::ReleaseView { checkpoint_handle } => {
@@ -1542,6 +1547,69 @@ impl<'a> Worker<'a> {
         })
     }
 
+    /// Something waits for room, and nothing that the scheduler may evict is left. What only looks taken gives
+    /// way, one thing at a time: the text in front of a stored file, the joined copy of an old question, pages
+    /// that lie in the way of a state. True if there is something new to try. `bricks`: they may be touched too.
+    pub(super) fn give_way(&mut self, bricks: bool) -> Result<bool> {
+        if self.scheduler.retirement_pending() {
+            return Ok(false); // more is on its way already
+        }
+        if bricks {
+            let holding: Vec<_> =
+                self.kvlink.bricks.iter().filter(|b| self.holds_front(b)).map(|b| b.brick_id.clone()).collect();
+            for brick_id in holding {
+                self.hold_only_own_pages(&brick_id)?;
+                if self.kvlink.bricks.get(&brick_id).is_some_and(|brick| !self.holds_front(brick)) {
+                    return Ok(true);
+                }
+            }
+        }
+        if let Some(victim) = self.kvlink.manifest_views.evict_lru_idle() {
+            self.reclaim_manifest_view_entries(vec![victim]);
+            return Ok(true);
+        }
+        Ok(bricks && self.clear_a_place()?)
+    }
+
+    /// Moves the pages of stored files out of the way of one state.
+    fn clear_a_place(&mut self) -> Result<bool> {
+        let mut owner = HashMap::new();
+        for brick in self.kvlink.bricks.iter() {
+            if let Some(id) = brick.checkpoint_id {
+                let own: HashSet<_> = brick.page_ids.iter().copied().collect();
+                let movable = self.scheduler.movable_pages(id);
+                // A checkpoint that holds more than the file: others may know its pages by their old place.
+                if movable.iter().all(|page| own.contains(page)) {
+                    owner.extend(movable.into_iter().map(|page| (page, (brick.brick_id.clone(), id))));
+                }
+            }
+        }
+        let Some(moves) = self.scheduler.pages_in_the_way_of_a_state(&owner.keys().copied().collect()) else {
+            return Ok(false);
+        };
+        if let (Some(geometry), Some(composer)) = (&self.kvlink.geometry, &mut self.kvlink.composer) {
+            let (from, to): (Vec<_>, Vec<_>) = moves.iter().copied().unzip();
+            unsafe {
+                composer.copy_pages_dtod(geometry, &from, &to)?;
+            }
+            composer.wait_for_copies()?;
+        }
+        let mut of_file: HashMap<_, Vec<_>> = HashMap::new();
+        for pair in moves {
+            of_file.entry(owner[&pair.0].clone()).or_default().push(pair);
+        }
+        for ((brick_id, id), pairs) in of_file {
+            self.scheduler.move_pages(id, &pairs)?;
+            let places: HashMap<_, _> = pairs.into_iter().collect();
+            if let Some(brick) = self.kvlink.bricks.get_mut(&brick_id) {
+                for page in &mut brick.page_ids {
+                    *page = *places.get(page).unwrap_or(page);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn allocate_kvlink_storage_with_view_eviction(
         &mut self,
         pages: usize,
@@ -1550,9 +1618,9 @@ impl<'a> Worker<'a> {
         loop {
             match self.scheduler.allocate_kvlink_storage(pages, snapshots) {
                 Ok(alloc) => return Ok(alloc),
+                // The caller has read where its bricks lie. They stay there.
                 Err(err) if matches!(err, Error::Admission(AdmissionError::Capacity(_))) => {
-                    if let Some(victim) = self.kvlink.manifest_views.evict_lru_idle() {
-                        self.reclaim_manifest_view_entries(vec![victim]);
+                    if self.give_way(false)? {
                         continue;
                     }
                     return Err(err);
