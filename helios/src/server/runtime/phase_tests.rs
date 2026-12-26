@@ -1967,6 +1967,49 @@ fn a_patch_without_a_stored_piece_is_refused_and_pages_given_back_are_not_joined
     shelf.held_once();
 }
 
+/// A piece brought back without its state lies in no checkpoint. Sleep would have emptied its pages and gone on offering them.
+#[test]
+fn no_sleep_while_a_piece_without_a_state_is_on_the_card() {
+    struct Bed(AtomicUsize);
+    impl crate::execution::SleepController for Bed {
+        fn validate(&self, _: crate::execution::SleepLevel) -> Result<()> { Ok(()) }
+        fn status(&self) -> crate::execution::SleepStatus { Default::default() }
+        fn sleep(&self, _: crate::execution::SleepLevel) -> Result<crate::execution::SleepOutcome> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Ok(Default::default())
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> { Ok(Default::default()) }
+        fn has_undrained_work(&self) -> bool { false }
+    }
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let bed = Arc::new(Bed(AtomicUsize::new(0)));
+    let controller: Arc<dyn crate::execution::SleepController> = bed.clone();
+    let place = Arc::new(Mutex::new(Some(controller)));
+    shelf.worker.sleep_controller = place;
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    let (reply, mut away) = oneshot::channel();
+    let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["a"], "target": "ram", "strip_state": true })).unwrap();
+    shelf.commands.send(KvControlCommand::Offload { request, started: std::time::Instant::now(), reply }).unwrap();
+    let (reply, mut back) = oneshot::channel();
+    let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["a"] })).unwrap();
+    shelf.commands.send(KvControlCommand::Reload { request, started: std::time::Instant::now(), reply }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    away.try_recv().unwrap().unwrap();
+    back.try_recv().unwrap().unwrap();
+    assert_eq!(shelf.worker.kvlink.bricks.pages_without_checkpoint(), 2);
+    let mut sleep = |shelf: &mut Shelf<'_>| {
+        shelf.worker.handle_sleep(&mut executor, crate::execution::SleepLevel::Level1, std::time::Duration::from_secs(1))
+    };
+    assert!(sleep(&mut shelf).unwrap_err().to_string().contains("without a state"));
+    assert_eq!(bed.0.load(Ordering::Acquire), 0);
+    shelf.take_away(&["a"]);
+    sleep(&mut shelf).unwrap();
+    assert_eq!(bed.0.load(Ordering::Acquire), 1);
+}
+
 /// The answer goes back to the pages it began on. After a first swap that replaced a piece it runs on others, and nobody
 /// held those of the beginning: making room for the new state gave them away, and the answer went on in pages that counted
 /// as free, so that the next text would be written over them.

@@ -3675,6 +3675,15 @@ impl<'a> Worker<'a> {
         let reset = self.scheduler.reset_prefix_cache()?;
         self.flush_store_evictions();
         self.metrics.scheduler(self.scheduler.stats());
+        // A piece without a state lies on the card and in no checkpoint. Sleep gives the memory back, and after waking the
+        // piece would still be offered, with whatever lies there then.
+        let pieces = self.kvlink.bricks.pages_without_checkpoint();
+        if pieces != 0 {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                format!("cannot sleep while {pieces} pages of stored pieces without a state are on the card; offload or evict them first"),
+            ));
+        }
         if reset.remaining_checkpoints != 0 || !self.scheduler.prefix_cache_empty() {
             return Err(Error::admission(
                 AdmissionError::Conflict,
