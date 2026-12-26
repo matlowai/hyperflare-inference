@@ -1548,6 +1548,24 @@ impl<'a> Shelf<'a> {
         answer.try_recv().unwrap()
     }
 
+    /// A copy that stays after its caller has gone, as /v1/kv/mount makes it.
+    fn copy(&mut self, files: &[&str]) -> String {
+        let (reply, mut answer) = oneshot::channel();
+        let request = serde_json::from_value(serde_json::json!({ "brick_ids": files })).unwrap();
+        self.commands
+            .send(KvControlCommand::Mount {
+                request,
+                core_parameters: Default::default(),
+                ephemeral: false,
+                cache_manifest: false,
+                started: std::time::Instant::now(),
+                reply,
+            })
+            .unwrap();
+        self.worker.drain_kv_commands().unwrap();
+        answer.try_recv().unwrap().unwrap().checkpoint_id
+    }
+
     fn take_away(&mut self, files: &[&str]) {
         let (reply, _) = oneshot::channel();
         self.commands
@@ -1864,6 +1882,81 @@ fn a_text_that_two_have_stored_stays_until_both_have_taken_it_away() {
     let last = shelf.worker.kvlink.bricks.get("other3").unwrap().front_checkpoint.unwrap();
     shelf.take_away(&["behind", "other3"]);
     assert!(shelf.worker.scheduler.cache().checkpoint(last).is_err());
+    shelf.held_once();
+}
+
+#[test]
+fn a_joined_copy_costs_what_joining_costs() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    for file in 0..2 {
+        shelf.store(&format!("file{file}"), &[], &text_of(file, 40)).unwrap();
+    }
+    // A conversation as long as the two files together. Reading it took 48 microseconds a token.
+    questions(&fixture, &mut shelf, 900..901, 80);
+    let talk = shelf.worker.scheduler.cache().lookup(&history_of(&shelf, &text_of(900, 80))).unwrap().checkpoint.unwrap();
+    shelf.worker.scheduler.set_cost(talk, 80 * 64 * 48_000);
+    let copy = shelf.copy(&["file0", "file1"]);
+    let copy = shelf.worker.scheduler.lookup_synthetic_checkpoint(&copy).unwrap().unwrap().checkpoint.unwrap();
+    let worth = |id| {
+        let cache = shelf.worker.scheduler.cache();
+        cache.gdsf_priority(cache.checkpoint(id).unwrap(), false, None)
+    };
+    assert!(0 < worth(copy) && 10 * worth(copy) < worth(talk));
+    shelf.held_once();
+}
+
+#[test]
+fn a_joined_copy_goes_with_the_files_it_was_made_of() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    for file in 0..3 {
+        shelf.store(&format!("file{file}"), &[], &text_of(file, 5)).unwrap();
+    }
+    let there = |shelf: &Shelf<'_>, name: &str| {
+        let known = shelf.worker.kvlink.synthetic_tokens.contains_key(name);
+        assert_eq!(shelf.worker.kvlink.synthetic_params.contains_key(name), known);
+        assert_eq!(shelf.worker.scheduler.lookup_synthetic_checkpoint(name).unwrap().is_some(), known);
+        known
+    };
+    let free = shelf.free();
+    let (first, second) = (shelf.copy(&["file0", "file1"]), shelf.copy(&["file0", "file2"]));
+    // Somebody has asked on it: his question goes too.
+    let (mut incoming, _generation) = fixture.incoming(text_of(7, 2), 3);
+    incoming.prompt.kvlink_checkpoint_id = Some(first.clone());
+    incoming.prompt.kvlink_tail_only = true;
+    incoming.prompt.kvlink_tail_cache = true;
+    shelf.worker.pending.push_back(incoming);
+    while shelf.step() {}
+    shelf.take_away(&["file1"]);
+    assert_eq!((there(&shelf, &first), there(&shelf, &second)), (false, true));
+    // Stored anew under the same name.
+    shelf.store("file2", &[], &text_of(12, 5)).unwrap();
+    assert!(!there(&shelf, &second));
+    assert_eq!(shelf.free(), free + 5 + STATE_PAGES as usize);
+    // One that had to leave before: its words go as well.
+    let third = shelf.copy(&["file0", "file2"]);
+    let id = shelf.worker.scheduler.lookup_synthetic_checkpoint(&third).unwrap().unwrap().checkpoint.unwrap();
+    shelf.worker.scheduler.leave_for_test(id);
+    assert!(shelf.worker.kvlink.synthetic_tokens.contains_key(&third));
+    // Joined again it has a new name, and the words under the old one go.
+    let again = shelf.copy(&["file0", "file2"]);
+    assert_ne!(again, third);
+    assert!(!there(&shelf, &third));
+    // And if nobody joins them again, with the file.
+    let id = shelf.worker.scheduler.lookup_synthetic_checkpoint(&again).unwrap().unwrap().checkpoint.unwrap();
+    shelf.worker.scheduler.leave_for_test(id);
+    shelf.store("file2", &[], &text_of(13, 5)).unwrap();
+    assert!(!there(&shelf, &again));
+    // One that is read right now stays until it is given back.
+    let read = shelf.join(&["file0", "file2"], false).unwrap().checkpoint_id;
+    shelf.take_away(&["file2"]);
+    assert!(there(&shelf, &read));
+    shelf.commands.send(KvControlCommand::ReleaseView { checkpoint_handle: read.clone() }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    assert!(!there(&shelf, &read));
     shelf.held_once();
 }
 
@@ -2245,9 +2338,9 @@ fn a_swap_that_goes_back_holds_the_pages_it_goes_back_to() {
     while shelf.worker.scheduler.cache().checkpoint(base).unwrap().pin_count() > 0 {
         shelf.worker.scheduler.unpin_checkpoint(base).unwrap();
     }
+    shelf.worker.scheduler.pin_checkpoint(base).unwrap(); // else it goes with its files
     shelf.take_away(&["a", "b", "c"]);
     // It is all that can be thrown out, and every other place is taken.
-    shelf.worker.scheduler.pin_checkpoint(base).unwrap();
     shelf.worker.scheduler.reset_prefix_cache().unwrap();
     let mut held = Vec::new();
     while let Ok((_, place)) = shelf.worker.scheduler.allocate_kvlink_storage(0, 1) {
@@ -2263,6 +2356,35 @@ fn a_swap_that_goes_back_holds_the_pages_it_goes_back_to() {
     while shelf.step() {}
     shelf.held_once();
     assert!(["error", "rewound_and_patched"].contains(&said.status.as_str()), "{said:?}");
+}
+
+/// The files of its view were taken away while it answered, and the view with them: it cannot go back, and goes on.
+#[test]
+fn an_answer_cannot_go_back_to_a_view_that_went_with_its_files() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    for (name, text) in [("a", 2), ("b", 3), ("c", 5)] {
+        shelf.store(name, &[], &text_of(text, 2)).unwrap();
+    }
+    let view = shelf.join(&["a", "b"], false).unwrap();
+    let _generation = shelf.ask(&fixture, &view.checkpoint_id, 4, 4);
+    let first = serde_json::json!({ "replacement_brick_id": "c", "page_start": 0, "page_end": 2 });
+    assert_eq!(shelf.swap(first).status, "hotswapped");
+    for _ in 0..4 {
+        assert!(shelf.step());
+    }
+    let base = shelf.worker.scheduler.cache().synthetic_checkpoint_id(&view.checkpoint_id).unwrap();
+    while shelf.worker.scheduler.cache().checkpoint(base).unwrap().pin_count() > 0 {
+        shelf.worker.scheduler.unpin_checkpoint(base).unwrap();
+    }
+    shelf.take_away(&["a", "b", "c"]);
+    assert!(shelf.worker.scheduler.cache().checkpoint(base).is_err());
+    let said = shelf.swap(serde_json::json!({ "excise_think_mode": "rewind_to_prompt" }));
+    assert_eq!(said.status, "error", "{said:?}");
+    shelf.held_once();
+    while shelf.step() {}
+    shelf.held_once();
 }
 
 /// Stored anew with another length after the swap was asked for, a piece no longer fits its place.

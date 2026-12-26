@@ -3885,6 +3885,11 @@ impl RequestScheduler {
         self.apply_completion(update);
     }
 
+    /// See [`PrefixCheckpointCache::set_cost`].
+    pub(crate) fn set_cost(&mut self, id: CheckpointId, ns: u64) {
+        self.cache.set_cost(id, ns);
+    }
+
     /// See [`PrefixCheckpointCache::mark_front_of_files`].
     pub(crate) fn mark_front_of_files(&mut self, id: CheckpointId, front: bool) {
         self.cache.mark_front_of_files(id, front);

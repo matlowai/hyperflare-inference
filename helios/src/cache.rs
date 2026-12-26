@@ -558,6 +558,13 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
+    /// What it costs to have this state again, when that is not reading its text.
+    pub(crate) fn set_cost(&mut self, id: CheckpointId, ns: u64) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.prefill_ns = ns;
+        }
+    }
+
     /// A stored file ends here. The next one is stored behind it, and again when it changes, so this state is
     /// not free to drop in the middle of a chain, as the one behind a turn of a conversation is: it costs what
     /// reading its own text again costs.

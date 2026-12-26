@@ -1105,10 +1105,24 @@ impl<'a> Worker<'a> {
         Ok(lookup.checkpoint)
     }
 
+    /// The joined copies in which a file stood, when it is taken away, stored anew or leaves the card. The old
+    /// text does not stay on the card, to be asked for by the copy's name, and the room goes to texts that are
+    /// still wanted. A copy that is being read at this moment stays, as before.
     fn invalidate_mounted_views_for_brick(&mut self, brick_id: &str) {
-        self.kvlink
+        let stale: Vec<_> = self
+            .kvlink
             .mounted_views
-            .retain(|_, entry| !entry.brick_ids.iter().any(|id| id == brick_id));
+            .extract_if(|_, entry| entry.brick_ids.iter().any(|id| id == brick_id))
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in stale {
+            let _ = self.scheduler.try_reclaim_unpinned_checkpoint(entry.checkpoint_id);
+            // Its words go too, also when it had left by itself.
+            if self.scheduler.cache().checkpoint(entry.checkpoint_id).is_err() {
+                self.kvlink.synthetic_tokens.remove(&entry.handle);
+                self.kvlink.synthetic_params.remove(&entry.handle);
+            }
+        }
     }
 
     fn handle_kv_mount_inner(
@@ -1256,6 +1270,8 @@ impl<'a> Worker<'a> {
                 });
             } else {
                 self.kvlink.mounted_views.remove(&view_key);
+                self.kvlink.synthetic_tokens.remove(&handle);
+                self.kvlink.synthetic_params.remove(&handle);
             }
         }
 
@@ -1453,6 +1469,9 @@ impl<'a> Worker<'a> {
                 return Err(error);
             }
         };
+        // To have it again is to join it again, not to read all its text: 5 ms, measured (middle of 295: 5.7),
+        // and 5 microseconds a page.
+        self.scheduler.set_cost(cp_id, 5_000_000 + 5_000 * copy_needed_pages as u64);
         if let Some(h_bus) = h_bus {
             if let Err(error) = self.scheduler.pin_checkpoint(cp_id) {
                 let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
