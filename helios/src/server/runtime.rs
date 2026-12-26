@@ -4102,7 +4102,7 @@ impl<'a> Worker<'a> {
     }
 
     fn clear_active_slot(&mut self, slot: usize) -> Option<Active<'a>> {
-        let removed = clear_active_entry(
+        let mut removed = clear_active_entry(
             &mut self.active,
             &mut self.admissions,
             &mut self.preparing_image,
@@ -4113,6 +4113,7 @@ impl<'a> Worker<'a> {
         {
             controller.unregister_slot(slot, removed.request.generation);
         }
+        self.end_pending_swap(&mut removed);
         Some(removed)
     }
 
@@ -6256,6 +6257,7 @@ impl<'a> Worker<'a> {
             self.active[slot].as_mut().unwrap().pending_one_shot_park = Some(park);
         }
         for transition in guard_transitions {
+            self.yield_swap(transition.slot, "skipped_guard_transition")?;
             let mut tokens =
                 self.scheduler.request(transition.handle)?.tokens()[..transition.exact_len]
                     .to_vec();

@@ -4810,6 +4810,13 @@ impl RequestScheduler {
         snapshot: StateSnapshot,
         core_parameters_digest: [u8; 16],
     ) -> Result<(CheckpointId, String)> {
+        // Somebody has remembered a page without holding it. The cache would take it as a new one, and it would have two owners.
+        let own: std::collections::HashSet<_> = pages.iter().collect();
+        if own.iter().any(|page| self.free_pages.contains(page))
+            || self.cache.pending_retirement().iter().any(|gone| gone.pages.iter().any(|page| own.contains(page)))
+        {
+            return Err("a joined text cannot be made of pages that are given back already".into());
+        }
         let epoch = self.cache.new_use_epoch()?;
         let ready_after = self.completed;
         let (id, handle) = self.cache.publish_synthetic_checkpoint(
@@ -6171,7 +6178,9 @@ impl RequestScheduler {
             }
         }
         let request = self.request(handle)?;
-        let publication = (publish && request.terminal_snapshot_ready).then(|| Publication {
+        // An answer that was stopped before it read anything has nothing new to keep, and the cache refuses an empty text.
+        let publication = (publish && request.terminal_snapshot_ready && request.consumed_tokens > request.prefix_tokens)
+            .then(|| Publication {
             parent: request.prefix,
             consumed_tokens: request.consumed_tokens,
             tail_pages: request.private_pages[..(request.consumed_tokens as usize

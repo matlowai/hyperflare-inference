@@ -61,7 +61,8 @@ pub(super) struct PendingHotSwapBatch {
     pub results: Vec<crate::kvlink::KvHotSwapAgentResult>,
     /// Shared rotated v2 physical pages created once by the first agent in a broadcast batch
     /// when `delta != 0` on MRoPE models so every sibling agent points to the exact same 1x VRAM.
-    pub shared_shifted_v2: Option<(Vec<crate::cache::PageId>, String)>,
+    /// The pages, the view that holds them, and which storing of the piece they are a copy of.
+    pub shared_shifted_v2: Option<(Vec<crate::cache::PageId>, String, u64)>,
     pub reply: Option<oneshot::Sender<Result<crate::kvlink::KvHotSwapResponse>>>,
 }
 
@@ -129,7 +130,6 @@ pub(super) enum KvControlCommand {
     Patch {
         request: crate::kvlink::KvPatchRequest,
         core_parameters: crate::model::CoreParameters,
-        replacement_tokens: Option<Vec<u32>>,
         started: std::time::Instant,
         reply: oneshot::Sender<Result<crate::kvlink::KvPatchResponse>>,
     },
@@ -535,7 +535,7 @@ impl ModelRuntime {
     pub async fn kv_patch(
         &self,
         request: crate::kvlink::KvPatchRequest,
-        frontend: &crate::frontend::Frontend,
+        _frontend: &crate::frontend::Frontend,
     ) -> Result<crate::kvlink::KvPatchResponse> {
         let started = std::time::Instant::now();
         if request.base_checkpoint_id.trim().is_empty() {
@@ -549,45 +549,18 @@ impl ModelRuntime {
             .contract
             .resolve_core_parameters(&request.core_parameters)
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
-        let page_tokens = self.config.contract.cache.page_tokens.max(1);
-        let replacement_tokens = if request.replacement_brick_id.is_some() {
-            None
-        } else if let Some(tokens) = &request.replacement_tokens {
-            if tokens.is_empty() {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "replacement_tokens must be nonempty",
-                ));
-            }
-            Some(
-                crate::kvlink::BpeValidPagePadder::pad(frontend, tokens, page_tokens)
-                    .map_err(|e| e.admission_context(AdmissionError::Invalid))?,
-            )
-        } else if let Some(text) = &request.replacement_text {
-            let encoded = frontend
-                .encode_ordinary(text)
-                .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
-            if encoded.is_empty() {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "replacement_text must be nonempty",
-                ));
-            }
-            Some(
-                crate::kvlink::BpeValidPagePadder::pad(frontend, &encoded, page_tokens)
-                    .map_err(|e| e.admission_context(AdmissionError::Invalid))?,
-            )
-        } else {
+        // Nothing reads the text of a patch into its new pages: they would be joined with whatever lay in them before,
+        // text of others too.
+        if request.replacement_brick_id.is_none() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
-                "kv/patch requires replacement_brick_id, replacement_text, or replacement_tokens",
+                "kv/patch requires replacement_brick_id: store the text with /v1/kv/extract first",
             ));
-        };
+        }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_kv_command(KvControlCommand::Patch {
             request,
             core_parameters,
-            replacement_tokens,
             started,
             reply: reply_tx,
         })?;
@@ -972,12 +945,11 @@ impl<'a> Worker<'a> {
                 KvControlCommand::Patch {
                     request,
                     core_parameters,
-                    replacement_tokens,
                     started,
                     reply,
                 } => {
                     let result =
-                        self.handle_kv_patch(request, core_parameters, replacement_tokens, started);
+                        self.handle_kv_patch(request, core_parameters, started);
                     let _ = reply.send(result);
                 }
                 KvControlCommand::Evict { request, reply } => {
@@ -1683,7 +1655,6 @@ impl<'a> Worker<'a> {
         &mut self,
         request: crate::kvlink::KvPatchRequest,
         core_parameters: crate::model::CoreParameters,
-        replacement_tokens: Option<Vec<u32>>,
         started: std::time::Instant,
     ) -> Result<crate::kvlink::KvPatchResponse> {
         let base_id = self
@@ -1730,13 +1701,11 @@ impl<'a> Worker<'a> {
                 rec.last_used_ms = crate::kvlink::unix_now_ms();
                 rec.stamp_gdsf_h(gdsf_clock);
             }
-            (Some(brick), toks)
-        } else if let Some(toks) = replacement_tokens {
-            (None, toks)
+            (brick, toks)
         } else {
             return Err(Error::admission(
                 AdmissionError::Invalid,
-                "kv/patch requires replacement_brick_id, replacement_text, or replacement_tokens",
+                "kv/patch requires replacement_brick_id",
             ));
         };
         let repl_page_count = repl_tokens.len() / page_tokens;
@@ -1773,7 +1742,7 @@ impl<'a> Worker<'a> {
                     &self.kvlink.state_layout,
                     base_slot,
                     cow_slot,
-                    repl_brick.as_ref(),
+                    Some(&repl_brick),
                     &cow_pages,
                     (request.page_start * page_tokens) as i64,
                     new_total_tokens,
@@ -3008,6 +2977,14 @@ impl<'a> Worker<'a> {
         };
 
         if let Some(brick_id) = request.replacement_brick_id.as_deref() {
+            // The copy of the piece would be written and read in one go, and what is cut out of it would belong to nobody.
+            if matches!(excise_mode, HotSwapExciseMode::SplicePages { start_page, .. } if request.page_end > start_page) {
+                let _ = reply.send(Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "a replacement and splice_pages go together only if the replacement ends before the cut",
+                )));
+                return;
+            }
             let resolved = match self
                 .kvlink
                 .bricks
@@ -3064,6 +3041,7 @@ impl<'a> Worker<'a> {
                 || active.pending_loop_break.is_some()
                 || active.pending_hotswap.is_some()
                 || active.pending_wait_fork_park.is_some()
+                || active.pending_one_shot_park.is_some()
             {
                 continue;
             }
@@ -3106,7 +3084,14 @@ impl<'a> Worker<'a> {
                 });
                 continue;
             }
-            let transition_res = if pending > 0 {
+            // The text after a swap is counted anew, without the places of its pictures.
+            let pictures = self.active[slot].as_ref().is_some_and(|active| {
+                let prompt = &active.incoming.prompt;
+                !prompt.conditioned_inputs.is_empty() || prompt.data.vision_token_indices.iter().any(|&index| index >= 0)
+            });
+            let transition_res = if pictures {
+                Err(Error::admission(AdmissionError::Invalid, "a request with pictures cannot be hot swapped"))
+            } else if pending > 0 {
                 self.scheduler.pause_for_park(handle)
             } else if matches!(excise_mode, HotSwapExciseMode::RewindToPrompt) {
                 self.scheduler.finish_for_park(handle)
@@ -3201,7 +3186,7 @@ impl<'a> Worker<'a> {
             false
         };
         if finish_batch && let Some(mut batch) = self.kvlink.hotswap_batches.remove(&batch_id) {
-            if let Some((_, shared_handle)) = batch.shared_shifted_v2.take() {
+            if let Some((_, shared_handle, _)) = batch.shared_shifted_v2.take() {
                 self.handle_kv_release_view(&shared_handle);
             }
             if let Some(reply) = batch.reply.take() {
@@ -3225,6 +3210,11 @@ impl<'a> Worker<'a> {
     // A grammar transition owns the continuation. Resolve the displaced
     // command before moving its incoming request out of the active slot.
     pub(super) fn yield_swap_to_grammar(&mut self, slot: usize) -> Result<()> {
+        self.yield_swap(slot, "skipped_grammar_transition")
+    }
+
+    /// Something else takes the answer out of its slot: whoever asked for the swap is told, and does not wait for ever.
+    pub(super) fn yield_swap(&mut self, slot: usize, status: &str) -> Result<()> {
         let Some(active) = self.active[slot].as_mut() else { return Ok(()) };
         let Some(park) = active.pending_hotswap.take() else { return Ok(()) };
         let live = self.scheduler.request(active.request)?;
@@ -3232,7 +3222,7 @@ impl<'a> Worker<'a> {
         let generated = active.carried.generated_tokens + live.generated_tokens;
         self.record_hotswap_result(park.batch_id, crate::kvlink::KvHotSwapAgentResult {
             agent_id: park.agent_id,
-            status: "skipped_grammar_transition".to_owned(),
+            status: status.to_owned(),
             paused_at_consumed_tokens: consumed,
             paused_at_generated_tokens: generated,
             new_checkpoint_id: None,
@@ -3247,7 +3237,8 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
-    pub(super) fn cleanup_terminated_hotswap_state(&mut self, mut active: Active<'a>) {
+    /// The answer is over, or leaves its slot, before its swap: whoever asked for it is told.
+    pub(super) fn end_pending_swap(&mut self, active: &mut Active<'a>) {
         if let Some(park) = active.pending_hotswap.take() {
             self.record_hotswap_result(
                 park.batch_id,
@@ -3267,6 +3258,10 @@ impl<'a> Worker<'a> {
                 },
             );
         }
+    }
+
+    pub(super) fn cleanup_terminated_hotswap_state(&mut self, mut active: Active<'a>) {
+        self.end_pending_swap(&mut active);
         self.release_incoming_views(&mut active.incoming);
     }
 
@@ -3274,11 +3269,83 @@ impl<'a> Worker<'a> {
     /// its GPU drain (and `GraphKind::Snapshot` for in-place/splice modes). Returns `Ok(true)`
     /// when the request was re-parked on the hot-swapped checkpoint, or `Ok(false)` to let
     /// normal terminal completion proceed (e.g. if the request hit EOS or a device error first).
+    /// Swaps, or says in the result of the batch why not. Without room, or with a piece that does not fit, this one swap
+    /// is refused and nothing has changed; its answer ends as after every other refused swap.
     pub(super) fn finalize_pending_hotswap(&mut self, slot: usize) -> Result<bool> {
-        let Some(active_ref) = self.active[slot].as_mut() else {
+        let Some(active) = self.active[slot].as_mut() else {
             return Ok(false);
         };
-        let Some(park) = active_ref.pending_hotswap.take() else {
+        let Some(park) = active.pending_hotswap.take() else {
+            return Ok(false);
+        };
+        let carried = active.carried.generated_tokens;
+        let live = self.scheduler.request(active.request)?;
+        let (consumed, generated) = (live.consumed_tokens, carried + live.generated_tokens);
+        // `rewind_to_prompt` goes back to the pages of this one. Without a pin, making room for the new state could give
+        // them to somebody else first.
+        let base = matches!(park.excise_mode, HotSwapExciseMode::RewindToPrompt)
+            .then(|| active.incoming.initial_kvlink_checkpoint_id.clone())
+            .flatten()
+            .and_then(|handle| self.scheduler.cache().synthetic_checkpoint_id(&handle).map(|id| (id, handle)));
+        let mut own_view = false;
+        if let Some((base, handle)) = &base {
+            self.scheduler.pin_checkpoint(*base)?;
+            own_view = self.kvlink.ephemeral_views.acquire(handle);
+        }
+        let (batch_id, agent_id, started) = (park.batch_id, park.agent_id.clone(), park.started);
+        let swapped = self.swap_now(slot, park);
+        if let Some((base, handle)) = base {
+            self.scheduler.unpin_checkpoint(base)?;
+            if own_view {
+                self.handle_kv_release_view(&handle); // thrown out here if the swap let it go
+            }
+        }
+        let Err(Error::Admission(error)) = swapped else { return swapped };
+        self.record_hotswap_result(
+            batch_id,
+            crate::kvlink::KvHotSwapAgentResult {
+                agent_id,
+                status: "error".to_owned(),
+                paused_at_consumed_tokens: consumed,
+                paused_at_generated_tokens: generated,
+                new_checkpoint_id: None,
+                new_consumed_tokens: consumed,
+                injected_tokens: 0,
+                excised_pages: 0,
+                shared_pages_reused: 0,
+                allocated_pages: 0,
+                hotswap_ms: started.elapsed().as_secs_f64() * 1000.0,
+                error: Some(Error::Admission(error).to_string()),
+            },
+        );
+        Ok(false)
+    }
+
+    /// Whether `brick` can take the place `[start..end)` of `pages`: it has to be as long, and may have been stored anew since
+    /// the swap was asked for. `itself`: its own pages go in and no copy, and no page may stand twice in one text.
+    pub(super) fn piece_fits(
+        brick: &crate::kvlink::BrickRecord,
+        start: usize,
+        end: usize,
+        pages: &[crate::cache::PageId],
+        itself: bool,
+    ) -> Result<()> {
+        if start > end || end > pages.len() || brick.page_ids.len() != end - start {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("the replacement has {} pages, the place [{start}..{end}) of {} pages does not fit it", brick.page_ids.len(), pages.len()),
+            ));
+        }
+        let own: HashSet<_> = brick.page_ids.iter().collect();
+        if itself && pages[..start].iter().chain(&pages[end..]).any(|page| own.contains(page)) {
+            return Err(Error::admission(AdmissionError::Invalid, "the replacement is in this answer already"));
+        }
+        Ok(())
+    }
+
+    /// An admission error is returned only while nothing has changed yet.
+    fn swap_now(&mut self, slot: usize, park: HotSwapPark) -> Result<bool> {
+        let Some(active_ref) = self.active[slot].as_mut() else {
             return Ok(false);
         };
         let handle = active_ref.request;
@@ -3464,10 +3531,10 @@ impl<'a> Worker<'a> {
                     .kvlink
                     .hotswap_batches
                     .get(&park.batch_id)
-                    .and_then(|b| b.shared_shifted_v2.as_ref().map(|(ps, _)| ps.clone()));
-                if (delta == 0 || arch != crate::kvlink::KvArchProfile::QwenMrRope)
-                    && brick.checkpoint_id.is_some()
-                {
+                    .and_then(|b| b.shared_shifted_v2.as_ref().filter(|(_, _, of)| *of == brick.revision).map(|(ps, _, _)| ps.clone()));
+                let itself = (delta == 0 || arch != crate::kvlink::KvArchProfile::QwenMrRope) && brick.checkpoint_id.is_some();
+                Self::piece_fits(brick, park.page_start, park.page_end, &patched_pages, itself)?;
+                if itself {
                     patched_pages[park.page_start..park.page_end]
                         .copy_from_slice(&brick.page_ids);
                 } else if let Some(cached_pages) = batch_cached_v2 {
@@ -3562,7 +3629,7 @@ impl<'a> Worker<'a> {
                 && batch.shared_shifted_v2.is_none()
             {
                 self.kvlink.ephemeral_views.acquire(&new_handle);
-                batch.shared_shifted_v2 = Some((v2_pages, new_handle.clone()));
+                batch.shared_shifted_v2 = Some((v2_pages, new_handle.clone(), repl_brick.as_ref().map_or(0, |brick| brick.revision)));
             }
             self.kvlink.synthetic_params.insert(new_handle.clone(), digest);
 
@@ -3719,10 +3786,10 @@ impl<'a> Worker<'a> {
                 .kvlink
                 .hotswap_batches
                 .get(&park.batch_id)
-                .and_then(|b| b.shared_shifted_v2.as_ref().map(|(ps, _)| ps.clone()));
-            if (delta == 0 || arch != crate::kvlink::KvArchProfile::QwenMrRope)
-                && brick.checkpoint_id.is_some()
-            {
+                .and_then(|b| b.shared_shifted_v2.as_ref().filter(|(_, _, of)| *of == brick.revision).map(|(ps, _, _)| ps.clone()));
+            let itself = (delta == 0 || arch != crate::kvlink::KvArchProfile::QwenMrRope) && brick.checkpoint_id.is_some();
+            Self::piece_fits(brick, park.page_start, park.page_end, &full_pages, itself)?;
+            if itself {
                 full_pages[park.page_start..park.page_end].copy_from_slice(&brick.page_ids);
             } else if let Some(cached_pages) = batch_cached_v2 {
                 full_pages[park.page_start..park.page_end].copy_from_slice(&cached_pages);
@@ -3952,7 +4019,7 @@ impl<'a> Worker<'a> {
             && batch.shared_shifted_v2.is_none()
         {
             self.kvlink.ephemeral_views.acquire(&new_handle);
-            batch.shared_shifted_v2 = Some((v2_pages, new_handle.clone()));
+            batch.shared_shifted_v2 = Some((v2_pages, new_handle.clone(), repl_brick.as_ref().map_or(0, |brick| brick.revision)));
         }
         self.kvlink.synthetic_params.insert(new_handle.clone(), digest);
 

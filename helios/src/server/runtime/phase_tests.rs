@@ -1560,6 +1560,11 @@ impl<'a> Shelf<'a> {
         self.held_once();
     }
 
+    fn let_go(&mut self, view: &str) {
+        self.commands.send(KvControlCommand::ReleaseView { checkpoint_handle: view.into() }).unwrap();
+        self.worker.drain_kv_commands().unwrap();
+    }
+
     fn held_once(&self) {
         self.worker.scheduler.assert_every_page_is_held_once(&[]);
     }
@@ -1708,6 +1713,331 @@ fn an_answer_goes_on_while_the_front_of_its_files_is_thrown_out() {
         }
     }
     assert!(matches!(events.last(), Some(GenerationEvent::Finished { .. })), "{} events", events.len());
+}
+
+impl Shelf<'_> {
+    /// Begins to answer a question on `view`, and lets it write for `steps` steps.
+    fn ask(&mut self, fixture: &Fixture, view: &str, text: u32, steps: usize) -> Generation {
+        let (mut incoming, generation) = fixture.incoming(text_of(text, 1), 200);
+        incoming.prompt.kvlink_checkpoint_id = Some(view.into());
+        incoming.prompt.kvlink_tail_only = true;
+        incoming.prompt.kvlink_agent_id = Some("agent".into());
+        self.worker.pending.push_back(incoming);
+        for _ in 0..steps {
+            assert!(self.step());
+        }
+        generation
+    }
+
+    fn begin_to_swap(&mut self, mut request: serde_json::Value) -> oneshot::Receiver<Result<crate::kvlink::KvHotSwapResponse>> {
+        request["agent_ids"] = serde_json::json!(["agent"]);
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(KvControlCommand::HotSwap {
+                request: serde_json::from_value(request).unwrap(),
+                core_parameters: Default::default(),
+                inject_tokens: vec![1, 2, 3],
+                started: std::time::Instant::now(),
+                reply,
+            })
+            .unwrap();
+        answer
+    }
+
+    /// Swaps in the running answer, and gives what the server says of it.
+    fn swap(&mut self, request: serde_json::Value) -> crate::kvlink::KvHotSwapAgentResult {
+        let mut answer = self.begin_to_swap(request);
+        for _ in 0..12 {
+            if let Ok(said) = answer.try_recv() {
+                return said.unwrap().results.remove(0);
+            }
+            self.step();
+            self.worker.publish().expect("the server goes on"); // as its loop does, also when there is nothing to compute
+        }
+        panic!("the swap has no result")
+    }
+}
+
+/// `rewind_to_prompt` needs a place for one more state. Without one this swap is refused; the server used to end.
+#[test]
+fn a_swap_without_room_is_refused_and_the_server_goes_on() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 12);
+    let mut shelf = Shelf::new(&fixture);
+    let all = shelf.free();
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    let view = shelf.join(&["a"], false).unwrap();
+    let _generation = shelf.ask(&fixture, &view.checkpoint_id, 4, 4);
+    let mut held = Vec::new();
+    while let Ok((_, place)) = shelf.worker.scheduler.allocate_kvlink_storage(0, 1) {
+        held.extend(place);
+    }
+    let said = shelf.swap(serde_json::json!({ "excise_think_mode": "rewind_to_prompt" }));
+    assert_eq!(said.status, "error", "{said:?}");
+    assert!(said.error.as_deref().unwrap().contains("no place for a state"), "{said:?}");
+    shelf.worker.scheduler.release_kvlink_storage(vec![], held);
+    while shelf.step() {}
+    shelf.held_once();
+    // Nothing is held for ever: without the file and the view everything is free again.
+    shelf.let_go(&view.checkpoint_id);
+    shelf.take_away(&["a"]);
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    assert_eq!(shelf.free(), all);
+    shelf.store("b", &[], &text_of(3, 2)).unwrap();
+}
+
+/// Swapped, back to the beginning, and back once more: it is done, and afterwards nothing is held.
+#[test]
+fn an_answer_goes_back_to_its_beginning_twice_and_leaves_nothing_behind() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    let all = shelf.free();
+    for (name, text) in [("a", 2), ("b", 3), ("c", 5)] {
+        shelf.store(name, &[], &text_of(text, 2)).unwrap();
+    }
+    let view = shelf.join(&["a", "b"], false).unwrap();
+    let _generation = shelf.ask(&fixture, &view.checkpoint_id, 4, 4);
+    for (request, status) in [
+        (serde_json::json!({ "replacement_brick_id": "c", "page_start": 0, "page_end": 2 }), "hotswapped"),
+        (serde_json::json!({ "excise_think_mode": "rewind_to_prompt" }), "rewound_and_patched"),
+        (serde_json::json!({ "excise_think_mode": "rewind_to_prompt" }), "rewound_and_patched"),
+    ] {
+        let said = shelf.swap(request);
+        assert_eq!(said.status, status, "{said:?}");
+        shelf.held_once();
+        for _ in 0..4 {
+            assert!(shelf.step()); // it goes on
+        }
+    }
+    let of_the_answer = shelf.worker.active.iter().flatten().next().unwrap().incoming.ephemeral_hotswap_handles.clone();
+    assert_eq!(shelf.worker.kvlink.ephemeral_views.len(), of_the_answer.len() + 1, "a view that was let go is still held");
+    while shelf.step() {}
+    shelf.let_go(&view.checkpoint_id);
+    assert!(shelf.worker.kvlink.ephemeral_views.is_empty() && shelf.worker.kvlink.hotswap_batches.is_empty());
+    shelf.take_away(&["a", "b", "c"]);
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    assert_eq!(shelf.free(), all);
+}
+
+/// Whenever the swap comes, also before the answer has read a word: refused or done, the server goes on.
+#[test]
+fn a_swap_before_the_answer_has_read_anything_does_not_end_the_server() {
+    for steps in 0..6 {
+        for own_view in [true, false] {
+            let mut fixture = Fixture::new();
+            Shelf::limits(&mut fixture, 400, 30);
+            let mut shelf = Shelf::new(&fixture);
+            shelf.store("a", &[], &text_of(2, 2)).unwrap();
+            let view = shelf.join(&["a"], false).unwrap();
+            let (mut incoming, _generation) = fixture.incoming([text_of(2, 2), text_of(4, 1)].concat(), 200);
+            if own_view {
+                incoming = fixture.incoming(text_of(4, 1), 200).0;
+                incoming.prompt.kvlink_checkpoint_id = Some(view.checkpoint_id.clone());
+                incoming.prompt.kvlink_tail_only = true;
+            }
+            incoming.prompt.kvlink_agent_id = Some("agent".into());
+            shelf.worker.pending.push_back(incoming);
+            for _ in 0..steps {
+                shelf.step();
+            }
+            let mut answer = shelf.begin_to_swap(serde_json::json!({ "excise_think_mode": "rewind_to_prompt" }));
+            for _ in 0..12 {
+                shelf.step();
+                shelf.worker.publish().unwrap_or_else(|error| panic!("after {steps} steps, view {own_view}: {error}"));
+            }
+            assert!(answer.try_recv().is_ok(), "after {steps} steps, view {own_view}: nobody is told");
+            shelf.held_once();
+        }
+    }
+}
+
+#[test]
+fn an_answer_with_pictures_is_not_swapped_and_goes_on() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    let view = shelf.join(&["a"], false).unwrap();
+    let _generation = shelf.ask(&fixture, &view.checkpoint_id, 4, 4);
+    shelf.worker.active.iter_mut().flatten().next().unwrap().incoming.prompt.data.vision_token_indices[3] = 0;
+    for request in [serde_json::json!({}), serde_json::json!({ "excise_think_mode": "rewind_to_prompt" })] {
+        let said = shelf.swap(request);
+        assert!(said.status == "error" && said.error.as_deref().unwrap().contains("pictures"), "{said:?}");
+        assert!(shelf.step() && shelf.worker.active.iter().flatten().count() == 1);
+    }
+}
+
+#[test]
+fn a_replacement_behind_a_cut_is_refused() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    for (name, text) in [("a", 2), ("b", 3), ("c", 5)] {
+        shelf.store(name, &[], &text_of(text, 2)).unwrap();
+    }
+    let view = shelf.join(&["a", "b"], false).unwrap();
+    let _generation = shelf.ask(&fixture, &view.checkpoint_id, 4, 4);
+    let request = |start, end| {
+        serde_json::json!({ "excise_think_mode": "splice_pages", "excise_page_start": start, "excise_page_end": end,
+            "replacement_brick_id": "c", "page_start": 2, "page_end": 4 })
+    };
+    for (start, end) in [(0, 2), (3, 4), (2, 5)] {
+        let mut answer = shelf.begin_to_swap(request(start, end));
+        shelf.worker.drain_kv_commands().unwrap();
+        assert!(answer.try_recv().unwrap().unwrap_err().to_string().contains("before the cut"));
+    }
+    let said = shelf.swap(request(4, 5));
+    assert_eq!(said.status, "hotswapped_and_excised", "{said:?}");
+    shelf.held_once();
+}
+
+/// The copy that the first answer of a batch made of a piece is not for the second one if the piece was stored anew meanwhile.
+#[test]
+fn a_batch_shares_only_a_copy_of_the_same_storing() {
+    for (same, kept) in [(true, true), (false, false)] {
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 400, 30);
+        let mut shelf = Shelf::new(&fixture);
+        for (name, text) in [("a", 2), ("b", 3), ("c", 5), ("old", 6)] {
+            shelf.store(name, &[], &text_of(text, 2)).unwrap();
+        }
+        let old = shelf.join(&["old"], false).unwrap();
+        let (view, copy) = (shelf.join(&["a", "b"], false).unwrap(), shelf.pages_of("old"));
+        let _generation = shelf.ask(&fixture, &view.checkpoint_id, 4, 4);
+        let mut answer = shelf.begin_to_swap(serde_json::json!({ "replacement_brick_id": "c", "page_start": 2, "page_end": 4 }));
+        shelf.worker.drain_kv_commands().unwrap();
+        let revision = shelf.worker.kvlink.bricks.get("c").unwrap().revision;
+        let batch = shelf.worker.kvlink.hotswap_batches.values_mut().next().unwrap();
+        batch.shared_shifted_v2 = Some((copy.clone(), old.checkpoint_id.clone(), if same { revision } else { revision - 1 }));
+        for _ in 0..12 {
+            shelf.step();
+            shelf.worker.publish().unwrap();
+        }
+        let said = answer.try_recv().unwrap().unwrap().results.remove(0);
+        assert_eq!(said.status, "hotswapped", "{said:?}");
+        assert_eq!(said.allocated_pages, if kept { 0 } else { 2 });
+        shelf.held_once();
+    }
+}
+
+/// Something else ends the answer while its swap is waiting: whoever asked for the swap is told.
+#[test]
+fn nobody_waits_for_a_swap_of_an_answer_that_has_gone() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    let view = shelf.join(&["a"], false).unwrap();
+    let _generation = shelf.ask(&fixture, &view.checkpoint_id, 4, 4);
+    let mut answer = shelf.begin_to_swap(serde_json::json!({}));
+    shelf.worker.drain_kv_commands().unwrap();
+    assert!(answer.try_recv().is_err() && shelf.worker.kvlink.hotswap_batches.len() == 1);
+    let slot = shelf.worker.active.iter().position(Option::is_some).unwrap();
+    let gone = shelf.worker.clear_active_slot(slot).unwrap();
+    assert_eq!(answer.try_recv().unwrap().unwrap().results.len(), 1);
+    assert!(shelf.worker.kvlink.hotswap_batches.is_empty());
+    shelf.worker.scheduler.cancel(gone.request).unwrap();
+}
+
+#[test]
+fn a_patch_without_a_stored_piece_is_refused_and_pages_given_back_are_not_joined() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    let view = shelf.join(&["a"], false).unwrap();
+    let free = shelf.free();
+    for text in [serde_json::json!({ "replacement_text": "x" }), serde_json::json!({ "replacement_tokens": [1, 2] })] {
+        let mut request = text;
+        request["base_checkpoint_id"] = view.checkpoint_id.clone().into();
+        (request["page_start"], request["page_end"]) = (0.into(), 1.into());
+        let (reply, mut answer) = oneshot::channel();
+        let request = serde_json::from_value(request).unwrap();
+        shelf.commands.send(KvControlCommand::Patch { request, core_parameters: Default::default(), started: std::time::Instant::now(), reply }).unwrap();
+        shelf.worker.drain_kv_commands().unwrap();
+        assert!(answer.try_recv().unwrap().unwrap_err().to_string().contains("replacement_brick_id"));
+    }
+    assert_eq!(shelf.free(), free);
+    let (pages, places) = shelf.worker.scheduler.allocate_kvlink_storage(2, 1).unwrap();
+    shelf.worker.scheduler.release_kvlink_storage(pages.clone(), vec![]);
+    let state = crate::cache::StateSnapshot { id: places[0], consumed_tokens: 128 };
+    assert!(shelf.worker.scheduler.publish_synthetic_checkpoint(None, &pages, state, [0; 16]).is_err());
+    shelf.worker.scheduler.release_kvlink_storage(vec![], places);
+    shelf.held_once();
+}
+
+/// The answer goes back to the pages it began on. After a first swap that replaced a piece it runs on others, and nobody
+/// held those of the beginning: making room for the new state gave them away, and the answer went on in pages that counted
+/// as free, so that the next text would be written over them.
+#[test]
+fn a_swap_that_goes_back_holds_the_pages_it_goes_back_to() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 12);
+    let mut shelf = Shelf::new(&fixture);
+    for (name, text) in [("a", 2), ("b", 3), ("c", 5)] {
+        shelf.store(name, &[], &text_of(text, 2)).unwrap();
+    }
+    let view = shelf.join(&["a", "b"], false).unwrap();
+    let _generation = shelf.ask(&fixture, &view.checkpoint_id, 4, 4);
+    let first = serde_json::json!({ "replacement_brick_id": "c", "page_start": 0, "page_end": 2 });
+    assert_eq!(shelf.swap(first).status, "hotswapped");
+    for _ in 0..4 {
+        assert!(shelf.step()); // it goes on
+    }
+    // Nobody but the answer's memory knows the view now.
+    let base = shelf.worker.scheduler.cache().synthetic_checkpoint_id(&view.checkpoint_id).unwrap();
+    while shelf.worker.scheduler.cache().checkpoint(base).unwrap().pin_count() > 0 {
+        shelf.worker.scheduler.unpin_checkpoint(base).unwrap();
+    }
+    shelf.take_away(&["a", "b", "c"]);
+    // It is all that can be thrown out, and every other place is taken.
+    shelf.worker.scheduler.pin_checkpoint(base).unwrap();
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    let mut held = Vec::new();
+    while let Ok((_, place)) = shelf.worker.scheduler.allocate_kvlink_storage(0, 1) {
+        held.extend(place);
+    }
+    shelf.worker.scheduler.unpin_checkpoint(base).unwrap();
+    shelf.worker.scheduler.release_kvlink_storage(vec![], held.split_off(held.len() - 1)); // for the state at the end of the answer
+    assert!(shelf.worker.scheduler.cache().checkpoint(base).is_ok(), "the test took it itself");
+    let said = shelf.swap(serde_json::json!({ "excise_think_mode": "rewind_to_prompt" }));
+    eprintln!("{said:?}"); // shown when it fails
+    shelf.held_once();
+    shelf.worker.scheduler.release_kvlink_storage(vec![], held);
+    while shelf.step() {}
+    shelf.held_once();
+    assert!(["error", "rewound_and_patched"].contains(&said.status.as_str()), "{said:?}");
+}
+
+/// Stored anew with another length after the swap was asked for, a piece no longer fits its place.
+#[test]
+fn a_piece_that_changed_its_length_is_not_swapped_in() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    shelf.store("new", &[], &text_of(5, 3)).unwrap();
+    let brick = shelf.worker.kvlink.bricks.get("new").unwrap().clone();
+    let place: Vec<_> = (0..4).map(|n| crate::cache::PageId(300 + n)).collect();
+    let fits = |start, end, pages: &[_]| Worker::piece_fits(&brick, start, end, pages, true);
+    assert!(fits(0, 3, &place).is_ok());
+    assert!(fits(0, 2, &place).is_err() && fits(2, 5, &place).is_err() && fits(3, 0, &place).is_err());
+    let twice = [brick.page_ids[0], place[0], place[1], place[2]];
+    assert!(fits(1, 4, &twice).is_err() && Worker::piece_fits(&brick, 1, 4, &twice, false).is_ok());
+    // And in a real swap, in both ways: it had two pages when the swap was asked for.
+    for mode in ["none", "rewind_to_prompt"] {
+        let view = shelf.join(&["a"], false).unwrap();
+        let _generation = shelf.ask(&fixture, &view.checkpoint_id, 4, 4);
+        shelf.worker.kvlink.bricks.get_mut("new").unwrap().page_ids.truncate(2);
+        let mut answer = shelf.begin_to_swap(serde_json::json!({ "replacement_brick_id": "new", "page_start": 0, "page_end": 2, "excise_think_mode": mode }));
+        shelf.worker.drain_kv_commands().unwrap();
+        shelf.worker.kvlink.bricks.get_mut("new").unwrap().page_ids = brick.page_ids.clone();
+        while shelf.step() {}
+        let said = answer.try_recv().unwrap().unwrap().results.remove(0);
+        assert!(said.status == "error" && said.error.as_deref().unwrap().contains("does not fit"), "{said:?}");
+        shelf.held_once();
+    }
 }
 
 #[test]
