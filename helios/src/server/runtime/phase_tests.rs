@@ -1655,6 +1655,218 @@ fn the_next_file_of_a_chain_starts_from_the_cached_front_until_room_is_needed() 
     assert_eq!(read(&shelf)[1], before + chain.len() / 64 - 30, "the first file has no front and stays");
 }
 
+/// Whether the state behind a stored file is kept dear, None if it has left.
+fn kept_dear(shelf: &Shelf<'_>, file: &str) -> Option<bool> {
+    let id = shelf.worker.kvlink.bricks.get(file).unwrap().front_checkpoint.unwrap();
+    shelf.worker.scheduler.cache().checkpoint(id).ok().map(|node| node.is_front_of_files())
+}
+
+/// A chain of `files` files of three pages behind a start of ten. Returns the text up to the end of each.
+fn a_chain(shelf: &mut Shelf<'_>, files: u32) -> Vec<Vec<u32>> {
+    let mut texts = vec![text_of(0, 10)];
+    shelf.store("start", &[], &texts[0]).unwrap();
+    for file in 1..=files {
+        let (front, body) = (texts.last().unwrap().clone(), text_of(file, 3));
+        shelf.store(&format!("chain{file}"), &front, &body).unwrap();
+        texts.push([front, body].concat());
+    }
+    texts
+}
+
+fn history_of(shelf: &Shelf<'_>, text: &[u32]) -> crate::cache::PrefixHistory {
+    let mut history = crate::cache::PrefixHistory::new(shelf.worker.config.identity);
+    history.append(text, &[]).unwrap();
+    history
+}
+
+/// Pages of front read since the server began.
+fn front_read(shelf: &Shelf<'_>) -> usize {
+    let text = shelf.worker.metrics.render();
+    let name = "\nflare_kvlink_front_tokens_total{source=\"read\"} ";
+    text.split_once(name).unwrap().1.lines().next().unwrap().parse::<usize>().unwrap() / 64
+}
+
+fn questions(fixture: &Fixture, shelf: &mut Shelf<'_>, texts: std::ops::Range<u32>, pages: usize) {
+    for text in texts {
+        let (incoming, _generation) = fixture.incoming(text_of(text, pages), 1);
+        shelf.worker.pending.push_back(incoming);
+        while shelf.step() {}
+    }
+}
+
+#[test]
+fn earlier_turns_of_a_conversation_leave_before_the_text_in_front_of_stored_files() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 500, 80);
+    let mut shelf = Shelf::new(&fixture);
+    let texts = a_chain(&mut shelf, 12);
+    // A conversation that grows page by page. The states behind its earlier turns are more than the card has room for.
+    for pages in 2..60 {
+        questions(&fixture, &mut shelf, 1000..1001, pages);
+    }
+    assert!(shelf.free() < 60);
+    // Each file in turn changes and is stored again behind the text that stood in front of it.
+    let before = front_read(&shelf);
+    for file in [3, 7, 11, 1, 12] {
+        shelf.store(&format!("chain{file}"), &texts[file - 1], &text_of(500 + file as u32, 3)).unwrap();
+    }
+    assert_eq!(front_read(&shelf), before);
+    shelf.held_once();
+}
+
+#[test]
+fn a_conversation_stays_before_the_text_in_the_middle_of_a_chain() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 500, 60);
+    let mut shelf = Shelf::new(&fixture);
+    // Asked once, before the files came; as long as each of them.
+    questions(&fixture, &mut shelf, 900..901, 3);
+    a_chain(&mut shelf, 12);
+    let talk = |shelf: &Shelf<'_>| shelf.worker.scheduler.cache().lookup(&history_of(shelf, &text_of(900, 3))).unwrap().consumed_tokens;
+    assert!(talk(&shelf) > 0);
+    let middle = |shelf: &Shelf<'_>| (1..12).filter(|file| kept_dear(shelf, &format!("chain{file}")).is_some()).count();
+    let mut next = 1000;
+    // Without its neighbour a state stands for twice the text, so only some of them are cheaper than the conversation.
+    while middle(&shelf) > 8 {
+        questions(&fixture, &mut shelf, next..next + 1, 3);
+        next += 1;
+        assert!(next < 1100);
+    }
+    assert!(talk(&shelf) > 0);
+    shelf.held_once();
+}
+
+#[test]
+fn a_long_file_at_the_end_of_a_chain_does_not_leave_before_old_questions() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 100);
+    let mut shelf = Shelf::new(&fixture);
+    let start = text_of(0, 10);
+    shelf.store("start", &[], &start).unwrap();
+    let long = text_of(1, 40);
+    shelf.store("long", &start, &long).unwrap();
+    // Questions of the same length, asked once more: a page of them is worth as much as one of the file.
+    questions(&fixture, &mut shelf, 1000..1020, 40);
+    let front = [start, long].concat();
+    let before = front_read(&shelf);
+    shelf.store("behind", &front, &text_of(2, 1)).unwrap();
+    assert_eq!(front_read(&shelf), before);
+    shelf.held_once();
+}
+
+#[test]
+fn text_behind_a_file_that_was_taken_away_is_no_longer_kept_dear() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 100);
+    let mut shelf = Shelf::new(&fixture);
+    let texts = a_chain(&mut shelf, 6);
+    // Another file behind the second one: it does not stand behind the third.
+    shelf.store("beside", &texts[2], &text_of(77, 3)).unwrap();
+    let dear = |shelf: &Shelf<'_>, files: &[u32]| -> Vec<_> {
+        files.iter().map(|file| kept_dear(shelf, &format!("chain{file}"))).collect()
+    };
+    assert_eq!(dear(&shelf, &[1, 2, 3, 4, 5, 6]), [Some(true); 6]);
+    let third = shelf.worker.kvlink.bricks.get("chain3").unwrap().front_checkpoint.unwrap();
+    shelf.take_away(&["chain3"]);
+    assert_eq!(dear(&shelf, &[1, 2]), [Some(true); 2]);
+    assert_eq!(dear(&shelf, &[4, 5, 6]), [Some(false); 3]);
+    assert_eq!(kept_dear(&shelf, "beside"), Some(true));
+    assert!(!shelf.worker.scheduler.cache().checkpoint(third).unwrap().is_front_of_files());
+    // A changed file counts as well: what stands behind its old text is old.
+    shelf.store("chain1", &texts[0], &text_of(501, 3)).unwrap();
+    assert_eq!(dear(&shelf, &[1, 2]), [Some(true), Some(false)]);
+    assert_eq!(kept_dear(&shelf, "beside"), Some(false));
+    // And the first one, which has no front: all behind it goes with it, but for what is being read.
+    let read = shelf.worker.kvlink.bricks.get("chain1").unwrap().front_checkpoint.unwrap();
+    shelf.worker.scheduler.pin_checkpoint(read).unwrap();
+    shelf.take_away(&["start"]);
+    assert_eq!(dear(&shelf, &[1]), [Some(false)]);
+    shelf.worker.scheduler.unpin_checkpoint(read).unwrap();
+    shelf.held_once();
+}
+
+#[test]
+fn a_file_taken_away_is_found_in_the_texts_behind_it_when_its_own_state_has_left() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 100);
+    let mut shelf = Shelf::new(&fixture);
+    a_chain(&mut shelf, 4);
+    let second = shelf.worker.kvlink.bricks.get("chain2").unwrap().front_checkpoint.unwrap();
+    shelf.worker.scheduler.leave_for_test(second);
+    assert_eq!(kept_dear(&shelf, "chain2"), None);
+    shelf.take_away(&["chain2"]);
+    assert_eq!([1, 3, 4].map(|file| kept_dear(&shelf, &format!("chain{file}"))), [Some(true), Some(false), Some(false)]);
+    shelf.held_once();
+}
+
+#[test]
+fn files_taken_away_together_leave_nothing_behind() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 100);
+    let mut shelf = Shelf::new(&fixture);
+    a_chain(&mut shelf, 4);
+    let state = |shelf: &Shelf<'_>, file: &str| shelf.worker.kvlink.bricks.get(file).unwrap().front_checkpoint.unwrap();
+    let dear = |shelf: &Shelf<'_>, id| shelf.worker.scheduler.cache().checkpoint(id).ok().map(|node| node.is_front_of_files());
+    let states = [1, 2, 3, 4].map(|file| state(&shelf, &format!("chain{file}")));
+    // One that only leaves the card: what stands behind it is still wanted.
+    let (reply, mut answer) = oneshot::channel();
+    let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["chain2"], "target": "ram" })).unwrap();
+    shelf.commands.send(KvControlCommand::Offload { request, started: std::time::Instant::now(), reply }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    assert_eq!(answer.try_recv().unwrap().unwrap().offloaded, ["chain2"]);
+    assert_eq!(states.map(|id| dear(&shelf, id)), [Some(true); 4]);
+    // One that is being read stays, but not dear.
+    shelf.worker.scheduler.pin_checkpoint(states[3]).unwrap();
+    shelf.take_away(&["chain4"]);
+    assert_eq!(dear(&shelf, states[3]), Some(false));
+    shelf.worker.scheduler.unpin_checkpoint(states[3]).unwrap();
+    shelf.worker.scheduler.try_reclaim_unpinned_checkpoint(states[3]).unwrap();
+    // The front of the others is named first.
+    shelf.take_away(&["chain2", "chain3"]);
+    assert_eq!(states.map(|id| dear(&shelf, id)), [Some(true), None, None, None]);
+    shelf.held_once();
+}
+
+#[test]
+fn a_file_taken_away_after_it_left_the_card_is_not_kept_dear() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 100);
+    let mut shelf = Shelf::new(&fixture);
+    a_chain(&mut shelf, 4);
+    let second = shelf.worker.kvlink.bricks.get("chain2").unwrap().front_checkpoint.unwrap();
+    let (reply, mut answer) = oneshot::channel();
+    let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["chain2"], "target": "ram" })).unwrap();
+    shelf.commands.send(KvControlCommand::Offload { request, started: std::time::Instant::now(), reply }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    assert_eq!(answer.try_recv().unwrap().unwrap().offloaded, ["chain2"]);
+    let behind = |shelf: &Shelf<'_>| [1, 3, 4].map(|file| kept_dear(shelf, &format!("chain{file}")));
+    assert_eq!(behind(&shelf), [Some(true); 3]);
+    shelf.take_away(&["chain2"]);
+    assert!(!shelf.worker.scheduler.cache().checkpoint(second).unwrap().is_front_of_files());
+    assert_eq!(behind(&shelf), [Some(true), Some(false), Some(false)]);
+    shelf.held_once();
+}
+
+#[test]
+fn a_text_that_two_have_stored_stays_until_both_have_taken_it_away() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 100);
+    let mut shelf = Shelf::new(&fixture);
+    let texts = a_chain(&mut shelf, 3);
+    for file in 1..=3 {
+        shelf.store(&format!("other{file}"), &texts[file - 1], &texts[file][texts[file - 1].len()..]).unwrap();
+    }
+    shelf.take_away(&["chain1", "chain2", "chain3"]);
+    assert_eq!([1, 2, 3].map(|file| kept_dear(&shelf, &format!("other{file}"))), [Some(true); 3]);
+    let before = front_read(&shelf);
+    shelf.store("behind", &texts[3], &text_of(9, 1)).unwrap();
+    assert_eq!(front_read(&shelf), before);
+    let last = shelf.worker.kvlink.bricks.get("other3").unwrap().front_checkpoint.unwrap();
+    shelf.take_away(&["behind", "other3"]);
+    assert!(shelf.worker.scheduler.cache().checkpoint(last).is_err());
+    shelf.held_once();
+}
+
 #[test]
 fn on_a_card_without_another_place_a_file_goes_on_with_the_state_it_has() {
     let mut fixture = Fixture::new();

@@ -3698,6 +3698,13 @@ impl BrickRecord {
         self.state.is_stripped()
     }
 
+    /// The state behind the front and this text, and the last page of this text while it is on the card.
+    /// A file without a front has only one state, and that is it.
+    pub fn front(&self) -> Option<(CheckpointId, Option<PageId>)> {
+        let own = self.checkpoint_id.filter(|_| self.orig_pos_offset == 0);
+        Some((self.front_checkpoint.or(own)?, self.page_ids.last().copied()))
+    }
+
     pub fn with_vram_bytes(mut self, vram_bytes: u64) -> Self {
         self.vram_bytes = vram_bytes;
         self

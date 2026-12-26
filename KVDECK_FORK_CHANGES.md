@@ -99,6 +99,7 @@ Verified live on a single RTX PRO 6000 Blackwell (`SM120`, `WARMIND-Qwen4-35B-A3
   - More than 16 requests at once keep one joined view each; before, 16 was the most, and further ones were joined again.
   - Tests that need our model, adapter or recordings name them by `FLARE_KVLINK_TEST_*` and are skipped elsewhere.
 - **Which build is it (December 25, 2026):** `flare --version` names this fork, the commit and its time (UTC); a server says the same in `/metrics` as `flare_build_info{version,fork,commit,commit_time}`. Without the Git folder both say `unknown`, unless `FLARE_BUILD_COMMIT` and `FLARE_BUILD_COMMIT_TIME` are set for the build.
+- **The text in front of stored files stays longer (December 26, 2026):** a file stored behind others starts from the state behind the file in front of it. In the middle of such a chain the cache took that state for free to drop, so on a full card it left before old questions that nobody asked again, and after a change the text in front was read again. It now costs what reading that file's own text costs, half of it in the middle of a chain, and loses that price when the file is taken away. One RTX PRO 6000 Max-Q, `Qwen4-35B-A3B`, a card that is full, one person with two projects of 120,000 tokens, 13 edits a run, together with the next entry: middle first word after an edit 1.30 s (one run) instead of 2.41 and 2.53 s; read in all 1.32 instead of 1.93 and 2.00 million tokens. With eight such projects at once 38 % less text in front was read; half was wanted. With room to spare nothing changes.
 
 ---
 

@@ -1811,9 +1811,9 @@ impl<'a> Worker<'a> {
         let evicted = removed.len();
         let evicted_ids: Vec<String> = removed.iter().map(|b| b.brick_id.clone()).collect();
         self.invalidate_manifest_views_for_bricks(&evicted_ids);
+        self.drop_fronts(removed.iter().filter_map(|brick| brick.front()).collect(), true);
         for brick in removed {
             self.invalidate_mounted_views_for_brick(&brick.brick_id);
-            self.drop_front_checkpoint(brick.front_checkpoint);
             if let Some(cp_id) = brick.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
                 let (_, reclaimed) = self
@@ -2057,7 +2057,7 @@ impl<'a> Worker<'a> {
             updated.page_ids.clear();
             updated.checkpoint_id = None;
             updated.checkpoint_handle = None;
-            updated.front_checkpoint = None;
+            updated.front_checkpoint = snapshot.front().map(|(id, _)| id); // to know it when the file is taken away
 
             let mut new_nvme_path: Option<std::path::PathBuf> = None;
             if target == crate::kvlink::BrickTier::Ram {
@@ -2092,7 +2092,7 @@ impl<'a> Worker<'a> {
             }
             self.invalidate_manifest_views_for_bricks(std::slice::from_ref(brick_id));
 
-            self.drop_front_checkpoint(snapshot.front_checkpoint);
+            self.drop_fronts(snapshot.front().into_iter().collect(), false);
             if let Some(cp_id) = snapshot.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
                 let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
@@ -2288,7 +2288,7 @@ impl<'a> Worker<'a> {
         self.invalidate_mounted_views_for_brick(&request.brick_id);
         self.invalidate_manifest_views_for_bricks(std::slice::from_ref(&request.brick_id));
         if let Some(old_vram) = replaced_vram {
-            self.drop_front_checkpoint(old_vram.front_checkpoint);
+            self.drop_fronts(old_vram.front().into_iter().collect(), true);
             if let Some(cp_id) = old_vram.checkpoint_id {
                 let _ = self.scheduler.unpin_checkpoint(cp_id);
                 let _ = self.scheduler.try_reclaim_unpinned_checkpoint(cp_id);
@@ -2374,7 +2374,7 @@ impl<'a> Worker<'a> {
             }
             _ => (None, None, Vec::new()),
         };
-        let replaced_front = self.kvlink.bricks.get(&brick_id).and_then(|b| b.front_checkpoint);
+        let replaced_front = self.kvlink.bricks.get(&brick_id).and_then(|b| b.front());
         let state_slot = self.scheduler.snapshot_slot(snapshot);
         let vram_bytes = self
             .kvlink
@@ -2448,7 +2448,7 @@ impl<'a> Worker<'a> {
             self.scheduler
                 .release_kvlink_storage(replaced_raw_pages, Vec::new());
         }
-        self.drop_front_checkpoint(replaced_front.filter(|&front| front != cp_id));
+        self.drop_fronts(replaced_front.filter(|&(front, _)| front != cp_id).into_iter().collect(), true);
         Ok(crate::kvlink::KvExtractResponse {
             brick_id,
             orig_pos_offset: primer_len as u64,
@@ -2492,6 +2492,7 @@ impl<'a> Worker<'a> {
             }
             Err(error) => return Err(error),
         };
+        self.scheduler.mark_front_of_files(whole, true);
         let state = crate::cache::StateSnapshot { id, consumed_tokens };
         let (own, _) = self.scheduler.publish_synthetic_checkpoint(None, &pages, state, digest)?;
         self.scheduler.pin_checkpoint(own)?;
@@ -2531,12 +2532,56 @@ impl<'a> Worker<'a> {
         pages.len()
     }
 
-    /// The text of a file that is taken away does not stay behind in the cache, unless another text goes on from it.
-    fn drop_front_checkpoint(&mut self, front: Option<crate::cache::CheckpointId>) {
-        if let Some(id) = front
-            && self.scheduler.cache().checkpoint(id).is_ok_and(|node| node.child_count() == 0)
-        {
-            let _ = self.scheduler.try_reclaim_unpinned_checkpoint(id);
+    /// The text of files that are taken away does not stay behind in the cache, unless another text goes on
+    /// from it. Then every state behind it loses the mark that kept it dear, and leaves as soon as room is
+    /// needed. What another stored file has too (the same text behind the same front) stays as it is.
+    /// A file that only leaves the card (`for_good` false) is still wanted, and so is what stands behind it.
+    pub(super) fn drop_fronts(&mut self, mut gone: Vec<(crate::cache::CheckpointId, Option<crate::cache::PageId>)>, for_good: bool) {
+        let fronts = |on_card: bool| -> HashSet<_> {
+            let bricks = self.kvlink.bricks.iter().filter(|brick| !on_card || brick.tier == crate::kvlink::BrickTier::Vram);
+            bricks.filter_map(|brick| brick.front()).map(|(id, _)| id).collect()
+        };
+        let (held, stored) = (fronts(true), fronts(false));
+        gone.retain(|(id, _)| !held.contains(id));
+        // The longest text first, so that a chain leaves from its end.
+        gone.sort_by_key(|&(id, _)| {
+            std::cmp::Reverse(self.scheduler.cache().checkpoint(id).map_or(0, |node| node.prefix().consumed_tokens))
+        });
+        let mut pages = HashSet::new();
+        for (id, page) in gone {
+            if for_good {
+                self.scheduler.mark_front_of_files(id, false);
+            }
+            match self.scheduler.cache().checkpoint(id).map(|node| (node.child_count(), node.tail_pages().last().copied())) {
+                Ok((0, _)) => {
+                    let _ = self.scheduler.try_reclaim_unpinned_checkpoint(id);
+                }
+                Ok((_, last)) => pages.extend(last),
+                Err(_) => pages.extend(page), // its own state has left; the text can still be in one behind it
+            }
+        }
+        if pages.is_empty() || !for_good {
+            return;
+        }
+        // Whether a state stands behind one of them. Each state is looked at once.
+        let mut behind: HashMap<_, bool> = HashMap::new();
+        for front in stored {
+            let (mut path, mut at, mut found) = (Vec::new(), Some(front), false);
+            while let Some(node) = at.and_then(|id| self.scheduler.cache().checkpoint(id).ok()) {
+                if let Some(&known) = behind.get(&node.id()) {
+                    found = known;
+                    break;
+                }
+                path.push((node.id(), node.tail_pages().iter().any(|page| pages.contains(page))));
+                at = node.parent();
+            }
+            for (id, own) in path.into_iter().rev() {
+                found |= own;
+                behind.insert(id, found);
+            }
+        }
+        for (id, _) in behind.into_iter().filter(|&(_, found)| found) {
+            self.scheduler.mark_front_of_files(id, false);
         }
     }
 

@@ -100,6 +100,7 @@ pub struct Checkpoint {
     accessed: u64,
     role: RetentionRole,
     preserve_boundary: bool,
+    front_of_files: bool,
     reused: bool,
     prefill_ns: u64,
     snapshot_backing_pages: usize,
@@ -161,6 +162,10 @@ impl Checkpoint {
     #[cfg(test)]
     pub(crate) fn preserves_boundary(&self) -> bool {
         self.preserve_boundary
+    }
+    #[cfg(test)]
+    pub(crate) fn is_front_of_files(&self) -> bool {
+        self.front_of_files
     }
     pub(crate) fn last_use_fence(&self) -> Fence {
         self.last_use
@@ -454,7 +459,8 @@ impl PrefixCheckpointCache {
 
     fn freed_pages(node: &Checkpoint, freeable_snapshot_pages: Option<usize>) -> u64 {
         let snap = freeable_snapshot_pages.unwrap_or(node.snapshot_backing_pages);
-        if node.child_count == 0 {
+        // The end of a chain of stored files frees its state only: the text is held by the files.
+        if node.child_count == 0 && !node.front_of_files {
             node.tail_pages.len().saturating_add(snap).max(1) as u64
         } else {
             snap.max(1) as u64
@@ -472,13 +478,19 @@ impl PrefixCheckpointCache {
         if miss == 0 {
             return 0;
         }
-        let mult = if node.reused {
+        // In the middle of a chain of stored files: used again only to store the next file, and wanted
+        // again only if just that one changes. So it leaves before a conversation of the same length.
+        let middle_of_files = node.front_of_files && node.child_count != 0;
+        let mult = if node.reused && !middle_of_files {
             REUSE_PRIORITY_MULTIPLIER
         } else {
             1
         };
         let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
-        let density = u128::from(miss).saturating_mul(mult) / freed;
+        let mut density = u128::from(miss).saturating_mul(mult) / freed;
+        if middle_of_files {
+            density /= 2;
+        }
         node.clock_base_l.saturating_add(density)
     }
 
@@ -544,6 +556,15 @@ impl PrefixCheckpointCache {
         self.checkpoint(id)?;
         self.nodes.get_mut(&id).unwrap().preserve_boundary = true;
         Ok(())
+    }
+
+    /// A stored file ends here. The next one is stored behind it, and again when it changes, so this state is
+    /// not free to drop in the middle of a chain, as the one behind a turn of a conversation is: it costs what
+    /// reading its own text again costs.
+    pub(crate) fn mark_front_of_files(&mut self, id: CheckpointId, front: bool) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.front_of_files = front;
+        }
     }
 
     pub fn publish_with_retention(
@@ -683,6 +704,7 @@ impl PrefixCheckpointCache {
             accessed: use_epoch,
             role,
             preserve_boundary: false,
+            front_of_files: false,
             reused: inherited_reuse,
             prefill_ns: cost.prefill_ns,
             snapshot_backing_pages: cost.snapshot_backing_pages,
@@ -920,6 +942,7 @@ impl PrefixCheckpointCache {
             accessed: use_epoch,
             role,
             preserve_boundary: false,
+            front_of_files: false,
             reused: false,
             prefill_ns: 0,
             snapshot_backing_pages: 0,
@@ -1089,6 +1112,7 @@ impl PrefixCheckpointCache {
             accessed: use_epoch,
             role,
             preserve_boundary: false,
+            front_of_files: false,
             reused: false,
             prefill_ns: 0,
             snapshot_backing_pages: 0,
@@ -1306,6 +1330,7 @@ impl PrefixCheckpointCache {
             accessed: use_epoch,
             role,
             preserve_boundary: false,
+            front_of_files: false,
             reused: false,
             prefill_ns: 0,
             snapshot_backing_pages: 0,
@@ -1780,6 +1805,7 @@ impl PrefixCheckpointCache {
 
     fn is_role_preserving(&self, node: &Checkpoint) -> bool {
         !node.preserve_boundary
+            && !node.front_of_files
             && node.child_count != 0
             && (node.role == RetentionRole::Endpoint
                 || node

@@ -3877,6 +3877,19 @@ impl RequestScheduler {
         }
     }
 
+    /// The state leaves, as if its place had been needed.
+    #[cfg(test)]
+    pub(crate) fn leave_for_test(&mut self, id: CheckpointId) {
+        self.cache.evict_checkpoint(id).unwrap();
+        let update = self.cache.advance_completed(self.completed).unwrap();
+        self.apply_completion(update);
+    }
+
+    /// See [`PrefixCheckpointCache::mark_front_of_files`].
+    pub(crate) fn mark_front_of_files(&mut self, id: CheckpointId, front: bool) {
+        self.cache.mark_front_of_files(id, front);
+    }
+
     /// Pins a GPU-ready checkpoint for the worker's copy-out; eviction and
     /// compaction skip it until `unpin_checkpoint`.
     pub fn pin_checkpoint(&mut self, id: CheckpointId) -> Result<()> {
