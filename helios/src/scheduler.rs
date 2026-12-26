@@ -2367,7 +2367,7 @@ impl RequestScheduler {
             .tail_pages()
             .iter()
             .copied()
-            .filter(|p| p.0 < self.device_pages)
+            .filter(|&p| p.0 < self.device_pages && !self.cache.is_page_shared(p))
             .take(max_pages)
             .collect();
         if sources.is_empty() {
@@ -2424,7 +2424,7 @@ impl RequestScheduler {
             .iter()
             .rev()
             .copied()
-            .filter(|p| p.0 >= self.device_pages)
+            .filter(|&p| p.0 >= self.device_pages && !self.cache.is_page_shared(p))
             .take(max_pages)
             .collect();
         if sources.is_empty() {
@@ -2523,7 +2523,7 @@ impl RequestScheduler {
                 .tail_pages()
                 .iter()
                 .copied()
-                .filter(|p| p.0 < self.device_pages)
+                .filter(|&p| p.0 < self.device_pages && !self.cache.is_page_shared(p))
                 .take(remaining)
                 .collect();
             if sources.is_empty() {

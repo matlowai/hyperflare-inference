@@ -1471,7 +1471,7 @@ impl PrefixCheckpointCache {
                     && node.pins == 0
                     && node.last_use <= self.completed
                     && !excluded.contains(&node.id)
-                    && node.tail_pages.iter().any(|p| p.0 < device_pages)
+                    && node.tail_pages.iter().any(|p| p.0 < device_pages && !self.is_page_shared(*p))
             })
             .map(|node| {
                 (
@@ -1501,7 +1501,7 @@ impl PrefixCheckpointCache {
                     && node.pins == 0
                     && node.last_use <= self.completed
                     && !excluded.contains(&node.id)
-                    && node.tail_pages.iter().any(|p| p.0 < device_pages)
+                    && node.tail_pages.iter().any(|p| p.0 < device_pages && !self.is_page_shared(*p))
             })
             .min_by_key(|node| Self::demotion_key(node, &subtree_accessed, &subtree_protected))
             .map(|node| node.id)
@@ -1520,7 +1520,7 @@ impl PrefixCheckpointCache {
             node.ready
                 && node.pins == 0
                 && node.last_use <= self.completed
-                && node.tail_pages.iter().any(|p| p.0 >= device_pages)
+                && node.tail_pages.iter().any(|p| p.0 >= device_pages && !self.is_page_shared(*p))
         })
     }
 
@@ -1535,13 +1535,16 @@ impl PrefixCheckpointCache {
             .filter_map(|id| {
                 let node = &self.nodes[&id];
                 (node.ready && node.pins == 0 && node.last_use <= self.completed)
-                    .then(|| node.tail_pages.iter().filter(|p| p.0 >= device_pages).count())
+                    .then(|| node.tail_pages.iter().filter(|p| p.0 >= device_pages && !self.is_page_shared(**p)).count())
             })
             .sum()
     }
 
     /// Atomically replaces physical page IDs owned by an idle, unpinned, GPU-quiescent
     /// checkpoint after its KV planes have been copied to the destination page slots.
+    ///
+    /// A page that another checkpoint holds too cannot move: that one would go on reading the old
+    /// place, which counts as free from here on.
     pub fn remap_tail_pages(
         &mut self,
         id: CheckpointId,
@@ -1562,6 +1565,9 @@ impl PrefixCheckpointCache {
             }
             if mapping.insert(old, new).is_some() || !destinations.insert(new) {
                 return Err("duplicate source or destination page in migration".into());
+            }
+            if self.is_page_shared(old) {
+                return Err("cannot remap a page that another checkpoint holds too".into());
             }
             if !self.owned_pages.contains(&old) || self.owned_pages.contains(&new) {
                 return Err("page migration violates cache ownership".into());

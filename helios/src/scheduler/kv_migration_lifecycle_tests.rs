@@ -446,3 +446,109 @@ fn kv_migration_matches_model() {
         aliased_exhaustion_states
     );
 }
+
+/// Reads `prompt` and gives its checkpoint back, or what `finish` says.
+fn read(s: &mut RequestScheduler, prompt: Vec<u32>) -> Result<Option<CheckpointId>> {
+    let mut fence = s.completed().0;
+    let tokens = prompt.len();
+    let mut spec = tests::spec(tokens, 1);
+    spec.prompt = prompt;
+    let h = s.admit(spec).unwrap();
+    loop {
+        let step = s.plan().unwrap();
+        fence += 1;
+        s.commit(&step, Fence(fence)).unwrap();
+        let read = step.kind == GraphKind::Prefill;
+        let records = if read { tests::records(h, fence, tokens as _, 1, 42, 1) } else { tests::state_records(s, &step, fence) };
+        for out in s.complete(Fence(fence), &records, Default::default()).unwrap() {
+            s.published_output(out.request, Fence(fence)).unwrap();
+        }
+        if step.kind == GraphKind::Snapshot {
+            return s.finish(h);
+        }
+    }
+}
+
+/// A stored file holds pages that the longer text it was read in holds too. Nobody pins that text, so it was moved to
+/// the computer's memory, and the old page counted as free although the file still lay in it. The next question wrote over
+/// the file, and as soon as the file was joined again its own checkpoint was refused, which ended the server.
+#[test]
+fn a_page_that_a_stored_file_holds_too_stays_where_it_is() {
+    #[derive(Debug, PartialEq)]
+    enum Move { ToMemory, ManyToMemory, ToCard }
+    for way in [Move::ToMemory, Move::ManyToMemory, Move::ToCard] {
+        let mut s = tests::scheduler(2, 10, 4);
+        s.share_snapshot_pages(&[8..9, 8..9, 9..10, 9..10]).unwrap();
+        s.set_device_pages(2);
+        let text = read(&mut s, vec![1; 64]).unwrap().unwrap();
+        if way == Move::ToCard {
+            let plan = s.begin_device_demotion(4).unwrap().unwrap(); // nobody else holds it yet
+            s.commit_device_demotion(plan).unwrap();
+        }
+        let page = s.cache.checkpoint(text).unwrap().tail_pages()[0];
+        let store = |s: &mut RequestScheduler| {
+            let id = s.reserve_snapshot(0).unwrap();
+            let state = StateSnapshot { id, consumed_tokens: 64 };
+            let (id, _) = s.publish_synthetic_checkpoint(None, &[page], state, [0; 16]).unwrap();
+            s.pin_checkpoint(id).unwrap();
+            id
+        };
+        let file = store(&mut s);
+        match way {
+            Move::ToMemory => {
+                if let Some(plan) = s.begin_device_demotion(4).unwrap() {
+                    s.commit_device_demotion(plan).unwrap();
+                }
+            }
+            Move::ManyToMemory => {
+                if let Some(batch) = s.begin_device_demotion_batch_excluding(4, None).unwrap() {
+                    s.commit_device_demotion_batch(batch).unwrap();
+                }
+            }
+            Move::ToCard => {
+                assert_eq!(s.cache.promotable_host_page_count(text, 2), 0, "room is made for a page that cannot come");
+                if let Some(plan) = s.begin_device_promotion(text, 4).unwrap() {
+                    s.commit_device_promotion(plan).unwrap();
+                }
+            }
+        }
+        assert_eq!(s.cache.checkpoint(file).unwrap().tail_pages(), &[page]);
+        assert!(!s.free_pages.contains(&page), "{way:?}: the page of a stored file counts as free");
+        if way != Move::ToCard {
+            store(&mut s); // the file joined
+            let next = read(&mut s, vec![7; 64]).expect("the next question").unwrap();
+            assert_ne!(s.cache.checkpoint(next).unwrap().tail_pages(), &[page], "two texts in one page");
+        }
+    }
+}
+
+/// Of a text whose end is a stored file only the front moves. When the file is gone, the rest can go too.
+#[test]
+fn a_page_moves_again_when_only_one_holds_it() {
+    let mut s = tests::scheduler(2, 12, 4);
+    s.share_snapshot_pages(&[10..11, 10..11, 11..12, 11..12]).unwrap();
+    s.set_device_pages(4);
+    let text = read(&mut s, vec![1; 192]).unwrap().unwrap();
+    let pages = s.cache.page_chain(text).unwrap();
+    assert_eq!(pages.len(), 3);
+    let id = s.reserve_snapshot(0).unwrap();
+    let state = StateSnapshot { id, consumed_tokens: 64 };
+    let (file, _) = s.publish_synthetic_checkpoint(None, &pages[2..], state, [0; 16]).unwrap();
+    s.pin_checkpoint(file).unwrap();
+    let to = *s.free_pages.range(PageId(4)..).next().unwrap();
+    assert!(s.cache.clone().remap_tail_pages(text, &[(pages[2], to)]).is_err());
+    let mut moved = Vec::new();
+    while let Some(plan) = s.begin_device_demotion(1).unwrap() {
+        moved.extend(plan.pairs.iter().map(|&(from, _)| from));
+        s.commit_device_demotion(plan).unwrap();
+        assert!(moved.len() <= 3, "no end");
+    }
+    moved.sort_unstable();
+    assert_eq!(moved, pages[..2]);
+    s.unpin_checkpoint(file).unwrap();
+    assert!(s.try_reclaim_unpinned_checkpoint(file).unwrap().1);
+    let plan = s.begin_device_demotion(4).unwrap().unwrap();
+    assert_eq!(plan.pairs.len(), 1);
+    assert_eq!(plan.pairs[0].0, pages[2]);
+    s.commit_device_demotion(plan).unwrap();
+}
