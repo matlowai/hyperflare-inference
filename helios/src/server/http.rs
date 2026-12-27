@@ -644,6 +644,7 @@ pub(super) async fn start_generation(
                 own_tokens: longest.map_or(0, |prompt| prompt.tokens.len()),
                 own_output: longest.map_or(0, |prompt| prompt.max_new_tokens),
                 own_tokens_hold_files: !decoded.request.options.kvlink_tail_only,
+                for_storing: false,
             };
             let use_manifest_cache = decoded.request.options.kvlink_tail_only;
             let mounted = match if use_manifest_cache {

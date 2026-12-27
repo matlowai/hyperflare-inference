@@ -2206,6 +2206,10 @@ impl RequestScheduler {
             self.free_pages.range(..PageId(self.device_pages)).count()
         };
     }
+    /// Whether a part of the pages lies in the computer's memory (`--kv-cache-extend`).
+    pub(crate) fn has_host_pages(&self) -> bool {
+        self.device_pages < self.limits.pages
+    }
     pub fn device_page_capacity(&self) -> u32 {
         self.device_pages
     }
@@ -4871,6 +4875,41 @@ impl RequestScheduler {
         )?;
         self.mark_skip_host_offload(id);
         Ok((id, handle))
+    }
+
+    /// See [`PrefixCheckpointCache::publish_front_of_files`]. The state must be there already.
+    pub(crate) fn publish_front_of_files(
+        &mut self,
+        history: &PrefixHistory,
+        parent: Option<CheckpointId>,
+        pages: &[PageId],
+        snapshot: StateSnapshot,
+    ) -> Result<CheckpointId> {
+        let epoch = self.cache.new_use_epoch()?;
+        let id = self.cache.publish_front_of_files(history, parent, pages, snapshot, self.completed, epoch)?;
+        self.mark_skip_host_offload(id);
+        Ok(id)
+    }
+
+    /// Gives back the state of `id`, whose text goes on in one other checkpoint, which takes over its pages.
+    /// False, and nothing has changed, if somebody uses it or if more than one goes on from it.
+    pub(crate) fn drop_state_in_the_middle(&mut self, id: CheckpointId) -> Result<bool> {
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        let free = self.cache.checkpoint(id).is_ok_and(|node| {
+            node.ready() && node.pin_count() == 0 && node.child_count() == 1 && node.last_use_fence() <= self.completed
+        });
+        if !free {
+            return Ok(false);
+        }
+        let retired = self.cache.evict_checkpoint(id)?;
+        let report = EvictionReport { pages_scheduled: retired.pages.len(), snapshots_scheduled: 1, retired: vec![retired] };
+        self.record_evictions(&report);
+        self.stats.snapshot_evictions += 1;
+        self.skip_host_offload_checkpoints.remove(&id);
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        Ok(true)
     }
 
     /// Copy-on-write patches `[page_start..page_end)` of `base_id` with `replacement_pages`

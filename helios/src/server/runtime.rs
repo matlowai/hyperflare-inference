@@ -999,6 +999,14 @@ impl Incoming {
     fn reject_admission(&self, error: Error) {
         self.finish_error(error, GenerationEvent::AdmissionRejected);
     }
+    /// Tells the caller why, whichever way it listens.
+    fn refuse(&mut self, error: Error) {
+        if self.pending_extract.is_some() {
+            self.refuse_extract(error);
+        } else {
+            self.reject_admission(error);
+        }
+    }
     fn record_cancelled(&self) {
         self.outcome.record_cancelled();
     }
@@ -4457,7 +4465,7 @@ impl<'a> Worker<'a> {
                 Ok(cp) => cp,
                 Err(error) => {
                     self.release_incoming_views(&mut incoming);
-                    incoming.reject_admission(error);
+                    incoming.refuse(error);
                     continue;
                 }
             };
@@ -4469,6 +4477,12 @@ impl<'a> Worker<'a> {
             let use_async_grammar = async_grammar_available
                 && incoming.prompt.grammar.is_some()
                 && incoming.one_shot_mask.is_none();
+            if incoming.pending_extract.is_some()
+                && let Err(error) = self.front_from_files(&incoming)
+            {
+                incoming.refuse_extract(error);
+                continue;
+            }
             let mut spec = incoming.spec();
             spec.synthetic_checkpoint = synthetic_checkpoint;
             let unmasked_reasoning = !use_async_grammar && incoming.speculative_grammar_reasoning();
@@ -4611,11 +4625,7 @@ impl<'a> Worker<'a> {
                 }
                 Err(error) => {
                     self.release_incoming_views(&mut incoming);
-                    if incoming.pending_extract.is_some() {
-                        incoming.refuse_extract(error);
-                    } else {
-                        incoming.reject_admission(error);
-                    }
+                    incoming.refuse(error);
                     continue;
                 }
             };
@@ -6706,6 +6716,7 @@ impl<'a> Worker<'a> {
                     }
                     let handle = request.request;
                     let pending_extract = request.incoming.pending_extract.take();
+                    let extract_view = request.incoming.prompt.kvlink_checkpoint_id.clone();
                     let extract_conditioning = if pending_extract.is_some() {
                         request.incoming.prompt.conditioning.clone()
                     } else {
@@ -6736,15 +6747,23 @@ impl<'a> Worker<'a> {
                                 extract.started,
                                 extract_tokens.as_deref().unwrap_or(&[]),
                                 &extract_conditioning,
+                                extract_view.as_deref(),
                             )
                         };
                         self.scheduler.finish(handle)?;
                         let result = result.and_then(|stored| {
                             self.drop_extract_sentinel(&stored.brick_id);
                             self.hold_only_own_pages(&stored.brick_id)?;
+                            if extract_view.is_some() {
+                                self.drop_end_behind_view(&stored.brick_id)?;
+                            }
+                            self.keep_one_state(&stored.brick_id)?;
                             self.metrics.front_read(extract_reused, stored.orig_pos_offset);
                             Ok(stored)
                         });
+                        if let Some(view) = &extract_view {
+                            self.drop_view_left_behind(view)?;
+                        }
                         let _ = reply.send(result);
                     } else {
                         self.scheduler.finish(handle)?;

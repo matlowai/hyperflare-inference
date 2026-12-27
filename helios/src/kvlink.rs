@@ -2704,6 +2704,9 @@ pub struct ManifestViewEntry {
     pub n_pages: usize,
     pub last_used_seq: u64,
     pub active_borrows: usize,
+    /// Made to store a file behind it, and no question has read it since. It leaves with the last of the storings: the
+    /// next one stands behind one file more and would not find it.
+    pub storings_only: bool,
 }
 
 /// Bounded LRU cache of composed `H_bus` root view checkpoints enabling `(H_bus, tail_token_ids)`
@@ -2795,6 +2798,20 @@ impl ManifestViewCache {
         Some(entry.clone())
     }
 
+    /// Says who has just borrowed the copy. `made`: it was made for this caller.
+    pub fn borrowed_by(&mut self, checkpoint_handle: &str, storing: bool, made: bool) {
+        if let Some(h_bus) = self.by_handle.get(checkpoint_handle)
+            && let Some(entry) = self.active.get_mut(h_bus)
+        {
+            entry.storings_only = storing && (made || entry.storings_only);
+        }
+    }
+
+    /// Whether the copy is still held here, by its callers or for the next question.
+    pub fn holds(&self, checkpoint_handle: &str) -> bool {
+        self.by_handle.contains_key(checkpoint_handle) || self.draining.contains_key(checkpoint_handle)
+    }
+
     /// Inserts a newly composed `H_bus` root view with `active_borrows = 1` and returns any
     /// idle LRU-evicted entries whose pins & checkpoint subtrees must be reclaimed immediately.
     pub fn insert_and_borrow(
@@ -2826,6 +2843,7 @@ impl ManifestViewCache {
             n_pages,
             last_used_seq: self.clock,
             active_borrows: 1,
+            storings_only: false,
         };
         self.by_handle.insert(checkpoint_handle, h_bus);
         self.active.insert(h_bus, entry);
@@ -2857,8 +2875,8 @@ impl ManifestViewCache {
     /// Releases one live HTTP request borrow on `checkpoint_handle`.
     ///
     /// Returns `Some(entry)` ONLY when `checkpoint_handle` was in `draining` (invalidated or
-    /// LRU-evicted while in use) and its `active_borrows` just reached `0`, signaling the caller
-    /// to unpin & reclaim the checkpoint subtree immediately.
+    /// LRU-evicted while in use) or was read by storings only, and its `active_borrows` just
+    /// reached `0`, signaling the caller to unpin & reclaim the checkpoint subtree immediately.
     pub fn release(&mut self, checkpoint_handle: &str) -> Option<ManifestViewEntry> {
         if let Some(entry) = self.draining.get_mut(checkpoint_handle) {
             entry.active_borrows = entry.active_borrows.saturating_sub(1);
@@ -2871,6 +2889,9 @@ impl ManifestViewCache {
             && let Some(entry) = self.active.get_mut(&h_bus)
         {
             entry.active_borrows = entry.active_borrows.saturating_sub(1);
+            if entry.active_borrows == 0 && entry.storings_only {
+                return self.remove_active_by_handle(checkpoint_handle);
+            }
         }
         None
     }
@@ -3624,6 +3645,9 @@ pub struct BrickRecord {
     /// The state behind the front and this text, which this brick was made from. It is ordinary cache:
     /// the next file of the same chain starts from it, and it leaves when its pages are needed.
     pub front_checkpoint: Option<CheckpointId>,
+    /// The name of all text up to the end of this one: what stood in front when it was read, and itself.
+    /// Two texts with the same name have the same pages and the same state. None if it was not read here.
+    pub front_end: Option<crate::cache::PrefixKey>,
     /// Starting token position at which this brick was originally prefilled (e.g. primer length).
     pub orig_pos_offset: u64,
     pub n_tokens: u64,
@@ -3693,6 +3717,7 @@ impl BrickRecord {
             checkpoint_id,
             checkpoint_handle,
             front_checkpoint: None,
+            front_end: None,
             orig_pos_offset,
             n_tokens,
             vram_bytes: 0,
@@ -7359,6 +7384,36 @@ pub struct KvExtractRequest {
     /// Optional continuous BF16 audio/external embedding spans spliced into the extracted brick.
     #[serde(default)]
     pub audio_embeds_spans: Option<Vec<crate::audio_embeds::AudioEmbedSpanInput>>,
+    /// Store this text behind these stored bricks as a question would read them: joined, not read
+    /// anew. Instead of `primer_text`, `primer_tokens` and `chat_prefix_system`.
+    #[serde(default)]
+    pub behind_brick_ids: Vec<String>,
+    /// How `behind_brick_ids` are joined, as in `/v1/kv/mount`.
+    #[serde(default = "default_compose_mode_str")]
+    pub behind_compose_mode: String,
+    #[serde(default)]
+    pub behind_gamma: Option<f32>,
+}
+
+impl KvExtractRequest {
+    /// Whether what stands in front is said in one way only, and the text is not to be read behind itself.
+    pub(crate) fn check_behind(&self) -> Result<()> {
+        if self.behind_brick_ids.is_empty() {
+            return Ok(());
+        }
+        let refused = if self.behind_brick_ids.contains(&self.brick_id) {
+            "a brick cannot be stored behind itself; store it under another name"
+        } else if self.primer_text.as_deref().is_some_and(|text| !text.is_empty())
+            || self.primer_tokens.as_deref().is_some_and(|tokens| !tokens.is_empty())
+            || self.chat_prefix_system.is_some()
+            || self.audio_embeds_spans.as_deref().is_some_and(|spans| !spans.is_empty())
+        {
+            "behind_brick_ids takes the place of primer_text, primer_tokens and chat_prefix_system, and has no audio"
+        } else {
+            return Ok(());
+        };
+        Err(crate::Error::admission(crate::AdmissionError::Invalid, refused))
+    }
 }
 
 /// Response payload for `POST /v1/kv/extract`.
@@ -7415,6 +7470,9 @@ pub struct KvMountRequest {
     pub own_output: u32,
     #[serde(skip)]
     pub own_tokens_hold_files: bool,
+    /// A file is to be stored behind the copy, and no question asks for it.
+    #[serde(skip)]
+    pub for_storing: bool,
 }
 
 #[cfg(any(feature = "server", feature = "runtime-core"))]

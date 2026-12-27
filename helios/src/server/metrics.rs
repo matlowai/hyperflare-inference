@@ -949,7 +949,7 @@ impl Metrics {
             "KV pages that stay taken only because stored files hold the text in front of them. 0, except where the card was too full to separate them.",
             self.held_front_pages.load(Ordering::Relaxed),
         );
-        let _ = writeln!(text, "# HELP flare_kvlink_join_waits_total Requests with kvlink_wait_seconds, by what became of the joining of their files; \"refused\": there was no room, \"failed\": another error, such as a file that is not there any more, \"gone\": the caller did not wait for it.");
+        let _ = writeln!(text, "# HELP flare_kvlink_join_waits_total Requests with kvlink_wait_seconds and files to be stored behind joined ones, by what became of the joining of their files; \"refused\": there was no room, \"failed\": another error, such as a file that is not there any more, \"gone\": the caller did not wait for it.");
         let _ = writeln!(text, "# TYPE flare_kvlink_join_waits_total counter");
         for (end, (count, _)) in ["joined", "refused", "failed", "gone"].iter().zip(&self.join_waits) {
             let _ = writeln!(text, "flare_kvlink_join_waits_total{{end=\"{end}\"}} {}", count.load(Ordering::Relaxed));

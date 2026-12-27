@@ -89,6 +89,18 @@ pub(super) struct MountedViewCacheEntry {
     pub lightning_5m_summary: Option<crate::kvlink::Lightning5MMountSummary>,
 }
 
+/// A borrowed view of joined bricks. It goes back when the borrower ends, also when it is cancelled.
+struct BorrowedView<'a> {
+    model: &'a ModelRuntime,
+    handle: String,
+}
+
+impl Drop for BorrowedView<'_> {
+    fn drop(&mut self) {
+        self.model.kv_release_manifest_view(std::mem::take(&mut self.handle));
+    }
+}
+
 pub(super) struct PendingKvExtract {
     pub brick_id: String,
     pub primer_len: usize,
@@ -205,6 +217,9 @@ pub(super) struct KvLinkWorkerState {
     in_vain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Counts the callers that have given a joined copy back. A copy that nobody reads any more changes no free page.
     copies_given_back: u64,
+    /// Without a card no state has a content. A test gives each one a mark, and a copy has the mark of what it was made of.
+    #[cfg(test)]
+    pub state_marks: HashMap<u32, u32>,
 }
 
 /// Changes when a joining that found no room may find some.
@@ -326,6 +341,7 @@ impl ModelRuntime {
                 "brick_id must be nonempty",
             ));
         }
+        request.check_behind()?;
         let core_parameters = self
             .config
             .contract
@@ -403,7 +419,37 @@ impl ModelRuntime {
             crate::kvlink::BpeValidPagePadder::pad(frontend, &body_raw, page_tokens)
                 .map_err(|e| e.admission_context(AdmissionError::Invalid))?
         };
-        let primer_len = primer.len();
+        // The joined bricks this text is read behind. The guard gives the view back when this ends.
+        let behind = if request.behind_brick_ids.is_empty() {
+            None
+        } else {
+            let mounted = self
+                .kv_mount_cached_manifest(crate::kvlink::KvMountRequest {
+                    brick_ids: request.behind_brick_ids.clone(),
+                    compose_mode: request.behind_compose_mode.clone(),
+                    gamma: request.behind_gamma,
+                    core_parameters: request.core_parameters.clone(),
+                    // It waits for room as any other storing does: as long as something runs that may give some back.
+                    wait_seconds: Some(f64::MAX),
+                    own_tokens: body.len() + 1,
+                    own_output: 1,
+                    for_storing: true,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| match error {
+                    Error::Admission(AdmissionError::Capacity(short)) => Error::admission(
+                        AdmissionError::Capacity,
+                        format!("kv/extract: no room to join the files in front ({short}). Stored bricks hold it; give some back (/v1/kv/evict) or move them to host memory (/v1/kv/offload)"),
+                    ),
+                    error => error,
+                })?;
+            Some((
+                usize::try_from(mounted.total_tokens).map_err(|_| "joined bricks exceed the address space")?,
+                BorrowedView { model: self, handle: mounted.checkpoint_id },
+            ))
+        };
+        let primer_len = behind.as_ref().map_or(primer.len(), |(tokens, _)| *tokens);
         let endpoint_len = primer_len + body.len();
         let sentinel =
             crate::kvlink::BpeValidPagePadder::sentinel_token(frontend, body.last().copied());
@@ -411,7 +457,7 @@ impl ModelRuntime {
         tokens.extend_from_slice(&primer);
         tokens.extend_from_slice(&body);
         tokens.push(sentinel);
-        if tokens.len() + 1 > self.config.limits.max_sequence_tokens {
+        if endpoint_len + 2 > self.config.limits.max_sequence_tokens {
             return Err(Error::admission(
                 AdmissionError::Context,
                 "kv/extract sequence exceeds model context",
@@ -427,10 +473,14 @@ impl ModelRuntime {
             ));
         }
         let mut message_boundaries = Vec::new();
-        if primer_len > 0 && primer_len < endpoint_len {
-            message_boundaries.push(primer_len);
+        if behind.is_some() {
+            message_boundaries.push(body.len()); // counted from the end of the joined bricks, as in a question
+        } else {
+            if primer_len > 0 && primer_len < endpoint_len {
+                message_boundaries.push(primer_len);
+            }
+            message_boundaries.push(endpoint_len);
         }
-        message_boundaries.push(endpoint_len);
         let data = crate::model::PromptData {
             positions: if self.config.contract.frontend.position_dimensions > 0 {
                 (0..tokens.len()).map(|i| [i as i64; 3]).collect()
@@ -518,10 +568,10 @@ impl ModelRuntime {
             skip_host_prefix_offload: true,
             include_loop_telemetry: false,
             loop_telemetry_output: None,
-            kvlink_checkpoint_id: None,
+            kvlink_checkpoint_id: behind.as_ref().map(|(_, view)| view.handle.clone()),
             kvlink_agent_id: None,
-            kvlink_tail_only: false,
-            kvlink_tail_cache: false,
+            kvlink_tail_only: behind.is_some(),
+            kvlink_tail_cache: behind.is_some(),
             explicit_output_limit: false,
             max_speculative_width: None,
         };
@@ -1413,6 +1463,7 @@ impl<'a> Worker<'a> {
                     .flatten()
                     .is_some()
                 {
+                    self.kvlink.manifest_views.borrowed_by(&hit.checkpoint_handle, request.for_storing, false);
                     let now_ms = crate::kvlink::unix_now_ms();
                     let gdsf_clock = self.kvlink.ram_gdsf_clock;
                     for brick in &bricks {
@@ -1620,6 +1671,7 @@ impl<'a> Worker<'a> {
                 total_tokens,
                 total_pages,
             );
+            self.kvlink.manifest_views.borrowed_by(&handle, request.for_storing, true);
             self.reclaim_manifest_view_entries(evicted);
         } else if ephemeral {
             if self.kvlink.ephemeral_views.register(handle.clone(), cp_id) {
@@ -2787,6 +2839,7 @@ impl<'a> Worker<'a> {
         started: std::time::Instant,
         live_tokens: &[u32],
         conditioning: &[crate::cache::ConditioningEvent],
+        view: Option<&str>,
     ) -> Result<crate::kvlink::KvExtractResponse> {
         let page_tokens = self.config.contract.cache.page_tokens.max(1);
         let endpoint_len = primer_len + body_tokens.len();
@@ -2801,14 +2854,32 @@ impl<'a> Worker<'a> {
             .core_parameters
             .iter()
             .filter_map(|p| core_parameters.get(&p.name).map(|&v| (p.name.as_str(), v)));
-        let mut history =
-            crate::cache::PrefixHistory::with_core_parameters(self.config.identity, param_values);
         let prefix_conditioning: Vec<_> = conditioning
             .iter()
             .filter(|e| (e.position as usize) < endpoint_len)
             .copied()
             .collect();
-        history.append(prefix_slice, &prefix_conditioning)?;
+        let history = if let Some(view) = view {
+            // Behind joined bricks: the cache knows their view by its name, not by their tokens.
+            let root = self
+                .scheduler
+                .cache()
+                .synthetic_checkpoint_id(view)
+                .ok_or("the joined bricks left while a text was read behind them")?;
+            let root = self.scheduler.cache().checkpoint(root)?.prefix();
+            let mut history = crate::cache::PrefixHistory::with_synthetic_root(
+                self.config.identity,
+                root,
+                &prefix_slice[..primer_len],
+            )?;
+            history.append(&prefix_slice[primer_len..], &prefix_conditioning)?;
+            history
+        } else {
+            let mut history =
+                crate::cache::PrefixHistory::with_core_parameters(self.config.identity, param_values);
+            history.append(prefix_slice, &prefix_conditioning)?;
+            history
+        };
         let lookup = self.scheduler.cache().lookup(&history)?;
         let Some(cp_id) = lookup.checkpoint else {
             return Err("kv/extract terminal checkpoint was not published in cache".into());
@@ -2876,6 +2947,7 @@ impl<'a> Worker<'a> {
         .with_vram_bytes(vram_bytes)
         .with_immutable(immutable)
         .with_build_ms(extract_ms);
+        record.front_end = history.key_at(endpoint_len as u64);
         record.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
         self.scheduler.mark_skip_host_offload(cp_id);
         self.scheduler.pin_checkpoint(cp_id)?;
@@ -2948,9 +3020,7 @@ impl<'a> Worker<'a> {
         let id = match self.scheduler.allocate_kvlink_storage(0, 1) {
             Ok((_, places)) => {
                 let slot = self.scheduler.snapshot_slot(places[0]);
-                if let (Some(geometry), Some(composer)) = (&self.kvlink.geometry, &mut self.kvlink.composer)
-                    && let Err(error) = unsafe { composer.copy_state_dtod(geometry, from, slot) }
-                {
+                if let Err(error) = self.copy_state(from, slot) {
                     self.scheduler.release_kvlink_storage(Vec::new(), places);
                     return Err(error);
                 }
@@ -2980,6 +3050,154 @@ impl<'a> Worker<'a> {
             brick.state = crate::kvlink::BrickState::Present(slot);
         }
         Ok(())
+    }
+
+    /// A file that was read behind joined files: the state behind that view and this text is of no use to anybody. The
+    /// view leaves soon, and the file has the same state itself.
+    pub(super) fn drop_end_behind_view(&mut self, brick_id: &str) -> Result<()> {
+        if let Some(end) = self.kvlink.bricks.get_mut(brick_id).and_then(|brick| brick.front_checkpoint.take()) {
+            self.scheduler.try_reclaim_unpinned_checkpoint(end)?;
+        }
+        Ok(())
+    }
+
+    /// The caller of a storing went away and gave its view back while the text was still read behind it. The view could
+    /// not leave then. Nobody asks for it by its name any more.
+    pub(super) fn drop_view_left_behind(&mut self, view: &str) -> Result<()> {
+        if self.kvlink.manifest_views.holds(view) {
+            return Ok(());
+        }
+        if let Some(id) = self.scheduler.cache().synthetic_checkpoint_id(view) {
+            self.scheduler.try_reclaim_unpinned_checkpoint(id)?;
+        }
+        if self.scheduler.cache().synthetic_checkpoint_id(view).is_none() {
+            self.kvlink.synthetic_tokens.remove(view);
+            self.kvlink.synthetic_params.remove(view);
+        }
+        Ok(())
+    }
+
+    /// Copies one state on the card.
+    fn copy_state(&mut self, from: flare_selene::StateSlotId, to: flare_selene::StateSlotId) -> Result<()> {
+        #[cfg(test)]
+        if let Some(&mark) = self.kvlink.state_marks.get(&from.0) {
+            self.kvlink.state_marks.insert(to.0, mark);
+        }
+        if let (Some(geometry), Some(composer)) = (&self.kvlink.geometry, &mut self.kvlink.composer) {
+            unsafe { composer.copy_state_dtod(geometry, from, to)? };
+        }
+        Ok(())
+    }
+
+    /// With the computer's memory behind the card: the state behind a file is kept twice, once with the file and once as
+    /// the end of the text that the next one is stored behind. In the middle of a chain the second one is of no use any
+    /// more, because [`Self::front_from_files`] makes it again from the first.
+    pub(super) fn keep_one_state(&mut self, brick_id: &str) -> Result<()> {
+        if !self.scheduler.has_host_pages() {
+            return Ok(());
+        }
+        let front = self.kvlink.bricks.get(brick_id).and_then(|brick| brick.front_checkpoint);
+        let mut at = front.and_then(|id| self.scheduler.cache().checkpoint(id).ok()?.parent());
+        while let Some(id) = at {
+            let node = self.scheduler.cache().checkpoint(id)?;
+            let (parent, of_files, end) = (node.parent(), node.is_front_of_files(), node.prefix());
+            // Only if a file on hand has the same state.
+            let again = of_files
+                && self.kvlink.bricks.iter().any(|brick| {
+                    brick.front_end == Some(end) && brick.checkpoint_id.is_some() && brick.state.slot().is_some()
+                });
+            if again {
+                self.scheduler.drop_state_in_the_middle(id)?;
+            }
+            at = parent;
+        }
+        Ok(())
+    }
+
+    /// A file is to be stored, and the text in front of it is not in the cache any more, or not all of it, although the
+    /// files it is made of are here with all their pages, and with the state behind the last of them. Then the front is
+    /// put together from them, for the price of copying one state, and not read again. Bit for bit what was read: the
+    /// name of each file's end contains all text in front of it. True if there is more in the cache now than before.
+    pub(super) fn front_from_files(&mut self, incoming: &Incoming) -> Result<bool> {
+        let Some(extract) = incoming.pending_extract.as_ref() else { return Ok(false) };
+        let prompt = &incoming.prompt;
+        if extract.primer_len == 0
+            || !self.scheduler.has_host_pages()
+            || prompt.kvlink_checkpoint_id.is_some() // it is read behind joined files, not behind its front
+            || !prompt.conditioning.is_empty()
+            || extract.primer_len > prompt.tokens.len()
+        {
+            return Ok(false);
+        }
+        let parameters = self
+            .config
+            .contract
+            .core_parameters
+            .iter()
+            .filter_map(|p| extract.core_parameters.get(&p.name).map(|&v| (p.name.as_str(), v)));
+        let mut history = crate::cache::PrefixHistory::with_core_parameters(self.config.identity, parameters);
+        history.append(&prompt.tokens[..extract.primer_len], &[])?;
+        let found = self.scheduler.cache().lookup(&history)?;
+        let mut at = found.consumed_tokens;
+        let (mut pages, mut best) = (Vec::new(), None);
+        while at < extract.primer_len as u64 {
+            let next = self.kvlink.bricks.iter().find(|brick| {
+                brick.orig_pos_offset == at
+                    && brick.n_tokens > 0
+                    && brick.checkpoint_id.is_some()
+                    && brick.front_end.is_some()
+                    && brick.front_end == history.key_at(at + brick.n_tokens)
+            });
+            let Some(brick) = next else { break };
+            pages.extend_from_slice(&brick.page_ids);
+            at += brick.n_tokens;
+            if let Some(slot) = brick.state.slot() {
+                best = Some((at, pages.len(), slot, brick.brick_id.clone()));
+            }
+        }
+        let Some((end, count, from, brick_id)) = best else { return Ok(false) };
+        pages.truncate(count);
+        if let Some(id) = found.checkpoint {
+            self.scheduler.pin_checkpoint(id)?; // making room must not take it away
+        }
+        let made = self.publish_front(&history, found.checkpoint, &pages, end, from);
+        if let Some(id) = found.checkpoint {
+            self.scheduler.unpin_checkpoint(id)?;
+        }
+        let id = match made {
+            Ok(id) => id,
+            // No place for one state. Then it is as it was before: what is missing is read.
+            Err(Error::Admission(AdmissionError::Capacity(_))) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if let Some(brick) = self.kvlink.bricks.get_mut(&brick_id)
+            && brick.orig_pos_offset > 0
+        {
+            brick.front_checkpoint = Some(id);
+        }
+        Ok(true)
+    }
+
+    fn publish_front(
+        &mut self,
+        history: &crate::cache::PrefixHistory,
+        parent: Option<crate::cache::CheckpointId>,
+        pages: &[crate::cache::PageId],
+        consumed_tokens: u64,
+        from: flare_selene::StateSlotId,
+    ) -> Result<crate::cache::CheckpointId> {
+        let (_, places) = self.allocate_kvlink_storage_with_view_eviction(0, 1)?;
+        let to = self.scheduler.snapshot_slot(places[0]);
+        if let Err(error) = self.copy_state(from, to) {
+            self.scheduler.release_kvlink_storage(Vec::new(), places);
+            return Err(error);
+        }
+        let state = crate::cache::StateSnapshot { id: places[0], consumed_tokens };
+        let made = self.scheduler.publish_front_of_files(history, parent, pages, state);
+        if made.is_err() {
+            self.scheduler.release_kvlink_storage(Vec::new(), places);
+        }
+        made
     }
 
     fn holds_front(&self, brick: &crate::kvlink::BrickRecord) -> bool {

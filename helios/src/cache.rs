@@ -163,7 +163,6 @@ impl Checkpoint {
     pub(crate) fn preserves_boundary(&self) -> bool {
         self.preserve_boundary
     }
-    #[cfg(test)]
     pub(crate) fn is_front_of_files(&self) -> bool {
         self.front_of_files
     }
@@ -976,6 +975,97 @@ impl PrefixCheckpointCache {
         self.count(&node);
         self.nodes.insert(id, node);
         Ok((id, handle))
+    }
+
+    /// The text in front of stored files as a checkpoint of its own again, made of the pages that the files hold.
+    /// Like [`Self::publish_synthetic_checkpoint`] it shares pages, but every text that begins like `history` finds it.
+    pub(crate) fn publish_front_of_files(
+        &mut self,
+        history: &PrefixHistory,
+        parent: Option<CheckpointId>,
+        pages: &[PageId],
+        snapshot: StateSnapshot,
+        ready_after: Fence,
+        use_epoch: u64,
+    ) -> Result<CheckpointId> {
+        self.history_matches(history)?;
+        let end = snapshot.consumed_tokens;
+        let prefix = history.key_at(end).ok_or("the front must end inside its text")?;
+        let bucket = history.bucket_at(end).ok_or("the front must end at a whole block")?;
+        let from = match parent {
+            Some(id) => {
+                let node = self.checkpoint(id)?;
+                if !node.ready || history.key_at(node.prefix.consumed_tokens) != Some(node.prefix) {
+                    return Err("the front does not go on from that checkpoint".into());
+                }
+                node.prefix.consumed_tokens
+            }
+            None => 0,
+        };
+        let page_tokens = self.page_tokens as u64;
+        if end <= from
+            || !end.is_multiple_of(page_tokens)
+            || !from.is_multiple_of(page_tokens)
+            || (end - from) / page_tokens != pages.len() as u64
+        {
+            return Err("the front must consist of whole pages".into());
+        }
+        let own: HashSet<_> = pages.iter().copied().collect();
+        if own.len() != pages.len() || pages.iter().any(|page| !self.owned_pages.contains(page)) {
+            return Err("the front must consist of pages that files hold, each once".into());
+        }
+        if let Some(parent) = parent
+            && self.page_chain(parent)?.iter().any(|page| own.contains(page))
+        {
+            return Err("a page cannot stand twice in one text".into());
+        }
+        if self.prefixes.contains_key(&prefix) {
+            return Err("that front is there already".into());
+        }
+        if snapshot.id.0 >= self.snapshot_capacity || self.owned_snapshots.contains(&snapshot.id) {
+            return Err("the state of the front is out of capacity or already owned".into());
+        }
+        let next_id = self.next_id.checked_add(1).ok_or("checkpoint ID counter exhausted")?;
+        let id = CheckpointId::new(self.next_id);
+        for &page in pages {
+            self.shared_pages.entry(page).or_insert(SharedPage { refs: 1, max_fence: Fence(0) }).refs += 1;
+            self.shared_again += 1;
+        }
+        let node = Checkpoint {
+            id,
+            parent,
+            prefix,
+            bucket,
+            tail_pages: pages.to_vec(),
+            snapshot: snapshot.id,
+            ready_after,
+            ready: ready_after <= self.completed,
+            last_use: ready_after,
+            child_count: 0,
+            only_child: None,
+            direct_pins: 0,
+            pins: 0,
+            accessed: use_epoch,
+            role: RetentionRole::Anchor,
+            preserve_boundary: false,
+            front_of_files: true,
+            reused: false,
+            prefill_ns: 0,
+            snapshot_backing_pages: 0,
+            host_restore_ns: None,
+            clock_base_l: self.inflation_l,
+        };
+        self.next_id = next_id;
+        self.owned_snapshots.insert(snapshot.id);
+        if let Some(parent) = parent {
+            let node = self.nodes.get_mut(&parent).unwrap();
+            node.child_count += 1;
+            node.only_child = (node.child_count == 1).then_some(id);
+        }
+        self.prefixes.insert(prefix, id);
+        self.count(&node);
+        self.nodes.insert(id, node);
+        Ok(id)
     }
 
     /// Associates a synthetic `kvlink_checkpoint_id` handle with an existing checkpoint.

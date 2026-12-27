@@ -160,7 +160,9 @@ A state behind a stored file (`/v1/kv/extract`) in the middle of a chain of
 stored files is not free to drop like the one behind an earlier turn: the next
 file that is stored there starts from it. It counts half of its prefill time and
 gets no reuse bonus, and it loses this price when its file is taken away or
-stored with other text.
+stored with other text. With `--kv-cache-extend` it is given back as
+soon as the next file is stored, because the server puts it together again from
+the files when it is needed.
 
 Each checkpoint records the estimated prefill duration (`prefill_ns`) for its
 span beyond its parent (using `RequestScheduler::checkpoint_span_prefill_ns` /

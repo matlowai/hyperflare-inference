@@ -17,12 +17,12 @@
 - **Stacked `(H_bus, tail)` prefix caching behind `kvlink_brick_ids`** — allows mounted KV bricks to remain resident across turns while caching trailing chat/tool suffixes cleanly.
 
 ### 2. Live Mid-Bus Mutations, CoW Patching & Mid-Decode Hotswap
-- **Copy-on-Write (CoW) mid-bus brick patch, evict, and rewind (`rp.open`)** — edit or delete a mounted brick without re-prefilling untouched leading or trailing bricks (`0` leaked pages).
+- **Copy-on-Write (CoW) mid-bus brick patch, evict, and rewind (`rp.open`)** — edit or delete a mounted brick without re-prefilling untouched leading or trailing bricks (`0` leaked pages). Bricks behind it keep what they had read of its old text. A patch needs a stored brick (`replacement_brick_id`) and gives a new joined copy, not a new stored brick.
 - **Live mid-decode shared-VRAM hotswap & `<think>` excision** — supports swapping/dropping views while preserving in-flight output channels, releasing superseded/abandoned views, and preserving `codec_fields`.
 - **Multi-turn ChatML tail rendering (`render_kvlink_chat_tail` with Guard C)** and `pread` fallback for external memory tables.
 
 ### 3. Hybrid Attention + Recurrent State Composition (`GDN`, `Keystone-KVB`, `Lightning-5M`)
-- **4-launch batched SM120 composer** and **Löwdin symmetric orthonormalization (`sym_norm`)** + primer-aware `decay_blend` for multi-brick recurrent GDN state composition.
+- **4-launch batched SM120 composer** and **Löwdin symmetric orthonormalization (`sym_norm`)** + `decay_blend` for multi-brick recurrent GDN state composition. Joining for a question weighs the state of the opening text too, although the files behind it already contain it: at gamma 0.65 that is 27 % with three files and 3 % with eight. A primer-aware weighting that leaves it out is in the code, but this path does not use it. Read in the source; an effect on answers has not been measured.
 - **`Keystone-KVB`** structural anchor support and **`Lightning-5M`** sparse multi-million-token NoPE-stage / virtual-position composition path.
 - **QSA raw ring invalidation** and dynamic `page_tokens` handling.
 
@@ -51,9 +51,9 @@
 
 The engine joins the bricks it is given. Whether the answers are right depends on **what stood in front of each brick when it was compiled**. No engine code changed for this; it is a rule for callers of `/v1/kv/extract`.
 
-- **Do:** compile every new file behind the files that are already loaded. After an edit, compile the edited file behind the same front as before.
+- **Do:** compile every new file behind the files that are already loaded. After an edit, compile the edited file behind the same front as before. Bricks stored behind it still remember its old lines: send them as plain text until they are compiled again. Right after a change caught halfway, lists of which files hold the old or the new line were right 429 of 440 times that way, and 351 with the bricks as they were (KVDeck, December 26).
 - **Do not:** compile every file behind the same opening text only. Then the bricks do not know each other, and one can hide another. An older note in KVDeck ("Law 10") recommended this. It is no longer the rule.
-- **Pages:** the engine works in pages of 64 tokens. Keep each file at a whole number of pages, so that the front is read once and shared, not read again for every brick.
+- **Pages:** the engine works in pages of 64 tokens. Keep each file at a whole number of pages, so that the front can be read once and shared. Whole pages make that possible, they do not promise it: when room is needed the cache drops a front, and then it is read again.
 - **Known fault:** if files that stood in front are taken out, near-identical files can still answer facts, but may copy shared wording wrongly. Send such a file as plain text, or compile it again.
 - **Parking:** `POST /v1/kv/offload` with `strip_state=true` drops the recurrent state. 16 % of the host memory stay free, at most 14 GiB, and 2 GiB below a cgroup limit. If the brick to be parked does not fit above that, the engine deletes other parked bricks to make room, or moves them back to their copy on disk if they have one, and the answer to the request does not name them. If there is still no room, the request is refused. So check `GET /v1/kv/bricks` after parking, and look at `flare_kvlink_ram_room_bytes` in `/metrics` before it.
 
@@ -66,6 +66,59 @@ Measured on December 22 on whole projects, with files swapped between host memor
 | Django core | 106 | 106 | 82 |
 
 These runs used a build from December 18. Flask was repeated the same day on `3cde48d7`: 105 with this rule, 106 with normal reading. The brick code has changed since (December 24 and 25, see below), and these three projects have not been run again on it. The story and all limits: [KVDeck journey](https://github.com/matlowai/KVDeck/tree/main/docs/journey).
+
+---
+
+## Storing a file behind stored files: what a caller may rely on (December 27, 2026)
+
+`POST /v1/kv/extract` with these fields beside `brick_id` and `body_text` or `body_tokens`:
+
+| Field | Meaning |
+|---|---|
+| `behind_brick_ids` | The stored files in front, in their order. Empty or not sent: everything is as before. |
+| `behind_compose_mode` | How their states are joined, with the names of `/v1/kv/mount`. Not sent: `decay_blend`. Send the mode with which questions about these files are asked. |
+| `behind_gamma` | As `gamma` there. |
+
+The first file must hold the opening of the chat if questions have one: `chat_prefix_system`, `primer_text` and `primer_tokens` cannot be sent beside `behind_brick_ids`, and neither can audio.
+
+**Whether a server can do it.** Older servers overlook the field and store the file behind nothing. Send a request that stores nothing on any server: `{"brick_id": "x", "behind_brick_ids": ["x"]}`. One that knows the field answers 400 with `a brick cannot be stored behind itself`, an older one answers 400 with `kv/extract requires body_tokens or body_text`. The refusal of "behind itself" therefore comes before the missing text is looked at, and it stays that way. In a good answer `orig_pos_offset` is the number of tokens in front; 0 means that the field was not looked at.
+
+**Errors, in the order in which they are looked for.** The first one is told.
+
+| Status and code | When |
+|---|---|
+| 400 `invalid_request` | no `brick_id`; then: behind itself; then: the front said in two ways, or audio; then: `core_parameters` that the model does not have; then: no text; then: an unknown `behind_compose_mode` |
+| 400 `invalid_request`, 409 `conflict` | for each file in front, in order: not stored (400), moved to host memory or disk (409, `/v1/kv/reload` first), stored with other `core_parameters` (400) |
+| 409 `conflict` | the mode needs a state that the files do not have any more |
+| 400 `context_length_exceeded` | the files in front are longer than the model reads |
+| 503 `capacity_exhausted` | no room to join the files, or none for the new one, and nothing that runs will give any back |
+| 400 `context_length_exceeded` | they and the new one are. This is looked at after the joining, so with a full card the 503 above can come first, and while something runs the storing can wait before it hears of it |
+| 503 `server_unavailable` | the server goes to sleep |
+
+**Room.** Files that stand in the joined copy where they stood when they were read are shared. A file that stands elsewhere is copied, so the copy can take as many pages as all the files in front, and one state. It is given back as soon as the last storing that reads behind it has ended; storings behind the same files at the same time share one. A copy that a question has read stays for the next question, as before. A storing that finds no room waits, like any other storing, as long as something runs that may give room back, without a limit of its own. `flare_kvlink_join_waits_total{end}` and `flare_kvlink_join_longest_wait_seconds{end}` count these joinings too.
+
+**When the caller goes away.** While the storing waits for room, it ends and nothing is stored. In the queue it ends too if the copy was joined for it and nobody else reads it; if somebody reads it or a question has read it before, the file can still be stored. When its text is being read already, the file is stored. The copy is given back either way.
+
+**What is stored.** A file like any other: it can be joined, stood behind, moved and taken away, and it holds its own pages and one state. But it is not the same as one that was read behind the text itself. Its text was read behind a state that is a mixture (`behind_compose_mode`), as a question about joined files is, and nearly every block of its pages and of its state differs from the other way of storing. So it is never used to put together a front, and text that is stored behind it as text later is read again from there on. Whoever stores a file this way should go on this way for the files behind it.
+
+**What has been run.** One RTX PRO 6000 Blackwell, `WARMIND-Qwen4-35B-A3B-DUO`, December 27, 2026. Every build was one of that day and differed a little from this one, as said below.
+
+*Seconds.* 131 files with 197,184 tokens, the server limited to 29.5 GiB with `--kv-cache-extend`, one or two tries each, files of 700 to 2,700 tokens:
+
+| | Behind the text, as before | Behind stored files |
+|---|---:|---:|
+| all files there, front in the cache | 0.14 and 0.16 s | 0.25 and 0.26 s |
+| all files there, front put together from them | 0.16 and 0.17 s | |
+| 36 files in front missing, card with room | 7.65 s | 0.22 and 0.21 s |
+| 36 files in front missing, card full | 120.0 s | 1.79 s |
+| one file in front has moved, card full | 70.2 s | 1.01 and 3.29 s |
+| one file in front has changed and is stored again, card full | 67.6 s | 2.42 and 2.45 s |
+
+So it pays when something in front is missing or has changed; with the whole front there, storing behind the text is as quick. In the last two rows no token of the front was read again, against 135,040 and 137,728 before, and after each storing the server held one state for each file and none for a copy. These two ran with a build that also had a change which is not published. The rows above them ran before the copies were given back. Eight storings beside eight answers took 7.5 to 23.9 s on a server with 8 places, all of them taken by the answers.
+
+*Right answers.* 8 real projects, six of about 130,000 and two of about 250,000 tokens, 43 to 59 stored pieces each, with the changes of 1, 5, 10 and 20 real commits; each changed file stored again, so pieces stand behind pieces that were stored this way, up to 35 deep (58 of the 384 questions ask about a piece 20 deep or more). 384 answers a way: 345 right behind stored files, 351 behind the text, 348 with the whole deck as text. The difference to the text is 1.6 points (from 5.2 fewer to 1.0 more, projects drawn again) and does not grow with the depth. Files that were stored behind the opening only, as a check that the questions see a loss: 71 of 96, against 90 with text. A loss of 5 points would be missed in about 1 of 4 such runs. This build did not give the copies back yet and weighed the joined states of 3 to 7 files in another way; these decks have more files.
+
+Not covered: decks of few files, other models, several cards, a server without `--kv-cache-extend` on a card with little room.
 
 ---
 
@@ -104,6 +157,10 @@ Verified live on a single RTX PRO 6000 Blackwell (`SM120`, `WARMIND-Qwen4-35B-A3
 - **Joining files waits for room, and the server says how much there is (December 26, 2026):** a question with `kvlink_brick_ids` has its files joined before it enters the queue, and that step answered 503 at once when no pages were left, although every other request waits. With `kvlink_wait_seconds` in the request (`wait_seconds` in `/v1/kv/mount`) the joining waits that long at most: until pages are back, an answer has ended or a copy was given back. It is refused earlier when nothing runs, nothing is on its way and every joined copy that somebody holds belongs to a question that waits itself. Without the field a joining is answered at once, as before. The server sets no upper limit, the end of the connection is one; a negative number is a 400. A joining that fits passes others that wait. It throws text out of the cache only if copy and state fit then, and gets at once what a joining without the field gets: text in front of stored files is let go if that is enough, and pages are moved once to make a place for the state. One that needs more than the whole card is refused at once. Answers that were set aside for want of pages have their pages reserved. A request to sleep waits for these joinings as for every other request.
 - **`room_pages`, and a changed meaning of `obtainable_pages` (December 26, 2026):** `arena.room_pages` in `/v1/kv/bricks` is the number of pages that can be had at that moment, with those on their way back, joined copies that nobody reads and places kept for running requests that were not promised. `obtainable_pages` and `flare_obtainable_kv_pages` say the same now and are therefore higher than before; they left those three out. Not in the number: text in front of a stored file where the card was too full to separate the two (`flare_kvlink_held_front_pages`). `flare_kvlink_join_waits_total{end}` and `flare_kvlink_join_longest_wait_seconds{end}` count the joinings with a time to wait, by their end: `joined`, `refused` (no room), `failed` (another error, such as a file that is not there any more) and `gone` (the caller left).
 - **A question that cannot be read any more is refused and does not wait for ever (December 26, 2026). This changes what every client sees:** when stored files hold the pages, nobody else is answered and a question that has not begun finds no room for its own text, its stream used to stay open without a word. Now it ends with the error `capacity_exhausted`, which says what was short and what to do: give bricks back (`/v1/kv/evict`), move them to host memory (`/v1/kv/offload`), or send a shorter question. If questions keep room from each other with their joined copies, one is refused and the others wait for its copy. An answer that has begun is never ended by this. A question whose cached beginning takes more room than it saves is read without it, also when stored files are on the card.
+- **A file can be stored behind files that are stored already, and only its own text is read (December 27, 2026):** a file is stored behind the text that stands in front of it. When a file in front had changed, was gone or was in host memory, all text behind that place was read again: 120 s for one small file behind 197,000 tokens on a full card. `/v1/kv/extract` now takes `behind_brick_ids`. The stored files are joined as for a question, and the new file is read behind that copy. What a caller may rely on is in the section below.
+- **With `--kv-cache-extend` a front that left the cache is put together again from its files (December 27, 2026):** when a file is stored behind the text of others and that text is not in the cache any more, or only its beginning, the server takes the pages that those files hold and a copy of the state behind the last of them, in place of reading. It is the same bit for bit (one try each with two files and one of them a second time: 0 of 18,088 blocks of the state and 0 of 4,590 and 5,100 blocks of the pages differ). This needs every file of that text on the card or in its extension, in the same order and with the same text in front; behind the first one that is missing everything is read as before. A chain of files also keeps one state a file and one more, not two a file. Without the option nothing changes.
+
+- **Two tests that fail at times, also without the changes of December 27, 2026:** both pass alone (40 of 40 each) and are left as they are. `unix_lane_fixed_files_and_mid_window_panic_drain_and_poison` insists on the fast way of reading files (`io_uring` with registered buffers). That needs locked memory, which all programs of one user share under one limit (`ulimit -l`, often 8 MiB). When other tests hold it, the reader falls back to ordinary reads, as it should, and the test fails. With a limit of 256 KiB it fails always, with 24 copies side by side in 24 of 120. `prefault_worker_spawn_failure_releases_fixed_vmas_for_retry` asks for a free range of addresses, gives it back and expects it to be free a moment later. Any other thread may have taken it by then. This cause is read from the source, not shown by a run.
 
 ---
 
