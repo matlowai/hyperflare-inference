@@ -1402,9 +1402,9 @@ fn phase3_tiered_offload_ram_nvme_reload_guards_and_409_conflict() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     let encoded = encode_kvb2_offload_file(&brick, &orig_payload).unwrap();
     assert_eq!(&encoded[..8], b"KVB2OFFL");
-    let (file_path, bytes_written) =
+    let (file_path, written) =
         write_kvb2_offload_atomic(&tmp_dir, &brick, &orig_payload).unwrap();
-    assert_eq!(bytes_written, encoded.len() as u64);
+    assert_eq!(written.bytes, encoded.len() as u64);
     let (hdr, read_back) = read_kvb2_offload_file(&file_path).unwrap();
     assert_eq!(hdr.brick_id, "task0_b0");
     assert_eq!(hdr.n_tokens, 128);
@@ -3310,10 +3310,11 @@ fn audit160_evict_delete_files_never_unlinks_external_kvb3_but_unlinks_owned_kvb
     .with_state(BrickState::Stripped);
     owned_brick.tier = BrickTier::Nvme;
     owned_brick.n_pages = 2;
-    let (owned_path, bytes_written) =
+    let (owned_path, written) =
         write_kvb2_offload_atomic(dir.path(), &owned_brick, &orig_payload).unwrap();
     owned_brick.nvme_path = Some(owned_path.clone());
-    owned_brick.disk_bytes = bytes_written;
+    owned_brick.disk_bytes = written.bytes;
+    owned_brick.nvme_written = Some(written);
     owned_brick.nvme_owned = true;
     registry.register(owned_brick).unwrap();
 

@@ -23458,6 +23458,191 @@ fn a_file_on_the_disk_is_read_only_if_the_card_has_room_for_it() {
     }
 }
 
+/// A file lay on the disk and was stored anew, moved to another folder or registered from somebody's `.kvb3`. The old copy
+/// stayed for good, also when the file was forgotten with `delete_files`.
+#[test]
+fn nothing_of_a_forgotten_file_stays_on_the_disk() {
+    use crate::kvlink::BrickTier;
+    let (dir, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 60);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.worker.kvlink.nvme_offload_dir = Some(dir.path().to_owned());
+    let own = |folder: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let all = std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path());
+        all.filter(|path| path.is_file()).collect()
+    };
+    // Stored anew. Until that has worked, the old one stays.
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    shelf.move_away(&["a"], "nvme").unwrap();
+    shelf.worker.kvlink.bricks.set_page_tokens(128);
+    let mut refused = shelf.begin_to_store("a", &[], &text_of(3, 2));
+    while shelf.step() {}
+    assert!(refused.try_recv().unwrap().is_err());
+    shelf.worker.kvlink.bricks.set_page_tokens(64);
+    assert_eq!((shelf.tier("a"), own(dir.path()).len()), (Some(BrickTier::Nvme), 1));
+    assert!(shelf.bring_back(&["a"]).1.is_none());
+    assert_eq!(own(dir.path()).len(), 1, "on the card again, it keeps its copy");
+    shelf.store("a", &[], &text_of(3, 2)).unwrap();
+    assert_eq!(own(dir.path()), [""; 0].map(std::path::PathBuf::from));
+    // Moved to one folder, and after that to another one.
+    let below = dir.path().join("below");
+    for folder in [dir.path(), &below] {
+        let away = serde_json::json!({ "brick_ids": ["a"], "target": "nvme", "immutable": true, "nvme_dir": folder });
+        let (request, started, reply) = (serde_json::from_value(away).unwrap(), std::time::Instant::now(), oneshot::channel().0);
+        shelf.commands.send(KvControlCommand::Offload { request, started, reply }).unwrap();
+        shelf.worker.drain_kv_commands().unwrap();
+        assert_eq!(shelf.tier("a"), Some(BrickTier::Nvme));
+        shelf.bring_back(&["a"]);
+    }
+    assert_eq!((own(dir.path()).len(), own(&below).len()), (0, 1));
+    // Somebody registers a file of his own under the name: the server's copy goes, and his file stays, whatever comes.
+    let (bytes, his) = (as_kvb3(&mut shelf, "a"), theirs.path().join("his.kvb3"));
+    std::fs::write(&his, &bytes).unwrap();
+    register_kvb3(&mut shelf, "a", &his);
+    assert_eq!((own(&below).len(), own(theirs.path()).len()), (0, 1));
+    shelf.store("a", &[], &text_of(4, 2)).unwrap();
+    register_kvb3(&mut shelf, "a", &his);
+    shelf.forget(&["a"]);
+    assert_eq!(std::fs::read(&his).unwrap(), bytes);
+}
+
+/// The name of a copy comes from the name of the file only, so two servers with one folder write to the same place. One of
+/// them stored its file anew or forgot it, and the copy of the other was gone.
+#[test]
+fn two_servers_with_one_folder_leave_each_others_copies_alone() {
+    use crate::kvlink::BrickTier;
+    for forget in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut first, mut second) = (Fixture::new(), Fixture::new());
+        Shelf::limits(&mut first, 400, 60);
+        Shelf::limits(&mut second, 400, 60);
+        let (mut first, mut second) = (Shelf::new(&first), Shelf::new(&second));
+        for (shelf, pages) in [(&mut first, 2), (&mut second, 3)] {
+            shelf.worker.kvlink.nvme_offload_dir = Some(dir.path().to_owned());
+            shelf.store("a", &[], &text_of(2, pages)).unwrap();
+            assert_eq!(shelf.move_away(&["a"], "nvme").unwrap().0.offloaded, ["a"]);
+        }
+        // The text of the second one is not taken for that of the first.
+        let (said, _) = first.bring_back(&["a"]);
+        assert_eq!((said.results[0].status.as_str(), said.results[0].tier), ("error", Some(BrickTier::Nvme)));
+        assert!(said.results[0].reason.as_ref().unwrap().contains("another server"), "{:?}", said.results[0].reason);
+        if forget {
+            first.forget(&["a"]);
+        } else {
+            first.store("a", &[], &text_of(3, 2)).unwrap();
+        }
+        assert_eq!(second.bring_back(&["a"]).0.reloaded, ["a"], "forget: {forget}");
+        second.forget(&["a"]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+fn register_kvb3(shelf: &mut Shelf<'_>, name: &str, path: &std::path::Path) {
+    let request = serde_json::from_value(serde_json::json!({ "brick_id": name, "path": path })).unwrap();
+    let (reply, mut answer) = oneshot::channel();
+    shelf.commands.send(KvControlCommand::RegisterKvb3 { request, core_parameters: Default::default(), reply }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    answer.try_recv().unwrap().unwrap();
+}
+
+/// A stored file as somebody's `.kvb3`.
+fn as_kvb3(shelf: &mut Shelf<'_>, file: &str) -> Vec<u8> {
+    shelf.move_away(&[file], "ram").unwrap();
+    let bricks = &shelf.worker.kvlink.bricks;
+    let (brick, payload) = (bricks.get(file).unwrap(), bricks.get_ram_payload(file).unwrap());
+    let bytes = crate::kvlink::encode_flare_kvb3(brick, payload, &[], [1; 16], [2; 16], [3; 16]).unwrap();
+    shelf.bring_back(&[file]);
+    bytes
+}
+
+/// Somebody's `.kvb3` had the very name of the server's copy, and a move to the disk replaced it.
+#[test]
+fn a_move_to_the_disk_does_not_write_over_somebodys_file() {
+    use crate::kvlink::{BrickTier, sanitize_brick_filename};
+    // Registered under another name, and under the same one.
+    for name in ["library", "a"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 400, 60);
+        let mut shelf = Shelf::new(&fixture);
+        shelf.worker.kvlink.nvme_offload_dir = Some(dir.path().to_owned());
+        shelf.store("a", &[], &text_of(2, 2)).unwrap();
+        let his = as_kvb3(&mut shelf, "a");
+        let place = dir.path().join(sanitize_brick_filename("a"));
+        std::fs::write(&place, &his).unwrap();
+        register_kvb3(&mut shelf, name, &place);
+        shelf.bring_back(&["a"]);
+        let (said, error) = shelf.move_away(&["a"], "nvme").unwrap();
+        assert!(error.unwrap().to_string().contains("somebody's .kvb3"));
+        assert_eq!((said.results[0].status.as_str(), shelf.tier("a")), ("error", Some(BrickTier::Vram)));
+        shelf.forget(&["a", "library"]);
+        assert_eq!(std::fs::read(&place).unwrap(), his, "{name}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
+/// Only what the server wrote is deleted, by its length and its time. Anything else in its place stays.
+#[cfg(unix)]
+#[test]
+fn what_somebody_put_in_the_place_of_a_copy_stays() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let (dir, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 60);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.worker.kvlink.nvme_offload_dir = Some(dir.path().to_owned());
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    let (kvb3, letter) = (as_kvb3(&mut shelf, "a"), theirs.path().join("letter"));
+    std::fs::write(&letter, b"a letter of his").unwrap();
+    for what in ["nothing", "text", "as long", "as old", "empty", "folder", "link", "kvb3", "unreadable kvb3", "its time"] {
+        for forget in [false, true] {
+            shelf.store("a", &[], &text_of(3, 2)).unwrap();
+            shelf.move_away(&["a"], "nvme").unwrap();
+            let brick = shelf.worker.kvlink.bricks.get("a").unwrap();
+            let (place, own) = (brick.nvme_path.clone().unwrap(), brick.nvme_written.unwrap());
+            let put = |bytes: &[u8], modified: std::time::SystemTime| {
+                std::fs::remove_file(&place).unwrap();
+                std::fs::write(&place, bytes).unwrap();
+                std::fs::File::options().write(true).open(&place).unwrap().set_modified(modified).unwrap();
+            };
+            let later = own.modified + std::time::Duration::from_secs(3600);
+            match what {
+                "nothing" => {}
+                "text" => put(b"a letter of his", later),
+                "as long" => put(&vec![b'x'; own.bytes as usize], later),
+                "as old" => put(b"a letter of his", own.modified),
+                "empty" => put(b"", later),
+                "folder" => {
+                    std::fs::remove_file(&place).unwrap();
+                    std::fs::create_dir(&place).unwrap();
+                }
+                "link" => {
+                    std::fs::remove_file(&place).unwrap();
+                    symlink(&letter, &place).unwrap();
+                }
+                "its time" => put(&std::fs::read(&place).unwrap(), later),
+                _ => put(&kvb3, later),
+            }
+            if what == "unreadable kvb3" {
+                std::fs::set_permissions(&place, std::fs::Permissions::from_mode(0)).unwrap();
+            }
+            if forget {
+                shelf.forget(&["a"]);
+            } else {
+                shelf.store("a", &[], &text_of(4, 2)).unwrap();
+            }
+            assert_eq!(std::fs::symlink_metadata(&place).is_ok(), what != "nothing", "{what}, forget: {forget}");
+            assert_eq!(std::fs::read(&letter).unwrap(), b"a letter of his");
+            match what {
+                "nothing" => {}
+                "folder" => std::fs::remove_dir(&place).unwrap(),
+                _ => std::fs::remove_file(&place).unwrap(),
+            }
+        }
+    }
+}
+
 /// Files are stored, moved, brought back and forgotten in any order, with little room everywhere. After each step the answer is
 /// held against what is true.
 #[test]
@@ -23539,6 +23724,7 @@ fn every_answer_says_what_is_true_afterwards() {
             shelf.held_once();
         }
         shelf.forget(&as_strs(&names));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "seed {seed}: nothing stays of forgotten files");
     }
     let all = [
         "away error vram", "away ok nvme", "away ok ram", "away refused vram", "away skipped nvme", "away skipped ram",

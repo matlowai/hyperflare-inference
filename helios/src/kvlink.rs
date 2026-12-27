@@ -3454,24 +3454,48 @@ pub fn encode_kvb2_offload_file(
     Ok(out)
 }
 
-/// Atomically writes a `.kvb2` offloaded brick file (`tmp -> rename`) inside `dir`.
+/// What the server wrote to the disk, by length and time. Another server may use the same folder, and a brick of the same name
+/// lies in the same place there: only what is still the same belongs to this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnCopy {
+    pub bytes: u64,
+    pub modified: std::time::SystemTime,
+}
+
+impl OwnCopy {
+    /// None if it is no file.
+    fn of(there: std::io::Result<std::fs::Metadata>) -> Option<Self> {
+        let there = there.ok().filter(std::fs::Metadata::is_file)?;
+        Some(Self { bytes: there.len(), modified: there.modified().ok()? })
+    }
+}
+
+/// Atomically writes a `.kvb2` offloaded brick file (`tmp -> rename`) inside `dir`. A `.kvb3` file in its place belongs to
+/// somebody else and is not written over.
 pub fn write_kvb2_offload_atomic(
     dir: &Path,
     record: &BrickRecord,
     payload: &OffloadedBrickPayload,
-) -> Result<(PathBuf, u64)> {
+) -> Result<(PathBuf, OwnCopy)> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create nvme offload directory {}: {e}", dir.display()))?;
     let head = kvb2_offload_head(record, payload)?;
     let state_len = (payload.state_row_blob.len() as u64).to_le_bytes();
     // As `encode_kvb2_offload_file`, but written from where the parts lie.
     let parts = [&head[..], &payload.pages_blob, &state_len, &payload.state_row_blob];
-    let bytes_written = parts.iter().map(|part| part.len() as u64).sum();
     let filename = sanitize_brick_filename(&record.brick_id);
     let final_path = dir.join(&filename);
+    if final_path.is_file() {
+        use std::io::Read as _;
+        let mut magic = [0u8; 8];
+        let there = std::fs::File::open(&final_path).and_then(|mut file| file.read_exact(&mut magic));
+        if there.is_ok() && magic == KVB3_MAGIC {
+            return Err(format!("somebody's .kvb3 file lies at {}, where this brick would go", final_path.display()).into());
+        }
+    }
     let seq = OFFLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!("{filename}.tmp.{}.{seq}", std::process::id()));
-    let write = || -> Result<()> {
+    let write = || -> Result<OwnCopy> {
         use std::io::Write as _;
         // A left-over of this name is removed and never written through: it could be a link.
         let _ = std::fs::remove_file(&tmp_path);
@@ -3483,10 +3507,13 @@ pub fn write_kvb2_offload_atomic(
         }
         file.sync_data()
             .map_err(|e| format!("failed to sync tmp offload file {}: {e}", tmp_path.display()))?;
-        Ok(())
+        drop(file);
+        // Under this name nobody else can have replaced it yet.
+        let written = OwnCopy::of(std::fs::symlink_metadata(&tmp_path));
+        written.ok_or_else(|| format!("failed to look at tmp offload file {}", tmp_path.display()).into())
     };
     // One that was only begun does not stay: it takes room, and holds text that may be forgotten later.
-    write().inspect_err(|_| {
+    let written = write().inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp_path);
     })?;
     std::fs::rename(&tmp_path, &final_path).map_err(|e| {
@@ -3497,7 +3524,7 @@ pub fn write_kvb2_offload_atomic(
             final_path.display()
         )
     })?;
-    Ok((final_path, bytes_written))
+    Ok((final_path, written))
 }
 
 /// Reads and validates a `KVB2OFFL` binary container from disk.
@@ -3576,6 +3603,16 @@ pub fn load_offloaded_brick_from_disk(snapshot: &BrickRecord) -> Result<Offloade
             ),
         )
     })?;
+    if snapshot.nvme_owned && snapshot.nvme_written.is_some_and(|own| OwnCopy::of(file.metadata()) != Some(own)) {
+        return Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "{} is not what this server wrote for brick {:?}: it was changed, or another server uses the same folder. Store the brick again",
+                path.display(),
+                snapshot.brick_id
+            ),
+        ));
+    }
     drop(file);
 
     if magic == KVB3_MAGIC {
@@ -3611,8 +3648,16 @@ pub fn load_offloaded_brick_from_disk(snapshot: &BrickRecord) -> Result<Offloade
     Ok(payload)
 }
 
+/// Removes the copy of `brick` that this server wrote to the disk. Whatever else lies in its place now stays.
+fn remove_own_copy(brick: &BrickRecord) {
+    let Some(path) = brick.nvme_path.as_ref().filter(|_| brick.nvme_owned) else { return };
+    if brick.nvme_written.is_some_and(|own| OwnCopy::of(std::fs::symlink_metadata(path)) == Some(own)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Evicts matching bricks from `registry` and unlinks on-disk files ONLY when
-/// `delete_files == true` AND `brick.nvme_owned == true`.
+/// `delete_files == true` AND `brick.nvme_owned == true` AND the file is still the one this server wrote.
 ///
 /// External `.kvb3` files registered via `POST /v1/kv/register_kvb3` have `nvme_owned == false`
 /// and are NEVER unlinked even when `delete_files == true`.
@@ -3625,13 +3670,7 @@ pub fn evict_bricks_with_disk_policy(
 ) -> Vec<BrickRecord> {
     let removed = registry.evict(brick_ids, prefix, all);
     if delete_files {
-        for brick in &removed {
-            if brick.nvme_owned
-                && let Some(path) = brick.nvme_path.as_ref()
-            {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        removed.iter().for_each(remove_own_copy);
     }
     removed
 }
@@ -3694,6 +3733,8 @@ pub struct BrickRecord {
     /// External `.kvb3` files registered via `/v1/kv/register_kvb3` MUST keep `nvme_owned = false`
     /// so `POST /v1/kv/evict` (`delete_files: true`) never unlinks user-owned `.kvb3` libraries.
     pub nvme_owned: bool,
+    /// The file at `nvme_path` as this server wrote it. It goes along when the brick is brought back.
+    pub nvme_written: Option<OwnCopy>,
     /// Saved KVB3 fail-closed identity for external `.kvb3` bricks so GDSF-evicted bricks reload
     /// cleanly with identical identity verification.
     pub kvb3_identity: Option<Kvb3Identity>,
@@ -3760,6 +3801,7 @@ impl BrickRecord {
             disk_bytes: 0,
             nvme_path: None,
             nvme_owned: false,
+            nvme_written: None,
             kvb3_identity: None,
             immutable: false,
             freq: 1,
@@ -3923,6 +3965,8 @@ impl BrickRegistry {
         Ok(record)
     }
 
+    /// Enters a brick, in place of one with the same name. What the server had written of that one to the disk goes, unless
+    /// the new one still lies there: nobody would know of it any more, and it would stay when the brick is forgotten.
     pub fn register(&mut self, record: BrickRecord) -> Result<()> {
         let mut record = self.checked(record)?;
         if record.tier == BrickTier::Vram {
@@ -3930,7 +3974,12 @@ impl BrickRegistry {
         }
         self.next_revision = self.next_revision.saturating_add(1);
         record.revision = self.next_revision;
-        self.bricks.insert(record.brick_id.clone(), record);
+        let path = record.nvme_path.clone();
+        if let Some(old) = self.bricks.insert(record.brick_id.clone(), record)
+            && old.nvme_path != path
+        {
+            remove_own_copy(&old);
+        }
         Ok(())
     }
 
@@ -8019,7 +8068,7 @@ mod tests {
         let (path, written) = write_kvb2_offload_atomic(&dir, &record, &payload).unwrap();
         let whole = std::fs::read(&path).unwrap();
         assert_eq!(whole, encode_kvb2_offload_file(&record, &payload).unwrap());
-        assert_eq!(written, whole.len() as u64);
+        assert_eq!(written.bytes, whole.len() as u64);
         assert_eq!(read_kvb2_offload_file(&path).unwrap().1, payload);
         let pages_at = whole.len() - 777 - 8 - 5000 - 8;
         let refused = |bytes: &[u8]| {
@@ -8075,6 +8124,42 @@ mod tests {
         // The one that was written before is still there and whole.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert_eq!(read_kvb2_offload_file(&path).unwrap().1, of(64));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Some systems take `Work` and `work` for the same folder. A move from one to the other wrote the copy anew and deleted
+    /// it as the old one. A link stands for such a system here.
+    #[cfg(unix)]
+    #[test]
+    fn one_folder_under_two_names_keeps_the_new_copy() {
+        let dir = std::env::temp_dir().join(format!("flare-kvb2-two-names-{}", std::process::id()));
+        let (real, other) = (dir.join("Work"), dir.join("work"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &other).unwrap();
+        let mut record = BrickRecord::new(
+            "file", vec![PageId(1)], StateSlotId(0), None, 0, 64, vec![1; 64], CoreParameters::new(),
+        );
+        let payload = OffloadedBrickPayload {
+            plane_unit_bytes: vec![96],
+            pages_blob: vec![7; 96],
+            state_row_blob: vec![8; 32],
+            row_unit_bytes: 32,
+            state_stripped: false,
+        };
+        record.tier = BrickTier::Nvme;
+        record.nvme_owned = true;
+        let mut bricks = BrickRegistry::new();
+        for (folder, seconds) in [(&real, 1), (&other, 2)] {
+            let (path, _) = write_kvb2_offload_atomic(folder, &record, &payload).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+            record.nvme_written = OwnCopy::of(file.metadata());
+            record.nvme_path = Some(path);
+            bricks.register(record.clone()).unwrap();
+        }
+        assert_eq!(load_offloaded_brick_from_disk(bricks.get("file").unwrap()).unwrap(), payload);
+        evict_bricks_with_disk_policy(&mut bricks, &[], None, true, true);
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

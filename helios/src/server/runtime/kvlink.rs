@@ -2668,7 +2668,7 @@ impl<'a> Worker<'a> {
                 self.kvlink.bricks.set_ram_payload(brick_id.clone(), payload);
             } else {
                 let dir = nvme_dir.as_ref().unwrap();
-                let (path, bytes_written) =
+                let (path, written) =
                     match crate::kvlink::write_kvb2_offload_atomic(dir, &updated, &payload) {
                         Ok(written) => written,
                         Err(err) => {
@@ -2676,9 +2676,10 @@ impl<'a> Worker<'a> {
                             continue;
                         }
                     };
-                self.kvlink.tbw.record(bytes_written);
+                self.kvlink.tbw.record(written.bytes);
                 updated.ram_bytes = 0;
-                updated.disk_bytes = bytes_written;
+                updated.disk_bytes = written.bytes;
+                updated.nvme_written = Some(written);
                 new_nvme_path = Some(path.clone());
                 updated.nvme_path = Some(path);
                 updated.nvme_owned = true;
