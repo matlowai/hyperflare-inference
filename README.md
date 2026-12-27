@@ -20,11 +20,15 @@
 | Model | [WARMIND-Qwen4-35B-A3B-DUO](https://huggingface.co/jcartu/WARMIND-Qwen4-35B-A3B-DUO-FLARE-gb202), revision `v2`, a community build of Qwen4-35B-A3B (43.8 GB, Apache-2.0, not gated) | Other models with KVDeck as it is today |
 | System | Linux x86-64 | Windows, ARM |
 
-**Build** (Rust 1.88 or newer; no CUDA toolkit; Ubuntu package names):
+**Build** (Rust 1.88 or newer, from [rustup.rs](https://rustup.rs): with the `cargo` packages of Ubuntu 24.04 the build stopped with an error; no CUDA toolkit; Ubuntu package names):
 
 ```sh
-sudo apt install build-essential cmake ninja-build nasm \
-  pkg-config protobuf-compiler libssl-dev liburing-dev
+sudo apt update
+sudo apt install git curl build-essential cmake ninja-build nasm \
+  pkg-config protobuf-compiler libssl-dev liburing-dev python3-venv
+# Rust, if you do not have it yet
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+. "$HOME/.cargo/env"
 git clone https://github.com/matlowai/hyperflare-inference
 cd hyperflare-inference
 cargo build --release --locked \
@@ -52,11 +56,13 @@ Checked on December 25, 2026 from a fresh archive of this fork with an empty cra
 **KVDeck**, in a second terminal and in your project's folder. It looks for the server on port 8010:
 
 ```sh
+python3 -m venv ~/kvdeck
+. ~/kvdeck/bin/activate
 pip install "git+https://github.com/matlowai/KVDeck.git"
 kvlink-studio --workspace .
 ```
 
-Then open `http://127.0.0.1:8770`. `flare --version` names the commit it was built from, and `flare_build_info` in `/metrics` that of a running server; please add it when you report a fault. A build from an archive without the Git folder says `unknown`. KVDeck's tests with the real model ran on commit `de740725` with the three repairs that came after it.
+Then open `http://127.0.0.1:8770/v2/`. `flare --version` names the commit it was built from, and `flare_build_info` in `/metrics` that of a running server; please add it when you report a fault. A build from an archive without the Git folder says `unknown`. KVDeck's tests with the real model ran on commit `de740725` with the three repairs that came after it.
 
 ---
 
