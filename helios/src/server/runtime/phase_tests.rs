@@ -23154,6 +23154,56 @@ fn two_storings_behind_the_same_files_at_once() {
     }
 }
 
+/// Memory that is on its way back to the system counts as free, or files that fit would be refused.
+#[test]
+fn the_room_in_host_memory_waits_for_what_is_being_given_back() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    let given_back = Arc::new(AtomicBool::new(false));
+    let said = given_back.clone();
+    shelf.worker.kvlink.freeing = Some(std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        said.store(true, Ordering::Release);
+    }));
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["a"], "target": "ram" })).unwrap();
+    let (reply, mut answer) = oneshot::channel();
+    shelf.commands.send(KvControlCommand::Offload { request, started: std::time::Instant::now(), reply }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    assert_eq!(answer.try_recv().unwrap().unwrap().offloaded, ["a"]);
+    assert!(given_back.load(Ordering::Acquire));
+}
+
+/// The file itself goes to the card and then to the thread that gives its memory back. A copy of it cost most of the time.
+#[test]
+fn a_reload_takes_the_file_from_where_it_lies() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(2, 2)).unwrap();
+    let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["a"], "target": "ram" })).unwrap();
+    let reply = oneshot::channel().0;
+    shelf.commands.send(KvControlCommand::Offload { request, started: std::time::Instant::now(), reply }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    let file = Arc::downgrade(shelf.worker.kvlink.bricks.get_ram_payload("a").unwrap());
+    // The thread is held up until this test has looked.
+    let (looked, wait) = mpsc::channel::<()>();
+    shelf.worker.kvlink.freeing = Some(std::thread::spawn(move || {
+        let _ = wait.recv();
+    }));
+    let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["a"] })).unwrap();
+    let reply = oneshot::channel().0;
+    shelf.commands.send(KvControlCommand::Reload { request, started: std::time::Instant::now(), reply }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    assert_eq!(shelf.worker.kvlink.bricks.get("a").unwrap().tier, crate::kvlink::BrickTier::Vram);
+    assert!(shelf.worker.kvlink.bricks.get_ram_payload("a").is_none());
+    assert_eq!(file.strong_count(), 1);
+    drop(looked);
+    shelf.worker.kvlink.freeing.take().unwrap().join().unwrap();
+    assert_eq!(file.strong_count(), 0);
+}
+
 /// The caller goes at any moment, and a file in front is taken away, stored anew or put into the computer's memory.
 #[test]
 fn the_caller_goes_and_the_files_in_front_change() {

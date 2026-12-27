@@ -196,6 +196,8 @@ pub(super) struct KvLinkWorkerState {
     pub lora_patcher: Option<Arc<Mutex<crate::runtime_core::LoraPatcher>>>,
     /// Monotonically non-decreasing GDSF eviction clock for Host RAM bricks.
     pub ram_gdsf_clock: f64,
+    /// Gives back the memory of files that are on the card again, see [`Worker::free_beside`].
+    pub freeing: Option<std::thread::JoinHandle<()>>,
     /// Refcounted ephemeral inline-mounted view checkpoints (auto-culled at `refcount == 0`).
     pub ephemeral_views: crate::kvlink::EphemeralViewTracker,
     /// Level-1 canonical view dedup cache: concurrent agents mounting identical brick lists
@@ -2454,6 +2456,30 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Gives the host memory of a file that is on the card again back to the system, on a thread of its own: for a file of
+    /// 120 MB that takes about 10 ms, as long as its transfer. One file after the other, so for a moment after a large
+    /// reload `/metrics` can show less room than there is.
+    fn free_beside(&mut self, payload: Arc<crate::kvlink::OffloadedBrickPayload>) {
+        let before = self.kvlink.freeing.take();
+        let free = move || {
+            if let Some(before) = before {
+                let _ = before.join();
+            }
+            drop(payload);
+        };
+        // Without a thread it is freed here.
+        self.kvlink.freeing = std::thread::Builder::new().name("flare-kv-free".into()).spawn(free).ok();
+    }
+
+    /// The room for files in host memory. What is still being given back is waited for, or files that fit would be refused
+    /// and others would leave for them.
+    fn ram_offload_room(&mut self) -> Result<crate::kvlink::RamOffloadRoom> {
+        if let Some(freeing) = self.kvlink.freeing.take() {
+            let _ = freeing.join();
+        }
+        crate::kvlink::RamOffloadRoom::read()
+    }
+
     fn handle_kv_offload(
         &mut self,
         request: crate::kvlink::KvOffloadRequest,
@@ -2526,7 +2552,7 @@ impl<'a> Worker<'a> {
 
             if target == crate::kvlink::BrickTier::Ram {
                 // As `MemAvailable`, but not more than the cgroup limits of this process leave.
-                let room = crate::kvlink::RamOffloadRoom::read()?;
+                let room = self.ram_offload_room()?;
                 crate::kvlink::make_ram_room(
                     &mut self.kvlink.bricks,
                     &mut self.kvlink.ram_gdsf_clock,
@@ -2693,7 +2719,7 @@ impl<'a> Worker<'a> {
                         )
                     })?,
                 crate::kvlink::BrickTier::Nvme => {
-                    crate::kvlink::load_offloaded_brick_from_disk(&snapshot)?
+                    Arc::new(crate::kvlink::load_offloaded_brick_from_disk(&snapshot)?)
                 }
                 crate::kvlink::BrickTier::Vram => unreachable!(),
             };
@@ -2789,6 +2815,7 @@ impl<'a> Worker<'a> {
             restored_vram_bytes = restored_vram_bytes.saturating_add(vram_bytes);
             restored_pages = restored_pages.saturating_add(snapshot.n_pages);
             reloaded.push(brick_id.clone());
+            self.free_beside(payload);
         }
 
         Ok(crate::kvlink::KvReloadResponse {
@@ -2804,7 +2831,7 @@ impl<'a> Worker<'a> {
         request: crate::kvlink::KvRegisterKvb3Request,
         core_parameters: crate::model::CoreParameters,
     ) -> Result<crate::kvlink::KvRegisterKvb3Response> {
-        let room = crate::kvlink::RamOffloadRoom::read()?;
+        let room = self.ram_offload_room()?;
         let (resp, replaced_vram) = crate::kvlink::register_kvb3_into_registry(
             &mut self.kvlink.bricks,
             &mut self.kvlink.ram_gdsf_clock,

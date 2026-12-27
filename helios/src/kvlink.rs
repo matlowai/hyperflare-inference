@@ -12,7 +12,7 @@ use std::{
     ffi::{CStr, c_void},
     path::{Component, Path, PathBuf},
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -3258,7 +3258,7 @@ pub fn make_ram_room(
     let freed: u64 = victims
         .iter()
         .filter_map(|id| registry.get_ram_payload(id))
-        .map(OffloadedBrickPayload::byte_len)
+        .map(|payload| payload.byte_len())
         .sum();
     if freed < missing {
         return Err(room.refusal(bytes));
@@ -3391,11 +3391,8 @@ pub fn sanitize_brick_filename(brick_id: &str) -> String {
     format!("{safe}_{}.kvb2", &hex_digest16(&digest)[..8])
 }
 
-/// Serializes `(record, payload)` into the self-describing `KVB2OFFL` binary container format.
-pub fn encode_kvb2_offload_file(
-    record: &BrickRecord,
-    payload: &OffloadedBrickPayload,
-) -> Result<Vec<u8>> {
+/// What stands in a `KVB2OFFL` file before the pages: the header and the length of the pages.
+fn kvb2_offload_head(record: &BrickRecord, payload: &OffloadedBrickPayload) -> Result<Vec<u8>> {
     let header = Kvb2OffloadHeader {
         brick_id: record.brick_id.clone(),
         n_tokens: record.n_tokens,
@@ -3411,13 +3408,22 @@ pub fn encode_kvb2_offload_file(
         .map_err(|e| format!("failed to serialize kvb2 offload header: {e}"))?;
     let header_len = u32::try_from(header_bytes.len())
         .map_err(|_| "kvb2 offload header exceeds u32::MAX")?;
-    let total_len = 8 + 4 + 4 + header_bytes.len() + 8 + payload.pages_blob.len() + 8 + payload.state_row_blob.len();
-    let mut out = Vec::with_capacity(total_len);
+    let mut out = Vec::with_capacity(8 + 4 + 4 + header_bytes.len() + 8);
     out.extend_from_slice(KVB2_OFFLOAD_MAGIC);
     out.extend_from_slice(&KVB2_OFFLOAD_VERSION.to_le_bytes());
     out.extend_from_slice(&header_len.to_le_bytes());
     out.extend_from_slice(&header_bytes);
     out.extend_from_slice(&(payload.pages_blob.len() as u64).to_le_bytes());
+    Ok(out)
+}
+
+/// Serializes `(record, payload)` into the self-describing `KVB2OFFL` binary container format.
+pub fn encode_kvb2_offload_file(
+    record: &BrickRecord,
+    payload: &OffloadedBrickPayload,
+) -> Result<Vec<u8>> {
+    let mut out = kvb2_offload_head(record, payload)?;
+    out.reserve_exact(payload.pages_blob.len() + 8 + payload.state_row_blob.len());
     out.extend_from_slice(&payload.pages_blob);
     out.extend_from_slice(&(payload.state_row_blob.len() as u64).to_le_bytes());
     out.extend_from_slice(&payload.state_row_blob);
@@ -3432,23 +3438,33 @@ pub fn write_kvb2_offload_atomic(
 ) -> Result<(PathBuf, u64)> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create nvme offload directory {}: {e}", dir.display()))?;
-    let encoded = encode_kvb2_offload_file(record, payload)?;
-    let bytes_written = encoded.len() as u64;
+    let head = kvb2_offload_head(record, payload)?;
+    let state_len = (payload.state_row_blob.len() as u64).to_le_bytes();
+    // As `encode_kvb2_offload_file`, but written from where the parts lie.
+    let parts = [&head[..], &payload.pages_blob, &state_len, &payload.state_row_blob];
+    let bytes_written = parts.iter().map(|part| part.len() as u64).sum();
     let filename = sanitize_brick_filename(&record.brick_id);
     let final_path = dir.join(&filename);
     let seq = OFFLOAD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!("{filename}.tmp.{}.{seq}", std::process::id()));
-    {
+    let write = || -> Result<()> {
         use std::io::Write as _;
         // A left-over of this name is removed and never written through: it could be a link.
         let _ = std::fs::remove_file(&tmp_path);
         let mut file = std::fs::File::create_new(&tmp_path)
             .map_err(|e| format!("failed to create tmp offload file {}: {e}", tmp_path.display()))?;
-        file.write_all(&encoded)
-            .map_err(|e| format!("failed to write tmp offload file {}: {e}", tmp_path.display()))?;
+        for part in parts {
+            file.write_all(part)
+                .map_err(|e| format!("failed to write tmp offload file {}: {e}", tmp_path.display()))?;
+        }
         file.sync_data()
             .map_err(|e| format!("failed to sync tmp offload file {}: {e}", tmp_path.display()))?;
-    }
+        Ok(())
+    };
+    // One that was only begun does not stay: it takes room, and holds text that may be forgotten later.
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp_path);
+    })?;
     std::fs::rename(&tmp_path, &final_path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
         format!(
@@ -3462,42 +3478,37 @@ pub fn write_kvb2_offload_atomic(
 
 /// Reads and validates a `KVB2OFFL` binary container from disk.
 pub fn read_kvb2_offload_file(path: &Path) -> Result<(Kvb2OffloadHeader, OffloadedBrickPayload)> {
-    let data = std::fs::read(path)
-        .map_err(|e| format!("failed to read offloaded brick {}: {e}", path.display()))?;
-    if data.len() < 16 || &data[..8] != KVB2_OFFLOAD_MAGIC {
+    use std::io::Read as _;
+    let failed = |e: std::io::Error| format!("failed to read offloaded brick {}: {e}", path.display());
+    let truncated = |what: &str| format!("truncated KVB2OFFL {what} in {}", path.display());
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    // Every length is held against what is left of the file before memory is asked for it.
+    let mut left = file.metadata().map_err(failed)?.len();
+    let mut take = |len: u64, what: &str| -> Result<Vec<u8>> {
+        left = left.checked_sub(len).ok_or_else(|| truncated(what))?;
+        let mut part = vec![0u8; usize::try_from(len).map_err(|_| truncated(what))?];
+        file.read_exact(&mut part).map_err(failed)?;
+        Ok(part)
+    };
+    let u64_of = |part: Vec<u8>| u64::from_le_bytes(part.try_into().unwrap());
+    let start = take(16, "start")?;
+    if &start[..8] != KVB2_OFFLOAD_MAGIC {
         return Err(format!("invalid KVB2OFFL magic in {}", path.display()).into());
     }
-    let version = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    let version = u32::from_le_bytes(start[8..12].try_into().unwrap());
     if version != KVB2_OFFLOAD_VERSION {
         return Err(format!("unsupported KVB2OFFL version {version} in {}", path.display()).into());
     }
-    let header_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-    let mut cur = 16usize;
-    if cur.checked_add(header_len).is_none_or(|end| end > data.len()) {
-        return Err(format!("truncated KVB2OFFL header in {}", path.display()).into());
-    }
-    let header: Kvb2OffloadHeader = serde_json::from_slice(&data[cur..cur + header_len])
+    let header_len = u32::from_le_bytes(start[12..16].try_into().unwrap());
+    let header: Kvb2OffloadHeader = serde_json::from_slice(&take(u64::from(header_len), "header")?)
         .map_err(|e| format!("corrupt KVB2OFFL header JSON in {}: {e}", path.display()))?;
-    cur += header_len;
-    if cur + 8 > data.len() {
-        return Err(format!("truncated KVB2OFFL pages length in {}", path.display()).into());
-    }
-    let pages_len = u64::from_le_bytes(data[cur..cur + 8].try_into().unwrap()) as usize;
-    cur += 8;
-    if cur.checked_add(pages_len).is_none_or(|end| end > data.len()) {
-        return Err(format!("truncated KVB2OFFL pages blob in {}", path.display()).into());
-    }
-    let pages_blob = data[cur..cur + pages_len].to_vec();
-    cur += pages_len;
-    if cur + 8 > data.len() {
-        return Err(format!("truncated KVB2OFFL state_row length in {}", path.display()).into());
-    }
-    let row_len = u64::from_le_bytes(data[cur..cur + 8].try_into().unwrap()) as usize;
-    cur += 8;
-    if cur.checked_add(row_len).is_none_or(|end| end != data.len()) {
+    let pages_len = u64_of(take(8, "pages length")?);
+    let pages_blob = take(pages_len, "pages blob")?;
+    let row_len = u64_of(take(8, "state_row length")?);
+    let state_row_blob = take(row_len, "state row")?;
+    if left != 0 {
         return Err(format!("truncated or trailing bytes in KVB2OFFL {}", path.display()).into());
     }
-    let state_row_blob = data[cur..cur + row_len].to_vec();
     let payload = OffloadedBrickPayload {
         pages_blob,
         state_row_blob,
@@ -3804,7 +3815,8 @@ impl BrickRecord {
 #[derive(Clone, Debug)]
 pub struct BrickRegistry {
     bricks: HashMap<String, BrickRecord>,
-    ram_payloads: HashMap<String, OffloadedBrickPayload>,
+    /// Lent while a file goes back to the card, not copied: a copy cost more time than the transfer.
+    ram_payloads: HashMap<String, Arc<OffloadedBrickPayload>>,
     next_revision: u64,
     page_tokens: usize,
 }
@@ -3905,14 +3917,14 @@ impl BrickRegistry {
     }
 
     pub fn set_ram_payload(&mut self, brick_id: String, payload: OffloadedBrickPayload) {
-        self.ram_payloads.insert(brick_id, payload);
+        self.ram_payloads.insert(brick_id, Arc::new(payload));
     }
 
-    pub fn get_ram_payload(&self, brick_id: &str) -> Option<&OffloadedBrickPayload> {
+    pub fn get_ram_payload(&self, brick_id: &str) -> Option<&Arc<OffloadedBrickPayload>> {
         self.ram_payloads.get(brick_id)
     }
 
-    pub fn take_ram_payload(&mut self, brick_id: &str) -> Option<OffloadedBrickPayload> {
+    pub fn take_ram_payload(&mut self, brick_id: &str) -> Option<Arc<OffloadedBrickPayload>> {
         self.ram_payloads.remove(brick_id)
     }
 
@@ -7910,6 +7922,101 @@ mod tests {
         );
         let refusal = full.refusal(1);
         assert!(matches!(refusal, Error::Admission(AdmissionError::InsufficientStorage(_))));
+    }
+
+    /// A copy of each file before its transfer took four fifths of the way back to the card.
+    #[test]
+    fn a_file_in_host_memory_is_lent_and_not_copied() {
+        let mut bricks = BrickRegistry::new();
+        let payload = OffloadedBrickPayload {
+            plane_unit_bytes: vec![96],
+            pages_blob: vec![7; 96],
+            state_row_blob: vec![8; 32],
+            row_unit_bytes: 32,
+            state_stripped: false,
+        };
+        let lies_at = (payload.pages_blob.as_ptr(), payload.state_row_blob.as_ptr());
+        bricks.set_ram_payload("file".into(), payload);
+        let lent = bricks.get_ram_payload("file").cloned().unwrap();
+        assert_eq!((lent.pages_blob.as_ptr(), lent.state_row_blob.as_ptr()), lies_at);
+        // Whoever has it keeps it whole, also when the registry gives it up.
+        bricks.remove("file");
+        assert_eq!((&lent.pages_blob[..], &lent.state_row_blob[..]), (&[7; 96][..], &[8; 32][..]));
+    }
+
+    #[test]
+    fn a_file_on_the_disk_is_read_whole_or_refused() {
+        let dir = std::env::temp_dir().join(format!("flare-kvb2-whole-{}", std::process::id()));
+        let record = BrickRecord::new(
+            "file", vec![PageId(1)], StateSlotId(0), None, 0, 64, vec![1; 64], CoreParameters::new(),
+        );
+        let payload = OffloadedBrickPayload {
+            plane_unit_bytes: vec![5000],
+            pages_blob: (0..5000u32).map(|i| i as u8).collect(),
+            state_row_blob: (0..777u32).map(|i| (i * 3) as u8).collect(),
+            row_unit_bytes: 777,
+            state_stripped: false,
+        };
+        let (path, written) = write_kvb2_offload_atomic(&dir, &record, &payload).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        assert_eq!(whole, encode_kvb2_offload_file(&record, &payload).unwrap());
+        assert_eq!(written, whole.len() as u64);
+        assert_eq!(read_kvb2_offload_file(&path).unwrap().1, payload);
+        let pages_at = whole.len() - 777 - 8 - 5000 - 8;
+        let refused = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            read_kvb2_offload_file(&path).unwrap_err().to_string()
+        };
+        for end in [0, 7, 15, 16, pages_at - 1, pages_at + 7, pages_at + 8, whole.len() - 778, whole.len() - 1] {
+            assert!(refused(&whole[..end]).contains("truncated"), "{end}");
+        }
+        assert!(refused(&[&whole[..], &[0]].concat()).contains("trailing"));
+        // A length that cannot be true asks for no memory.
+        for length in [5001 + 8 + 777, u64::MAX] {
+            let mut wrong = whole.clone();
+            wrong[pages_at..pages_at + 8].copy_from_slice(&length.to_le_bytes());
+            assert!(refused(&wrong).contains("truncated"));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a full disk had cut off stayed on it, with the text in it. This test starts itself again with a limit for the
+    /// size of a file, which ends the writing in the same place.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_cannot_be_written_whole_leaves_nothing_on_the_disk() {
+        const LIMITED: &str = "FLARE_TEST_FILES_ARE_LIMITED";
+        const NAME: &str = "kvlink::tests::a_file_that_cannot_be_written_whole_leaves_nothing_on_the_disk";
+        if std::env::var_os(LIMITED).is_none() {
+            let ran = std::process::Command::new("sh")
+                .args(["-c", "trap '' XFSZ; ulimit -f 8; exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(LIMITED, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ran.stdout);
+            assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("flare-kvb2-cut-{}", std::process::id()));
+        let record = BrickRecord::new(
+            "file", vec![PageId(1)], StateSlotId(0), None, 0, 64, vec![1; 64], CoreParameters::new(),
+        );
+        let of = |bytes: usize| OffloadedBrickPayload {
+            plane_unit_bytes: vec![bytes as u64],
+            pages_blob: vec![7; bytes],
+            state_row_blob: vec![8; 32],
+            row_unit_bytes: 32,
+            state_stripped: false,
+        };
+        let (path, _) = write_kvb2_offload_atomic(&dir, &record, &of(64)).unwrap();
+        let error = write_kvb2_offload_atomic(&dir, &record, &of(64 << 10)).unwrap_err();
+        assert!(error.to_string().contains("failed to write"), "{error}");
+        // The one that was written before is still there and whole.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(read_kvb2_offload_file(&path).unwrap().1, of(64));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

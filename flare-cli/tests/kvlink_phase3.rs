@@ -1395,7 +1395,7 @@ fn phase3_tiered_offload_ram_nvme_reload_guards_and_409_conflict() {
     assert!(err.to_string().contains("offloaded to ram; call /v1/kv/reload first"));
 
     let reloaded_payload = registry.take_ram_payload("task0_b0").unwrap();
-    assert_eq!(reloaded_payload, orig_payload);
+    assert_eq!(*reloaded_payload, orig_payload);
 
     // 2. Atomic `.kvb2` NVMe serialization + deserialization byte-exact round-trip!
     let tmp_dir = std::env::temp_dir().join(format!("kvb2_offload_test_{}", std::process::id()));
@@ -2922,7 +2922,7 @@ fn p0_3_register_kvb3_round_trip_stripped_host_ram_zero_snap_and_evict() {
     assert!(rec.gdsf_h > 0.0);
     assert_eq!(rec.tokens, tokens);
     let loaded_payload = registry.get_ram_payload("lib_django_b0").unwrap();
-    assert_eq!(loaded_payload, &orig_payload);
+    assert_eq!(**loaded_payload, orig_payload);
 
     // Simulate 0-snapshot-slot reload onto a real RequestScheduler + evict -> 0 leaked pages/snaps!
     let mut scheduler = make_test_scheduler([43u8; 32], 64, 8);
