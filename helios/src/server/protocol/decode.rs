@@ -819,6 +819,13 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
         let mode = field(body, "kvlink_compose_mode")?;
         options.kvlink_compose_mode = Some(mode.to_owned());
     }
+    if present(body, "kvlink_wait_seconds") {
+        let seconds = body["kvlink_wait_seconds"]
+            .as_f64()
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .ok_or(crate::kvlink::WAIT_SECONDS_ERROR)?;
+        options.kvlink_wait_seconds = Some(seconds);
+    }
     if present(body, "kvlink_gamma") {
         let g = body["kvlink_gamma"]
             .as_f64()

@@ -5037,3 +5037,28 @@ fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers
     assert_eq!(resp["usage"]["completion_tokens"], 10);
     assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
 }
+
+#[test]
+fn a_time_to_wait_for_room_is_a_finite_number_and_not_negative() {
+    let request = |seconds: serde_json::Value| {
+        decode(
+            Protocol::Chat,
+            serde_json::json!({
+                "messages": [{"role": "user", "content": "a"}],
+                "kvlink_brick_ids": ["file"],
+                "kvlink_tail_only": true,
+                "kvlink_wait_seconds": seconds,
+            }),
+            false,
+        )
+        .map(|decoded| decoded.request.options.kvlink_wait_seconds)
+    };
+    for seconds in [0.0, 7.75, 1e300] {
+        assert_eq!(request(seconds.into()).unwrap(), Some(seconds));
+    }
+    assert_eq!(request(serde_json::Value::Null).unwrap(), None);
+    for wrong in [serde_json::json!(-1), serde_json::json!("7"), serde_json::json!([7])] {
+        let error = request(wrong).unwrap_err().to_string();
+        assert!(error.contains("finite number of seconds") && error.contains("no upper limit"), "{error}");
+    }
+}

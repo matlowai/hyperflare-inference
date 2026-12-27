@@ -306,6 +306,24 @@ fn unused_anchor_guards_revoke_oldest_first_without_cancelling_requests() {
 }
 
 #[test]
+fn a_place_kept_for_a_running_request_counts_as_room_until_it_is_promised() {
+    let mut scheduler = tests::scheduler(2, 64, 3);
+    scheduler.share_snapshot_pages(&[40..44, 42..46, 48..52]).unwrap();
+    let request = scheduler.admit(tests::spec(64, 16)).unwrap();
+    let nothing = Default::default();
+    let room = scheduler.room(&nothing);
+    let guard = scheduler.reserve_snapshot(0).unwrap();
+    scheduler.request_mut(request).unwrap().anchor_guard = Some(guard);
+    assert!(scheduler.free_page_count() < room);
+    assert_eq!(scheduler.room(&nothing), room);
+    scheduler.request_mut(request).unwrap().force_boundary_snapshots = true;
+    assert_eq!(scheduler.room(&nothing), scheduler.free_page_count());
+    scheduler.request_mut(request).unwrap().force_boundary_snapshots = false;
+    let (pages, _) = scheduler.allocate_kvlink_storage(room, 0).unwrap();
+    assert_eq!(pages.len(), room);
+}
+
+#[test]
 fn budgeted_anchor_multi_chunk_fallback_reservations_match_lifecycle_model() {
     for cancellation in 0..5 {
         let mut scheduler = tests::scheduler(2, 64, 3);

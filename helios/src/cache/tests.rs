@@ -1140,7 +1140,7 @@ fn eviction_preserves_direct_pins_and_compaction_rules() {
     assert_eq!(compacted[0].heir, Some(child));
     assert_eq!(cache.page_chain(child).unwrap(), [PageId(0), PageId(1)]);
     cache.unpin(child).unwrap();
-    assert_eq!(cache.reclaimable(&[]).pages, [PageId(0), PageId(1)]);
+    assert_eq!(cache.reclaimable_unpinned().pages, [PageId(0), PageId(1)]);
 }
 
 #[test]
@@ -1158,11 +1158,11 @@ fn reclamation_excludes_pins_branches_and_unready_checkpoints() {
         &proposal(None, 64, &[3], 3, 1),
     );
     cache.pin(b).unwrap();
-    let reclaimed = cache.reclaimable(&[]);
+    let reclaimed = cache.reclaimable_unpinned();
     assert_eq!(reclaimed.pages, [PageId(2)]);
     assert!(reclaimed.snapshots.contains(&SnapshotId(0))); // Compacting a retains its pages in b.
     cache.unpin(b).unwrap();
-    let mut reclaimed = cache.reclaimable(&[]).pages;
+    let mut reclaimed = cache.reclaimable_unpinned().pages;
     reclaimed.sort();
     assert_eq!(reclaimed, [PageId(0), PageId(1), PageId(2)]);
 }

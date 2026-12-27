@@ -205,6 +205,7 @@ pub struct Options {
     pub kvlink_keystone_anchor_brick: Option<String>,
     pub kvlink_keystone_v_scale_k: Option<f32>,
     pub kvlink_lightning_5m: Option<crate::kvlink::Lightning5MConfig>,
+    pub kvlink_wait_seconds: Option<f64>,
     pub kvlink_tail_only: bool,
     pub kvlink_agent_id: Option<String>,
     pub audio_embeds_spans: Option<Vec<crate::audio_embeds::AudioEmbedSpanInput>>,

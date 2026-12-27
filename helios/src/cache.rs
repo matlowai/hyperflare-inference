@@ -367,6 +367,17 @@ impl PrefixCheckpointCache {
         self.direct_pinned_checkpoints != 0
     }
 
+    #[cfg(test)]
+    pub(crate) fn unpinned(&self) -> Vec<CheckpointId> {
+        self.nodes.values().filter(|node| node.ready && node.pins == 0).map(|node| node.id).collect()
+    }
+
+    /// Whether something else than the owners keeps a checkpoint in the cache: a request, or a copy on its way to a
+    /// host store. `owned`: how many pins each checkpoint has from owners.
+    pub(crate) fn pinned_beside(&self, owned: &HashMap<CheckpointId, u64>) -> bool {
+        self.nodes.values().any(|node| node.direct_pins > owned.get(&node.id).copied().unwrap_or(0))
+    }
+
     pub(crate) fn single_child(&self, id: CheckpointId) -> Option<CheckpointId> {
         let node = self.nodes.get(&id)?;
         debug_assert_eq!(
@@ -2075,18 +2086,29 @@ impl PrefixCheckpointCache {
     /// unready children count as live; compaction keeps a node's pages (they
     /// move to its child and are reclaimed with it) and reclaims its snapshot.
     pub fn reclaimable_if_pinned(&self, id: CheckpointId) -> Result<Reclaimable> {
-        Ok(self.reclaimable(&self.chain(id)?))
+        Ok(self.reclaimable(&self.chain(id)?, &HashSet::new()))
     }
 
     /// Read-only projection of what `evict` could retire without pinning any additional chain.
     pub fn reclaimable_unpinned(&self) -> Reclaimable {
-        self.reclaimable(&[])
+        self.reclaimable(&[], &HashSet::new())
     }
 
-    fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
-        let pinned = |node: &Checkpoint| node.pins + u64::from(chain.contains(&node.id));
+    /// Like [`Self::reclaimable_unpinned`], and each of `idle` without the one pin of its owner. Another pin of
+    /// it, such as that of a request that still reads it, counts as ever.
+    pub(crate) fn reclaimable_without_owners_of(&self, idle: &HashSet<CheckpointId>) -> Reclaimable {
+        self.reclaimable(&[], idle)
+    }
+
+    fn reclaimable(&self, chain: &[CheckpointId], idle: &HashSet<CheckpointId>) -> Reclaimable {
+        let pinned = |node: &Checkpoint| {
+            (node.pins + u64::from(chain.contains(&node.id))).saturating_sub(u64::from(idle.contains(&node.id)))
+        };
         let direct =
-            |node: &Checkpoint| node.direct_pins + u64::from(chain.first() == Some(&node.id));
+            |node: &Checkpoint| {
+                (node.direct_pins + u64::from(chain.first() == Some(&node.id)))
+                    .saturating_sub(u64::from(idle.contains(&node.id)))
+            };
         let mut live: HashMap<CheckpointId, usize> = HashMap::new();
         let mut kids: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
         let mut parent: HashMap<CheckpointId, Option<CheckpointId>> = HashMap::new();

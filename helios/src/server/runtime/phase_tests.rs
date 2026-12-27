@@ -1180,16 +1180,20 @@ fn no_page_is_lost_whatever_happens_to_stored_files() {
         }
     }
     let (mut stored, mut joined, mut asked, mut answered, mut broken_off) = (0, 0, 0, 0, 0);
-    for seed in 0..PAGE_WALKS {
+    let (mut waited, mut quiet, mut exact_beside, mut lined_up) = (0, 0, 0, 0);
+    let walks = std::env::var("PAGE_WALKS").map_or(PAGE_WALKS, |n| n.parse().unwrap());
+    for seed in 0..walks {
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15 ^ (seed + 1));
         let mut fixture = Fixture::new();
         fixture.config.limits.max_sequence_tokens = 1024;
-        fixture.config.limits.pages = 320;
-        fixture.config.limits.snapshots = 24;
+        // A large card, and two that are full nearly all the time.
+        let (pages, states) = [(320, 24), (90, 12), (64, 8)][seed as usize % 3];
+        fixture.config.limits.pages = pages;
+        fixture.config.limits.snapshots = states;
         let (_sender, receiver) = mpsc::channel();
         let mut worker = fixture.worker(receiver);
         // A state lies over pages as on the card, and shares the last one with its neighbour.
-        let states: Vec<_> = (0..24).map(|id| id * 6..id * 6 + 7).collect();
+        let states: Vec<_> = (0..states).map(|id| id * 6..id * 6 + 7).collect();
         worker.scheduler.share_snapshot_pages(&states).unwrap();
         let (commands, inbox) = mpsc::channel();
         worker.kvlink.receiver = Some(inbox);
@@ -1214,6 +1218,8 @@ fn no_page_is_lost_whatever_happens_to_stored_files() {
         // The server keeps a view until the answer that reads it has ended or its caller has gone.
         let mut generations: Vec<(Generation, Option<(String, bool)>)> = Vec::new();
         let mut views: Vec<(String, bool)> = Vec::new();
+        // Joinings that wait for room: the caller, and whether its copy is a cached one.
+        let mut waiting: Vec<(oneshot::Receiver<Result<crate::kvlink::KvMountResponse>>, bool)> = Vec::new();
         let give_back = |(checkpoint_handle, manifest): (String, bool)| {
             commands
                 .send(if manifest {
@@ -1296,9 +1302,13 @@ fn no_page_is_lost_whatever_happens_to_stored_files() {
                     let manifest = dice.chance(40);
                     if !files.is_empty() {
                         let (reply, mut answer) = oneshot::channel();
+                        let wait = dice.chance(50).then_some(if dice.chance(80) { 600.0 } else { 0.0 });
+                        let mut request: crate::kvlink::KvMountRequest =
+                            serde_json::from_value(serde_json::json!({ "brick_ids": files, "wait_seconds": wait })).unwrap();
+                        request.own_tokens = dice.from(0..150) as usize;
                         commands
                             .send(KvControlCommand::Mount {
-                                request: serde_json::from_value(serde_json::json!({ "brick_ids": files })).unwrap(),
+                                request,
                                 core_parameters: Default::default(),
                                 ephemeral: !manifest,
                                 cache_manifest: manifest,
@@ -1307,9 +1317,20 @@ fn no_page_is_lost_whatever_happens_to_stored_files() {
                             })
                             .unwrap();
                         worker.drain_kv_commands().unwrap();
-                        if let Ok(Ok(view)) = answer.try_recv() {
-                            joined += 1;
-                            views.push((view.checkpoint_id, manifest));
+                        let evicted = worker.scheduler.stats().snapshot_evictions;
+                        worker.try_waiting_mounts().unwrap();
+                        match answer.try_recv() {
+                            Ok(Ok(view)) => {
+                                joined += 1;
+                                views.push((view.checkpoint_id, manifest));
+                            }
+                            Err(oneshot::error::TryRecvError::Empty) => {
+                                // It can be that a file waits that fits but for pages on their way: those were thrown out for it.
+                                quiet += usize::from(evicted == worker.scheduler.stats().snapshot_evictions);
+                                waiting.push((answer, manifest));
+                                lined_up += 1;
+                            }
+                            _ => {}
                         }
                     }
                     "join files"
@@ -1377,6 +1398,23 @@ fn no_page_is_lost_whatever_happens_to_stored_files() {
             worker.drain_kv_commands().unwrap();
             held_once(&worker, what);
             stored = stored.max(worker.kvlink.bricks.len());
+            waiting.retain_mut(|(answer, manifest)| match answer.try_recv() {
+                Ok(Ok(view)) => {
+                    waited += 1;
+                    views.push((view.checkpoint_id, *manifest));
+                    false
+                }
+                Err(oneshot::error::TryRecvError::Empty) => !dice.chance(3), // some callers go away
+                _ => false,
+            });
+            // What the server says can be had can be had, and no page more, also beside answers that run.
+            if running.is_none() && !worker.scheduler.retirement_pending() && dice.chance(10) {
+                let room = worker.room_pages();
+                let (pages, _) = worker.allocate_kvlink_storage_with_view_eviction(room, 0).unwrap();
+                assert!(worker.allocate_kvlink_storage_with_view_eviction(1, 0).is_err());
+                worker.scheduler.release_kvlink_storage(pages, vec![]);
+                exact_beside += usize::from(worker.scheduler.active_request_count() > 0);
+            }
             generations.retain_mut(|(generation, view)| {
                 let mut over = false;
                 while let Ok(event) = generation.events.try_recv() {
@@ -1398,10 +1436,16 @@ fn no_page_is_lost_whatever_happens_to_stored_files() {
         while step(&mut worker, &mut running) {
             held_once(&worker, "end");
         }
-        let obtainable = worker.scheduler.free_page_count() + worker.scheduler.evictable_page_count();
-        let (pages, _) = worker.scheduler.allocate_kvlink_storage(obtainable, 0).unwrap();
-        assert!(worker.scheduler.allocate_kvlink_storage(1, 0).is_err());
+        let room = worker.room_pages();
+        let (pages, _) = worker.allocate_kvlink_storage_with_view_eviction(room, 0).unwrap();
+        assert!(worker.allocate_kvlink_storage_with_view_eviction(1, 0).is_err());
         worker.scheduler.release_kvlink_storage(pages, vec![]);
+        // A joining may have come through in the last step; its caller gives the copy back.
+        for (mut answer, manifest) in waiting {
+            if let Ok(Ok(view)) = answer.try_recv() {
+                views.push((view.checkpoint_id, manifest));
+            }
+        }
         views.into_iter().chain(generations.iter_mut().filter_map(|(_, view)| view.take())).for_each(&give_back);
         let (reply, _) = oneshot::channel();
         commands
@@ -1421,11 +1465,12 @@ fn no_page_is_lost_whatever_happens_to_stored_files() {
         );
         assert!(!worker.scheduler.has_pinned_checkpoints());
     }
-    eprintln!("files at once {stored}, joined {joined}, asked {asked}, answered {answered}, broken off {broken_off}");
+    eprintln!("files at once {stored}, joined {joined}, lined up {lined_up}, after waiting {waited} (nothing thrown out at the first look: {quiet}), asked {asked}, answered {answered}, broken off {broken_off}, room counted beside answers {exact_beside}");
+    assert!(waited > 5 && exact_beside > 5);
     assert!(stored > 3 && joined > 50 && answered > 50 && broken_off > 20);
 }
 
-/// How many walks: few in the suite, more by hand.
+/// How many walks: few in the suite, more by hand with the variable of the same name.
 const PAGE_WALKS: u64 = 60;
 
 /// A worker that stores files and joins them, one after the other, without a card. States lie over the pages
@@ -1593,7 +1638,7 @@ impl<'a> Shelf<'a> {
 
     /// Free pages and those the server frees by itself.
     fn obtainable(&self) -> usize {
-        self.free() + self.worker.scheduler.evictable_page_count()
+        self.worker.room_pages()
     }
 
     fn pages_of(&self, file: &str) -> Vec<crate::cache::PageId> {
@@ -2464,14 +2509,861 @@ fn a_joined_copy_that_nobody_reads_gives_way_to_a_new_file() {
         }
     }
     shelf.worker.drain_kv_commands().unwrap();
-    let before = shelf.obtainable();
-    let pages = before + 30; // more than there is, less than there is without the copies
+    let pages = shelf.worker.scheduler.room(&Default::default()) + 30; // more than there is beside the copies
+    assert!(pages + 40 < shelf.worker.room_pages(), "the server counts that they give way");
     shelf.store("new", &[], &text_of(9, pages)).unwrap();
     // One that is read right now does not give way, and the refusal says what is short.
     let view = shelf.join(&["file0", "file1", "file2"], true).unwrap();
     let error = shelf.store("newer", &[], &text_of(8, 300)).unwrap_err().to_string();
     assert!(error.contains("no room for this file and its state (") && error.contains("KV pages needed"), "{error}");
     assert!(shelf.worker.scheduler.lookup_synthetic_checkpoint(&view.checkpoint_id).unwrap().is_some());
+}
+
+/// Files hold all pages but a few, a question is joined with two of them, and nobody runs.
+#[test]
+fn a_joined_question_without_room_for_its_own_text_is_refused_when_nobody_can_give_any() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    let view = shelf.join(&["a", "b"], true).unwrap();
+    let rest = shelf.obtainable() - STATE_PAGES as usize - 10;
+    shelf.store("rest", &[], &text_of(3, rest)).unwrap();
+    assert!(shelf.obtainable() < 20, "{} pages", shelf.obtainable());
+    let (mut incoming, mut generation) = fixture.incoming(text_of(4, 20), 60);
+    incoming.prompt.kvlink_checkpoint_id = Some(view.checkpoint_id.clone());
+    incoming.prompt.kvlink_tail_only = true;
+    incoming.prompt.kvlink_tail_cache = true;
+    shelf.worker.pending.push_back(incoming);
+    for _ in 0..1000 {
+        assert!(!shelf.step(), "there is nothing to compute");
+    }
+    let said = generation.admission.try_recv();
+    let Ok(Err(error)) = said else {
+        panic!("after 1000 passes {} question(s) wait, {} run", shelf.worker.pending.len(), shelf.worker.scheduler.active_request_count());
+    };
+    assert!(matches!(error, Error::Admission(AdmissionError::Capacity(_))), "{error}");
+    assert!(error.to_string().contains("/v1/kv/evict"), "{error}");
+}
+
+impl Shelf<'_> {
+    /// Asks for `files` to be joined and says how long that may wait. `own` tokens are to be read behind them.
+    fn join_within(&mut self, files: &[&str], seconds: f64, own: usize) -> oneshot::Receiver<Result<crate::kvlink::KvMountResponse>> {
+        let answer = self.ask_to_join(files, Some(seconds), own);
+        self.held_once();
+        answer
+    }
+
+    fn ask_to_join(&mut self, files: &[&str], seconds: Option<f64>, own: usize) -> oneshot::Receiver<Result<crate::kvlink::KvMountResponse>> {
+        let mut request: crate::kvlink::KvMountRequest =
+            serde_json::from_value(serde_json::json!({ "brick_ids": files, "wait_seconds": seconds })).unwrap();
+        request.own_tokens = own;
+        request.own_output = 64;
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(KvControlCommand::Mount {
+                request,
+                core_parameters: Default::default(),
+                ephemeral: false,
+                cache_manifest: true,
+                started: std::time::Instant::now(),
+                reply,
+            })
+            .unwrap();
+        self.worker.drain_kv_commands().unwrap();
+        self.worker.try_waiting_mounts().unwrap();
+        answer
+    }
+
+    /// Stores a file that leaves about `pages` pages to be had.
+    fn fill_up_to(&mut self, pages: usize) {
+        let own = self.worker.room_pages() - STATE_PAGES as usize - pages;
+        self.store("rest", &[], &text_of(3, own)).unwrap();
+    }
+
+    /// As if there had been no place for a state when the file was stored: it holds the text in front of it.
+    fn hold_front_again(&mut self, file: &str) {
+        let worker = &mut self.worker;
+        let brick = worker.kvlink.bricks.get_mut(file).unwrap();
+        let (own, whole) = (brick.checkpoint_id.unwrap(), brick.front_checkpoint.take().unwrap());
+        let slot = worker.scheduler.snapshot_slot(worker.scheduler.cache().checkpoint(whole).unwrap().snapshot());
+        worker.scheduler.pin_checkpoint(whole).unwrap();
+        worker.scheduler.mark_front_of_files(whole, false);
+        brick.checkpoint_id = Some(whole);
+        brick.state_slot_id = slot;
+        brick.state = crate::kvlink::BrickState::Present(slot);
+        worker.scheduler.unpin_checkpoint(own).unwrap();
+        worker.scheduler.try_reclaim_unpinned_checkpoint(own).unwrap();
+    }
+
+    fn give_copy_back(&mut self, view: &str) {
+        self.commands.send(KvControlCommand::ReleaseManifestView { checkpoint_handle: view.into() }).unwrap();
+    }
+
+    fn borrows(&self) -> usize {
+        self.worker.borrowed_copies().map(|(_, callers)| callers).sum()
+    }
+
+    /// A question about `view` with `pages` pages of its own text.
+    fn question(&mut self, fixture: &Fixture, view: &str, text: u32, pages: usize) -> Generation {
+        let (mut incoming, generation) = fixture.incoming(text_of(text, pages), 60);
+        incoming.prompt.kvlink_checkpoint_id = Some(view.into());
+        incoming.prompt.kvlink_tail_only = true;
+        incoming.prompt.kvlink_tail_cache = true;
+        self.worker.pending.push_back(incoming);
+        generation
+    }
+}
+
+/// Files hold most pages, and an answer runs that has read 30 pages of its own text. What is left does not do for a
+/// copy of the files `a` and `b` (20 pages, for `a` is shared) with a state.
+fn busy_shelf(fixture: &mut Fixture, tokens: u32) -> (Shelf<'_>, Generation) {
+    Shelf::limits(fixture, 400, 30);
+    busy(fixture, tokens)
+}
+
+fn busy(fixture: &Fixture, tokens: u32) -> (Shelf<'_>, Generation) {
+    let mut shelf = Shelf::new(fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    shelf.fill_up_to(50);
+    let (incoming, generation) = fixture.incoming(text_of(5, 30), tokens);
+    shelf.worker.pending.push_back(incoming);
+    for _ in 0..6 {
+        assert!(shelf.step());
+    }
+    assert_eq!(shelf.worker.scheduler.active_request_count(), 1);
+    assert!(shelf.worker.room_pages() < 20 + STATE_PAGES as usize, "{} pages", shelf.worker.room_pages());
+    (shelf, generation)
+}
+
+fn still_waits(answer: &mut oneshot::Receiver<Result<crate::kvlink::KvMountResponse>>) -> bool {
+    matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+}
+
+#[test]
+fn a_joining_waits_until_an_answer_has_ended() {
+    let mut fixture = Fixture::new();
+    let (mut shelf, _answer) = busy_shelf(&mut fixture, 40);
+    // Without a time it is refused at once.
+    let error = shelf.join(&["a", "b"], true).unwrap_err();
+    assert!(matches!(error, Error::Admission(AdmissionError::Capacity(_))), "{error}");
+    let mut waits = shelf.join_within(&["a", "b"], 60.0, 0);
+    assert_eq!(shelf.worker.kvlink.waiting_mounts.len(), 1);
+    let mut steps = 0;
+    let joined = loop {
+        if let Ok(joined) = waits.try_recv() {
+            break joined;
+        }
+        shelf.step();
+        steps += 1;
+        assert!(steps < 1000);
+    };
+    assert!(joined.is_ok(), "{:?}", joined.err());
+    assert!(steps > 3, "{steps} steps");
+    assert_eq!((shelf.borrows(), shelf.worker.scheduler.active_request_count()), (1, 0));
+    shelf.held_once();
+    let text = shelf.worker.metrics.render();
+    assert!(text.contains("flare_kvlink_join_waits_total{end=\"joined\"} 1\n"), "{text}");
+}
+
+#[test]
+fn a_joining_that_cannot_succeed_throws_nothing_out() {
+    let mut fixture = Fixture::new();
+    let (mut shelf, _answer) = busy_shelf(&mut fixture, 40);
+    let before = (shelf.free(), shelf.worker.scheduler.stats().cached_checkpoints, shelf.worker.scheduler.stats().snapshot_evictions);
+    let mut waits = shelf.join_within(&["a", "b"], 60.0, 0);
+    let after = (shelf.free(), shelf.worker.scheduler.stats().cached_checkpoints, shelf.worker.scheduler.stats().snapshot_evictions);
+    assert_eq!(before, after);
+    assert!(still_waits(&mut waits));
+}
+
+/// The pages are in use by a step that runs. Nothing is thrown out for them, they come by themselves.
+#[test]
+fn a_joining_gets_the_pages_that_are_on_their_way() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    shelf.fill_up_to(50);
+    questions(&fixture, &mut shelf, 60..61, 3); // old text, which could be thrown out
+    let (incoming, _answer) = fixture.incoming(text_of(5, 30), 40);
+    shelf.worker.pending.push_back(incoming);
+    for _ in 0..6 {
+        assert!(shelf.step());
+    }
+    while shelf.running.is_none() {
+        assert!(shelf.step());
+    }
+    let short = shelf.worker.room_pages();
+    // The answer is broken off while its step is on the card.
+    let (plan, fence) = shelf.running.take().unwrap();
+    let frame = completion(&shelf.worker, &plan, fence, None);
+    let handle = shelf.worker.active.iter().flatten().next().unwrap().request;
+    shelf.worker.scheduler.cancel(handle).unwrap();
+    shelf.worker.clear_active_slot(handle.slot as usize);
+    assert!(shelf.worker.scheduler.retirement_pending());
+    assert!(shelf.free() < 26 && shelf.worker.room_pages() > short + 25, "{} free, {} can be had", shelf.free(), shelf.worker.room_pages());
+    let old = |shelf: &Shelf<'_>| shelf.worker.scheduler.cache().lookup(&history_of(shelf, &text_of(60, 3))).map_or(0, |hit| hit.consumed_tokens);
+    assert!(old(&shelf) > 0);
+    let mut waits = shelf.join_within(&["a", "b"], 60.0, 0);
+    assert!(still_waits(&mut waits));
+    assert!(old(&shelf) > 0, "thrown out, although the pages come by themselves");
+    let error = shelf.join(&["a", "b"], true).unwrap_err().to_string();
+    assert!(error.contains("awaiting GPU retirement"), "{error}");
+    shelf.worker.complete(plan.kind, frame).unwrap(); // the step ends
+    shelf.step();
+    assert!(waits.try_recv().unwrap().is_ok());
+}
+
+#[test]
+fn a_joining_waits_for_a_copy_that_somebody_else_still_holds() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    let held = shelf.join(&["a", "b"], true).unwrap();
+    shelf.fill_up_to(10);
+    // Nobody runs, but the answer that reads the copy has only just ended, and its caller has not closed the stream.
+    let mut waits = shelf.join_within(&["b", "a"], 60.0, 0);
+    for _ in 0..50 {
+        assert!(!shelf.step());
+    }
+    assert!(still_waits(&mut waits));
+    let free = shelf.free();
+    shelf.give_copy_back(&held.checkpoint_id);
+    shelf.worker.drain_kv_commands().unwrap();
+    assert_eq!(shelf.free(), free, "the copy is idle, no page is free yet");
+    shelf.step();
+    let joined = waits.try_recv().unwrap();
+    assert!(joined.is_ok(), "{joined:?}");
+}
+
+#[test]
+fn a_joining_is_refused_at_once_when_nobody_can_give_room_and_later_when_its_time_is_over() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    {
+        let mut shelf = Shelf::new(&fixture);
+        shelf.store("a", &[], &text_of(1, 20)).unwrap();
+        shelf.store("b", &[], &text_of(2, 20)).unwrap();
+        shelf.fill_up_to(10);
+        let error = shelf.join_within(&["a", "b"], 60.0, 0).try_recv().unwrap().unwrap_err().to_string();
+        assert!(error.contains("20 KV pages needed") && error.contains("nothing that runs will give any back"), "{error}");
+        // The question's own text counts too: the copy alone would fit.
+        shelf.take_away(&["rest"]);
+        shelf.fill_up_to(30);
+        let error = shelf.join_within(&["a", "b"], 60.0, 64 * 20).try_recv().unwrap().unwrap_err().to_string();
+        assert!(error.contains("20 KV pages needed") && error.contains("21 for the question"), "{error}");
+        assert!(shelf.join_within(&["a", "b"], 60.0, 0).try_recv().unwrap().is_ok());
+    }
+    let (mut shelf, _answer) = busy_shelf(&mut fixture, 40);
+    let mut waits = shelf.join_within(&["a", "b"], 0.02, 0);
+    assert!(still_waits(&mut waits));
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    shelf.worker.try_waiting_mounts().unwrap();
+    let error = waits.try_recv().unwrap().unwrap_err().to_string();
+    assert!(error.contains("waited 0.0 s"), "{error}");
+    // A file that is not there is no want of room.
+    assert!(shelf.join_within(&["a", "never stored"], 60.0, 0).try_recv().unwrap().is_err());
+    let text = shelf.worker.metrics.render();
+    for (end, count) in [("joined", 1), ("refused", 3), ("failed", 1), ("gone", 0)] {
+        assert!(text.contains(&format!("flare_kvlink_join_waits_total{{end=\"{end}\"}} {count}\n")), "{end}: {text}");
+    }
+}
+
+#[test]
+fn a_caller_that_goes_away_leaves_no_copy_behind() {
+    let mut fixture = Fixture::new();
+    let (mut shelf, _answer) = busy_shelf(&mut fixture, 40);
+    // While it waits.
+    drop(shelf.join_within(&["a", "b"], 60.0, 0));
+    shelf.worker.try_waiting_mounts().unwrap();
+    assert!(shelf.worker.kvlink.waiting_mounts.is_empty());
+    while shelf.step() {}
+    // Before the worker has begun, for all three kinds of copies.
+    for (ephemeral, manifest, seconds) in [(false, true, None), (true, false, None), (false, true, Some(60.0))] {
+        let (reply, answer) = oneshot::channel();
+        drop(answer);
+        let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["a", "b"], "wait_seconds": seconds })).unwrap();
+        shelf.commands
+            .send(KvControlCommand::Mount {
+                request,
+                core_parameters: Default::default(),
+                ephemeral,
+                cache_manifest: manifest,
+                started: std::time::Instant::now(),
+                reply,
+            })
+            .unwrap();
+        shelf.worker.drain_kv_commands().unwrap();
+        shelf.worker.try_waiting_mounts().unwrap();
+        assert_eq!(shelf.borrows(), 0, "{ephemeral} {manifest} {seconds:?}");
+    }
+    // After the worker has sent it, before the caller has read it.
+    let copy: crate::kvlink::KvMountResponse =
+        serde_json::from_value(serde_json::json!({ "checkpoint_id": "copy", "total_tokens": 1, "n_pages": 1, "compose_ms": 0.0 })).unwrap();
+    for (ephemeral, cache_manifest) in [(false, true), (true, false), (false, false)] {
+        let (sender, commands) = mpsc::sync_channel(4);
+        let (reply, answer) = oneshot::channel();
+        let on_its_way = kvlink::CopyOnItsWay { reply: answer, sender, ephemeral, cache_manifest };
+        reply.send(Ok(copy.clone())).unwrap();
+        drop(on_its_way);
+        match commands.try_recv() {
+            Ok(KvControlCommand::ReleaseManifestView { checkpoint_handle }) => assert!(cache_manifest && checkpoint_handle == "copy"),
+            Ok(KvControlCommand::ReleaseView { checkpoint_handle }) => assert!(ephemeral && checkpoint_handle == "copy"),
+            Err(_) => assert!(!ephemeral && !cache_manifest, "nobody has borrowed it"),
+            Ok(_) => panic!("another command"),
+        }
+    }
+}
+
+/// The first gets an old copy that nobody read. From then on its pages are no room for the second.
+#[test]
+fn a_copy_that_is_read_again_is_no_room_for_the_next_joining() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    shelf.fill_up_to(50);
+    let copy = shelf.join(&["a", "b"], true).unwrap().checkpoint_id;
+    shelf.give_copy_back(&copy);
+    shelf.worker.drain_kv_commands().unwrap();
+    questions(&fixture, &mut shelf, 60..61, 3); // old text, which could be thrown out
+    let (incoming, _answer) = fixture.incoming(text_of(5, 8), 40);
+    shelf.worker.pending.push_back(incoming);
+    for _ in 0..4 {
+        assert!(shelf.step());
+    }
+    let old = |shelf: &Shelf<'_>| shelf.worker.scheduler.cache().lookup(&history_of(shelf, &text_of(60, 3))).map_or(0, |hit| hit.consumed_tokens);
+    let (idle, room) = (shelf.worker.scheduler.room(&Default::default()), shelf.worker.room_pages());
+    assert!(idle < 26 && room >= 26 && old(&shelf) > 0, "{idle} without the copy, {room} with it, old text {}", old(&shelf));
+    let mut answers = Vec::new();
+    // One that needs far more comes first, and what can be had is counted for it.
+    for (files, own) in [(["b", "a"], 64 * 100), (["a", "b"], 0), (["b", "a"], 0)] {
+        let (reply, answer) = oneshot::channel();
+        let mut request: crate::kvlink::KvMountRequest =
+            serde_json::from_value(serde_json::json!({ "brick_ids": files, "wait_seconds": 60.0 })).unwrap();
+        request.own_tokens = own;
+        let started = std::time::Instant::now();
+        shelf
+            .commands
+            .send(KvControlCommand::Mount { request, core_parameters: Default::default(), ephemeral: false, cache_manifest: true, started, reply })
+            .unwrap();
+        answers.push(answer);
+    }
+    shelf.worker.drain_kv_commands().unwrap();
+    shelf.worker.try_waiting_mounts().unwrap();
+    assert!(answers[1].try_recv().unwrap().unwrap().view_cache_hit);
+    assert!(still_waits(&mut answers[0]) && still_waits(&mut answers[2]));
+    assert!(old(&shelf) > 0, "thrown out in vain");
+}
+
+#[test]
+fn a_small_joining_passes_many_that_wait_for_a_long_time() {
+    let mut fixture = Fixture::new();
+    let (mut shelf, _answer) = busy_shelf(&mut fixture, 40);
+    let mut long: Vec<_> = (0..10).map(|_| shelf.join_within(&["a", "b"], 1e300, 0)).collect();
+    assert_eq!(shelf.worker.kvlink.waiting_mounts.len(), 10);
+    // One file at its place needs no copy, only a state: it fits.
+    let mut small = shelf.join_within(&["a"], 1.0, 0);
+    assert!(small.try_recv().unwrap().is_ok());
+    assert!(long.iter_mut().all(still_waits));
+}
+
+#[test]
+fn an_answer_that_was_set_aside_gets_its_pages_before_any_joining() {
+    let mut fixture = Fixture::new();
+    let (mut shelf, mut answer) = busy_shelf(&mut fixture, 1000);
+    let mut waits = shelf.join_within(&["a", "b"], 60.0, 0);
+    assert!(still_waits(&mut waits));
+    // Others take all pages that are left, and the answer finds none to go on.
+    let room = shelf.worker.room_pages();
+    let (taken, _) = shelf.worker.scheduler.allocate_kvlink_storage(room, 0).unwrap();
+    let mut steps = 0;
+    let mut last = String::new();
+    // Somebody has to read all the time: the worker breaks an answer off when 64 events lie there.
+    let mut read = || {
+        while let Ok(event) = answer.events.try_recv() {
+            last = match event {
+                GenerationEvent::Finished { generated_tokens, .. } => format!("finished after {generated_tokens}"),
+                GenerationEvent::Error(error) | GenerationEvent::AdmissionRejected(error) => error.to_string(),
+                _ => "a token".into(),
+            };
+        }
+    };
+    while shelf.worker.parked.is_empty() {
+        shelf.step();
+        read();
+        steps += 1;
+        assert!(steps < 500, "the answer was never set aside");
+    }
+    assert!(shelf.worker.metrics.render().contains("\nflare_swapped_requests 1\n"));
+    shelf.worker.scheduler.release_kvlink_storage(taken, vec![]);
+    // Its pages are in the cache now and could be thrown out for the copy.
+    assert!(shelf.worker.room_pages() > 26 + 20, "{} pages", shelf.worker.room_pages());
+    shelf.worker.try_waiting_mounts().unwrap();
+    assert!(still_waits(&mut waits), "the answer that was set aside comes first");
+    let joined = loop {
+        shelf.step();
+        read();
+        if let Ok(joined) = waits.try_recv() {
+            break joined;
+        }
+        steps += 1;
+        assert!(steps < 5000);
+    };
+    assert!(joined.is_ok() && shelf.worker.parked.is_empty(), "{:?}", joined.err());
+    while shelf.step() {
+        read();
+    }
+    read();
+    assert_eq!(last, "finished after 1000");
+    shelf.held_once();
+}
+
+/// Two questions hold a copy each and have no room for their own text. If both were refused at once, one would have
+/// been refused in vain.
+#[test]
+fn of_two_questions_that_keep_room_from_each_other_one_is_answered() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    let first = shelf.join(&["a", "b"], true).unwrap().checkpoint_id;
+    let second = shelf.join(&["b", "a"], true).unwrap().checkpoint_id;
+    shelf.fill_up_to(12);
+    let mut first_answer = shelf.question(&fixture, &first, 6, 20);
+    let mut second_answer = shelf.question(&fixture, &second, 7, 20);
+    for _ in 0..20 {
+        shelf.step();
+    }
+    let error = second_answer.admission.try_recv().unwrap().unwrap_err().to_string();
+    assert!(error.contains("/v1/kv/evict"), "{error}");
+    assert!(first_answer.admission.try_recv().is_err(), "it waits for the copy of the other");
+    shelf.give_copy_back(&second); // as the HTTP side does when it has told its caller
+    while shelf.step() {}
+    assert!(first_answer.admission.try_recv().unwrap().is_ok());
+}
+
+#[test]
+fn joinings_that_wait_are_refused_before_sleep_and_dropped_at_the_end() {
+    let mut fixture = Fixture::new();
+    let (mut shelf, _answer) = busy_shelf(&mut fixture, 40);
+    let mut waits = shelf.join_within(&["a", "b"], 60.0, 0);
+    shelf.worker.refuse_waiting_mounts();
+    let error = waits.try_recv().unwrap().unwrap_err();
+    assert!(matches!(error, Error::Admission(AdmissionError::Unavailable(_))), "{error}");
+    assert!(shelf.worker.kvlink.waiting_mounts.is_empty());
+    let text = shelf.worker.metrics.render();
+    assert!(text.contains("join_waits_total{end=\"refused\"} 0\n") && text.contains("join_waits_total{end=\"failed\"} 1\n"), "{text}");
+    let mut waits = shelf.join_within(&["a", "b"], 60.0, 0);
+    drop(shelf); // the server ends
+    assert!(matches!(waits.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+}
+
+/// A question is in the queue and about to run on a joined copy. The joining behind it is not refused as if nobody
+/// would give anything back.
+#[test]
+fn a_joining_waits_for_a_question_that_is_about_to_run() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    let held = shelf.join(&["a", "b"], true).unwrap().checkpoint_id;
+    shelf.fill_up_to(15);
+    let mut answer = shelf.question(&fixture, &held, 6, 3);
+    let mut waits = shelf.join_within(&["b", "a"], 60.0, 0);
+    assert!(still_waits(&mut waits));
+    let mut over = false;
+    for _ in 0..1000 {
+        shelf.step();
+        while let Ok(event) = answer.events.try_recv() {
+            if matches!(event, GenerationEvent::Finished { .. }) {
+                over = true;
+                shelf.give_copy_back(&held);
+            }
+        }
+        if let Ok(joined) = waits.try_recv() {
+            assert!(over && joined.is_ok(), "{joined:?}");
+            return;
+        }
+    }
+    panic!("the joining still waits");
+}
+
+/// A copy made by /v1/kv/mount has no caller who would give it back. Questions about it do not wait for each other.
+#[test]
+fn questions_about_a_copy_without_a_caller_are_all_refused_when_nobody_can_give_room() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    shelf.fill_up_to(56);
+    let made = shelf.copy(&["a", "b"]);
+    let id = shelf.worker.scheduler.lookup_synthetic_checkpoint(&made).unwrap().unwrap().checkpoint.unwrap();
+    if shelf.worker.scheduler.cache().checkpoint(id).is_err() {
+        panic!("it gave way to the file, and the test shows nothing");
+    }
+    let own = shelf.worker.room_pages() + 10;
+    let mut answers: Vec<_> = (0..3).map(|n| shelf.question(&fixture, &made, 6 + n, own)).collect();
+    for _ in 0..20 {
+        shelf.step();
+    }
+    for answer in &mut answers {
+        assert!(answer.admission.try_recv().unwrap().is_err());
+    }
+    assert!(shelf.worker.pending.is_empty());
+}
+
+/// The first holds a joined copy, the second does not, and what they wait for has ended. Whoever is tried last must not
+/// be the only one that can find out that nobody gives room.
+#[test]
+fn a_question_with_a_copy_and_one_without_are_both_told_in_whatever_order_they_came() {
+    for copy_first in [true, false] {
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 400, 30);
+        let (mut shelf, mut running) = busy(&fixture, 40);
+        let made = shelf.copy(&["a"]);
+        let with = |shelf: &mut Shelf<'_>| shelf.question(&fixture, &made, 6, 200);
+        let without = |shelf: &mut Shelf<'_>| {
+            let (incoming, generation) = fixture.incoming(text_of(7, 200), 60);
+            shelf.worker.pending.push_back(incoming);
+            generation
+        };
+        let mut answers = if copy_first { [with(&mut shelf), without(&mut shelf)] } else { [without(&mut shelf), with(&mut shelf)] };
+        for _ in 0..200 {
+            shelf.step();
+            while running.events.try_recv().is_ok() {}
+        }
+        assert_eq!(shelf.worker.scheduler.active_request_count(), 0);
+        for (n, answer) in answers.iter_mut().enumerate() {
+            let said = answer.admission.try_recv();
+            assert!(matches!(said, Ok(Err(_))), "copy first {copy_first}: question {n} waits for ever");
+        }
+        assert!(shelf.worker.pending.is_empty());
+    }
+}
+
+/// The question that will be refused holds the copy that a joining waits for.
+#[test]
+fn a_joining_is_not_refused_before_a_question_that_would_give_it_room() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    let held = shelf.join(&["a", "b"], true).unwrap().checkpoint_id;
+    shelf.fill_up_to(50);
+    let (incoming, mut running) = fixture.incoming(text_of(5, 30), 40);
+    shelf.worker.pending.push_back(incoming);
+    for _ in 0..6 {
+        assert!(shelf.step());
+    }
+    let mut question = shelf.question(&fixture, &held, 6, 200);
+    let mut waits = shelf.join_within(&["b", "a"], 60.0, 64 * 45);
+    assert!(still_waits(&mut waits));
+    let mut refused = false;
+    let joined = (0..300).find_map(|_| {
+        shelf.step();
+        while running.events.try_recv().is_ok() {}
+        if !refused && matches!(question.admission.try_recv(), Ok(Err(_))) {
+            refused = true;
+            shelf.give_copy_back(&held); // as the HTTP side does
+        }
+        waits.try_recv().ok()
+    });
+    assert!(refused && matches!(joined, Some(Ok(_))), "refused {refused}, {joined:?}");
+}
+
+/// Its beginning lies in the host store, and there is no place for the state. It reads its text when the time to wait
+/// for one is over, and needs no place for that.
+#[test]
+fn a_question_that_waits_for_a_stored_beginning_is_not_refused() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    set_measured_prefill_ns(&fixture, &mut shelf.worker, 100_000_000);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    let own = shelf.worker.room_pages() - STATE_PAGES as usize - 5;
+    shelf.store("rest", &[], &text_of(3, own)).unwrap();
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    assert!(!shelf.worker.scheduler.has_room_for(&Default::default(), 1) && shelf.free() >= 3, "{} free", shelf.free());
+    let (incoming, mut answer, mut hit) = incoming_with_hit(&fixture, vec![4; 70], 4, 70);
+    hit.estimated_seconds = 0.050;
+    shelf.worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+    shelf.worker.pending.push_back(incoming);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut waited = false;
+    let said = loop {
+        shelf.step();
+        waited |= shelf.worker.pending.front().is_some_and(|incoming| incoming.restore_wait.retry_at.is_some());
+        if let Ok(said) = answer.admission.try_recv() {
+            break said;
+        }
+        assert!(std::time::Instant::now() < end);
+    };
+    assert!(waited && said.is_ok(), "waited {waited}, {:?}", said.err());
+}
+
+/// The last one that was tried leaves in another way: it is a file, or its caller goes away.
+#[test]
+fn a_question_is_told_when_the_one_behind_it_has_gone() {
+    for file in [true, false] {
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 400, 30);
+        let (mut shelf, mut running) = busy(&fixture, 40);
+        let (incoming, mut answer) = fixture.incoming(text_of(7, 200), 60);
+        shelf.worker.pending.push_back(incoming);
+        let (mut stored, mut behind) = (None, None);
+        if file {
+            stored = Some(shelf.begin_to_store("large", &[], &text_of(8, 200)));
+        } else {
+            let (incoming, generation) = fixture.incoming(text_of(9, 200), 60);
+            shelf.worker.pending.push_back(incoming);
+            behind = Some(generation);
+        }
+        for step in 0..200 {
+            shelf.step();
+            while running.events.try_recv().is_ok() {}
+            if let Some(behind) = behind.as_ref().filter(|_| step == 5) {
+                behind.cancelled.store(true, Ordering::Release);
+            }
+        }
+        assert_eq!(shelf.worker.scheduler.active_request_count(), 0);
+        assert!(stored.is_none_or(|mut stored| stored.try_recv().unwrap().is_err()));
+        assert!(matches!(answer.admission.try_recv(), Ok(Err(_))), "file {file}: the question waits for ever");
+        shelf.held_once();
+    }
+}
+
+/// Files hold the text in front of them, as they do when the card was too full to separate the two. An answer runs.
+#[test]
+fn a_joining_that_waits_lets_fronts_go_as_one_that_does_not() {
+    for seconds in [None, Some(600.0)] {
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 400, 30);
+        let mut shelf = Shelf::new(&fixture);
+        shelf.store("a", &[], &text_of(1, 20)).unwrap();
+        shelf.store("b", &text_of(4, 60), &text_of(2, 20)).unwrap();
+        shelf.hold_front_again("b");
+        assert_eq!(shelf.worker.held_front_pages(), 60);
+        shelf.fill_up_to(45);
+        let (incoming, _running) = fixture.incoming(text_of(5, 30), 40);
+        shelf.worker.pending.push_back(incoming);
+        for _ in 0..6 {
+            assert!(shelf.step());
+        }
+        assert!(shelf.worker.room_pages() < 20 + STATE_PAGES as usize && shelf.worker.held_front_pages() == 60);
+        let joined = match seconds {
+            None => shelf.join(&["a", "b"], true),
+            Some(seconds) => shelf.join_within(&["a", "b"], seconds, 0).try_recv().expect("it waits, and the other one did not"),
+        };
+        assert!(joined.is_ok(), "{seconds:?} {:?}", joined.err());
+        shelf.held_once();
+    }
+}
+
+/// On cards that are full of small files lying anywhere, a joining with a time to wait gets at once what one without it
+/// gets.
+#[test]
+fn a_time_to_wait_never_makes_a_joining_later() {
+    let (mut at_once, mut no_place_in_sight) = (0, 0);
+    for seed in 0..120_u32 {
+        let mut without_waiting = false;
+        for seconds in [None, Some(600.0)] {
+            let mut fixture = Fixture::new();
+            Shelf::limits(&mut fixture, 260, 40);
+            let mut shelf = Shelf::new(&fixture);
+            let mut stored = 0;
+            while shelf.store(&format!("file{stored}"), &text_of(stored, 10), &text_of(1000 + stored, 1 + stored as usize % 3)).is_ok() {
+                stored += 1;
+            }
+            shelf.take_away(&["file2", "file3", "file4", "file5"]);
+            let (incoming, _running) = fixture.incoming(text_of(5, 3), 40);
+            shelf.worker.pending.push_back(incoming);
+            for _ in 0..4 {
+                assert!(shelf.step());
+            }
+            // Others hold all pages but a few, which lie anywhere.
+            shelf.worker.scheduler.reset_prefix_cache().unwrap();
+            let free = shelf.free();
+            let (mut others, _) = shelf.worker.scheduler.allocate_kvlink_storage(free, 0).unwrap();
+            others.sort_unstable();
+            let few: Vec<_> = (0..5 + seed as usize % 5).map(|n| others.remove((seed as usize * 13 + n * (1 + seed as usize % 5)) % others.len())).collect();
+            shelf.worker.scheduler.release_kvlink_storage(few, vec![]);
+            let place = shelf.worker.scheduler.has_room_for(&Default::default(), 3);
+            let pages = shelf.worker.room_pages() >= 3 + STATE_PAGES as usize;
+            if let Some(seconds) = seconds {
+                let waits = shelf.ask_to_join(&["file1", "file0"], Some(seconds), 0).try_recv();
+                assert!(!without_waiting || matches!(waits, Ok(Ok(_))), "seed {seed}, {stored} files: {waits:?}");
+            } else {
+                without_waiting = matches!(shelf.ask_to_join(&["file1", "file0"], None, 0).try_recv(), Ok(Ok(_)));
+                at_once += usize::from(without_waiting);
+                no_place_in_sight += usize::from(without_waiting && pages && !place);
+            }
+        }
+    }
+    eprintln!("joined at once {at_once} of 120, with no place in sight {no_place_in_sight}");
+    assert!(at_once > 10 && at_once < 120 && no_place_in_sight > 0, "{at_once} {no_place_in_sight}");
+}
+
+#[test]
+fn a_joining_that_the_whole_card_cannot_hold_does_not_wait() {
+    let mut fixture = Fixture::new();
+    let (mut shelf, _answer) = busy_shelf(&mut fixture, 40);
+    let error = shelf.join_within(&["a", "b"], 60.0, 64 * 400).try_recv().unwrap().unwrap_err().to_string();
+    assert!(error.contains("the whole card has fewer") && error.contains("waiting does not help"), "{error}");
+}
+
+/// Two choices of one request share one copy. They do not hide that somebody else still holds another one.
+#[test]
+fn several_questions_about_one_copy_wait_for_another_copy_that_is_held() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    let mine = shelf.join(&["a", "b"], true).unwrap().checkpoint_id;
+    let other = shelf.join(&["b", "a"], true).unwrap().checkpoint_id;
+    shelf.fill_up_to(8);
+    let mut answers = [shelf.question(&fixture, &mine, 6, 10), shelf.question(&fixture, &mine, 7, 10)];
+    for _ in 0..20 {
+        shelf.step();
+    }
+    assert!(answers.iter_mut().all(|answer| answer.admission.try_recv().is_err()), "both wait for the other copy");
+    shelf.give_copy_back(&other);
+    while shelf.step() {}
+    assert!(answers.iter_mut().all(|answer| matches!(answer.admission.try_recv(), Ok(Ok(_)))));
+}
+
+/// A copy of cached text goes to a host store. When it is there the text can be thrown out, though no page is free yet.
+#[test]
+fn a_joining_is_tried_again_when_a_copy_to_the_host_store_has_ended() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 30);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    shelf.fill_up_to(60);
+    let (incoming, _answer) = fixture.incoming(text_of(5, 40), 2);
+    shelf.worker.pending.push_back(incoming);
+    while shelf.step() {}
+    let cached: Vec<_> = shelf.worker.scheduler.cache().unpinned();
+    let keys: Vec<_> = cached.iter().map(|&id| shelf.worker.scheduler.cache().checkpoint(id).unwrap().prefix()).collect();
+    for &id in &cached {
+        shelf.worker.scheduler.pin_checkpoint(id).unwrap();
+    }
+    shelf.worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let mut waits = shelf.join_within(&["a", "b"], 60.0, 0);
+    for _ in 0..5 {
+        shelf.step();
+    }
+    assert!(still_waits(&mut waits));
+    for (checkpoint, key) in cached.into_iter().zip(keys) {
+        fake_store(&mut shelf.worker).events.push_back(flare_selene::StoreEvent::Stored { checkpoint, key, result: Ok(4096) });
+    }
+    shelf.worker.service_store().unwrap();
+    shelf.worker.try_waiting_mounts().unwrap();
+    assert!(waits.try_recv().unwrap().is_ok());
+}
+
+#[test]
+fn the_list_of_stored_files_says_what_can_be_had() {
+    let mut fixture = Fixture::new();
+    let (mut shelf, _answer) = busy_shelf(&mut fixture, 40);
+    let view = shelf.join(&["a"], true).unwrap();
+    shelf.give_copy_back(&view.checkpoint_id);
+    let (reply, mut said) = oneshot::channel();
+    shelf.commands.send(KvControlCommand::Bricks { reply }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    let arena = said.try_recv().unwrap().unwrap().arena;
+    assert_eq!((arena.room_pages, arena.obtainable_pages), (shelf.worker.room_pages(), shelf.worker.room_pages()));
+    assert!(arena.room_pages > shelf.worker.scheduler.room(&Default::default()), "the idle copy counts");
+}
+
+/// What the look at the room costs with as many places for states as a card of 96 GB has. By hand: --ignored --nocapture
+#[test]
+#[ignore]
+fn how_long_the_room_takes_to_count() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 256 * 1024;
+    fixture.config.limits.pages = 86_720;
+    fixture.config.limits.snapshots = 767;
+    let mut shelf = Shelf::new(&fixture);
+    let states: Vec<_> = (0..767).map(|id| 86_720 - 113 * (id + 1)..86_720 - 113 * id).collect();
+    shelf.worker.scheduler.share_snapshot_pages(&states).unwrap();
+    let mut file = 0;
+    while shelf.worker.scheduler.free_snapshot_count() > 20 && file < 700 {
+        file += 1;
+        // Every third behind a front of its own, so that the cache is full of other text too.
+        let front = if file % 3 == 0 { text_of(1000 + file, 40) } else { Vec::new() };
+        if shelf.store(&format!("file{file}"), &front, &text_of(file, 10)).is_err() {
+            break;
+        }
+    }
+    let mut views = Vec::new();
+    for first in 1..12 {
+        let names: Vec<_> = (first..first + 40).map(|n| format!("file{n}")).collect();
+        if let Ok(view) = shelf.join(&names.iter().map(String::as_str).collect::<Vec<_>>(), true) {
+            views.push(view.checkpoint_id);
+        }
+    }
+    for view in views {
+        shelf.give_copy_back(&view);
+    }
+    shelf.worker.drain_kv_commands().unwrap();
+    let mut times: Vec<_> = (0..200)
+        .map(|_| {
+            let at = std::time::Instant::now();
+            std::hint::black_box(shelf.worker.room_pages());
+            at.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    let stats = shelf.worker.scheduler.stats();
+    eprintln!(
+        "{file} files, {} states taken, {} entries in the cache, {} free pages: middle {:.3} ms, 99 % {:.3} ms, longest {:.3} ms",
+        767 - stats.free_snapshots, stats.cached_checkpoints, stats.free_pages, times[100], times[198], times[199]
+    );
+    // A joining of 40 files that waits: the whole look at it, as after a change in the cache, and the short one after a step.
+    let names: Vec<_> = (300..340).map(|n| format!("file{n}")).collect();
+    let own = 64 * (shelf.worker.room_pages() + 50);
+    let mut waits = shelf.ask_to_join(&names.iter().map(String::as_str).collect::<Vec<_>>(), Some(600.0), 0);
+    if let Ok(Ok(view)) = waits.try_recv() {
+        shelf.give_copy_back(&view.checkpoint_id);
+        shelf.worker.drain_kv_commands().unwrap();
+    }
+    let (incoming, _running) = fixture.incoming(text_of(5000, 2), 1000);
+    shelf.worker.pending.push_back(incoming);
+    for _ in 0..4 {
+        shelf.step();
+    }
+    let mut waits = shelf.ask_to_join(&names.iter().rev().map(String::as_str).collect::<Vec<_>>(), Some(600.0), own); // another order: another copy
+    let (first, room, running) = (waits.try_recv(), shelf.worker.room_pages(), shelf.worker.scheduler.active_request_count());
+    assert!(matches!(first, Err(oneshot::error::TryRecvError::Empty)), "{room} pages, {running} run: {first:?}");
+    for whole in [true, false] {
+        let mut times: Vec<_> = (0..200)
+            .map(|_| {
+                shelf.worker.kvlink.waiting_mounts_seen = None;
+                if whole {
+                    shelf.worker.kvlink.waiting_mounts.iter_mut().for_each(|mount| mount.needs = None);
+                }
+                let at = std::time::Instant::now();
+                shelf.worker.try_waiting_mounts().unwrap();
+                at.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        eprintln!("one waiting joining, whole look {whole}: middle {:.3} ms, longest {:.3} ms, still waits {}", times[100], times[199], still_waits(&mut waits));
+    }
 }
 
 #[test]

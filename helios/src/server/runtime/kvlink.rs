@@ -12,7 +12,7 @@
 //!   `finalize_kv_extract`, synthetic attach resolution, mid-decode rebase/rewind, and loop break).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -197,9 +197,106 @@ pub(super) struct KvLinkWorkerState {
     pub manifest_views: crate::kvlink::ManifestViewCache,
     pub synthetic_tokens: HashMap<String, Vec<u32>>,
     pub synthetic_params: HashMap<String, [u8; 16]>,
+    /// Joinings that found no room and may wait, in the order they came.
+    pub waiting_mounts: VecDeque<WaitingMount>,
+    /// What had come free when they were tried last. None: something has changed that it does not show.
+    pub waiting_mounts_seen: Option<ComeFree>,
+    /// The mark of the question that nobody will give room, see [`Worker::find_one_in_vain`].
+    in_vain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Counts the callers that have given a joined copy back. A copy that nobody reads any more changes no free page.
+    copies_given_back: u64,
+}
+
+/// Changes when a joining that found no room may find some.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ComeFree {
+    completed: crate::cache::Fence,
+    pages: usize,
+    states: usize,
+    slots: usize,
+    queued: usize,
+    copies_given_back: u64,
+}
+
+/// A joining whose caller waits for room.
+pub(super) struct WaitingMount {
+    request: crate::kvlink::KvMountRequest,
+    core_parameters: crate::model::CoreParameters,
+    ephemeral: bool,
+    cache_manifest: bool,
+    started: std::time::Instant,
+    /// None: the time is longer than the clock can count.
+    until: Option<std::time::Instant>,
+    /// The pages it needs beside a state, and `PrefixCache::changes` when they were counted. While both stand, less room
+    /// than that is an answer without another look at the files.
+    pub needs: Option<(u64, usize)>,
+    /// The free slots, stored files and copies given back when all was done to make a place for the state, in vain. It is
+    /// done again when a request has ended, a file has left or a copy was given back, and not at every look: idle copies
+    /// leave for it.
+    place_sought: Option<(usize, usize, u64)>,
+    reply: oneshot::Sender<Result<crate::kvlink::KvMountResponse>>,
+}
+
+/// Looks before a joining touches anything whether it can succeed.
+#[derive(Default)]
+struct RoomCheck {
+    /// The room, once counted. None after something was touched.
+    room: Option<usize>,
+    /// The pages that the joining needs beside a state.
+    needs: Option<usize>,
+    /// It is refused if this try fails: it may be made although no place for the state is in sight. Pages of stored
+    /// files that lie in the way are moved only when nothing else is left.
+    last: bool,
+    /// The look was good and the cache was asked for the pages.
+    tried: bool,
+    /// What a joining without a time to wait would do now, and what helps.
+    helps: Helps,
+    /// It needs more than the whole card.
+    never: bool,
+}
+
+#[derive(Default, PartialEq)]
+enum Helps {
+    #[default]
+    Nothing,
+    /// Stored files hold enough pages of text in front of them.
+    LettingFrontsGo,
+    /// There are enough pages, but none in a row for the state.
+    MovingPages,
 }
 
 const NVME_DISABLED_ERROR_MSG: &str = "KVLink NVMe offload is disabled by default (0 B/day consumer SSD wear); restart flare with --kvlink-nvme-offload-dir (bricks then go to ~/.cache/flare/kvlink-bricks) or --kvlink-nvme-offload-dir <folder> to opt in";
+
+/// Joined copies that a question keeps until its caller has the whole answer: its own, the first one after a swap, and
+/// those that swaps have made.
+fn held_copies(incoming: &Incoming) -> impl Iterator<Item = &str> {
+    let own = incoming.prompt.kvlink_checkpoint_id.as_ref();
+    let first = incoming.initial_kvlink_checkpoint_id.as_ref().filter(|first| Some(*first) != own);
+    own.into_iter().chain(first).chain(&incoming.ephemeral_hotswap_handles).map(String::as_str)
+}
+
+/// A joined copy that its caller has asked for. If the caller goes away before it has the answer, the copy is given back.
+pub(super) struct CopyOnItsWay {
+    pub reply: oneshot::Receiver<Result<crate::kvlink::KvMountResponse>>,
+    pub sender: mpsc::SyncSender<KvControlCommand>,
+    pub ephemeral: bool,
+    pub cache_manifest: bool,
+}
+
+impl Drop for CopyOnItsWay {
+    fn drop(&mut self) {
+        // From here on the worker cannot send any more and keeps the copy itself. What it has sent is here.
+        self.reply.close();
+        if let Ok(Ok(copy)) = self.reply.try_recv() {
+            let checkpoint_handle = copy.checkpoint_id;
+            if self.cache_manifest {
+                let _ = self.sender.send(KvControlCommand::ReleaseManifestView { checkpoint_handle });
+            } else if self.ephemeral {
+                let _ = self.sender.send(KvControlCommand::ReleaseView { checkpoint_handle });
+            }
+        }
+    }
+}
 
 impl ModelRuntime {
     fn send_kv_command(&self, cmd: KvControlCommand) -> Result<()> {
@@ -492,6 +589,9 @@ impl ModelRuntime {
         request
             .resolve_keystone_config()
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
+        if request.wait_seconds.is_some_and(|seconds| !seconds.is_finite() || seconds < 0.0) {
+            return Err(Error::admission(AdmissionError::Invalid, crate::kvlink::WAIT_SECONDS_ERROR));
+        }
         let core_parameters = self
             .config
             .contract
@@ -506,7 +606,8 @@ impl ModelRuntime {
             started,
             reply: reply_tx,
         })?;
-        reply_rx.await.map_err(|_| {
+        let mut copy = CopyOnItsWay { reply: reply_rx, sender: self.kv_sender.clone(), ephemeral, cache_manifest };
+        (&mut copy.reply).await.map_err(|_| {
             Error::execution(
                 ExecutionError::Worker,
                 "model worker closed before completing kv/mount",
@@ -922,6 +1023,25 @@ impl<'a> Worker<'a> {
                     started,
                     reply,
                 } => {
+                    if let Some(seconds) = request.wait_seconds {
+                        let until = std::time::Duration::try_from_secs_f64(seconds)
+                            .ok()
+                            .and_then(|wait| started.checked_add(wait));
+                        // Tried after the questions in the queue, in the same pass: one of them may be about to run.
+                        self.kvlink.waiting_mounts.push_back(WaitingMount {
+                            request,
+                            core_parameters,
+                            ephemeral,
+                            cache_manifest,
+                            started,
+                            until,
+                            needs: None,
+                            place_sought: None,
+                            reply,
+                        });
+                        self.kvlink.waiting_mounts_seen = None;
+                        continue;
+                    }
                     let result = loop {
                         let result = self.handle_kv_mount_inner(
                             request.clone(),
@@ -929,12 +1049,13 @@ impl<'a> Worker<'a> {
                             ephemeral,
                             cache_manifest,
                             started,
+                            None,
                         );
                         if !matches!(result, Err(Error::Admission(AdmissionError::Capacity(_)))) || !self.give_way(true)? {
                             break result;
                         }
                     };
-                    let _ = reply.send(result);
+                    self.answer_mount(reply, ephemeral, cache_manifest, result);
                 }
                 KvControlCommand::ReleaseView { checkpoint_handle } => {
                     self.handle_kv_release_view(&checkpoint_handle);
@@ -1132,6 +1253,7 @@ impl<'a> Worker<'a> {
         ephemeral: bool,
         cache_manifest: bool,
         started: std::time::Instant,
+        check: Option<&mut RoomCheck>,
     ) -> Result<crate::kvlink::KvMountResponse> {
         let mode = crate::kvlink::ComposeMode::parse(&request.compose_mode, request.gamma)
             .map_err(|e| e.admission_context(AdmissionError::Invalid))?;
@@ -1414,6 +1536,19 @@ impl<'a> Worker<'a> {
             pos_target += brick.n_tokens as i64;
         }
 
+        if let Some(check) = check {
+            let own_tokens = if request.own_tokens_hold_files {
+                request.own_tokens.saturating_sub(total_tokens as usize)
+            } else {
+                request.own_tokens
+            };
+            let behind = if own_tokens > 0 {
+                self.scheduler.pages_behind(total_tokens as usize, own_tokens, request.own_output)
+            } else {
+                0
+            };
+            self.look_for_room(check, copy_needed_pages, behind)?;
+        }
         let (fresh_pages, dst_snaps) =
             self.allocate_kvlink_storage_with_view_eviction(copy_needed_pages, 1)?;
         let dst_snap = dst_snaps[0];
@@ -1545,21 +1680,27 @@ impl<'a> Worker<'a> {
         if self.scheduler.retirement_pending() {
             return Ok(false); // more is on its way already
         }
-        if bricks {
-            let holding: Vec<_> =
-                self.kvlink.bricks.iter().filter(|b| self.holds_front(b)).map(|b| b.brick_id.clone()).collect();
-            for brick_id in holding {
-                self.hold_only_own_pages(&brick_id)?;
-                if self.kvlink.bricks.get(&brick_id).is_some_and(|brick| !self.holds_front(brick)) {
-                    return Ok(true);
-                }
-            }
+        if bricks && self.let_a_front_go()? {
+            return Ok(true);
         }
         if let Some(victim) = self.kvlink.manifest_views.evict_lru_idle() {
             self.reclaim_manifest_view_entries(vec![victim]);
             return Ok(true);
         }
         Ok(bricks && self.clear_a_place()?)
+    }
+
+    /// Separates one stored file from the text in front of it, which becomes ordinary cache. False if none can be.
+    fn let_a_front_go(&mut self) -> Result<bool> {
+        let holding: Vec<_> =
+            self.kvlink.bricks.iter().filter(|b| self.holds_front(b)).map(|b| b.brick_id.clone()).collect();
+        for brick_id in holding {
+            self.hold_only_own_pages(&brick_id)?;
+            if self.kvlink.bricks.get(&brick_id).is_some_and(|brick| !self.holds_front(brick)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Moves the pages of stored files out of the way of one state.
@@ -1601,7 +1742,7 @@ impl<'a> Worker<'a> {
         Ok(true)
     }
 
-    fn allocate_kvlink_storage_with_view_eviction(
+    pub(super) fn allocate_kvlink_storage_with_view_eviction(
         &mut self,
         pages: usize,
         snapshots: usize,
@@ -1644,6 +1785,320 @@ impl<'a> Worker<'a> {
         if let Some(evicted) = self.kvlink.manifest_views.release(checkpoint_handle) {
             self.reclaim_manifest_view_entries(vec![evicted]);
         }
+        self.copy_was_given_back();
+    }
+
+    /// Whoever waits for room looks again: a copy that nobody reads gives way, but frees no page before it is asked to.
+    fn copy_was_given_back(&mut self) {
+        self.kvlink.copies_given_back += 1;
+        self.others_look_again();
+    }
+
+    /// Changes whenever [`Self::room_pages`] may, while nothing runs.
+    pub(super) fn room_changes(&self) -> (u64, u64, usize) {
+        (self.scheduler.cache().changes(), self.kvlink.copies_given_back, self.kvlink.manifest_views.borrows().map(|(_, callers)| callers).sum())
+    }
+
+    /// Pages that can be had now, see [`crate::scheduler::RequestScheduler::room`].
+    pub(super) fn room_pages(&self) -> usize {
+        self.scheduler.room(&self.kvlink.manifest_views.idle())
+    }
+
+    /// Pages that the answers need which were set aside for want of them. What can be had is for these answers first.
+    fn pages_for_answers_set_aside(&self) -> usize {
+        let of = |incoming: &Incoming| {
+            let copy = incoming.prompt.kvlink_checkpoint_id.as_ref().and_then(|handle| self.kvlink.synthetic_tokens.get(handle));
+            let copy = copy.map_or(0, Vec::len).min(incoming.prompt.tokens.len());
+            self.scheduler.pages_behind(copy, incoming.prompt.tokens.len() - copy, incoming.prompt.max_new_tokens)
+        };
+        self.parked.iter().filter(|(_, parked)| parked.swapped.is_some()).map(|(incoming, _)| of(incoming)).sum()
+    }
+
+    fn where_places_come_from(&self) -> (usize, usize, u64) {
+        (self.scheduler.free_slot_count(), self.kvlink.bricks.len(), self.kvlink.copies_given_back)
+    }
+
+    /// Whether an answer that has begun would lack the pages that a joining takes.
+    fn answers_come_first(&self, room: usize, needs: usize) -> bool {
+        let aside = self.pages_for_answers_set_aside();
+        self.scheduler.has_starved_request() || (aside > 0 && room < needs + self.scheduler.state_page_count() + aside)
+    }
+
+    /// `behind`: pages that the question itself takes beside the copy.
+    fn look_for_room(&self, check: &mut RoomCheck, copy: usize, behind: usize) -> Result<()> {
+        let needs = copy + behind;
+        check.needs = Some(needs);
+        let room = *check.room.get_or_insert_with(|| self.room_pages());
+        let no_room = |why: &str| {
+            Err(Error::admission(
+                AdmissionError::Capacity,
+                format!("{copy} KV pages needed to join the files, {behind} for the question and a place for a state; {room} can be had{why}"),
+            ))
+        };
+        check.never = needs > self.config.limits.pages as usize;
+        if check.never {
+            return no_room(", and the whole card has fewer");
+        }
+        if room < needs {
+            if room + self.held_front_pages() >= needs {
+                check.helps = Helps::LettingFrontsGo;
+            }
+            return no_room("");
+        }
+        if self.answers_come_first(room, needs) {
+            return no_room(", and an answer that has begun needs them first");
+        }
+        if !self.scheduler.has_room_for(&self.kvlink.manifest_views.idle(), needs) && !check.last {
+            check.helps = Helps::MovingPages;
+            return no_room(", but no place in a row for the state");
+        }
+        if self.scheduler.on_its_way(copy) {
+            return no_room(", some of them when the card is done with them");
+        }
+        check.tried = true;
+        check.room = None;
+        Ok(())
+    }
+
+    /// Joins the files, or gives the joining back to wait: there is no room, but there may be before its time is over.
+    /// `room`: what was counted for the one before, if nothing has changed since.
+    fn try_waiting_mount(&mut self, mut mount: WaitingMount, room: &mut Option<usize>) -> Result<Option<WaitingMount>> {
+        use super::super::metrics::JoinWait;
+        let waited = mount.started.elapsed();
+        if mount.reply.is_closed() {
+            self.metrics.join_waited(JoinWait::Gone, waited);
+            return Ok(None);
+        }
+        let over = mount.until.is_some_and(|until| until <= std::time::Instant::now());
+        // A question that will be refused in the next pass gives its copy back.
+        let in_vain = self.kvlink.in_vain.is_none() && self.nobody_gives_back();
+        let mut check = RoomCheck { room: *room, last: over || in_vain, ..Default::default() };
+        if let Some((_, needs)) = mount.needs.filter(|&(changes, _)| changes == self.scheduler.cache().changes())
+            && !check.last
+        {
+            let there = *room.get_or_insert_with(|| self.room_pages());
+            if there < needs
+                || self.answers_come_first(there, needs)
+                || mount.place_sought == Some(self.where_places_come_from()) && !self.scheduler.has_room_for(&self.kvlink.manifest_views.idle(), needs)
+            {
+                return Ok(Some(mount));
+            }
+            check.room = *room;
+        }
+        let result = loop {
+            check.tried = false;
+            check.helps = Helps::Nothing;
+            let result = self.handle_kv_mount_inner(
+                mount.request.clone(),
+                mount.core_parameters.clone(),
+                mount.ephemeral,
+                mount.cache_manifest,
+                mount.started,
+                Some(&mut check),
+            );
+            if !matches!(result, Err(Error::Admission(AdmissionError::Capacity(_)))) {
+                break result;
+            }
+            // Text that stored files hold in front of them is not in the number. It becomes cache when they let go.
+            let more = if check.tried {
+                self.give_way(true)?
+            } else if check.helps == Helps::LettingFrontsGo || check.last && !check.never {
+                self.let_a_front_go()?
+            } else if check.helps == Helps::MovingPages && mount.place_sought != Some(self.where_places_come_from()) {
+                let more = self.give_way(true)?;
+                if !more && !self.scheduler.retirement_pending() {
+                    mount.place_sought = Some(self.where_places_come_from()); // else more is on its way
+                }
+                more
+            } else {
+                false
+            };
+            if !more {
+                break result;
+            }
+            check.room = None;
+        };
+        mount.needs = check.needs.map(|needs| (self.scheduler.cache().changes(), needs));
+        // A copy that was there already and is read again is no room any more.
+        *room = check.room.filter(|_| result.is_err());
+        let result = match result {
+            Err(Error::Admission(AdmissionError::Capacity(short))) => {
+                if !check.last && !check.never {
+                    return Ok(Some(mount));
+                }
+                let why = if check.never {
+                    "waiting does not help".to_owned()
+                } else if in_vain {
+                    "nothing that runs will give any back".to_owned()
+                } else {
+                    format!("waited {:.1} s", waited.as_secs_f64())
+                };
+                Err(Error::admission(AdmissionError::Capacity, format!("{short}; {why}")))
+            }
+            result => result,
+        };
+        let end = match &result {
+            Ok(_) => JoinWait::Joined,
+            Err(Error::Admission(AdmissionError::Capacity(_))) => JoinWait::Refused,
+            Err(_) => JoinWait::Failed,
+        };
+        self.metrics.join_waited(end, waited);
+        self.answer_mount(mount.reply, mount.ephemeral, mount.cache_manifest, result);
+        Ok(None)
+    }
+
+    /// Tries the joinings that wait, in the order they came, if something has come free or their time is over. One that
+    /// fits passes one that does not.
+    pub(super) fn try_waiting_mounts(&mut self) -> Result<bool> {
+        if self.kvlink.waiting_mounts.is_empty() {
+            return Ok(false);
+        }
+        let come_free = ComeFree {
+            completed: self.scheduler.completed(),
+            pages: self.scheduler.free_page_count(),
+            states: self.scheduler.free_snapshot_count(),
+            slots: self.scheduler.free_slot_count(),
+            queued: self.pending.len() + self.parked.len(),
+            copies_given_back: self.kvlink.copies_given_back,
+        };
+        let changed = self.kvlink.waiting_mounts_seen.replace(come_free) != Some(come_free);
+        let now = std::time::Instant::now();
+        let mut room = None;
+        let mut progress = false;
+        for mount in std::mem::take(&mut self.kvlink.waiting_mounts) {
+            let over = mount.until.is_some_and(|until| until <= now);
+            if !changed && !over && !mount.reply.is_closed() {
+                self.kvlink.waiting_mounts.push_back(mount);
+                continue;
+            }
+            match self.try_waiting_mount(mount, &mut room)? {
+                Some(mount) => self.kvlink.waiting_mounts.push_back(mount),
+                None => progress = true,
+            }
+        }
+        // Something in the queue waits for an answer from elsewhere. When it is tried, no count shows it.
+        if !self.scheduler.work_in_flight() && !self.all_were_tried() {
+            self.kvlink.waiting_mounts_seen = None;
+        }
+        Ok(progress)
+    }
+
+    /// Before sleep: nobody waits through it.
+    pub(super) fn refuse_waiting_mounts(&mut self) {
+        for mount in std::mem::take(&mut self.kvlink.waiting_mounts) {
+            self.metrics.join_waited(super::super::metrics::JoinWait::Failed, mount.started.elapsed());
+            let _ = mount.reply.send(Err(Error::admission(AdmissionError::Unavailable, "server is going to sleep")));
+        }
+    }
+
+    fn answer_mount(
+        &mut self,
+        reply: oneshot::Sender<Result<crate::kvlink::KvMountResponse>>,
+        ephemeral: bool,
+        cache_manifest: bool,
+        result: Result<crate::kvlink::KvMountResponse>,
+    ) {
+        // The caller has gone and will not give the copy back.
+        if let Err(Ok(copy)) = reply.send(result) {
+            if cache_manifest {
+                self.handle_kv_release_manifest_view(&copy.checkpoint_id);
+            } else if ephemeral {
+                self.handle_kv_release_view(&copy.checkpoint_id);
+            }
+        }
+    }
+
+    /// Joined copies that callers hold: the name of the copy and the number of callers.
+    pub(super) fn borrowed_copies(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.kvlink.manifest_views.borrows().chain(self.kvlink.ephemeral_views.borrows())
+    }
+
+    /// Whether every request in the queue was tried with what is there now and found no room. One that was not may run,
+    /// and so may one that waits for a place for a stored beginning: when that time is over it reads its text instead.
+    fn all_were_tried(&self) -> bool {
+        let resources = super::admission_resources(&self.scheduler);
+        self.pending.iter().chain(self.parked.iter().map(|(incoming, _)| incoming)).all(|incoming| incoming.restore_wait.retry_at.is_none() && match incoming.blocked {
+            Some(super::AdmissionBlock::Capacity(tried)) => tried == resources,
+            Some(super::AdmissionBlock::GroupLeader(_)) => true,
+            _ => false,
+        })
+    }
+
+    /// Whether waiting for room is in vain: nothing runs, is on its way or is being copied to a host store, and every
+    /// joined copy that somebody holds belongs to a question that waits for room itself.
+    fn nobody_gives_back(&self) -> bool {
+        if self.scheduler.work_in_flight() {
+            return false;
+        }
+        let bricks = self.kvlink.bricks.iter().filter_map(|brick| brick.checkpoint_id);
+        let mut owned = HashMap::new();
+        for id in bricks.chain(self.kvlink.manifest_views.kept()).chain(self.kvlink.ephemeral_views.kept()) {
+            *owned.entry(id).or_insert(0) += 1;
+        }
+        if self.scheduler.cache().pinned_beside(&owned) {
+            return false;
+        }
+        if !self.all_were_tried() {
+            return false;
+        }
+        // Several choices of one request share its copy, so there may be more questions for a copy than callers.
+        let mut waiting: HashMap<&str, usize> = HashMap::new();
+        for incoming in self.pending.iter().chain(self.parked.iter().map(|(incoming, _)| incoming)) {
+            for handle in held_copies(incoming) {
+                *waiting.entry(handle).or_insert(0) += 1;
+            }
+        }
+        self.borrowed_copies().all(|(handle, callers)| callers <= waiting.get(handle).copied().unwrap_or(0))
+    }
+
+    /// Marks one question that has not begun and would wait for ever. The next pass tries it once more and
+    /// refuses it then, see [`Self::is_to_be_refused`]. Looked at when all have been tried, and not while one is tried: the last one may be
+    /// refused otherwise, or its caller may go, and then nobody would look at the others again.
+    /// If questions keep room from each other with their joined copies, one of them learns it alone: the others wait
+    /// until its copy is given back. One without a copy lets those that hold one learn it first.
+    pub(super) fn find_one_in_vain(&mut self) {
+        self.kvlink.in_vain = None;
+        let nobody = self.pending.is_empty() && self.parked.iter().all(|(_, parked)| !parked.has_not_begun());
+        if nobody || !self.nobody_gives_back() {
+            return;
+        }
+        let borrowed: HashSet<_> = self.borrowed_copies().map(|(handle, _)| handle.to_owned()).collect();
+        let parked = self.parked.iter().filter(|(_, parked)| parked.has_not_begun()).map(|(incoming, _)| incoming);
+        let one = self
+            .pending
+            .iter()
+            .chain(parked)
+            .filter(|incoming| matches!(incoming.blocked, Some(super::AdmissionBlock::Capacity(_))))
+            .max_by_key(|incoming| (held_copies(incoming).any(|handle| borrowed.contains(handle)), incoming.arrival_ns));
+        let one = one.map(|incoming| incoming.cancelled.clone());
+        self.kvlink.in_vain = one;
+    }
+
+    pub(super) fn try_the_one_in_vain(&mut self) {
+        if self.kvlink.in_vain.is_some() && !self.nobody_gives_back() {
+            self.kvlink.in_vain = None; // a copy is on its way back, or somebody new has come
+        }
+        let Some(one) = &self.kvlink.in_vain else { return };
+        for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
+            if std::sync::Arc::ptr_eq(one, &incoming.cancelled) && matches!(incoming.blocked, Some(super::AdmissionBlock::Capacity(_))) {
+                incoming.blocked = None;
+            }
+        }
+    }
+
+    /// Whether [`Self::find_one_in_vain`] has marked this question, and nothing has begun to run since.
+    pub(super) fn is_to_be_refused(&self, incoming: &Incoming) -> bool {
+        self.kvlink.in_vain.as_ref().is_some_and(|one| std::sync::Arc::ptr_eq(one, &incoming.cancelled)) && !self.scheduler.work_in_flight()
+    }
+
+    /// A question was refused: the others look again, whether it had something to give back or not.
+    pub(super) fn others_look_again(&mut self) {
+        self.kvlink.waiting_mounts_seen = None;
+        for incoming in self.pending.iter_mut().chain(self.parked.iter_mut().map(|(incoming, _)| incoming)) {
+            if matches!(incoming.blocked, Some(super::AdmissionBlock::Capacity(_))) {
+                incoming.blocked = None;
+            }
+        }
     }
 
     fn handle_kv_release_view(&mut self, checkpoint_handle: &str) {
@@ -1668,6 +2123,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        self.copy_was_given_back();
     }
 
     fn handle_kv_patch(
@@ -1929,7 +2385,8 @@ impl<'a> Worker<'a> {
             arena: crate::kvlink::KvArenaStats {
                 total_pages: self.scheduler.total_pages(),
                 free_pages: sched_stats.free_pages,
-                obtainable_pages: sched_stats.free_pages + self.scheduler.evictable_page_count(),
+                room_pages: self.room_pages(),
+                obtainable_pages: self.room_pages(),
                 prefix_cached_pages: sched_stats.cached_pages.saturating_sub(kvlink_brick_pages),
                 snapshot_backing_pages: self.scheduler.snapshot_backing_pages_count(),
                 kvlink_brick_pages,

@@ -2565,6 +2565,16 @@ impl EphemeralViewTracker {
         }
     }
 
+    /// Every view that is held, with one pin each.
+    pub fn kept(&self) -> impl Iterator<Item = CheckpointId> {
+        self.views.values().map(|&(id, _)| id)
+    }
+
+    /// Every view that is held, with the number of its callers.
+    pub fn borrows(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.views.iter().map(|(handle, &(_, callers))| (handle.as_str(), callers))
+    }
+
     pub fn len(&self) -> usize {
         self.views.len()
     }
@@ -2573,6 +2583,9 @@ impl EphemeralViewTracker {
         self.views.is_empty()
     }
 }
+
+/// Said to a caller whose waiting time for room is not one.
+pub const WAIT_SECONDS_ERROR: &str = "kvlink_wait_seconds (wait_seconds in /v1/kv/mount) must be a finite number of seconds, 0 or more. The server sets no upper limit: with a very large number the request waits until there is room or the client closes the connection";
 
 /// Bounded LRU capacity for cached inline `H_bus` manifest root views backing
 /// `(H_bus, tail_token_ids)` linear prefix caching behind `kvlink_brick_ids`. A server that
@@ -2735,6 +2748,22 @@ impl ManifestViewCache {
 
     pub fn is_empty(&self) -> bool {
         self.active.is_empty()
+    }
+
+    /// Every copy that is held, with the number of its callers.
+    pub fn borrows(&self) -> impl Iterator<Item = (&str, usize)> {
+        let entries = self.active.values().chain(self.draining.values());
+        entries.filter(|entry| entry.active_borrows > 0).map(|entry| (entry.checkpoint_handle.as_str(), entry.active_borrows))
+    }
+
+    /// Every copy that this cache keeps, with one pin each.
+    pub fn kept(&self) -> impl Iterator<Item = CheckpointId> {
+        self.active.values().chain(self.draining.values()).map(|entry| entry.checkpoint_id)
+    }
+
+    /// Copies that nobody has borrowed: only the pin of this cache keeps them.
+    pub fn idle(&self) -> std::collections::HashSet<CheckpointId> {
+        self.active.values().filter(|entry| entry.active_borrows == 0).map(|entry| entry.checkpoint_id).collect()
     }
 
     pub fn draining_len(&self) -> usize {
@@ -7374,6 +7403,18 @@ pub struct KvMountRequest {
     pub lightning_5m: Option<Lightning5MConfig>,
     #[serde(default)]
     pub core_parameters: CoreParameters,
+    /// So many seconds the files may wait for room for their copy. The server sets no upper limit: a caller that asks
+    /// for more waits until its connection ends. Without it a joining that finds no room is refused at once.
+    #[serde(default)]
+    pub wait_seconds: Option<f64>,
+    /// Tokens of the longest prompt that is to be read behind the copy, its output limit, and whether the text of the
+    /// files is among the tokens.
+    #[serde(skip)]
+    pub own_tokens: usize,
+    #[serde(skip)]
+    pub own_output: u32,
+    #[serde(skip)]
+    pub own_tokens_hold_files: bool,
 }
 
 #[cfg(any(feature = "server", feature = "runtime-core"))]
@@ -7625,7 +7666,14 @@ pub struct KvBrickInfo {
 pub struct KvArenaStats {
     pub total_pages: usize,
     pub free_pages: usize,
-    /// Free pages, and those the server gets by throwing out what nobody holds, states included.
+    /// Pages that can be had: free ones, those on their way back, and all that gives way when room is needed: what
+    /// nobody holds, states included, joined copies that nobody reads, and unpromised places of running requests.
+    /// Left out is the text in front of a stored file where the card was too full to separate the two
+    /// (`flare_kvlink_held_front_pages`).
+    #[serde(default)]
+    pub room_pages: usize,
+    /// The same number under its older name. A server that does not send `room_pages` leaves out the joined copies,
+    /// the pages on their way and the unpromised places.
     #[serde(default)]
     pub obtainable_pages: usize,
     pub prefix_cached_pages: usize,

@@ -723,14 +723,19 @@ impl RequestScheduler {
         *self.checkpoint_selections.borrow_mut() = Some(HashMap::new());
         PlanningScope(&self.checkpoint_selections)
     }
-    pub(super) fn revoke_unused_anchor_guards(&mut self) -> bool {
-        let handle = self
-            .slots
+    /// Requests with a place kept for a state that may be taken back.
+    pub(super) fn revocable_anchor_guards(&self) -> impl Iterator<Item = &LiveRequest> {
+        self.slots
             .iter()
             .filter_map(|slot| slot.request.as_ref())
             .filter(|request| request.anchor_guard.is_some())
             // The place of a forced boundary was promised at admission.
             .filter(|request| !request.force_boundary_snapshots)
+    }
+
+    pub(super) fn revoke_unused_anchor_guards(&mut self) -> bool {
+        let handle = self
+            .revocable_anchor_guards()
             .min_by_key(|request| {
                 (
                     request.checkpoints.demand_epoch,

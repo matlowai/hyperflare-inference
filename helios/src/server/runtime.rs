@@ -1295,6 +1295,13 @@ struct Parked<'a> {
     entropy: EntropyTracker,
 }
 
+impl Parked<'_> {
+    /// Its caller has not had a word: it was put back before it wrote any.
+    fn has_not_begun(&self) -> bool {
+        self.swapped.is_none() && self.carried.generated_tokens == 0
+    }
+}
+
 impl Active<'_> {
     fn close_reasoning(
         &mut self,
@@ -2983,8 +2990,8 @@ struct Worker<'a> {
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
     kvlink: KvLinkWorkerState,
-    /// `PrefixCache::changes` when the evictable pages were counted last.
-    evictable_counted: std::cell::Cell<u64>,
+    /// `Worker::room_changes` when the pages that can be had were counted last.
+    evictable_counted: std::cell::Cell<(u64, u64, usize)>,
     grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
     async_grammar_covers_standard: bool,
     async_grammar_covers_scored: bool,
@@ -3152,7 +3159,7 @@ impl<'a> Worker<'a> {
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
             kvlink: KvLinkWorkerState::default(),
-            evictable_counted: std::cell::Cell::new(u64::MAX),
+            evictable_counted: std::cell::Cell::new((u64::MAX, 0, 0)),
             grammar_delivery: None,
             async_grammar_covers_standard: false,
             async_grammar_covers_scored: false,
@@ -3177,16 +3184,16 @@ impl<'a> Worker<'a> {
         let bricks = self.kvlink.bricks.pages_without_checkpoint();
         // Counting what eviction would free walks over the whole cache: when nobody waits for an answer, or
         // when somebody has asked, and only if something changed.
-        let changes = self.scheduler.cache().changes();
+        let changes = self.room_changes();
         let evictable = ((stats.active_requests == 0 && self.evictable_counted.get() != changes)
             || self.metrics.take_evictable_wanted())
         .then(|| {
             self.evictable_counted.set(changes);
-            self.scheduler.evictable_page_count()
+            self.room_pages() - stats.free_pages
         });
         self.metrics.pages(self.scheduler.page_holders(bricks), evictable);
         self.metrics.held_front_pages.store(self.held_front_pages() as u64, Ordering::Relaxed);
-        let pending = self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
+        let pending = self.pending.len() + self.kvlink.waiting_mounts.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len());
         self.metrics.scheduler(stats);
         self.metrics.pending.store(pending as u64, Ordering::Relaxed);
     }
@@ -3564,6 +3571,7 @@ impl<'a> Worker<'a> {
         }
         controller.validate(level)?;
         let started = std::time::Instant::now();
+        self.refuse_waiting_mounts();
         // Drain any remaining requests or in-flight GPU frames before touching VMM mappings.
         while !self.pending.is_empty()
             || !self.parked.is_empty()
@@ -4278,6 +4286,7 @@ impl<'a> Worker<'a> {
 
     fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
         let mut progress = false;
+        self.try_the_one_in_vain();
         if self.omni.is_none() {
             loop {
                 let (admitted, step_progress) =
@@ -4316,6 +4325,9 @@ impl<'a> Worker<'a> {
             }
         }
         progress |= self.start_image_preparation()?;
+        // After the answers that were set aside and the questions in the queue: they come first.
+        self.find_one_in_vain();
+        progress |= self.try_waiting_mounts()?;
         Ok(progress)
     }
 
@@ -4364,14 +4376,7 @@ impl<'a> Worker<'a> {
                 incoming.poll_restore_wait(now);
             }
             // Full scheduler stats would scan every cached checkpoint on each pass.
-            let resources = (
-                self.scheduler.completed(),
-                self.scheduler.free_page_count(),
-                self.scheduler.free_snapshot_count(),
-                self.scheduler.free_slot_count(),
-                self.scheduler.free_audio_slot_count(),
-                self.scheduler.free_image_slot_count(),
-            );
+            let resources = admission_resources(&self.scheduler);
             let now = std::time::Instant::now();
             let eligible = |incoming: &Incoming| {
                 !incoming
@@ -4578,6 +4583,20 @@ impl<'a> Worker<'a> {
                         AdmissionError::Capacity,
                         format!("kv/extract: no room for this file and its state ({short}). Stored bricks hold it; give some back (/v1/kv/evict) or move them to host memory (/v1/kv/offload)"),
                     ));
+                    progress = true;
+                    continue;
+                }
+                // The same for a question that has not begun: its text would never be read, and its caller would see a
+                // stream that never says a word.
+                Err(Error::Admission(AdmissionError::Capacity(short)))
+                    if parked.as_ref().is_none_or(Parked::has_not_begun) && self.is_to_be_refused(&incoming) =>
+                {
+                    self.release_incoming_views(&mut incoming);
+                    incoming.reject_admission(Error::admission(
+                        AdmissionError::Capacity,
+                        format!("no room to read this question ({short}). Stored bricks hold the pages and nothing that runs will give any back; give some bricks back (/v1/kv/evict), move them to host memory (/v1/kv/offload), or send a shorter question"),
+                    ));
+                    self.others_look_again();
                     progress = true;
                     continue;
                 }
@@ -7405,6 +7424,8 @@ impl<'a> Worker<'a> {
             store.reused(key);
         }
         if released || fetched {
+            // A copy to the host store has ended: its pages can be had, and no count of free ones shows it.
+            self.kvlink.waiting_mounts_seen = None;
             for incoming in self
                 .pending
                 .iter_mut()
@@ -7994,6 +8015,18 @@ impl<'a> Worker<'a> {
     }
 }
 
+/// What a request that found no room waits for: it is tried again when one of these changes.
+fn admission_resources(scheduler: &RequestScheduler) -> (crate::cache::Fence, usize, usize, usize, usize, usize) {
+    (
+        scheduler.completed(),
+        scheduler.free_page_count(),
+        scheduler.free_snapshot_count(),
+        scheduler.free_slot_count(),
+        scheduler.free_audio_slot_count(),
+        scheduler.free_image_slot_count(),
+    )
+}
+
 /// The request admission would take next, as the export headroom check sees it:
 /// the first eligible one, parked before pending, as the admission loop picks.
 fn next_admission(
@@ -8001,14 +8034,7 @@ fn next_admission(
     parked: &VecDeque<(Incoming, Parked<'_>)>,
     pending: &VecDeque<Incoming>,
 ) -> Option<crate::scheduler::NextAdmission> {
-    let resources = (
-        scheduler.completed(),
-        scheduler.free_page_count(),
-        scheduler.free_snapshot_count(),
-        scheduler.free_slot_count(),
-        scheduler.free_audio_slot_count(),
-        scheduler.free_image_slot_count(),
-    );
+    let resources = admission_resources(scheduler);
     parked
         .iter()
         .map(|(incoming, _)| incoming)

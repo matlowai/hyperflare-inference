@@ -2105,15 +2105,38 @@ impl RequestScheduler {
         assert_eq!(self.page_holders(bricks.len()).unnamed, 0);
     }
 
-    /// Pages the server frees by itself when it needs them: text AND states of everything cached that
-    /// nobody holds.
-    pub fn evictable_page_count(&self) -> usize {
-        let idle = self.cache.reclaimable_unpinned();
-        let all = {
-            let mut scratch = self.projection_scratch.borrow_mut();
-            self.fill_pending_backing(&idle, &mut scratch)
-        };
-        all - self.pending_page_count()
+    /// All that gives way when room is needed: cached text and states that nobody holds, the joined copies `idle` (held
+    /// by nothing but the one pin of their owner), and places kept for running requests that were not promised to them.
+    fn gives_way(&self, idle: &std::collections::HashSet<CheckpointId>) -> Reclaimable {
+        let mut gives_way = self.cache.reclaimable_without_owners_of(idle);
+        gives_way.snapshots.extend(self.revocable_anchor_guards().filter_map(|request| request.anchor_guard));
+        gives_way
+    }
+
+    /// KV pages that can be had: free ones, those that come back when the card is done with them, and all that gives way.
+    pub(crate) fn room(&self, idle: &std::collections::HashSet<CheckpointId>) -> usize {
+        self.fill_pending_backing(&self.gives_way(idle), &mut self.projection_scratch.borrow_mut())
+    }
+
+    /// Whether `pages` pages and a place for one state are among what [`Self::room`] counts. A state needs its pages in a
+    /// row, so the number alone does not say it.
+    pub(crate) fn has_room_for(&self, idle: &std::collections::HashSet<CheckpointId>, pages: usize) -> bool {
+        self.projected_fits_after(&self.gives_way(idle), pages, 1)
+    }
+
+    /// Whether `pages` pages and one state are not there now, but will be when the card is done with what was given back.
+    pub(crate) fn on_its_way(&self, pages: usize) -> bool {
+        (self.free_pages.len() < pages || self.available_snapshot(pages).is_none()) && self.pending_resources(pages, 1)
+    }
+
+    /// Pages that one state lies over.
+    pub(crate) fn state_page_count(&self) -> usize {
+        self.snapshot_pages.iter().map(ExactSizeIterator::len).max().unwrap_or(0)
+    }
+
+    /// Pages that a request takes when it is admitted with `own_tokens` tokens behind `prefix_tokens` stored ones.
+    pub(crate) fn pages_behind(&self, prefix_tokens: usize, own_tokens: usize, max_new_tokens: u32) -> usize {
+        self.admission_pages(prefix_tokens + own_tokens, max_new_tokens, true, prefix_tokens as u64)
     }
 
     pub fn stats(&self) -> SchedulerStats {
@@ -2894,7 +2917,7 @@ impl RequestScheduler {
                 <= request.reserved_pages.len()
     }
 
-    fn has_starved_request(&self) -> bool {
+    pub(crate) fn has_starved_request(&self) -> bool {
         self.slots
             .iter()
             .filter_map(|slot| slot.request.as_ref())
@@ -3434,7 +3457,7 @@ impl RequestScheduler {
                 if inbound.is_none()
                     && spec.synthetic_checkpoint.is_none()
                     && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
-                    && !self.resources_in_flight()
+                    && !self.work_in_flight()
                 {
                     let cold = AdmissionPlan { history, lookup: Lookup::default(), forced_end, core_parameters };
                     return self.admit_planned_with_checkpoint_accounting(spec, cold, None, accounting);

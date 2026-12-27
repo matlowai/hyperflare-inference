@@ -266,6 +266,17 @@ const HOST_TIME_BUCKETS: [u64; 8] = [
 ];
 const HOST_TOKEN_BUCKETS: [u64; 8] = [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX];
 
+/// What became of a joining that was allowed to wait for room.
+#[derive(Clone, Copy)]
+pub(super) enum JoinWait {
+    Joined,
+    /// There was no room.
+    Refused,
+    /// Another error: a file is not there any more, or the server goes to sleep.
+    Failed,
+    Gone,
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
@@ -346,6 +357,8 @@ pub(super) struct Metrics {
     front_tokens: [AtomicU64; 2],
     /// Somebody asked for the metrics: the worker counts the evictable pages again.
     evictable_wanted: AtomicBool,
+    /// Joinings that were allowed to wait for room, by [`JoinWait`]: how many, and the longest wait in nanoseconds.
+    join_waits: [(AtomicU64, AtomicU64); 4],
     pub pending: AtomicU64,
     host_lookups: AtomicU64,
     host_hits: AtomicU64,
@@ -902,6 +915,12 @@ impl Metrics {
         self.front_tokens[1].fetch_add(front - cached, Ordering::Relaxed);
     }
 
+    pub(super) fn join_waited(&self, end: JoinWait, waited: std::time::Duration) {
+        let (count, longest) = &self.join_waits[end as usize];
+        count.fetch_add(1, Ordering::Relaxed);
+        longest.fetch_max(waited.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+    }
+
     pub fn take_evictable_wanted(&self) -> bool {
         self.evictable_wanted.swap(false, Ordering::Relaxed)
     }
@@ -920,7 +939,7 @@ impl Metrics {
             &mut text,
             "obtainable_kv_pages",
             "gauge",
-            "Free KV pages and those the server frees by itself when it needs them: text and states of everything cached that nobody holds. Under load the second part is as of the scrape before.",
+            "KV pages that can be had: free ones, those on their way back, and all that gives way when room is needed: what nobody holds, states included, joined copies that nobody reads, and unpromised places of running requests. Under load all but the free ones are as of the scrape before; /v1/kv/bricks counts them at that moment (room_pages).",
             holders.free + evictable,
         );
         metric(
@@ -930,6 +949,16 @@ impl Metrics {
             "KV pages that stay taken only because stored files hold the text in front of them. 0, except where the card was too full to separate them.",
             self.held_front_pages.load(Ordering::Relaxed),
         );
+        let _ = writeln!(text, "# HELP flare_kvlink_join_waits_total Requests with kvlink_wait_seconds, by what became of the joining of their files; \"refused\": there was no room, \"failed\": another error, such as a file that is not there any more, \"gone\": the caller did not wait for it.");
+        let _ = writeln!(text, "# TYPE flare_kvlink_join_waits_total counter");
+        for (end, (count, _)) in ["joined", "refused", "failed", "gone"].iter().zip(&self.join_waits) {
+            let _ = writeln!(text, "flare_kvlink_join_waits_total{{end=\"{end}\"}} {}", count.load(Ordering::Relaxed));
+        }
+        let _ = writeln!(text, "# HELP flare_kvlink_join_longest_wait_seconds Longest time from such a request until its files were joined, refused or failed, or its caller was gone.");
+        let _ = writeln!(text, "# TYPE flare_kvlink_join_longest_wait_seconds gauge");
+        for (end, (_, longest)) in ["joined", "refused", "failed", "gone"].iter().zip(&self.join_waits) {
+            let _ = writeln!(text, "flare_kvlink_join_longest_wait_seconds{{end=\"{end}\"}} {}", longest.load(Ordering::Relaxed) as f64 / 1e9);
+        }
         let _ = writeln!(text, "# HELP flare_kvlink_front_tokens_total Tokens in front of stored files (/v1/kv/extract), by where they came from: the cache, or read for this file.");
         let _ = writeln!(text, "# TYPE flare_kvlink_front_tokens_total counter");
         for (source, tokens) in ["cache", "read"].iter().zip(&self.front_tokens) {

@@ -623,6 +623,7 @@ pub(super) async fn start_generation(
     // and auto-culling the view at `refcount == 0` when `ephemeral_view` drops.
     let ephemeral_view = if let Some(brick_ids) = decoded.request.options.kvlink_brick_ids.clone() {
         if !prompts.is_empty() {
+            let longest = prompts.iter().max_by_key(|prompt| prompt.tokens.len());
             let mount_req = crate::kvlink::KvMountRequest {
                 brick_ids,
                 compose_mode: decoded
@@ -639,6 +640,10 @@ pub(super) async fn start_generation(
                 keystone_v_scale_k: decoded.request.options.kvlink_keystone_v_scale_k,
                 lightning_5m: decoded.request.options.kvlink_lightning_5m.clone(),
                 core_parameters: decoded.request.options.core_parameters.clone(),
+                wait_seconds: decoded.request.options.kvlink_wait_seconds,
+                own_tokens: longest.map_or(0, |prompt| prompt.tokens.len()),
+                own_output: longest.map_or(0, |prompt| prompt.max_new_tokens),
+                own_tokens_hold_files: !decoded.request.options.kvlink_tail_only,
             };
             let use_manifest_cache = decoded.request.options.kvlink_tail_only;
             let mounted = match if use_manifest_cache {
