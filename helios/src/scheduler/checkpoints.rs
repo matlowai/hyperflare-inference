@@ -1641,6 +1641,14 @@ impl RequestScheduler {
             } else {
                 None
             };
+            // A file to be stored must have its states. While joined copies lie idle, their places come by age.
+            if destination.is_none()
+                && force_boundary
+                && self.oldest_idle_copy().is_some()
+                && self.ensure_resources(0, 1).is_ok()
+            {
+                destination = self.reserve_snapshot(0);
+            }
             if destination.is_none() {
                 let fresh_anchor = cut.role == RetentionRole::Anchor;
                 let quote = if fresh_anchor {

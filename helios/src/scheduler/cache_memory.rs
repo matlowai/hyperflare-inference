@@ -1304,42 +1304,8 @@ impl RequestScheduler {
                 snapshots: need_snapshots,
             });
         }
-        let has_prefix = match *prefix_state {
-            Some(has_prefix) => has_prefix,
-            None => {
-                let evictable_count = self.cache.evictable_snapshots(None, false, None).count();
-                if evictable_count == 0 {
-                    return EvictionReport::default();
-                }
-                let retiring: BTreeSet<SnapshotId> =
-                    if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
-                        BTreeSet::new()
-                    } else {
-                        self.cache
-                            .pending_retirement()
-                            .iter()
-                            .map(|retirement| retirement.snapshot)
-                            .chain(self.retired.iter().flat_map(|retirement| {
-                                retirement.snapshots.iter().flatten().copied()
-                            }))
-                            .collect()
-                    };
-                let total_owned =
-                    (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
-                let scratch = self.freeable_prefix_scratch.get_mut();
-                let built = fill_freeable_page_prefix(
-                    scratch,
-                    &self.snapshot_pages,
-                    &self.page_snapshot_refs,
-                    total_owned,
-                    evictable_count,
-                    self.cache.evictable_snapshots(None, false, None),
-                    retiring.len(),
-                    retiring.iter().copied(),
-                );
-                *prefix_state = Some(built);
-                built
-            }
+        let Some(has_prefix) = self.freeable_pages_of_states(prefix_state) else {
+            return EvictionReport::default();
         };
         let freeable_prefix =
             has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
@@ -1363,6 +1329,15 @@ impl RequestScheduler {
         let freeable_snap = self.cache.checkpoint(id).ok().map(|node| {
             freeable_snapshot_pages_for(&self.snapshot_pages, freeable_prefix, node.snapshot())
         });
+        self.evict_one(id, freeable_snap, prefix_state)
+    }
+
+    fn evict_one(
+        &mut self,
+        id: CheckpointId,
+        freeable_snap: Option<usize>,
+        prefix_state: &mut Option<bool>,
+    ) -> EvictionReport {
         // Retiring a leaf whose parent drops from 2 -> 1 children can make the parent newly
         // evictable, shrinking the set of blocked snapshot owners.
         if self.cache.checkpoint(id).is_ok_and(|node| {
@@ -1384,6 +1359,130 @@ impl RequestScheduler {
         report.retired.push(retired);
         self.record_evictions(&report);
         report
+    }
+
+    /// Fills `self.freeable_prefix_scratch`, unless `prefix_state` says that it still holds. Returns whether it is needed
+    /// at all, None if nothing can leave.
+    fn freeable_pages_of_states(&mut self, prefix_state: &mut Option<bool>) -> Option<bool> {
+        if prefix_state.is_some() {
+            return *prefix_state;
+        }
+        let evictable_count = self.cache.evictable_snapshots(None, false, None).count();
+        if evictable_count == 0 {
+            return None;
+        }
+        let retiring: BTreeSet<SnapshotId> =
+            if self.cache.pending_retirement().is_empty() && self.retired.is_empty() {
+                BTreeSet::new()
+            } else {
+                self.cache
+                    .pending_retirement()
+                    .iter()
+                    .map(|retirement| retirement.snapshot)
+                    .chain(self.retired.iter().flat_map(|retirement| {
+                        retirement.snapshots.iter().flatten().copied()
+                    }))
+                    .collect()
+            };
+        let total_owned =
+            (self.limits.snapshots as usize).saturating_sub(self.free_snapshots.len());
+        let scratch = self.freeable_prefix_scratch.get_mut();
+        let built = fill_freeable_page_prefix(
+            scratch,
+            &self.snapshot_pages,
+            &self.page_snapshot_refs,
+            total_owned,
+            evictable_count,
+            self.cache.evictable_snapshots(None, false, None),
+            retiring.len(),
+            retiring.iter().copied(),
+        );
+        *prefix_state = Some(built);
+        *prefix_state
+    }
+
+    /// Joined copies of stored files that nobody has borrowed, told by their owner whenever that changes.
+    pub(crate) fn set_idle_copies(&mut self, idle: std::collections::HashSet<CheckpointId>) {
+        self.idle_copies = idle;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_copies(&self) -> &std::collections::HashSet<CheckpointId> {
+        &self.idle_copies
+    }
+
+    pub(crate) fn take_copies_given_up(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.copies_given_up)
+    }
+
+    /// A joined copy was borrowed once more: it is as young as the question that borrowed it.
+    pub(crate) fn copy_is_used(&mut self, id: CheckpointId) -> Result<()> {
+        let now = self.cache.new_use_epoch()?;
+        self.cache.touch(id, now)
+    }
+
+    /// The idle copy that was last used first, and when. Not one that an answer still reads or the card has not finished
+    /// with: it would give nothing back now.
+    pub(super) fn oldest_idle_copy(&self) -> Option<(u64, CheckpointId)> {
+        let at_once = |id: &CheckpointId| {
+            let copy = self.cache.checkpoint(*id).ok()?;
+            let free = copy.pin_count() == 1 && copy.last_use_fence() <= self.completed;
+            free.then(|| (copy.retention_rank().use_epoch, *id))
+        };
+        self.idle_copies.iter().filter_map(at_once).min()
+    }
+
+    /// The idle copy that was last used first leaves, with the turns that are cached behind it. False if there is none.
+    pub(crate) fn give_up_oldest_copy(&mut self) -> Result<bool> {
+        let Some((_, id)) = self.oldest_idle_copy() else { return Ok(false) };
+        self.give_up_copy(id)
+    }
+
+    /// For when nothing else is left: an answer reads on from a state behind an idle copy. Its own state can be had, the
+    /// pages stay with the answer.
+    pub(crate) fn give_up_state_of_a_copy(&mut self) -> Result<bool> {
+        let only_behind = |id: &&CheckpointId| {
+            self.cache.checkpoint(**id).is_ok_and(|copy| copy.direct_pins() == 1 && copy.child_count() == 1)
+        };
+        let Some(id) = self.idle_copies.iter().filter(only_behind).min().copied() else { return Ok(false) };
+        self.give_up_copy(id)
+    }
+
+    fn give_up_copy(&mut self, id: CheckpointId) -> Result<bool> {
+        self.idle_copies.remove(&id);
+        self.copies_given_up.extend(self.cache.synthetic_checkpoint_handle(id).map(str::to_owned));
+        self.unpin_checkpoint(id)?;
+        self.try_reclaim_unpinned_checkpoint(id)?;
+        Ok(true)
+    }
+
+    /// Room is needed, `need_pages` pages or, if none, a place for a state. While joined copies lie idle, one thing leaves
+    /// by age: text last used before the oldest of them, and when there is none that helps, that copy. False if no copy
+    /// lies idle; then text leaves as ever.
+    pub(super) fn make_room_by_age(&mut self, need_pages: usize, prefix_state: &mut Option<bool>) -> Result<bool> {
+        let Some((since, _)) = self.oldest_idle_copy() else { return Ok(false) };
+        let in_a_row = need_pages > 0 && !self.snapshot_pages.is_empty();
+        let has_prefix = in_a_row && self.freeable_pages_of_states(prefix_state).unwrap_or(false);
+        let freeable = has_prefix.then_some(self.freeable_prefix_scratch.get_mut().as_slice());
+        let pages_of_state = |id| in_a_row.then(|| freeable_snapshot_pages_for(&self.snapshot_pages, freeable, id));
+        let oldest = self.cache.text_older_than(since, |node, costs_nothing| {
+            let state = pages_of_state(node.snapshot());
+            let end = node.child_count() == 0;
+            let gives_pages = end && !node.tail_pages().is_empty() || state.is_some_and(|pages| pages > 0);
+            // The end of a text without a page of its own hides the pages in front of it.
+            let helps = need_pages == 0 || gives_pages || end;
+            helps.then(|| (need_pages > 0 && !gives_pages, self.cache.gdsf_priority(node, costs_nothing, state)))
+        });
+        let Some(id) = oldest else {
+            *prefix_state = None;
+            return self.give_up_oldest_copy();
+        };
+        let state = pages_of_state(self.cache.checkpoint(id)?.snapshot());
+        let report = self.evict_one(id, state, prefix_state);
+        self.stats.snapshot_evictions += report.retired.len() as u64;
+        let update = self.cache.advance_completed(self.completed)?;
+        self.apply_completion(update);
+        Ok(true)
     }
 
     pub(super) fn release_snapshot(&mut self, id: SnapshotId) {
@@ -4432,5 +4531,35 @@ mod tests {
             assert_eq!(s.cache.checkpoint(same_epoch_leaf).is_ok(), !preserve);
             s.free_pages.extend(held);
         }
+    }
+
+    /// States that do not lie over pages. One in the middle of an old text gives no page, so it stays and the copy goes. The
+    /// end of an old text without a page of its own leaves, because the pages are in front of it.
+    #[test]
+    fn by_age_only_text_that_helps_leaves_before_a_copy() {
+        let mut s = super::super::tests::scheduler(2, 8, 5);
+        for n in 0..4 {
+            s.reserve_snapshot_id(SnapshotId(n));
+            s.remove_free_page(PageId(n));
+        }
+        let mut text = |token, parent, tokens, pages: &[u32], state, last_used| {
+            let pages = pages.iter().copied().map(PageId).collect();
+            publish_at(&mut s, &history_fill(token, 192), parent, tokens, pages, SnapshotId(state), RetentionRole::Endpoint, last_used)
+        };
+        let middle = text(7, None, 128, &[0, 1], 0, 1);
+        let young = text(7, Some(middle), 192, &[2], 1, 9);
+        let old = text(8, None, 64, &[3], 2, 1);
+        let old_end = text(8, Some(old), 100, &[], 3, 1);
+        while s.cache.new_use_epoch().unwrap() < 5 {}
+        let (pages, places) = s.allocate_kvlink_storage(4, 1).unwrap();
+        let state = StateSnapshot { id: places[0], consumed_tokens: 256 };
+        let (copy, _) = s.publish_synthetic_checkpoint(None, &pages, state, [0; 16]).unwrap();
+        s.pin_checkpoint(copy).unwrap();
+        s.set_idle_copies([copy].into());
+        let there = |s: &RequestScheduler| [middle, young, old, old_end, copy].map(|id| s.cache.checkpoint(id).is_ok());
+        s.ensure_resources(1, 0).unwrap();
+        assert_eq!(there(&s), [true, true, false, false, true]);
+        s.ensure_resources(2, 0).unwrap();
+        assert_eq!(there(&s), [true, true, false, false, false]);
     }
 }

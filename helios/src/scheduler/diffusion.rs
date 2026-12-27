@@ -939,6 +939,8 @@ impl RequestScheduler {
             evictions: Vec::new(),
             evictions_lost: false,
             compacted_ancestors: HashMap::new(),
+            idle_copies: Default::default(),
+            copies_given_up: Vec::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
             ttft_interleave: 0,

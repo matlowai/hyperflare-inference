@@ -1550,6 +1550,7 @@ impl<'a> Shelf<'a> {
     fn step(&mut self) -> bool {
         self.callers_go_on();
         let went_on = self.step_of_the_worker();
+        self.idle_copies_are_known();
         self.callers_go_on() || went_on
     }
 
@@ -1683,6 +1684,15 @@ impl<'a> Shelf<'a> {
 
     fn held_once(&self) {
         self.worker.scheduler.assert_every_page_is_held_once(&[]);
+        self.idle_copies_are_known();
+    }
+
+    /// The scheduler may throw out what it holds for an idle copy: just those that nobody has borrowed.
+    fn idle_copies_are_known(&self) {
+        let scheduler = &self.worker.scheduler;
+        let mut idle = self.worker.kvlink.manifest_views.idle();
+        idle.retain(|&copy| scheduler.cache().checkpoint(copy).is_ok()); // one that was given up in this pass
+        assert_eq!(scheduler.idle_copies(), &idle);
     }
 
     fn free(&self) -> usize {
@@ -23411,4 +23421,536 @@ fn many_storings_at_once_on_a_card_that_is_too_small() {
 #[ignore = "slow: the same with 300 draws"]
 fn many_storings_at_once_on_a_card_that_is_too_small_in_many_draws() {
     many_at_once(6..306);
+}
+
+/// Every page of the deck in one text, as a file behind it would be stored.
+fn text_of_deck(files: u32) -> Vec<u32> {
+    let mut text = text_of(0, 10);
+    (1..=files).for_each(|file| text.extend(text_of(file, 3)));
+    text
+}
+
+fn cached_pages_of(shelf: &Shelf<'_>, text: &[u32]) -> usize {
+    front_of(shelf, text).0 as usize / 64
+}
+
+/// Joins `files` for a question with the text `own`, waits for its answer of 60 tokens and gives the copy back.
+fn ask_about(fixture: &Fixture, shelf: &mut Shelf<'_>, files: &[String], own: Vec<u32>) -> String {
+    let copy = shelf.join(&as_strs(files), true).unwrap().checkpoint_id;
+    let (mut incoming, mut answer) = fixture.incoming(own, 60);
+    incoming.prompt.kvlink_checkpoint_id = Some(copy.clone());
+    incoming.prompt.kvlink_tail_only = true;
+    incoming.prompt.kvlink_tail_cache = true;
+    shelf.worker.pending.push_back(incoming);
+    while shelf.step() {
+        while answer.events.try_recv().is_ok() {}
+    }
+    shelf.give_copy_back(&copy);
+    shelf.step();
+    copy
+}
+
+/// The same files in another order: the last but one comes second.
+fn in_another_order(names: &mut Vec<String>) {
+    let last = names.remove(names.len() - 2);
+    names.insert(1, last);
+}
+
+/// Old questions that nobody asks again fill the card. Somebody talks about files, others ask about them in another order.
+#[test]
+fn old_text_leaves_before_a_copy_and_a_conversation_about_files_keeps_its_turns() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 3000, 200);
+    let mut shelf = Shelf::new(&fixture);
+    let names = a_deck_with_a_moved_file(&mut shelf, 30);
+    questions(&fixture, &mut shelf, 1000..1080, 40);
+    let old = |shelf: &Shelf<'_>| (1000..1080).map(|n| cached_pages_of(shelf, &text_of(n, 40))).sum::<usize>();
+    let own = text_of(600, 100);
+    let copy = ask_about(&fixture, &mut shelf, &names, own.clone());
+    let mut others = names.clone();
+    for n in 1..=3 {
+        in_another_order(&mut others);
+        ask_about(&fixture, &mut shelf, &others, text_of(700 + n, 3));
+    }
+    assert_eq!(shelf.copies(), 4);
+    let (before, left) = (shelf.read_so_far(), old(&shelf));
+    let next = [own, vec![1; 60], text_of(601, 1)].concat(); // question, answer, next question
+    assert_eq!(ask_about(&fixture, &mut shelf, &names, next), copy);
+    let read = shelf.read_so_far() - before;
+    assert!(read < 192 && (1000..3000).contains(&left), "read {read} tokens, {left} pages of old text");
+    shelf.all_free_again(3000, "old text first");
+}
+
+/// The files stand in another order for each question, the card is full after a few. What is used in between stays: a
+/// conversation, and the text in front of the files, behind which a new file is stored now and then. What nobody has used
+/// since before the oldest copy leaves before it.
+#[test]
+fn on_a_full_card_text_that_is_used_stays_and_idle_copies_leave() {
+    for pages in [520, 600, 700] {
+        for used in [true, false] {
+            let mut fixture = Fixture::new();
+            Shelf::limits(&mut fixture, pages, 80);
+            let mut shelf = Shelf::new(&fixture);
+            let mut names = a_deck_with_a_moved_file(&mut shelf, 30);
+            let mut talk = text_of(900, 12);
+            questions(&fixture, &mut shelf, 900..901, 12);
+            let deck = text_of_deck(30);
+            let mut most = 0;
+            for n in 1..=12u32 {
+                in_another_order(&mut names);
+                ask_about(&fixture, &mut shelf, &names, text_of(600 + n, 3));
+                most = most.max(shelf.copies());
+                let there = (cached_pages_of(&shelf, &talk) * 64, cached_pages_of(&shelf, &deck));
+                if used {
+                    assert_eq!(there, (talk.len(), 100), "{pages} pages, question {n}");
+                    talk.extend(text_of(900 + n, 1));
+                    let (incoming, _answer) = fixture.incoming(talk.clone(), 1);
+                    shelf.worker.pending.push_back(incoming);
+                    while shelf.step() {}
+                    shelf.store("now and then", &deck, &text_of(300 + n, 1)).unwrap();
+                } else if shelf.copies() < n as usize {
+                    // A copy has left, so all that was older had left before. The first file needs no front.
+                    assert_eq!(there, (0, 10), "{pages} pages, question {n}");
+                }
+            }
+            shelf.store("next", &deck, &text_of(400, 1)).unwrap();
+            assert!(most < 5, "the card was not full: {most} copies");
+            // In use: once, at 600 pages, the state behind the turn of a question takes the place of the one behind the deck.
+            // Such a state is kept if there is a cheap place for it, and that choice is as before.
+            let read = if !used { 90 } else if pages == 600 { 6 } else { 0 };
+            assert_eq!(front_read(&shelf), read, "{pages} pages, in use {used}");
+            shelf.all_free_again(pages as usize, "by age");
+        }
+    }
+}
+
+/// A card on which lie, in the order of their last use: text, a joined copy, text, a joined copy, text. Hardly a page is free.
+struct ByAge<'a> {
+    shelf: Shelf<'a>,
+    copies: [String; 2],
+}
+
+const TWO_ORDERS: [[&str; 3]; 2] = [["b", "c", "a"], ["c", "a", "b"]];
+
+impl<'a> ByAge<'a> {
+    fn fixture() -> Fixture {
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 700, 110);
+        fixture
+    }
+
+    fn new(fixture: &'a Fixture) -> Self {
+        let mut shelf = Shelf::new(fixture);
+        for (n, file) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            shelf.store(file, &[], &text_of(1 + n as u32, 20)).unwrap();
+        }
+        for n in 0..8 {
+            shelf.store(&format!("aside{n}"), &[], &text_of(20 + n, 20)).unwrap();
+            shelf.move_file(&format!("aside{n}"), false).unwrap();
+        }
+        shelf.worker.scheduler.reset_prefix_cache().unwrap();
+        questions(fixture, &mut shelf, 1000..1001, 30);
+        let first = ask_about(fixture, &mut shelf, &TWO_ORDERS[0].map(String::from), text_of(601, 2));
+        questions(fixture, &mut shelf, 1001..1002, 30);
+        let second = ask_about(fixture, &mut shelf, &TWO_ORDERS[1].map(String::from), text_of(602, 2));
+        questions(fixture, &mut shelf, 1002..1003, 30);
+        let rest = shelf.free() - 2 * STATE_PAGES as usize - 4;
+        shelf.store("rest", &[], &text_of(9, rest)).unwrap();
+        let this = Self { shelf, copies: [first, second] };
+        assert_eq!(this.there(), [true; 5]);
+        this
+    }
+
+    fn there(&self) -> [bool; 5] {
+        let text = |n: u32| cached_pages_of(&self.shelf, &text_of(1000 + n, 30)) == 30;
+        let copy = |n: usize| self.shelf.worker.scheduler.cache().synthetic_checkpoint_id(&self.copies[n]).is_some();
+        [text(0), copy(0), text(1), copy(1), text(2)]
+    }
+}
+
+impl Shelf<'_> {
+    /// Moves a file to the computer's memory, or back to the card.
+    fn move_file(&mut self, file: &str, back: bool) -> Result<()> {
+        let request = serde_json::json!({ "brick_ids": [file], "target": "ram" });
+        let started = std::time::Instant::now();
+        if back {
+            let (reply, mut answer) = oneshot::channel();
+            self.commands.send(KvControlCommand::Reload { request: serde_json::from_value(request).unwrap(), started, reply }).unwrap();
+            self.worker.drain_kv_commands().unwrap();
+            return answer.try_recv().unwrap().map(|_| ());
+        }
+        let (reply, mut answer) = oneshot::channel();
+        self.commands.send(KvControlCommand::Offload { request: serde_json::from_value(request).unwrap(), started, reply }).unwrap();
+        self.worker.drain_kv_commands().unwrap();
+        answer.try_recv().unwrap().map(|_| ())
+    }
+
+    /// Asks and goes on until this one is answered, whatever else runs.
+    fn answered(&mut self, fixture: &Fixture, text: Vec<u32>, tokens: u32) -> bool {
+        let (incoming, mut answer) = fixture.incoming(text, tokens);
+        self.worker.pending.push_back(incoming);
+        while self.step() {
+            while let Ok(event) = answer.events.try_recv() {
+                match event {
+                    GenerationEvent::Finished { .. } => return true,
+                    GenerationEvent::Error(_) | GenerationEvent::AdmissionRejected(_) => return false,
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// The only answer that runs is stopped while a step of it is on the card.
+    fn stop_the_answer(&mut self) {
+        while self.running.is_none() {
+            assert!(self.step());
+        }
+        let handle = self.worker.active.iter().flatten().next().unwrap().request;
+        self.worker.scheduler.cancel(handle).unwrap();
+        self.worker.clear_active_slot(handle.slot as usize);
+    }
+}
+
+/// Everybody who needs room takes text and copies in the order of their last use, one after the other as it needs them.
+#[test]
+fn whoever_needs_room_takes_text_and_copies_in_the_order_of_their_last_use() {
+    let pairs = [["a", "b"], ["b", "a"], ["d", "a"], ["e", "a"], ["d", "b"], ["e", "b"], ["d", "c"], ["e", "c"], ["d", "e"], ["e", "d"]];
+    for way in ["storing", "question", "answer", "joining", "state", "reload", "patch"] {
+        let fixture = ByAge::fixture();
+        let mut card = ByAge::new(&fixture);
+        let mut seen = vec![0];
+        for n in 0..80 {
+            let shelf = &mut card.shelf;
+            let went_well = match way {
+                "storing" => shelf.store(&format!("new{n}"), &[], &text_of(300 + n, 15)).is_ok(),
+                "question" => shelf.answered(&fixture, text_of(300 + n, 20), 1),
+                "answer" => shelf.answered(&fixture, text_of(300 + n, 1), 64 * 20),
+                "joining" => shelf.join(&pairs[n as usize], true).is_ok(),
+                "state" => shelf.worker.scheduler.allocate_kvlink_storage(0, 1).is_ok(),
+                "reload" => shelf.move_file(&format!("aside{n}"), true).is_ok(),
+                _ => {
+                    let base = shelf.copy(&["a"]);
+                    let request = serde_json::json!({ "base_checkpoint_id": base, "page_start": 0, "page_end": 20, "replacement_brick_id": "b" });
+                    let (reply, mut answer) = oneshot::channel();
+                    let request = serde_json::from_value(request).unwrap();
+                    shelf.commands.send(KvControlCommand::Patch { request, core_parameters: Default::default(), started: std::time::Instant::now(), reply }).unwrap();
+                    shelf.worker.drain_kv_commands().unwrap();
+                    answer.try_recv().unwrap().is_ok()
+                }
+            };
+            if way != "state" {
+                shelf.held_once();
+            }
+            assert_eq!(shelf.worker.scheduler.stats().preemptions, 0, "{way} {n}");
+            let there = card.there();
+            // The turn behind a copy leaves with it, not before.
+            let cache = card.shelf.worker.scheduler.cache();
+            let copies = card.copies.iter().filter_map(|copy| cache.synthetic_checkpoint_id(copy));
+            assert!(copies.into_iter().all(|copy| cache.checkpoint(copy).unwrap().child_count() == 1), "{way} {n}");
+            let gone = there.iter().take_while(|there| !**there).count();
+            assert!(there[gone..].iter().all(|there| *there), "{way} {n}: {there:?}");
+            assert!(went_well, "{way} {n}: refused beside {there:?}");
+            if seen.last() != Some(&gone) {
+                seen.push(gone);
+            }
+            if gone == 5 {
+                break;
+            }
+        }
+        assert_eq!(seen, [0, 1, 2, 3, 4, 5], "{way}");
+    }
+}
+
+/// Found again and read again, a copy is young, also when the question goes on from a later turn behind it.
+#[test]
+fn a_copy_that_is_borrowed_again_is_young_again() {
+    let fixture = ByAge::fixture();
+    let mut card = ByAge::new(&fixture);
+    let next = [text_of(601, 2), vec![1; 60], text_of(603, 1)].concat(); // question, answer, next question
+    assert_eq!(ask_about(&fixture, &mut card.shelf, &TWO_ORDERS[0].map(String::from), next), card.copies[0]);
+    let mut order = Vec::new();
+    while order.len() < 5 {
+        card.shelf.worker.scheduler.allocate_kvlink_storage(4, 0).unwrap();
+        order.extend((0..5).filter(|&n| !card.there()[n] && !order.contains(&n)).collect::<Vec<_>>());
+    }
+    assert_eq!(order, [0, 2, 3, 4, 1]);
+}
+
+/// An answer was just stopped and its last step is on the card. Its copy gives nothing back yet, so a call that cannot wait
+/// takes younger text, as it did when copies left last, and the copy stays.
+#[test]
+fn right_after_a_stopped_answer_a_call_that_cannot_wait_is_not_refused() {
+    for reload in [false, true] {
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 700, 80);
+        let mut shelf = Shelf::new(&fixture);
+        for (n, name) in ["a", "b", "c"].iter().enumerate() {
+            shelf.store(name, &[], &text_of(1 + n as u32, 20)).unwrap();
+        }
+        shelf.move_file("c", false).unwrap();
+        shelf.worker.scheduler.reset_prefix_cache().unwrap();
+        let copy = shelf.join(&["b", "a"], true).unwrap().checkpoint_id;
+        for n in 1000..1016 {
+            let own = if n < 1015 { 40 } else { shelf.free().saturating_sub(14).max(1) };
+            assert!(shelf.answered(&fixture, text_of(n, own), 1));
+            while shelf.step() {}
+        }
+        let _answer = shelf.question(&fixture, &copy, 5, 3);
+        while shelf.worker.scheduler.active_request_count() == 0 {
+            assert!(shelf.step());
+        }
+        shelf.stop_the_answer();
+        shelf.give_copy_back(&copy);
+        shelf.worker.drain_kv_commands().unwrap();
+        // As if everybody else had asked once more meanwhile: the copy is older than all other text.
+        for text in shelf.worker.scheduler.cache().unpinned() {
+            shelf.worker.scheduler.copy_is_used(text).unwrap();
+        }
+        assert!(!shelf.worker.scheduler.on_its_way(20) && shelf.free() < 20, "{} free", shelf.free());
+        let result = if reload { shelf.move_file("c", true) } else { shelf.join(&["a", "b"], true).map(|_| ()) };
+        assert!(result.is_ok(), "reload {reload}: {}", result.unwrap_err());
+        assert!(shelf.worker.kvlink.manifest_views.holds(&copy));
+        shelf.held_once();
+    }
+}
+
+/// Old text that the card has not finished with gives nothing back at once either.
+#[test]
+fn old_text_that_the_card_still_reads_is_passed_over() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 80);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("a", &[], &text_of(1, 20)).unwrap();
+    shelf.store("b", &[], &text_of(2, 20)).unwrap();
+    questions(&fixture, &mut shelf, 1000..1001, 40);
+    // Asked again, so its text is read from the cache.
+    let (incoming, _answer) = fixture.incoming([text_of(1000, 40), text_of(7, 1)].concat(), 40);
+    shelf.worker.pending.push_back(incoming);
+    while shelf.worker.scheduler.active_request_count() == 0 {
+        assert!(shelf.step());
+    }
+    let copy = shelf.join(&["b", "a"], true).unwrap().checkpoint_id;
+    shelf.give_copy_back(&copy);
+    shelf.worker.drain_kv_commands().unwrap();
+    shelf.stop_the_answer();
+    let taken = shelf.worker.scheduler.allocate_kvlink_storage(shelf.free() + 10, 0);
+    assert!(taken.is_ok(), "{}", taken.unwrap_err());
+    shelf.worker.settle_copies();
+    assert!(!shelf.worker.kvlink.manifest_views.holds(&copy));
+    assert_eq!(cached_pages_of(&shelf, &text_of(1000, 40)), 40);
+}
+
+/// The caller has gone and the answer still reads its copy. The copy keeps its place in the list, the next one does not
+/// leave in its stead without need, and of its words nothing stays when it has left.
+#[test]
+fn a_copy_that_an_answer_still_reads_is_not_forgotten() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 460, 60);
+    let mut shelf = Shelf::new(&fixture);
+    for n in 0..4 {
+        shelf.store(&format!("f{n}"), &[], &text_of(n + 1, 20)).unwrap();
+    }
+    let read = shelf.join(&["f1", "f0"], true).unwrap().checkpoint_id;
+    let _answer = shelf.question(&fixture, &read, 5, 3);
+    for _ in 0..6 {
+        shelf.step();
+    }
+    let idle = [["f2", "f0"], ["f3", "f0"]].map(|files| shelf.join(&files, true).unwrap().checkpoint_id);
+    idle.iter().chain([&read]).for_each(|copy| shelf.give_copy_back(copy));
+    shelf.worker.drain_kv_commands().unwrap();
+    let held = |shelf: &Shelf<'_>| [&read, &idle[0], &idle[1]].map(|copy| shelf.worker.kvlink.manifest_views.holds(copy));
+    assert_eq!(held(&shelf), [true; 3]);
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    assert!(shelf.worker.give_way(false).unwrap());
+    assert_eq!(held(&shelf), [true, false, true]);
+    // A file of it is taken away while it is read: it leaves the list, and its words go with it later.
+    shelf.take_away(&["f1"]);
+    assert_eq!(held(&shelf), [false, false, true]);
+    assert!(shelf.worker.kvlink.synthetic_tokens.contains_key(&read));
+    while shelf.step() {}
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    assert!(!shelf.worker.kvlink.synthetic_tokens.contains_key(&read) && !shelf.worker.kvlink.synthetic_params.contains_key(&read));
+    assert!(!shelf.worker.kvlink.synthetic_tokens.contains_key(&idle[0]) && shelf.worker.kvlink.words_left.is_empty());
+}
+
+/// Pages are free, places for states are not. The two states of a new file take those of two idle copies, not those of
+/// younger text.
+#[test]
+fn the_states_of_a_new_file_take_the_places_of_older_copies() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 2000, 20);
+    let mut shelf = Shelf::new(&fixture);
+    for (n, file) in ["a", "b", "c"].iter().enumerate() {
+        shelf.store(file, &[], &text_of(1 + n as u32, 20)).unwrap();
+    }
+    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+    for files in TWO_ORDERS {
+        let copy = shelf.join(&files, true).unwrap().checkpoint_id;
+        shelf.give_copy_back(&copy);
+        shelf.step();
+    }
+    let mut n = 1000;
+    while shelf.worker.scheduler.free_snapshot_count() > 0 {
+        questions(&fixture, &mut shelf, n..n + 1, 3);
+        n += 1;
+    }
+    let text = |shelf: &Shelf<'_>| (1000..n).map(|n| cached_pages_of(shelf, &text_of(n, 3))).collect::<Vec<_>>();
+    let (before, copies) = (text(&shelf), shelf.copies());
+    shelf.store("new", &text_of(50, 4), &text_of(51, 2)).unwrap();
+    assert!(shelf.copies() < copies);
+    assert_eq!(text(&shelf), before, "{copies} copies before, {} now", shelf.copies());
+}
+
+/// Nothing has to be read or made, so nothing leaves.
+#[test]
+fn the_same_file_stored_again_takes_no_copy_away() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 80);
+    let mut shelf = Shelf::new(&fixture);
+    let names = a_deck_with_a_moved_file(&mut shelf, 30);
+    shelf.store("long", &text_of_deck(30), &text_of(300, 40)).unwrap();
+    ask_about(&fixture, &mut shelf, &names, text_of(600, 3));
+    let own = shelf.free() - 30 - 2 * STATE_PAGES as usize;
+    questions(&fixture, &mut shelf, 1000..1001, own);
+    let (free, read) = (shelf.free(), shelf.read_so_far());
+    assert!(free < 40 && shelf.copies() == 1);
+    shelf.store("long", &text_of_deck(30), &text_of(300, 40)).unwrap();
+    assert_eq!((shelf.read_so_far() - read, shelf.copies(), cached_pages_of(&shelf, &text_of(1000, own))), (1, 1, own));
+}
+
+/// Everything at once on cards that are too small: files stored as text and behind joined ones, questions about files and
+/// without, joinings that wait, callers that go, files taken away, put aside and brought back.
+fn copies_and_text_at_once(seeds: std::ops::Range<u32>) {
+    for seed in seeds {
+        let mut fixture = Fixture::new();
+        let pages = [260, 400, 800][seed as usize % 3];
+        Shelf::limits(&mut fixture, pages, [14, 24, 40][seed as usize / 3 % 3]);
+        let mut shelf = Shelf::new(&fixture);
+        if seed % 2 == 0 {
+            with_host_pages(&mut shelf, 100);
+        }
+        let texts = a_chain(&mut shelf, 6);
+        let mut dice = seed.wrapping_mul(2_654_435_761).wrapping_add(12_345);
+        let mut throw = |n: u32| {
+            dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (dice >> 16) % n
+        };
+        let (mut stored, mut callers, mut joining, mut asked) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for n in 0..70u32 {
+            let mut some: Vec<String> = shelf.worker.kvlink.bricks.iter().map(|brick| brick.brick_id.clone()).collect();
+            some.sort();
+            some.retain(|_| throw(3) > 0);
+            if throw(2) == 0 {
+                some.reverse();
+            }
+            some.truncate(1 + throw(8) as usize);
+            match throw(14) {
+                0 => {
+                    shelf.worker.scheduler.reset_prefix_cache().unwrap();
+                }
+                1 => shelf.take_away(&[format!("chain{}", 1 + throw(6)).as_str()]),
+                2 => {
+                    let at = throw(6) as usize;
+                    stored.push(shelf.begin_to_store(&format!("chain{}", at + 1), &texts[at], &text_of(at as u32 + 1, 3)));
+                }
+                3 | 4 => {
+                    let name = format!("behind{}", throw(4));
+                    some.retain(|file| *file != name);
+                    if !some.is_empty() {
+                        callers.push(shelf.begin_behind(&name, &as_strs(&some), &text_of(100 + n, 1 + throw(12) as usize)));
+                    }
+                }
+                5 if !callers.is_empty() => {
+                    callers.swap_remove(throw(callers.len() as u32) as usize);
+                }
+                6..=9 if !some.is_empty() => {
+                    let wait = (throw(3) > 0).then_some(600.0);
+                    joining.push((shelf.ask_to_join(&as_strs(&some), wait, 64 * throw(5) as usize), n));
+                }
+                10 => {
+                    let (incoming, answer) = fixture.incoming(text_of(1000 + throw(8), 5 + throw(60) as usize), 1 + throw(300));
+                    shelf.worker.pending.push_back(incoming);
+                    asked.push((answer, None));
+                }
+                11 if !asked.is_empty() => {
+                    let (answer, copy): (Generation, Option<String>) = asked.swap_remove(throw(asked.len() as u32) as usize);
+                    answer.cancelled.store(true, Ordering::Release);
+                    copy.iter().for_each(|copy| shelf.give_copy_back(copy));
+                }
+                way @ (12 | 13) => {
+                    let _ = shelf.move_file(&format!("chain{}", 1 + throw(6)), way == 13); // it may be there already, or gone
+                }
+                _ => {}
+            }
+            for _ in 0..throw(6) {
+                shelf.step();
+                callers_ask_and_hear(&fixture, &mut shelf, &mut joining, &mut asked);
+            }
+            shelf.held_once();
+        }
+        let mut steps = 0;
+        while shelf.step() | callers_ask_and_hear(&fixture, &mut shelf, &mut joining, &mut asked) {
+            steps += 1;
+            assert!(steps < 20_000, "seed {seed}: it never ends");
+        }
+        assert!(joining.is_empty() && asked.is_empty(), "seed {seed}: {} joinings and {} questions wait for ever", joining.len(), asked.len());
+        let stored = stored.into_iter().map(|mut answer| answer.try_recv().unwrap());
+        for answer in stored.chain(callers.iter().map(|caller| caller.borrow_mut().answer.take().expect("nobody answers"))) {
+            if let Err(error) = answer {
+                assert!(matches!(error, Error::Admission(_)), "seed {seed}: {error}");
+            }
+        }
+        assert_eq!(shelf.borrows(), 0, "seed {seed}");
+        shelf.all_free_again(pages as usize, &format!("seed {seed}"));
+        shelf.worker.settle_copies();
+        assert!(!shelf.worker.scheduler.has_pinned_checkpoints(), "seed {seed}");
+        // The words of joined copies. Those of a stored file have other names.
+        let words = shelf.worker.kvlink.synthetic_tokens.keys().filter(|name| name.starts_with("kvlink-cp-")).count();
+        assert_eq!((shelf.worker.kvlink.words_left.len(), words), (0, 0), "seed {seed}");
+    }
+}
+
+type Joining = Vec<(oneshot::Receiver<Result<crate::kvlink::KvMountResponse>>, u32)>;
+
+/// Who has got a copy asks about it, who has got an answer gives the copy back. True if anybody did something.
+fn callers_ask_and_hear(fixture: &Fixture, shelf: &mut Shelf<'_>, joining: &mut Joining, asked: &mut Vec<(Generation, Option<String>)>) -> bool {
+    let before = (joining.len(), asked.len());
+    let mut come = Vec::new();
+    joining.retain_mut(|(answer, n)| match answer.try_recv() {
+        Err(oneshot::error::TryRecvError::Empty) => true,
+        result => {
+            come.extend(result.ok().and_then(Result::ok).map(|copy| (copy.checkpoint_id, *n)));
+            false
+        }
+    });
+    for (copy, n) in come {
+        asked.push((shelf.question(fixture, &copy, 2000 + n % 7, 1 + n as usize % 9), Some(copy)));
+    }
+    let asks = asked.len() != before.1;
+    let mut back = Vec::new();
+    asked.retain_mut(|(answer, copy)| {
+        let mut over = matches!(answer.admission.try_recv(), Ok(Err(_)));
+        while let Ok(event) = answer.events.try_recv() {
+            over |= matches!(event, GenerationEvent::Finished { .. } | GenerationEvent::Error(_) | GenerationEvent::AdmissionRejected(_));
+        }
+        if over {
+            back.extend(copy.take());
+        }
+        !over
+    });
+    back.iter().for_each(|copy| shelf.give_copy_back(copy));
+    asks || before != (joining.len(), asked.len())
+}
+
+#[test]
+fn copies_and_text_leave_by_age_in_random_mixtures() {
+    copies_and_text_at_once(0..12);
+}
+
+#[test]
+#[ignore = "slow: the same with 600 draws"]
+fn copies_and_text_leave_by_age_in_random_mixtures_in_many_draws() {
+    copies_and_text_at_once(12..612);
 }

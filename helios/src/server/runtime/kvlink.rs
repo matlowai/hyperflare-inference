@@ -208,6 +208,8 @@ pub(super) struct KvLinkWorkerState {
     /// linear prefix caching behind `kvlink_brick_ids + kvlink_tail_only=true`.
     pub manifest_views: crate::kvlink::ManifestViewCache,
     pub synthetic_tokens: HashMap<String, Vec<u32>>,
+    /// Names of joined copies that left the list while an answer still read them. Their words go when they do.
+    pub words_left: Vec<String>,
     pub synthetic_params: HashMap<String, [u8; 16]>,
     /// Joinings that found no room and may wait, in the order they came.
     pub waiting_mounts: VecDeque<WaitingMount>,
@@ -981,6 +983,7 @@ impl<'a> Worker<'a> {
     }
 
     pub(super) fn drain_kv_commands(&mut self) -> Result<bool> {
+        self.settle_copies();
         let mut commands = Vec::new();
         if let Some(receiver) = &self.kvlink.receiver {
             while let Ok(cmd) = receiver.try_recv() {
@@ -1464,6 +1467,8 @@ impl<'a> Worker<'a> {
                     .is_some()
                 {
                     self.kvlink.manifest_views.borrowed_by(&hit.checkpoint_handle, request.for_storing, false);
+                    self.settle_copies();
+                    self.scheduler.copy_is_used(hit.checkpoint_id)?;
                     let now_ms = crate::kvlink::unix_now_ms();
                     let gdsf_clock = self.kvlink.ram_gdsf_clock;
                     for brick in &bricks {
@@ -1735,8 +1740,8 @@ impl<'a> Worker<'a> {
         if bricks && self.let_a_front_go()? {
             return Ok(true);
         }
-        if let Some(victim) = self.kvlink.manifest_views.evict_lru_idle() {
-            self.reclaim_manifest_view_entries(vec![victim]);
+        if self.scheduler.give_up_oldest_copy()? || self.scheduler.give_up_state_of_a_copy()? {
+            self.settle_copies();
             return Ok(true);
         }
         Ok(bricks && self.clear_a_place()?)
@@ -1800,7 +1805,9 @@ impl<'a> Worker<'a> {
         snapshots: usize,
     ) -> Result<(Vec<crate::cache::PageId>, Vec<crate::cache::SnapshotId>)> {
         loop {
-            match self.scheduler.allocate_kvlink_storage(pages, snapshots) {
+            let room = self.scheduler.allocate_kvlink_storage(pages, snapshots);
+            self.settle_copies();
+            match room {
                 Ok(alloc) => return Ok(alloc),
                 // The caller has read where its bricks lie. They stay there.
                 Err(err) if matches!(err, Error::Admission(AdmissionError::Capacity(_))) => {
@@ -1821,11 +1828,33 @@ impl<'a> Worker<'a> {
                 .scheduler
                 .try_reclaim_unpinned_checkpoint(entry.checkpoint_id)
                 .unwrap_or((0, false));
-            if reclaimed {
-                self.kvlink.synthetic_tokens.remove(&entry.checkpoint_handle);
-                self.kvlink.synthetic_params.remove(&entry.checkpoint_handle);
+            if !reclaimed {
+                self.kvlink.words_left.push(entry.checkpoint_handle);
+                continue;
             }
+            self.kvlink.synthetic_tokens.remove(&entry.checkpoint_handle);
+            self.kvlink.synthetic_params.remove(&entry.checkpoint_handle);
         }
+        self.settle_copies();
+    }
+
+    /// Forgets the joined copies that the scheduler has given up, and tells it which ones lie idle now. Called whenever
+    /// one is borrowed or given back, and once a pass.
+    pub(super) fn settle_copies(&mut self) {
+        for handle in self.scheduler.take_copies_given_up() {
+            self.kvlink.manifest_views.remove_active_by_handle(&handle);
+            self.kvlink.words_left.push(handle);
+        }
+        let (cache, kvlink) = (self.scheduler.cache(), &mut self.kvlink);
+        kvlink.words_left.retain(|handle| {
+            let there = cache.synthetic_checkpoint_id(handle).is_some();
+            if !there {
+                kvlink.synthetic_tokens.remove(handle);
+                kvlink.synthetic_params.remove(handle);
+            }
+            there
+        });
+        self.scheduler.set_idle_copies(self.kvlink.manifest_views.idle());
     }
 
     fn invalidate_manifest_views_for_bricks(&mut self, brick_ids: &[String]) {
@@ -1837,6 +1866,7 @@ impl<'a> Worker<'a> {
         if let Some(evicted) = self.kvlink.manifest_views.release(checkpoint_handle) {
             self.reclaim_manifest_view_entries(vec![evicted]);
         }
+        self.settle_copies();
         self.copy_was_given_back();
     }
 

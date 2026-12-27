@@ -1072,6 +1072,11 @@ pub struct RequestScheduler {
     /// until the checkpoint leaves the cache so unready or deferred heirs carry
     /// compaction lineage to host stores on later publication.
     compacted_ancestors: HashMap<CheckpointId, Vec<PrefixKey>>,
+    /// Joined copies of stored files that nobody has borrowed. Each has the one pin of the list that keeps it. They
+    /// leave by age when room is needed, see [`Self::make_room_by_age`].
+    idle_copies: std::collections::HashSet<CheckpointId>,
+    /// Names of the copies that left that way, until their owner asks.
+    copies_given_up: Vec<String>,
     /// Latched when cache eviction cannot reclaim requested pages or snapshots
     /// while at least one checkpoint is pinned, signaling outbound offload
     /// writeback to promote to the urgent gate cadence until checkpoints unpin.
@@ -1192,6 +1197,8 @@ impl RequestScheduler {
             evictions: Vec::new(),
             evictions_lost: false,
             compacted_ancestors: HashMap::new(),
+            idle_copies: Default::default(),
+            copies_given_up: Vec::new(),
             pinned_eviction_pressure: false,
             admissions: 0,
             ttft_interleave: 0,
@@ -2108,7 +2115,7 @@ impl RequestScheduler {
     /// All that gives way when room is needed: cached text and states that nobody holds, the joined copies `idle` (held
     /// by nothing but the one pin of their owner), and places kept for running requests that were not promised to them.
     fn gives_way(&self, idle: &std::collections::HashSet<CheckpointId>) -> Reclaimable {
-        let mut gives_way = self.cache.reclaimable_without_owners_of(idle);
+        let mut gives_way = self.cache.reclaimable_without_owners_of(idle, None).unwrap_or_default();
         gives_way.snapshots.extend(self.revocable_anchor_guards().filter_map(|request| request.anchor_guard));
         gives_way
     }
@@ -2308,12 +2315,8 @@ impl RequestScheduler {
         } else {
             None
         };
-        let reclaimable = match pinned {
-            Some(id) => match self.cache.reclaimable_if_pinned(id) {
-                Ok(rec) => rec,
-                Err(_) => return false,
-            },
-            None => self.cache.reclaimable_unpinned(),
+        let Ok(reclaimable) = self.cache.reclaimable_without_owners_of(&self.idle_copies, pinned) else {
+            return false;
         };
         self.projected_fits_after(&reclaimable, needed_pages, ticket_snapshots)
     }
@@ -2777,6 +2780,9 @@ impl RequestScheduler {
                     "request resources are awaiting GPU retirement",
                 ));
             }
+            if self.make_room_by_age(need_pages, &mut prefix_state)? {
+                continue;
+            }
             let evicted = self.evict_for_pressure_cached(
                 need_pages,
                 need_snapshots,
@@ -2961,6 +2967,9 @@ impl RequestScheduler {
                 }
                 if self.pending_page_count() >= want {
                     break;
+                }
+                if self.make_room_by_age(want - self.free_pages.len(), &mut prefix_state)? {
+                    continue;
                 }
                 let evicted = self.evict_for_pressure_cached(
                     want - self.free_pages.len(),

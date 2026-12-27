@@ -254,6 +254,25 @@ fn idle_checkpoint_device_demotion_frees_device_vram_and_preserves_prefix_lookup
     s.cancel(h3).unwrap();
 }
 
+/// Pages are moved for a question before it is admitted, so the look before must count what the admission will take.
+#[test]
+fn a_question_that_an_idle_copy_makes_room_for_is_counted_as_admitted() {
+    let mut s = scheduler(4, 16, 4);
+    s.set_device_pages(6);
+    let (pages, places) = s.allocate_kvlink_storage(14, 1).unwrap();
+    let state = crate::cache::StateSnapshot { id: places[0], consumed_tokens: 14 * 64 };
+    let (copy, name) = s.publish_synthetic_checkpoint(None, &pages, state, [0; 16]).unwrap();
+    s.pin_checkpoint(copy).unwrap();
+    let question = spec(256, 1);
+    let plan = s.plan_admission(&question).unwrap();
+    assert!(!s.can_admit_planned(&question, &plan, None), "somebody has borrowed it");
+    assert!(s.admit(question.clone()).is_err());
+    s.set_idle_copies([copy].into());
+    assert!(s.can_admit_planned(&question, &plan, None));
+    s.admit(question).unwrap();
+    assert_eq!(s.take_copies_given_up(), [name]);
+}
+
 #[test]
 fn promote_on_hit_restores_host_checkpoint_to_device_and_excludes_hit_from_demotion() {
     let mut s = scheduler(4, 16, 4);

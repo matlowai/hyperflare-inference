@@ -2929,22 +2929,6 @@ impl ManifestViewCache {
         self.active.remove(&h_bus)
     }
 
-    /// Evicts the least-recently-used **idle** (`active_borrows == 0`) cached `H_bus` manifest
-    /// view so its pinned MRoPE-repositioned KV pages and `STATE_ROWS` slot can be reclaimed
-    /// immediately under VRAM arena pressure. Returns `None` if all cached views are currently
-    /// borrowed by in-flight requests.
-    pub fn evict_lru_idle(&mut self) -> Option<ManifestViewEntry> {
-        let victim_key = self
-            .active
-            .iter()
-            .filter(|(_, e)| e.active_borrows == 0)
-            .min_by_key(|(_, e)| e.last_used_seq)
-            .map(|(k, _)| *k)?;
-        let victim = self.active.remove(&victim_key)?;
-        self.by_handle.remove(&victim.checkpoint_handle);
-        Some(victim)
-    }
-
     /// Total number of KV pages currently held by active cached manifest views.
     pub fn total_cached_pages(&self) -> usize {
         self.active.values().map(|e| e.n_pages).sum()
@@ -9130,7 +9114,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_view_cache_evict_lru_idle_respects_active_borrows() {
+    fn a_copy_lies_idle_from_the_last_give_back_to_the_next_borrow() {
         let mut cache = ManifestViewCache::with_capacity(8);
         let b0 = make_ortho_test_brick("b0", 0, 0, false);
         let b1 = make_ortho_test_brick("b1", 64, 1, false);
@@ -9157,26 +9141,16 @@ mod tests {
         );
         assert_eq!(cache.total_cached_pages(), 60);
 
-        // All 3 are actively borrowed -> evict_lru_idle must return None.
-        assert!(cache.evict_lru_idle().is_none());
-
-        // Release v1 and v2 (v0 remains borrowed). Touch v1 via borrow+release so v2 is oldest idle.
+        assert!(cache.idle().is_empty());
         assert!(cache.release("v1").is_none());
         assert!(cache.release("v2").is_none());
+        assert_eq!(cache.idle(), [11, 12].map(CheckpointId::new).into());
         assert!(cache.borrow_hit(&h1, &[b1.clone()]).is_some());
+        assert_eq!(cache.idle(), [CheckpointId::new(12)].into());
+        assert_eq!(cache.remove_active_by_handle("v2").unwrap().n_pages, 30);
+        assert_eq!((cache.idle().len(), cache.total_cached_pages()), (0, 30));
         assert!(cache.release("v1").is_none());
-
-        // Oldest idle must be v2 (30 pages), then v1 (20 pages), leaving borrowed v0 (10 pages).
-        let ev1 = cache.evict_lru_idle().expect("expected idle v2");
-        assert_eq!(ev1.checkpoint_handle, "v2");
-        assert_eq!(cache.total_cached_pages(), 30);
-
-        let ev2 = cache.evict_lru_idle().expect("expected idle v1");
-        assert_eq!(ev2.checkpoint_handle, "v1");
-        assert_eq!(cache.total_cached_pages(), 10);
-
-        // Only borrowed v0 remains -> None.
-        assert!(cache.evict_lru_idle().is_none());
+        assert_eq!(cache.remove_active_by_handle("v1").unwrap().n_pages, 20);
         assert_eq!(cache.len(), 1);
     }
 

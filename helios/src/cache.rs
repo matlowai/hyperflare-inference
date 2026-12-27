@@ -2033,6 +2033,20 @@ impl PrefixCheckpointCache {
             .map(|(id, _)| id)
     }
 
+    /// The text that leaves before a joined copy which was last used at `since`: used before it, and free at once.
+    /// `priority`: the order among such texts, None for one that does not help. It is told whether nothing is lost.
+    pub(crate) fn text_older_than(
+        &self,
+        since: u64,
+        priority: impl Fn(&Checkpoint, bool) -> Option<(bool, u128)>,
+    ) -> Option<CheckpointId> {
+        self.eligible_eviction_candidates(None, true, None, true)
+            .filter(|(node, _, _)| node.accessed < since)
+            .filter_map(|(node, _, costs_nothing)| Some((priority(node, costs_nothing)?, node.retention_rank(), node.id)))
+            .min()
+            .map(|(_, _, id)| id)
+    }
+
     pub(crate) fn evict_checkpoint(&mut self, id: CheckpointId) -> Result<RetiredResources> {
         self.evict_checkpoint_with_freeable_snapshot_pages(id, None)
     }
@@ -2184,10 +2198,15 @@ impl PrefixCheckpointCache {
         self.reclaimable(&[], &HashSet::new())
     }
 
-    /// Like [`Self::reclaimable_unpinned`], and each of `idle` without the one pin of its owner. Another pin of
-    /// it, such as that of a request that still reads it, counts as ever.
-    pub(crate) fn reclaimable_without_owners_of(&self, idle: &HashSet<CheckpointId>) -> Reclaimable {
-        self.reclaimable(&[], idle)
+    /// Like [`Self::reclaimable_unpinned`], or as if `pinned` had one pin more, and each of `idle` without the one pin
+    /// of its owner. Another pin of it, such as that of a request that still reads it, counts as ever.
+    pub(crate) fn reclaimable_without_owners_of(
+        &self,
+        idle: &HashSet<CheckpointId>,
+        pinned: Option<CheckpointId>,
+    ) -> Result<Reclaimable> {
+        let chain = pinned.map_or(Ok(Vec::new()), |id| self.chain(id))?;
+        Ok(self.reclaimable(&chain, idle))
     }
 
     fn reclaimable(&self, chain: &[CheckpointId], idle: &HashSet<CheckpointId>) -> Reclaimable {
