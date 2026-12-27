@@ -1059,6 +1059,9 @@ pub struct KvRegisterKvb3Response {
     pub idx_k_layers: Vec<u16>,
     pub ram_bytes: u64,
     pub read_ms: f64,
+    /// Bricks that had to leave host memory for this one.
+    #[serde(default)]
+    pub displaced: Vec<super::KvDisplacedBrick>,
 }
 
 /// Core fail-closed read-only KVB3 v3.0 import into [`super::BrickRegistry`] Host RAM
@@ -1159,10 +1162,7 @@ pub fn register_kvb3_into_registry(
         }
     }
 
-    // Honor the Host RAM reserve + GDSF Host RAM eviction before admitting payload.
     let ram_bytes = payload.byte_len();
-    super::make_ram_room(registry, ram_gdsf_clock, &request.brick_id, ram_bytes, room)?;
-
     let prev_vram = registry
         .get(&request.brick_id)
         .filter(|b| b.tier == super::BrickTier::Vram)
@@ -1206,6 +1206,13 @@ pub fn register_kvb3_into_registry(
         primer_hash: Some(kvb3.superblock.primer_hash),
         params_hash: Some(kvb3.superblock.params_hash),
     });
+
+    // Honor the Host RAM reserve + GDSF Host RAM eviction before admitting payload. One that cannot be entered displaces nobody.
+    let mut record = registry.checked(record)?;
+    let displaced = super::make_ram_room(registry, ram_gdsf_clock, &request.brick_id, ram_bytes, room, &[])?;
+    if !displaced.is_empty() {
+        eprintln!("[kvlink] kv/register_kvb3 {:?}: {}", request.brick_id, super::displaced_names(&displaced));
+    }
     record.stamp_gdsf_h(*ram_gdsf_clock);
 
     // Stage payload + register metadata atomically (roll back payload on registry error).
@@ -1243,6 +1250,7 @@ pub fn register_kvb3_into_registry(
         idx_k_layers,
         ram_bytes,
         read_ms,
+        displaced,
     };
     Ok((resp, prev_vram))
 }

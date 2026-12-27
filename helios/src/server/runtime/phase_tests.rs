@@ -1676,6 +1676,35 @@ impl<'a> Shelf<'a> {
         self.held_once();
     }
 
+    fn move_away(&mut self, files: &[&str], target: &str) -> Result<kvlink::KvMoved<crate::kvlink::KvOffloadResponse>> {
+        let request = serde_json::json!({ "brick_ids": files, "target": target, "immutable": target == "nvme" });
+        let (request, started) = (serde_json::from_value(request).unwrap(), std::time::Instant::now());
+        let (reply, mut answer) = oneshot::channel();
+        self.commands.send(KvControlCommand::Offload { request, started, reply }).unwrap();
+        self.worker.drain_kv_commands().unwrap();
+        answer.try_recv().unwrap()
+    }
+
+    fn bring_back(&mut self, files: &[&str]) -> kvlink::KvMoved<crate::kvlink::KvReloadResponse> {
+        let request = serde_json::from_value(serde_json::json!({ "brick_ids": files })).unwrap();
+        let (reply, mut answer) = oneshot::channel();
+        self.commands.send(KvControlCommand::Reload { request, started: std::time::Instant::now(), reply }).unwrap();
+        self.worker.drain_kv_commands().unwrap();
+        answer.try_recv().unwrap().unwrap()
+    }
+
+    /// Takes files away, with what lies of them on the disk.
+    fn forget(&mut self, files: &[&str]) {
+        let request = serde_json::from_value(serde_json::json!({ "brick_ids": files, "delete_files": true })).unwrap();
+        self.commands.send(KvControlCommand::Evict { request, reply: oneshot::channel().0 }).unwrap();
+        self.worker.drain_kv_commands().unwrap();
+    }
+
+    /// Where a file lies. None if it is not stored.
+    fn tier(&self, file: &str) -> Option<crate::kvlink::BrickTier> {
+        self.worker.kvlink.bricks.get(file).map(|brick| brick.tier)
+    }
+
     fn let_go(&mut self, view: &str) {
         self.commands.send(KvControlCommand::ReleaseView { checkpoint_handle: view.into() }).unwrap();
         self.worker.drain_kv_commands().unwrap();
@@ -1929,7 +1958,7 @@ fn files_taken_away_together_leave_nothing_behind() {
     let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["chain2"], "target": "ram" })).unwrap();
     shelf.commands.send(KvControlCommand::Offload { request, started: std::time::Instant::now(), reply }).unwrap();
     shelf.worker.drain_kv_commands().unwrap();
-    assert_eq!(answer.try_recv().unwrap().unwrap().offloaded, ["chain2"]);
+    assert_eq!(answer.try_recv().unwrap().unwrap().0.offloaded, ["chain2"]);
     assert_eq!(states.map(|id| dear(&shelf, id)), [Some(true); 4]);
     // One that is being read stays, but not dear.
     shelf.worker.scheduler.pin_checkpoint(states[3]).unwrap();
@@ -1954,7 +1983,7 @@ fn a_file_taken_away_after_it_left_the_card_is_not_kept_dear() {
     let request = serde_json::from_value(serde_json::json!({ "brick_ids": ["chain2"], "target": "ram" })).unwrap();
     shelf.commands.send(KvControlCommand::Offload { request, started: std::time::Instant::now(), reply }).unwrap();
     shelf.worker.drain_kv_commands().unwrap();
-    assert_eq!(answer.try_recv().unwrap().unwrap().offloaded, ["chain2"]);
+    assert_eq!(answer.try_recv().unwrap().unwrap().0.offloaded, ["chain2"]);
     let behind = |shelf: &Shelf<'_>| [1, 3, 4].map(|file| kept_dear(shelf, &format!("chain{file}")));
     assert_eq!(behind(&shelf), [Some(true); 3]);
     shelf.take_away(&["chain2"]);
@@ -23171,7 +23200,7 @@ fn the_room_in_host_memory_waits_for_what_is_being_given_back() {
     let (reply, mut answer) = oneshot::channel();
     shelf.commands.send(KvControlCommand::Offload { request, started: std::time::Instant::now(), reply }).unwrap();
     shelf.worker.drain_kv_commands().unwrap();
-    assert_eq!(answer.try_recv().unwrap().unwrap().offloaded, ["a"]);
+    assert_eq!(answer.try_recv().unwrap().unwrap().0.offloaded, ["a"]);
     assert!(given_back.load(Ordering::Acquire));
 }
 
@@ -23202,6 +23231,320 @@ fn a_reload_takes_the_file_from_where_it_lies() {
     drop(looked);
     shelf.worker.kvlink.freeing.take().unwrap().join().unwrap();
     assert_eq!(file.strong_count(), 0);
+}
+
+/// Files moved to host memory in one request pushed each other out: the answer called them all moved, and the first ones
+/// were gone.
+#[test]
+fn files_moved_together_do_not_push_each_other_out() {
+    use crate::kvlink::{BrickTier, KvDisplacedBrick};
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 60);
+    let mut shelf = Shelf::new(&fixture);
+    for (text, name) in ["old", "a", "b", "c"].into_iter().enumerate() {
+        shelf.store(name, &[], &text_of(text as u32 + 2, 2)).unwrap();
+    }
+    let asks_for = {
+        let brick = shelf.worker.kvlink.bricks.get("a").unwrap();
+        brick.vram_bytes.max(brick.n_pages as u64 * 64)
+    };
+    assert_eq!(shelf.move_away(&["old"], "ram").unwrap().0.displaced, []);
+    let takes = shelf.worker.kvlink.bricks.get("old").unwrap().ram_bytes;
+    // There is room for two of them.
+    shelf.worker.kvlink.ram_for_bricks = Some(2 * takes + asks_for - 1);
+    let (said, error) = shelf.move_away(&["a", "b", "c"], "ram").unwrap();
+    assert!(error.is_none());
+    assert_eq!(said.offloaded, ["a", "b"]);
+    assert_eq!(said.displaced, [KvDisplacedBrick { brick_id: "old".into(), deleted: true }]);
+    assert_eq!(
+        said.results.iter().map(|brick| (brick.status.as_str(), brick.tier)).collect::<Vec<_>>(),
+        [("ok", BrickTier::Ram), ("ok", BrickTier::Ram), ("refused", BrickTier::Vram)]
+    );
+    assert!(said.results[2].reason.as_ref().unwrap().contains("no room"));
+    let (ram, card) = (Some(BrickTier::Ram), Some(BrickTier::Vram));
+    assert_eq!(["old", "a", "b", "c"].map(|file| shelf.tier(file)), [None, ram, ram, card]);
+    // Nothing of it could go: the request ends with the same error as ever, and all are still there.
+    let (said, error) = shelf.move_away(&["a", "b", "c"], "ram").unwrap();
+    assert!(matches!(error, Some(Error::Admission(AdmissionError::InsufficientStorage(_)))), "{error:?}");
+    assert_eq!(said.results.iter().map(|brick| brick.status.as_str()).collect::<Vec<_>>(), ["skipped", "skipped", "refused"]);
+    assert_eq!(["a", "b", "c"].map(|file| shelf.tier(file)), [ram, ram, card]);
+    shelf.held_once();
+}
+
+/// Room was made for a file that then could not go. The request ends with an error, and the caller has to hear all the same
+/// who left for it.
+#[test]
+fn what_had_to_leave_is_named_beside_an_error_too() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 60);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.store("old", &[], &text_of(2, 2)).unwrap();
+    shelf.store("a", &[], &text_of(3, 2)).unwrap();
+    shelf.move_away(&["old"], "ram").unwrap();
+    shelf.worker.kvlink.ram_for_bricks = Some(200); // room for one
+    shelf.worker.kvlink.bricks.set_page_tokens(128); // the registry does not take it, in place of a card that fails
+    let (said, error) = shelf.move_away(&["a"], "ram").unwrap();
+    assert!(error.unwrap().to_string().contains("page_tokens"));
+    assert_eq!(said.displaced, [crate::kvlink::KvDisplacedBrick { brick_id: "old".into(), deleted: true }]);
+    assert_eq!((said.offloaded.len(), said.results[0].status.as_str()), (0, "error"));
+    assert_eq!((shelf.tier("old"), shelf.tier("a")), (None, Some(crate::kvlink::BrickTier::Vram)));
+    shelf.held_once();
+}
+
+/// A file that could not be written, and the daily limit reached in the middle, ended the request there.
+#[test]
+fn one_file_that_cannot_go_to_the_disk_does_not_keep_the_others_away() {
+    use crate::kvlink::{BrickTier, nvme_tbw_24h_cap_bytes, sanitize_brick_filename};
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 60);
+    let mut shelf = Shelf::new(&fixture);
+    shelf.worker.kvlink.nvme_offload_dir = Some(dir.path().to_owned());
+    for (text, name) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+        shelf.store(name, &[], &text_of(text as u32 + 2, 2)).unwrap();
+    }
+    let status = |said: &crate::kvlink::KvOffloadResponse| -> Vec<(String, BrickTier)> {
+        said.results.iter().map(|brick| (brick.status.clone(), brick.tier)).collect()
+    };
+    let (ok, error, refused) =
+        (("ok".into(), BrickTier::Nvme), ("error".into(), BrickTier::Vram), ("refused".into(), BrickTier::Vram));
+    // A folder lies where the second one should go.
+    std::fs::create_dir(dir.path().join(sanitize_brick_filename("b"))).unwrap();
+    let (said, none) = shelf.move_away(&["a", "b", "c"], "nvme").unwrap();
+    assert!(none.is_none());
+    assert_eq!(status(&said), [ok.clone(), error, ok.clone()]);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3, "nothing half written stays");
+    // The limit leaves room for one more: a file asks for its size and 4096 bytes, and takes less.
+    let left = shelf.worker.kvlink.bricks.get("d").unwrap().n_pages as u64 * 64 + 4096;
+    let used = shelf.worker.kvlink.tbw.bytes_24h();
+    shelf.worker.kvlink.tbw.record(nvme_tbw_24h_cap_bytes(None) - used - left);
+    let (said, none) = shelf.move_away(&["d", "e"], "nvme").unwrap();
+    assert!(none.is_none());
+    assert_eq!(status(&said), [ok, refused.clone()]);
+    assert_eq!((shelf.tier("d"), shelf.tier("e")), (Some(BrickTier::Nvme), Some(BrickTier::Vram)));
+    // Only the refused one is left: now the request ends with that error.
+    let (said, over) = shelf.move_away(&["e"], "nvme").unwrap();
+    assert!(matches!(over, Some(Error::Admission(AdmissionError::TooManyRequests(_)))), "{over:?}");
+    assert_eq!(status(&said), [refused]);
+    shelf.held_once();
+}
+
+/// An unknown name ended the request in the middle, and nobody was told that the files before it were on the card.
+#[test]
+fn a_reload_says_of_every_file_where_it_is() {
+    use crate::kvlink::BrickTier;
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 400, 60);
+    let mut shelf = Shelf::new(&fixture);
+    for (text, name) in ["a", "b", "c"].into_iter().enumerate() {
+        shelf.store(name, &[], &text_of(text as u32 + 2, 2)).unwrap();
+    }
+    shelf.move_away(&["a", "b"], "ram").unwrap();
+    let (said, error) = shelf.bring_back(&["a", "nobody", "c", "b"]);
+    let error = error.unwrap();
+    assert!(matches!(error, Error::Admission(AdmissionError::Invalid(_))) && error.to_string().contains("nobody"), "{error}");
+    assert_eq!(said.reloaded, ["a", "b"]);
+    let card = Some(BrickTier::Vram);
+    assert_eq!(
+        said.results.iter().map(|brick| (brick.brick_id.as_str(), brick.status.as_str(), brick.tier)).collect::<Vec<_>>(),
+        [("a", "ok", card), ("nobody", "unknown", None), ("c", "skipped", card), ("b", "ok", card)]
+    );
+    // All of them are there: no error.
+    let (said, error) = shelf.bring_back(&["a", "b", "c"]);
+    assert!(error.is_none() && said.reloaded.is_empty());
+    shelf.held_once();
+}
+
+/// What a client gets over HTTP when a request ends with an error: status and `error` as ever, and beside them where each file
+/// is and what had to leave.
+#[tokio::test]
+async fn the_http_answer_has_the_files_beside_the_error() {
+    let fixture = Fixture::new();
+    let mut fixture_of_the_worker = Fixture::new();
+    Shelf::limits(&mut fixture_of_the_worker, 400, 60);
+    let mut shelf = Shelf::new(&fixture_of_the_worker);
+    let mut state = http_state_for(fixture, mpsc::sync_channel(1).0, None, &[]);
+    let super::super::ServingRuntime::Text { model, .. } = &mut Arc::get_mut(&mut state).unwrap().runtime else { panic!() };
+    Arc::get_mut(model).unwrap().kv_sender = shelf.commands.clone();
+    let ask = async |shelf: &mut Shelf<'_>, path: &str, body: serde_json::Value| {
+        let request = axum::http::Request::post(path).body(axum::body::Body::from(body.to_string())).unwrap();
+        let state = axum::extract::State(state.clone());
+        let answer = async {
+            match path {
+                "/v1/kv/offload" => super::super::http::kv_offload(state, request).await,
+                _ => super::super::http::kv_reload(state, request).await,
+            }
+        };
+        let work = async {
+            loop {
+                shelf.worker.drain_kv_commands().unwrap();
+                tokio::task::yield_now().await;
+            }
+        };
+        let answer = tokio::select! { answer = answer => answer, () = work => unreachable!() };
+        let status = answer.status().as_u16();
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 16).await.unwrap();
+        (status, serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+    };
+    for (text, name) in ["old", "a", "b"].into_iter().enumerate() {
+        shelf.store(name, &[], &text_of(text as u32 + 2, 2)).unwrap();
+    }
+    shelf.move_away(&["a", "old"], "ram").unwrap();
+    let (status, said) = ask(&mut shelf, "/v1/kv/reload", serde_json::json!({ "brick_ids": ["a", "nobody"] })).await;
+    assert_eq!((status, &said["error"]["code"]), (400, &"invalid_request".into()), "{said}");
+    assert!(said["error"]["message"].as_str().unwrap().contains("nobody"));
+    assert_eq!((&said["reloaded"], &said["results"][0]["status"]), (&serde_json::json!(["a"]), &"ok".into()));
+    assert_eq!((&said["results"][1]["status"], &said["results"][1]["tier"]), (&"unknown".into(), &serde_json::Value::Null));
+    // Room is made for a file that the registry then does not take.
+    shelf.worker.kvlink.ram_for_bricks = Some(200);
+    shelf.worker.kvlink.bricks.set_page_tokens(128);
+    let away = serde_json::json!({ "brick_ids": ["b"], "target": "ram" });
+    let (status, said) = ask(&mut shelf, "/v1/kv/offload", away).await;
+    assert_eq!((status, &said["error"]["code"]), (500, &"server_error".into()), "{said}");
+    assert_eq!(said["displaced"], serde_json::json!([{ "brick_id": "old", "deleted": true }]));
+    assert_eq!((&said["results"][0]["status"], &said["results"][0]["tier"]), (&"error".into(), &"vram".into()));
+    // A good answer has no `error`.
+    let (status, said) = ask(&mut shelf, "/v1/kv/reload", serde_json::json!({ "brick_ids": ["a", "b"] })).await;
+    assert_eq!((status, said.get("error")), (200, None));
+}
+
+/// On a full card every file of a request was read from the disk, and refused after it. All answers stood still meanwhile.
+#[test]
+fn a_file_on_the_disk_is_read_only_if_the_card_has_room_for_it() {
+    use crate::kvlink::BrickTier;
+    // Short are: pages, or only places for a state.
+    for (pages, states) in [(60, 9), (400, 3)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, pages, states);
+        let mut shelf = Shelf::new(&fixture);
+        shelf.worker.kvlink.nvme_offload_dir = Some(dir.path().to_owned());
+        shelf.store("whole", &[], &text_of(2, 2)).unwrap();
+        shelf.store("broken", &[], &text_of(3, 2)).unwrap();
+        assert_eq!(shelf.move_away(&["whole", "broken"], "nvme").unwrap().0.offloaded.len(), 2);
+        // One without its state needs no place for one.
+        shelf.store("bare", &[], &text_of(4, 2)).unwrap();
+        let bare = serde_json::json!({ "brick_ids": ["bare"], "target": "nvme", "immutable": true, "strip_state": true });
+        let (request, started, reply) = (serde_json::from_value(bare).unwrap(), std::time::Instant::now(), oneshot::channel().0);
+        shelf.commands.send(KvControlCommand::Offload { request, started, reply }).unwrap();
+        for file in 0.. {
+            let mut stored = shelf.begin_to_store(&format!("card{file}"), &[], &text_of(10 + file, 2));
+            while shelf.step() {}
+            if !matches!(stored.try_recv(), Ok(Ok(_))) {
+                break;
+            }
+        }
+        assert_eq!(shelf.worker.room_pages() >= 2 + STATE_PAGES as usize, states == 3, "{} pages", shelf.worker.room_pages());
+        let file = shelf.worker.kvlink.bricks.get("broken").unwrap().nvme_path.clone().unwrap();
+        std::fs::write(&file, b"no stored file").unwrap();
+        // Whoever reads the broken one says that it is broken.
+        let (said, error) = shelf.bring_back(&["whole", "broken"]);
+        assert!(matches!(error, Some(Error::Admission(AdmissionError::Capacity(_)))), "{error:?}");
+        for brick in &said.results {
+            let why = brick.reason.as_ref().unwrap();
+            assert_eq!((brick.status.as_str(), brick.tier), ("refused", Some(BrickTier::Nvme)), "{why}");
+            assert!(why.contains(if states == 3 { "no place for a state" } else { "KV pages" }), "{why}");
+        }
+        if states == 3 {
+            assert_eq!(shelf.bring_back(&["bare"]).0.reloaded, ["bare"]);
+            shelf.take_away(&["bare"]);
+        }
+        // With room again one comes back, and the other is found to be broken.
+        shelf.take_away(&["card0", "card1"]);
+        let (said, _) = shelf.bring_back(&["whole", "broken"]);
+        let status = |file: usize| (said.results[file].status.as_str(), said.results[file].tier);
+        assert_eq!((status(0), status(1)), (("ok", Some(BrickTier::Vram)), ("error", Some(BrickTier::Nvme))));
+        shelf.held_once();
+    }
+}
+
+/// Files are stored, moved, brought back and forgotten in any order, with little room everywhere. After each step the answer is
+/// held against what is true.
+#[test]
+fn every_answer_says_what_is_true_afterwards() {
+    use crate::kvlink::{BrickTier, nvme_tbw_24h_cap_bytes};
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 1..=40u64 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut dice = move |sides: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as usize % sides
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::new();
+        let (pages, states) = if seed % 2 == 0 { (130, 14) } else { (56, 6) };
+        Shelf::limits(&mut fixture, pages, states);
+        let mut shelf = Shelf::new(&fixture);
+        shelf.worker.kvlink.nvme_offload_dir = Some(dir.path().to_owned());
+        let names: Vec<String> = (0..12).map(|n| format!("file{n}")).collect();
+        for step in 0..100 {
+            let some: Vec<&str> =
+                (0..1 + dice(6)).map(|_| if dice(25) == 0 { "nobody" } else { names[dice(12)].as_str() }).collect();
+            let before: Vec<_> = names.iter().map(|file| shelf.tier(file)).collect();
+            let mut left = Vec::new();
+            let what = dice(9);
+            match what {
+                0..=2 => {
+                    let name = &names[dice(12)];
+                    let _answer = shelf.begin_to_store(name, &[], &text_of(dice(60) as u32, 1 + dice(4)));
+                    while shelf.step() {}
+                    left.push(name.clone());
+                }
+                3..=5 => {
+                    shelf.worker.kvlink.ram_for_bricks = Some(dice(1500) as u64);
+                    // The daily limit is far away, or leaves room for a few files.
+                    let written = if dice(3) == 0 { nvme_tbw_24h_cap_bytes(None) - 5000 } else { 0 };
+                    shelf.worker.kvlink.tbw = Default::default();
+                    shelf.worker.kvlink.tbw.record(written);
+                    let (said, error) = shelf.move_away(&some, ["ram", "ram", "nvme"][dice(3)]).unwrap();
+                    assert_eq!(said.results.iter().map(|brick| brick.brick_id.as_str()).collect::<Vec<_>>(), some);
+                    for brick in &said.results {
+                        seen.insert(format!("away {} {}", brick.status, brick.tier.as_str()));
+                        let is = shelf.tier(&brick.brick_id);
+                        assert_eq!(is.unwrap_or(BrickTier::Vram), brick.tier, "seed {seed}, step {step}");
+                        assert_eq!(is.is_none(), brick.status == "error", "seed {seed}, step {step}");
+                    }
+                    let refused = said.results.iter().any(|brick| brick.status == "refused");
+                    assert_eq!(error.is_some(), refused && said.offloaded.is_empty());
+                    for brick in said.displaced {
+                        seen.insert(format!("displaced, deleted: {}", brick.deleted));
+                        assert!(!some.contains(&brick.brick_id.as_str()));
+                        assert_eq!(shelf.tier(&brick.brick_id), (!brick.deleted).then_some(BrickTier::Nvme));
+                        left.push(brick.brick_id);
+                    }
+                }
+                6..=7 => {
+                    let (said, error) = shelf.bring_back(&some);
+                    assert_eq!(said.results.iter().map(|brick| brick.brick_id.as_str()).collect::<Vec<_>>(), some);
+                    for brick in &said.results {
+                        seen.insert(format!("back {}", brick.status));
+                        assert_eq!(shelf.tier(&brick.brick_id), brick.tier, "seed {seed}, step {step}");
+                        assert_eq!(brick.tier == Some(BrickTier::Vram), ["ok", "skipped"].contains(&brick.status.as_str()));
+                    }
+                    assert_eq!(error.is_some(), said.results.iter().any(|brick| brick.tier != Some(BrickTier::Vram)));
+                }
+                _ => shelf.forget(&some),
+            }
+            for (file, was) in names.iter().zip(before) {
+                let named = some.contains(&file.as_str()) || left.contains(file);
+                assert!(named || shelf.tier(file) == was, "seed {seed}, step {step}: {file} went without a word");
+            }
+            for brick in shelf.worker.kvlink.bricks.iter() {
+                let in_memory = shelf.worker.kvlink.bricks.get_ram_payload(&brick.brick_id).map(|file| file.byte_len());
+                assert_eq!(in_memory, (brick.tier == BrickTier::Ram).then_some(brick.ram_bytes), "seed {seed}, step {step}");
+                assert!(brick.tier != BrickTier::Nvme || brick.nvme_path.as_ref().unwrap().exists());
+            }
+            shelf.held_once();
+        }
+        shelf.forget(&as_strs(&names));
+    }
+    let all = [
+        "away error vram", "away ok nvme", "away ok ram", "away refused vram", "away skipped nvme", "away skipped ram",
+        "back ok", "back refused", "back skipped", "back unknown", "displaced, deleted: false", "displaced, deleted: true",
+    ];
+    assert_eq!(seen.iter().map(String::as_str).collect::<Vec<_>>(), all, "every case came up");
 }
 
 /// The caller goes at any moment, and a file in front is taken away, stored anew or put into the computer's memory.

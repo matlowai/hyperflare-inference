@@ -152,12 +152,12 @@ pub(super) enum KvControlCommand {
     Offload {
         request: crate::kvlink::KvOffloadRequest,
         started: std::time::Instant,
-        reply: oneshot::Sender<Result<crate::kvlink::KvOffloadResponse>>,
+        reply: oneshot::Sender<Result<KvMoved<crate::kvlink::KvOffloadResponse>>>,
     },
     Reload {
         request: crate::kvlink::KvReloadRequest,
         started: std::time::Instant,
-        reply: oneshot::Sender<Result<crate::kvlink::KvReloadResponse>>,
+        reply: oneshot::Sender<Result<KvMoved<crate::kvlink::KvReloadResponse>>>,
     },
     RegisterKvb3 {
         request: crate::kvlink::KvRegisterKvb3Request,
@@ -180,6 +180,10 @@ pub(super) enum KvControlCommand {
     },
 }
 
+/// What became of the bricks of a request, and the error with which it ends all the same: the first one, if a brick could not
+/// be brought back or none could be moved away.
+pub(in crate::server) type KvMoved<T> = (T, Option<Error>);
+
 /// Consolidated KVLink runtime state held behind a single field on `Worker<'a>`.
 #[derive(Default)]
 pub(super) struct KvLinkWorkerState {
@@ -198,6 +202,9 @@ pub(super) struct KvLinkWorkerState {
     pub ram_gdsf_clock: f64,
     /// Gives back the memory of files that are on the card again, see [`Worker::free_beside`].
     pub freeing: Option<std::thread::JoinHandle<()>>,
+    /// A test says how much host memory the bricks may take in all.
+    #[cfg(test)]
+    pub ram_for_bricks: Option<u64>,
     /// Refcounted ephemeral inline-mounted view checkpoints (auto-culled at `refcount == 0`).
     pub ephemeral_views: crate::kvlink::EphemeralViewTracker,
     /// Level-1 canonical view dedup cache: concurrent agents mounting identical brick lists
@@ -756,7 +763,7 @@ impl ModelRuntime {
     pub async fn kv_offload(
         &self,
         request: crate::kvlink::KvOffloadRequest,
-    ) -> Result<crate::kvlink::KvOffloadResponse> {
+    ) -> Result<KvMoved<crate::kvlink::KvOffloadResponse>> {
         let started = std::time::Instant::now();
         if request.brick_ids.is_empty() {
             return Err(Error::admission(
@@ -797,7 +804,7 @@ impl ModelRuntime {
     pub async fn kv_reload(
         &self,
         request: crate::kvlink::KvReloadRequest,
-    ) -> Result<crate::kvlink::KvReloadResponse> {
+    ) -> Result<KvMoved<crate::kvlink::KvReloadResponse>> {
         let started = std::time::Instant::now();
         if request.brick_ids.is_empty() {
             return Err(Error::admission(
@@ -2477,6 +2484,12 @@ impl<'a> Worker<'a> {
         if let Some(freeing) = self.kvlink.freeing.take() {
             let _ = freeing.join();
         }
+        #[cfg(test)]
+        if let Some(all) = self.kvlink.ram_for_bricks {
+            let used: u64 = self.kvlink.bricks.iter().map(|brick| brick.ram_bytes).sum();
+            let available = all.saturating_sub(used);
+            return Ok(crate::kvlink::RamOffloadRoom { available, reserve: 0, process_room: u64::MAX, process_limit: u64::MAX });
+        }
         crate::kvlink::RamOffloadRoom::read()
     }
 
@@ -2484,7 +2497,7 @@ impl<'a> Worker<'a> {
         &mut self,
         request: crate::kvlink::KvOffloadRequest,
         started: std::time::Instant,
-    ) -> Result<crate::kvlink::KvOffloadResponse> {
+    ) -> Result<KvMoved<crate::kvlink::KvOffloadResponse>> {
         let target = crate::kvlink::BrickTier::parse_offload_target(&request.target)?;
         let nvme_dir = if target == crate::kvlink::BrickTier::Nvme {
             let configured_dir = self.kvlink.nvme_offload_dir.clone().ok_or_else(|| {
@@ -2506,7 +2519,20 @@ impl<'a> Worker<'a> {
         };
 
         let mut offloaded = Vec::new();
+        let mut displaced = Vec::new();
+        let (mut first_error, mut kept) = (None, 0);
         let mut results = Vec::with_capacity(request.brick_ids.len());
+        // What cannot be moved stays on the card, and the others go. The caller hears of each.
+        let mut stays = |results: &mut Vec<_>, brick_id: &String, err: Error| {
+            results.push(crate::kvlink::KvOffloadBrickResult {
+                brick_id: brick_id.clone(),
+                status: crate::kvlink::move_failure_status(&err),
+                tier: crate::kvlink::BrickTier::Vram,
+                reason: Some(err.to_string()),
+            });
+            first_error.get_or_insert(err);
+            kept += 1;
+        };
         let mut reclaimed_vram_bytes = 0u64;
         let mut reclaimed_pages = 0usize;
 
@@ -2552,14 +2578,23 @@ impl<'a> Worker<'a> {
 
             if target == crate::kvlink::BrickTier::Ram {
                 // As `MemAvailable`, but not more than the cgroup limits of this process leave.
-                let room = self.ram_offload_room()?;
-                crate::kvlink::make_ram_room(
-                    &mut self.kvlink.bricks,
-                    &mut self.kvlink.ram_gdsf_clock,
-                    brick_id,
-                    est_bytes,
-                    &room,
-                )?;
+                let room = self.ram_offload_room().and_then(|room| {
+                    crate::kvlink::make_ram_room(
+                        &mut self.kvlink.bricks,
+                        &mut self.kvlink.ram_gdsf_clock,
+                        brick_id,
+                        est_bytes,
+                        &room,
+                        &request.brick_ids,
+                    )
+                });
+                match room {
+                    Ok(left) => displaced.extend(left),
+                    Err(err) => {
+                        stays(&mut results, brick_id, err);
+                        continue;
+                    }
+                }
             } else {
                 let selene_daily = self
                     .store
@@ -2571,23 +2606,33 @@ impl<'a> Worker<'a> {
                         .as_ref()
                         .and_then(|s| s.stats().daily_write_budget_bytes),
                 );
-                self.kvlink.tbw.check_budget(
+                if let Err(err) = self.kvlink.tbw.check_budget(
                     selene_daily,
                     est_bytes.saturating_add(4096),
                     cap,
-                )?;
+                ) {
+                    stays(&mut results, brick_id, err);
+                    continue;
+                }
             }
 
             let payload = if let (Some(geometry), Some(composer)) =
                 (&self.kvlink.geometry, &mut self.kvlink.composer)
             {
-                unsafe {
+                let fetched = unsafe {
                     composer.offload_brick_gpu(
                         geometry,
                         &snapshot.page_ids,
                         snapshot.state.slot(),
                         strip_state,
-                    )?
+                    )
+                };
+                match fetched {
+                    Ok(payload) => payload,
+                    Err(err) => {
+                        stays(&mut results, brick_id, err);
+                        continue;
+                    }
                 }
             } else {
                 crate::kvlink::OffloadedBrickPayload {
@@ -2624,7 +2669,13 @@ impl<'a> Worker<'a> {
             } else {
                 let dir = nvme_dir.as_ref().unwrap();
                 let (path, bytes_written) =
-                    crate::kvlink::write_kvb2_offload_atomic(dir, &updated, &payload)?;
+                    match crate::kvlink::write_kvb2_offload_atomic(dir, &updated, &payload) {
+                        Ok(written) => written,
+                        Err(err) => {
+                            stays(&mut results, brick_id, err);
+                            continue;
+                        }
+                    };
                 self.kvlink.tbw.record(bytes_written);
                 updated.ram_bytes = 0;
                 updated.disk_bytes = bytes_written;
@@ -2642,7 +2693,8 @@ impl<'a> Worker<'a> {
                 } else if let Some(path) = new_nvme_path {
                     let _ = std::fs::remove_file(path);
                 }
-                return Err(err);
+                stays(&mut results, brick_id, err);
+                continue;
             }
             self.invalidate_manifest_views_for_bricks(std::slice::from_ref(brick_id));
 
@@ -2667,8 +2719,19 @@ impl<'a> Worker<'a> {
             });
         }
 
+        if first_error.is_some() || !displaced.is_empty() {
+            let why = first_error.as_ref().map(|err| format!(" ({err})")).unwrap_or_default();
+            eprintln!(
+                "[kvlink] kv/offload to {}: {} bricks moved, {kept} could not and stay on the card{why}; {}",
+                target.as_str(),
+                offloaded.len(),
+                crate::kvlink::displaced_names(&displaced),
+            );
+        }
+        // If one of them could go, the request is no error.
+        let error = first_error.filter(|_| offloaded.is_empty());
         let (tbw_24h_bytes, tbw_24h_cap_bytes) = self.tbw_snapshot();
-        Ok(crate::kvlink::KvOffloadResponse {
+        let response = crate::kvlink::KvOffloadResponse {
             offloaded,
             target: target.as_str().to_owned(),
             reclaimed_vram_bytes,
@@ -2677,153 +2740,199 @@ impl<'a> Worker<'a> {
             results,
             tbw_24h_bytes,
             tbw_24h_cap_bytes,
-        })
+            displaced,
+        };
+        Ok((response, error))
     }
 
     fn handle_kv_reload(
         &mut self,
         request: crate::kvlink::KvReloadRequest,
         started: std::time::Instant,
-    ) -> Result<crate::kvlink::KvReloadResponse> {
+    ) -> Result<KvMoved<crate::kvlink::KvReloadResponse>> {
         let mut reloaded = Vec::new();
         let mut restored_vram_bytes = 0u64;
         let mut restored_pages = 0usize;
+        let mut results = Vec::with_capacity(request.brick_ids.len());
+        let mut first_error = None;
 
+        // One that cannot come back does not keep the others away, and the caller hears of each.
         for brick_id in &request.brick_ids {
-            let Some(snapshot) = self.kvlink.bricks.get(brick_id).cloned() else {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    format!("unknown brick_id {brick_id:?}"),
-                ));
+            let known = self.kvlink.bricks.get(brick_id).is_some();
+            let (status, reason) = match self.reload_brick(brick_id) {
+                Ok(Some((bytes, pages))) => {
+                    restored_vram_bytes = restored_vram_bytes.saturating_add(bytes);
+                    restored_pages = restored_pages.saturating_add(pages);
+                    reloaded.push(brick_id.clone());
+                    ("ok".to_owned(), None)
+                }
+                Ok(None) => ("skipped".to_owned(), Some("already on the card".to_owned())),
+                Err(err) => {
+                    let status =
+                        if known { crate::kvlink::move_failure_status(&err) } else { "unknown".to_owned() };
+                    let reason = err.to_string();
+                    first_error.get_or_insert(err);
+                    (status, Some(reason))
+                }
             };
-            if snapshot.tier == crate::kvlink::BrickTier::Vram {
-                let gdsf_clock = self.kvlink.ram_gdsf_clock;
-                if let Some(rec) = self.kvlink.bricks.get_mut(brick_id) {
-                    rec.freq = rec.freq.saturating_add(1);
-                    rec.last_used_ms = crate::kvlink::unix_now_ms();
-                    rec.stamp_gdsf_h(gdsf_clock);
-                }
-                continue;
-            }
-
-            let payload = match snapshot.tier {
-                crate::kvlink::BrickTier::Ram => self
-                    .kvlink
-                    .bricks
-                    .get_ram_payload(brick_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        Error::execution(
-                            ExecutionError::State,
-                            format!("missing RAM payload for offloaded brick {brick_id:?}"),
-                        )
-                    })?,
-                crate::kvlink::BrickTier::Nvme => {
-                    Arc::new(crate::kvlink::load_offloaded_brick_from_disk(&snapshot)?)
-                }
-                crate::kvlink::BrickTier::Vram => unreachable!(),
-            };
-
-            let needed_snaps = usize::from(!payload.state_stripped);
-            let (dst_pages, dst_snaps) =
-                self.allocate_kvlink_storage_with_view_eviction(snapshot.n_pages, needed_snaps)?;
-            let dst_snap = dst_snaps.first().copied();
-            let dst_slot = dst_snap
-                .map(|snap| self.scheduler.snapshot_slot(snap))
-                .unwrap_or(flare_selene::StateSlotId(0));
-            let reload_slot = dst_snap.map(|_| dst_slot);
-            if let (Some(geometry), Some(composer)) =
-                (&self.kvlink.geometry, &mut self.kvlink.composer)
-            {
-                if let Err(err) = unsafe {
-                    composer.reload_brick_gpu(geometry, &payload, &dst_pages, reload_slot)
-                } {
-                    self.scheduler
-                        .release_kvlink_storage(dst_pages, dst_snaps);
-                    return Err(err);
-                }
-            }
-
-            let consumed_tokens = snapshot.n_tokens;
-            let (cp_id, cp_handle) = if let Some(snap) = dst_snap {
-                let (id, handle) = match self.scheduler.publish_synthetic_checkpoint(
-                    None,
-                    &dst_pages,
-                    crate::cache::StateSnapshot {
-                        id: snap,
-                        consumed_tokens,
-                    },
-                    snapshot.core_parameters_digest,
-                ) {
-                    Ok(published) => published,
-                    Err(err) => {
-                        self.scheduler
-                            .release_kvlink_storage(dst_pages, vec![snap]);
-                        return Err(err);
-                    }
-                };
-                if let Err(err) = self.scheduler.pin_checkpoint(id) {
-                    let _ = self.scheduler.try_reclaim_unpinned_checkpoint(id);
-                    return Err(err);
-                }
-                (Some(id), Some(handle))
-            } else {
-                // `BrickState::Stripped`: 0 STATE_ROWS snapshot slots reserved (~62 MiB saved);
-                // `dst_pages` are owned directly by `BrickRecord` and released symmetrically on
-                // evict/offload/overwrite.
-                (None, None)
-            };
-
-            let vram_bytes = if let Some(geometry) = &self.kvlink.geometry {
-                let (pb, rb) = crate::kvlink::brick_geometry_bytes(geometry, snapshot.n_pages);
-                if payload.state_stripped {
-                    pb
-                } else {
-                    pb.saturating_add(rb)
-                }
-            } else {
-                payload.byte_len()
-            };
-
-            let mut updated = snapshot.clone();
-            updated.tier = crate::kvlink::BrickTier::Vram;
-            updated.page_ids = dst_pages.clone();
-            updated.state_slot_id = dst_slot;
-            updated.state = if payload.state_stripped {
-                crate::kvlink::BrickState::Stripped
-            } else {
-                crate::kvlink::BrickState::Present(dst_slot)
-            };
-            updated.checkpoint_id = cp_id;
-            updated.checkpoint_handle = cp_handle;
-            updated.vram_bytes = vram_bytes;
-            updated.ram_bytes = 0;
-            updated.freq = updated.freq.saturating_add(1);
-            updated.last_used_ms = crate::kvlink::unix_now_ms();
-            updated.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
-            if let Err(err) = self.kvlink.bricks.register(updated) {
-                if let Some(id) = cp_id {
-                    let _ = self.scheduler.unpin_checkpoint(id);
-                    let _ = self.scheduler.try_reclaim_unpinned_checkpoint(id);
-                } else {
-                    self.scheduler
-                        .release_kvlink_storage(dst_pages, Vec::new());
-                }
-                return Err(err);
-            }
-
-            restored_vram_bytes = restored_vram_bytes.saturating_add(vram_bytes);
-            restored_pages = restored_pages.saturating_add(snapshot.n_pages);
-            reloaded.push(brick_id.clone());
-            self.free_beside(payload);
+            results.push(crate::kvlink::KvReloadBrickResult {
+                brick_id: brick_id.clone(),
+                status,
+                tier: self.kvlink.bricks.get(brick_id).map(|brick| brick.tier),
+                reason,
+            });
+        }
+        if let Some(err) = &first_error {
+            eprintln!(
+                "[kvlink] kv/reload: {} of {} bricks are not on the card ({err})",
+                results.iter().filter(|brick| brick.tier != Some(crate::kvlink::BrickTier::Vram)).count(),
+                results.len(),
+            );
         }
 
-        Ok(crate::kvlink::KvReloadResponse {
+        let response = crate::kvlink::KvReloadResponse {
             reloaded,
             restored_vram_bytes,
             restored_pages,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        })
+            results,
+        };
+        Ok((response, first_error))
+    }
+
+    /// Brings a brick back from host memory or from the disk. Returns its bytes and pages, None if it was on the card. If it
+    /// cannot, the brick stays where it lies.
+    fn reload_brick(&mut self, brick_id: &String) -> Result<Option<(u64, usize)>> {
+        let Some(snapshot) = self.kvlink.bricks.get(brick_id).cloned() else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("unknown brick_id {brick_id:?}"),
+            ));
+        };
+        if snapshot.tier == crate::kvlink::BrickTier::Vram {
+            let gdsf_clock = self.kvlink.ram_gdsf_clock;
+            if let Some(rec) = self.kvlink.bricks.get_mut(brick_id) {
+                rec.freq = rec.freq.saturating_add(1);
+                rec.last_used_ms = crate::kvlink::unix_now_ms();
+                rec.stamp_gdsf_h(gdsf_clock);
+            }
+            return Ok(None);
+        }
+
+        if snapshot.tier == crate::kvlink::BrickTier::Nvme {
+            // Reading takes long, and nobody is answered meanwhile. So the card is asked for the room before it.
+            let states = usize::from(!snapshot.state_stripped());
+            let (pages, places) = self.allocate_kvlink_storage_with_view_eviction(snapshot.n_pages, states)?;
+            self.scheduler.release_kvlink_storage(pages, places);
+        }
+        let payload = match snapshot.tier {
+            crate::kvlink::BrickTier::Ram => self
+                .kvlink
+                .bricks
+                .get_ram_payload(brick_id)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::State,
+                        format!("missing RAM payload for offloaded brick {brick_id:?}"),
+                    )
+                })?,
+            crate::kvlink::BrickTier::Nvme => {
+                Arc::new(crate::kvlink::load_offloaded_brick_from_disk(&snapshot)?)
+            }
+            crate::kvlink::BrickTier::Vram => unreachable!(),
+        };
+
+        let needed_snaps = usize::from(!payload.state_stripped);
+        let (dst_pages, dst_snaps) =
+            self.allocate_kvlink_storage_with_view_eviction(snapshot.n_pages, needed_snaps)?;
+        let dst_snap = dst_snaps.first().copied();
+        let dst_slot = dst_snap
+            .map(|snap| self.scheduler.snapshot_slot(snap))
+            .unwrap_or(flare_selene::StateSlotId(0));
+        let reload_slot = dst_snap.map(|_| dst_slot);
+        if let (Some(geometry), Some(composer)) =
+            (&self.kvlink.geometry, &mut self.kvlink.composer)
+        {
+            if let Err(err) = unsafe {
+                composer.reload_brick_gpu(geometry, &payload, &dst_pages, reload_slot)
+            } {
+                self.scheduler
+                    .release_kvlink_storage(dst_pages, dst_snaps);
+                return Err(err);
+            }
+        }
+
+        let consumed_tokens = snapshot.n_tokens;
+        let (cp_id, cp_handle) = if let Some(snap) = dst_snap {
+            let (id, handle) = match self.scheduler.publish_synthetic_checkpoint(
+                None,
+                &dst_pages,
+                crate::cache::StateSnapshot {
+                    id: snap,
+                    consumed_tokens,
+                },
+                snapshot.core_parameters_digest,
+            ) {
+                Ok(published) => published,
+                Err(err) => {
+                    self.scheduler
+                        .release_kvlink_storage(dst_pages, vec![snap]);
+                    return Err(err);
+                }
+            };
+            if let Err(err) = self.scheduler.pin_checkpoint(id) {
+                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(id);
+                return Err(err);
+            }
+            (Some(id), Some(handle))
+        } else {
+            // `BrickState::Stripped`: 0 STATE_ROWS snapshot slots reserved (~62 MiB saved);
+            // `dst_pages` are owned directly by `BrickRecord` and released symmetrically on
+            // evict/offload/overwrite.
+            (None, None)
+        };
+
+        let vram_bytes = if let Some(geometry) = &self.kvlink.geometry {
+            let (pb, rb) = crate::kvlink::brick_geometry_bytes(geometry, snapshot.n_pages);
+            if payload.state_stripped {
+                pb
+            } else {
+                pb.saturating_add(rb)
+            }
+        } else {
+            payload.byte_len()
+        };
+
+        let mut updated = snapshot.clone();
+        updated.tier = crate::kvlink::BrickTier::Vram;
+        updated.page_ids = dst_pages.clone();
+        updated.state_slot_id = dst_slot;
+        updated.state = if payload.state_stripped {
+            crate::kvlink::BrickState::Stripped
+        } else {
+            crate::kvlink::BrickState::Present(dst_slot)
+        };
+        updated.checkpoint_id = cp_id;
+        updated.checkpoint_handle = cp_handle;
+        updated.vram_bytes = vram_bytes;
+        updated.ram_bytes = 0;
+        updated.freq = updated.freq.saturating_add(1);
+        updated.last_used_ms = crate::kvlink::unix_now_ms();
+        updated.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
+        if let Err(err) = self.kvlink.bricks.register(updated) {
+            if let Some(id) = cp_id {
+                let _ = self.scheduler.unpin_checkpoint(id);
+                let _ = self.scheduler.try_reclaim_unpinned_checkpoint(id);
+            } else {
+                self.scheduler
+                    .release_kvlink_storage(dst_pages, Vec::new());
+            }
+            return Err(err);
+        }
+
+        self.free_beside(payload);
+        Ok(Some((vram_bytes, snapshot.n_pages)))
     }
 
     fn handle_kv_register_kvb3(

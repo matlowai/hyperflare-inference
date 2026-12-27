@@ -3237,22 +3237,43 @@ pub fn read_ram_offload_room_bytes() -> Result<u64> {
     Ok(RamOffloadRoom::read()?.bytes())
 }
 
+/// Another brick whose copy in host memory was given up, so that a new one fits.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct KvDisplacedBrick {
+    pub brick_id: String,
+    /// True: it is gone and has to be stored again. False: it still lies on the disk and can be reloaded.
+    pub deleted: bool,
+}
+
+/// For the log: what left host memory. At most 20 names, a request can move hundreds.
+pub(crate) fn displaced_names(displaced: &[KvDisplacedBrick]) -> String {
+    let names = |deleted: bool| {
+        let all: Vec<&str> =
+            displaced.iter().filter(|brick| brick.deleted == deleted).map(|brick| brick.brick_id.as_str()).collect();
+        let more = if all.len() > 20 { format!(" and {} more", all.len() - 20) } else { String::new() };
+        format!("{} [{}{more}]", all.len(), all[..all.len().min(20)].join(", "))
+    };
+    format!("other bricks left host memory for it: deleted {}, only on the disk now {}", names(true), names(false))
+}
+
 /// Makes sure that `bytes` more of host memory may be taken for `brick_id`. If they do not fit, the
-/// moved-out bricks that are needed least go first, but only if that is enough.
+/// moved-out bricks that are needed least go first, but only if that is enough. Those in `wanted`,
+/// which the same request has named, stay. Returns the ones that went.
 pub fn make_ram_room(
     registry: &mut BrickRegistry,
     ram_gdsf_clock: &mut f64,
     brick_id: &str,
     bytes: u64,
     room: &RamOffloadRoom,
-) -> Result<()> {
+    wanted: &[String],
+) -> Result<Vec<KvDisplacedBrick>> {
     let missing = room.missing_bytes(bytes);
     if missing == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let others: Vec<&BrickRecord> = registry
         .iter()
-        .filter(|brick| brick.tier == BrickTier::Ram && brick.brick_id != brick_id)
+        .filter(|brick| brick.tier == BrickTier::Ram && brick.brick_id != brick_id && !wanted.contains(&brick.brick_id))
         .collect();
     let (victims, next_clock) = select_gdsf_victims(&others, *ram_gdsf_clock, missing);
     let freed: u64 = victims
@@ -3264,18 +3285,21 @@ pub fn make_ram_room(
         return Err(room.refusal(bytes));
     }
     *ram_gdsf_clock = next_clock;
+    let mut displaced = Vec::with_capacity(victims.len());
     for victim in victims {
         registry.take_ram_payload(&victim);
         if let Some(brick) = registry.get_mut(&victim) {
-            if brick.nvme_path.is_some() {
+            let deleted = brick.nvme_path.is_none();
+            if deleted {
+                registry.remove(&victim);
+            } else {
                 brick.tier = BrickTier::Nvme;
                 brick.ram_bytes = 0;
-            } else {
-                registry.remove(&victim);
             }
+            displaced.push(KvDisplacedBrick { brick_id: victim, deleted });
         }
     }
-    Ok(())
+    Ok(displaced)
 }
 
 /// Validates the form of an NVMe offload directory: an absolute path without `..` that names a folder,
@@ -3854,7 +3878,8 @@ impl BrickRegistry {
         self.page_tokens.max(1)
     }
 
-    pub fn register(&mut self, mut record: BrickRecord) -> Result<()> {
+    /// The record as [`Self::register`] would enter it, or why it would not.
+    fn checked(&self, mut record: BrickRecord) -> Result<BrickRecord> {
         if record.brick_id.trim().is_empty() {
             return Err("brick_id must be nonempty".into());
         }
@@ -3895,6 +3920,11 @@ impl BrickRegistry {
         if record.core_parameters_digest != expected_digest {
             return Err("brick core_parameters_digest does not match core_parameters".into());
         }
+        Ok(record)
+    }
+
+    pub fn register(&mut self, record: BrickRecord) -> Result<()> {
+        let mut record = self.checked(record)?;
         if record.tier == BrickTier::Vram {
             self.ram_payloads.remove(&record.brick_id);
         }
@@ -7803,9 +7833,14 @@ pub struct KvOffloadResponse {
     pub reclaimed_vram_bytes: u64,
     pub reclaimed_pages: usize,
     pub elapsed_ms: f64,
+    /// One entry for each brick of the request: `ok` (moved), `skipped` (was not on the card), `refused` (no room, or the
+    /// daily limit of the disk) or `error`. One that was refused is still on the card.
     pub results: Vec<KvOffloadBrickResult>,
     pub tbw_24h_bytes: u64,
     pub tbw_24h_cap_bytes: u64,
+    /// Bricks that the request did not name and that had to leave host memory for it.
+    #[serde(default)]
+    pub displaced: Vec<KvDisplacedBrick>,
 }
 
 /// Request payload for `POST /v1/kv/reload`.
@@ -7823,6 +7858,30 @@ pub struct KvReloadResponse {
     pub restored_vram_bytes: u64,
     pub restored_pages: usize,
     pub elapsed_ms: f64,
+    /// One entry for each brick of the request, also when the request as a whole ends with an error.
+    #[serde(default)]
+    pub results: Vec<KvReloadBrickResult>,
+}
+
+/// Per-brick status entry inside [`KvReloadResponse`].
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct KvReloadBrickResult {
+    pub brick_id: String,
+    /// `ok` (brought back), `skipped` (was on the card already), `unknown` (not stored), `refused` or `error`.
+    pub status: String,
+    /// Where it lies now. None: the server does not know it.
+    pub tier: Option<BrickTier>,
+    pub reason: Option<String>,
+}
+
+/// How a brick that could not be moved is reported: `refused` if room was short or the daily limit of the disk is reached,
+/// so that it can go later, and `error` for everything else, a full disk too.
+#[cfg(any(feature = "server", feature = "runtime-core"))]
+pub fn move_failure_status(err: &Error) -> String {
+    use AdmissionError::{Capacity, InsufficientStorage, TooManyRequests};
+    let later = matches!(err, Error::Admission(Capacity(_) | InsufficientStorage(_) | TooManyRequests(_)));
+    if later { "refused" } else { "error" }.to_owned()
 }
 
 /// Live status payload returned by `GET /v1/lora/status`.
@@ -8056,14 +8115,14 @@ mod tests {
             process_room: CGROUP_SPARE_BYTES + usable,
             process_limit: 8 * gib,
         };
-        let refused = |result: Result<()>| {
+        fn refused<T>(result: Result<T>) -> bool {
             matches!(result, Err(Error::Admission(AdmissionError::InsufficientStorage(_))))
-        };
+        }
         // Nothing to throw out: exactly what fits is taken, one byte more is not.
         let (mut empty, mut clock) = (BrickRegistry::new(), 0.0);
-        assert!(make_ram_room(&mut empty, &mut clock, "new", need, &room(need)).is_ok());
-        assert!(refused(make_ram_room(&mut empty, &mut clock, "new", need + 1, &room(need))));
-        assert!(refused(make_ram_room(&mut empty, &mut clock, "new", need, &room(0))));
+        assert!(make_ram_room(&mut empty, &mut clock, "new", need, &room(need), &[]).is_ok());
+        assert!(refused(make_ram_room(&mut empty, &mut clock, "new", need + 1, &room(need), &[])));
+        assert!(refused(make_ram_room(&mut empty, &mut clock, "new", need, &room(0), &[])));
         // Two others lie there. One leaves if that is enough; if both are not enough, both stay.
         let mut two = BrickRegistry::new();
         for (id, page) in [("a", 1), ("b", 2)] {
@@ -8071,11 +8130,16 @@ mod tests {
             two.register(record).unwrap();
             two.set_ram_payload(id.into(), payload);
         }
-        assert!(refused(make_ram_room(&mut two, &mut clock, "new", 2 * need + 1, &room(0))));
+        assert!(refused(make_ram_room(&mut two, &mut clock, "new", 2 * need + 1, &room(0), &[])));
         assert_eq!(two.len(), 2);
-        assert!(make_ram_room(&mut two, &mut clock, "new", need, &room(0)).is_ok());
-        assert_eq!(two.len(), 1);
-        assert!(make_ram_room(&mut two, &mut clock, "new", need, &room(need)).is_ok());
+        // One that the same request has named stays, and so the other leaves; if both are named, nothing has room.
+        let named = ["a".to_owned(), "b".to_owned()];
+        assert!(refused(make_ram_room(&mut two, &mut clock, "new", need, &room(0), &named)));
+        assert_eq!(two.len(), 2);
+        let gone = make_ram_room(&mut two, &mut clock, "new", need, &room(0), &named[..1]).unwrap();
+        assert_eq!(gone, [KvDisplacedBrick { brick_id: "b".into(), deleted: true }]);
+        assert_eq!((two.len(), two.get_ram_payload("a").is_some()), (1, true));
+        assert!(make_ram_room(&mut two, &mut clock, "new", need, &room(need), &[]).is_ok());
         assert_eq!(two.len(), 1);
         // The other way in, `/v1/kv/register_kvb3`, reckons the same.
         let (mut record, payload) = brick("file", 3);
@@ -8096,7 +8160,32 @@ mod tests {
         assert!(refused(register(0)));
         assert!(refused(register(need - 1)));
         register(need).unwrap();
+        // One that cannot be entered takes nobody's place.
+        two.set_page_tokens(128);
+        let refusal = register_kvb3_into_registry(&mut two, &mut 0.0, None, &request, CoreParameters::new(), &room(0));
+        assert!(refusal.unwrap_err().to_string().contains("page_tokens"));
+        assert!(two.get("a").is_some() && two.get_ram_payload("a").is_some());
+        two.set_page_tokens(64);
+        // It takes the place of another one, and says of which.
+        let (said, _) = register_kvb3_into_registry(
+            &mut two, &mut 0.0, None, &request, CoreParameters::new(), &room(0),
+        )
+        .unwrap();
+        assert_eq!(said.displaced, [KvDisplacedBrick { brick_id: "a".into(), deleted: true }]);
         std::fs::remove_file(file).unwrap();
+    }
+
+    /// Whoever reads `refused` makes room and asks again. That does not help with a file from another model.
+    #[test]
+    fn only_what_can_go_later_is_called_refused() {
+        use AdmissionError::*;
+        for later in [Capacity, InsufficientStorage, TooManyRequests] {
+            assert_eq!(move_failure_status(&Error::admission(later, "")), "refused");
+        }
+        for never in [Conflict, Invalid, Forbidden, Unavailable] {
+            assert_eq!(move_failure_status(&Error::admission(never, "")), "error");
+        }
+        assert_eq!(move_failure_status(&"the file is broken".into()), "error");
     }
 
     #[test]

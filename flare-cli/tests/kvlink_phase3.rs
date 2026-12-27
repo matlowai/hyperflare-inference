@@ -1470,6 +1470,7 @@ fn phase3_tiered_offload_ram_nvme_reload_guards_and_409_conflict() {
         }],
         tbw_24h_bytes: 0,
         tbw_24h_cap_bytes: DEFAULT_NVME_TBW_24H_CAP_BYTES,
+        displaced: Vec::new(),
     };
     let off_json = serde_json::to_value(&off_resp).unwrap();
     assert_eq!(off_json["results"][0]["status"], "ok");
@@ -1483,6 +1484,7 @@ fn phase3_tiered_offload_ram_nvme_reload_guards_and_409_conflict() {
         restored_vram_bytes: 38_000_000,
         restored_pages: 32,
         elapsed_ms: 0.9,
+        results: Vec::new(),
     };
     assert_eq!(serde_json::to_value(&rel_resp).unwrap()["restored_pages"], 32);
 }

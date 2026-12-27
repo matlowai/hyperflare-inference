@@ -1550,9 +1550,22 @@ pub(super) async fn kv_offload(
         Ok(pair) => pair,
         Err(err) => return failure_response(&state, Protocol::Chat, err),
     };
-    match model.kv_offload(req).await {
-        Ok(resp) => Json(resp).into_response(),
-        Err(err) => failure_response(&state, Protocol::Chat, err),
+    moved_response(&state, model.kv_offload(req).await)
+}
+
+/// The answer to a request that moves bricks. If it ends with an error, the status and the error are the same as ever, and
+/// beside them stands where each brick is now and what had to leave.
+fn moved_response(state: &HttpState, moved: crate::Result<super::runtime::KvMoved<impl serde::Serialize>>) -> Response {
+    match moved {
+        Ok((resp, None)) => Json(resp).into_response(),
+        Ok((resp, Some(err))) => {
+            let (status, mut body) = failure_body(state, Protocol::Chat, err);
+            if let (Some(body), Ok(Value::Object(said))) = (body.as_object_mut(), serde_json::to_value(resp)) {
+                body.extend(said);
+            }
+            (status, Json(body)).into_response()
+        }
+        Err(err) => failure_response(state, Protocol::Chat, err),
     }
 }
 
@@ -1579,10 +1592,7 @@ pub(super) async fn kv_reload(
         Ok(pair) => pair,
         Err(err) => return failure_response(&state, Protocol::Chat, err),
     };
-    match model.kv_reload(req).await {
-        Ok(resp) => Json(resp).into_response(),
-        Err(err) => failure_response(&state, Protocol::Chat, err),
-    }
+    moved_response(&state, model.kv_reload(req).await)
 }
 
 /// `POST /v1/kv/evict`: Evicts registered VRAM, RAM, or NVMe bricks and reclaims VRAM checkpoints.

@@ -34,6 +34,7 @@ mod kvlink;
 pub use kvlink::splice_kvlink_synthetic_prompt;
 mod loop_detector;
 pub use loop_detector::*;
+pub(super) use kvlink::KvMoved;
 use kvlink::{HotSwapPark, KvControlCommand, KvLinkWorkerState, PendingKvExtract};
 
 #[derive(Clone)]
