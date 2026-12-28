@@ -1278,6 +1278,8 @@ fn phase3_studio_m2_bricks_inventory_and_arena_schema() {
                 n_tokens: 2048,
                 n_pages: 32,
                 orig_pos_offset: 512,
+                front_kept: true,
+                end_kept: false,
                 vram_bytes: 38_000_000,
                 ram_bytes: 0,
                 disk_bytes: 0,
@@ -1297,6 +1299,8 @@ fn phase3_studio_m2_bricks_inventory_and_arena_schema() {
                 n_tokens: 1024,
                 n_pages: 16,
                 orig_pos_offset: 0,
+                front_kept: false,
+                end_kept: false,
                 vram_bytes: 0,
                 ram_bytes: 20_000_000,
                 disk_bytes: 0,
@@ -1329,6 +1333,7 @@ fn phase3_studio_m2_bricks_inventory_and_arena_schema() {
     };
     let v = serde_json::to_value(&inv).unwrap();
     assert_eq!(v["bricks"][0]["tier"], "vram");
+    assert_eq!((&v["bricks"][0]["front_kept"], &v["bricks"][0]["end_kept"]), (&true.into(), &false.into()));
     assert_eq!(v["bricks"][0]["state_slot_id"], 42);
     assert_eq!(v["bricks"][0]["immutable"], true);
     assert_eq!(v["bricks"][0]["state_stripped"], false);

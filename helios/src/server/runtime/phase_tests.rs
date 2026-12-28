@@ -22669,6 +22669,161 @@ fn no_place_for_one_more_state_and_the_front_is_read_as_before() {
     assert_eq!(shelf.pages_of("again").len(), 2);
 }
 
+/// What `/v1/kv/bricks` says of every file: whether the text in front of it, and the one up to its end, can be gone on behind.
+fn texts_said(shelf: &mut Shelf<'_>) -> std::collections::BTreeMap<String, (bool, bool)> {
+    let (reply, mut said) = oneshot::channel();
+    shelf.commands.send(KvControlCommand::Bricks { reply }).unwrap();
+    shelf.worker.drain_kv_commands().unwrap();
+    let list = said.try_recv().unwrap().unwrap().bricks;
+    list.into_iter().map(|file| (file.brick_id, (file.front_kept, file.end_kept))).collect()
+}
+
+#[test]
+fn the_list_of_stored_files_says_which_text_in_front_need_not_be_read_again() {
+    for card in [None, Some(200)] {
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 700, 60);
+        let mut shelf = Shelf::new(&fixture);
+        if let Some(card) = card {
+            with_host_pages(&mut shelf, card);
+        }
+        let from_files = card.is_some();
+        let texts = a_chain(&mut shelf, 6);
+        let said = texts_said(&mut shelf);
+        assert_eq!(said["start"], (false, true), "it has nothing in front");
+        (1..=6).for_each(|file| assert_eq!(said[&format!("chain{file}")], (true, true), "{card:?}"));
+        // Everything that nobody holds leaves. The start stays, and so the text in front of the first file.
+        shelf.worker.scheduler.reset_prefix_cache().unwrap();
+        let said = texts_said(&mut shelf);
+        assert_eq!((said["start"], said["chain1"]), ((false, true), (true, from_files)));
+        (2..=6).for_each(|file| assert_eq!(said[&format!("chain{file}")], (from_files, from_files), "{card:?}"));
+        // Behind joined files there is no text to go on behind.
+        shelf.store_behind("joined", &["start", "chain1"], &text_of(80, 2)).unwrap();
+        assert_eq!(texts_said(&mut shelf)["joined"], (false, false));
+        assert!(shelf.worker.kvlink.bricks.get("joined").unwrap().front_start.is_none(), "the name of the joined files is not that of a text");
+        // A file in the middle gets another text. The old one was part of what stands in front of those behind it.
+        shelf.store("chain3", &texts[2], &text_of(33, 3)).unwrap();
+        shelf.worker.scheduler.reset_prefix_cache().unwrap();
+        let said = texts_said(&mut shelf);
+        assert_eq!((said["chain3"], said["chain5"]), ((from_files, from_files), (false, false)), "{card:?}");
+        // Moved to host memory, a file is no part of a front, but what the cache has of the text is there.
+        shelf.store("chain2", &texts[1], &text_of(2, 3)).unwrap();
+        shelf.move_away(&["chain2"], "ram").unwrap();
+        assert_eq!(texts_said(&mut shelf)["chain2"].0, true, "{card:?}");
+        // And when the cache has nothing either, the text up to its end cannot be put together, and none behind that.
+        shelf.worker.scheduler.reset_prefix_cache().unwrap();
+        let said = texts_said(&mut shelf);
+        assert_eq!((said["chain2"], said["chain3"]), ((from_files, false), (false, false)), "{card:?}");
+    }
+}
+
+/// Files change, come and go, and questions push text out. What the list says of a file is what a storing finds a moment later.
+#[test]
+fn what_the_list_says_of_a_text_is_what_a_storing_finds() {
+    let (mut kept, mut gone) = (0, 0);
+    for seed in 0..60u64 {
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 420, 60);
+        let mut shelf = Shelf::new(&fixture);
+        if seed % 2 == 1 {
+            with_host_pages(&mut shelf, 200);
+        }
+        let mut state = seed + 1;
+        let mut draw = |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        let texts = a_chain(&mut shelf, 8);
+        // Of every file the text in front of it, and its own.
+        let mut files: std::collections::BTreeMap<String, (Vec<u32>, Vec<u32>)> =
+            (1..=8).map(|file| (format!("chain{file}"), (texts[file - 1].clone(), text_of(file as u32, 3)))).collect();
+        for step in 0..30u32 {
+            let names: Vec<_> = files.keys().cloned().collect();
+            let name = names[draw(names.len())].clone();
+            match draw(6) {
+                0 => questions(&fixture, &mut shelf, 2000 + 10 * step..2001 + 10 * step, 60 + draw(200)),
+                1 if names.len() > 4 => {
+                    shelf.take_away(&[&name]);
+                    files.remove(&name);
+                    continue;
+                }
+                2 if draw(3) == 0 => drop(shelf.worker.scheduler.reset_prefix_cache().unwrap()),
+                _ => {}
+            }
+            let said = texts_said(&mut shelf)[&name];
+            let (front, own) = files[&name].clone();
+            let (new, behind) = (text_of(3000 + 50 * seed as u32 + step, 3), draw(3) == 0);
+            let before = front_read(&shelf);
+            let said = if behind {
+                shelf.store(&format!("more{step}"), &[&front[..], &own].concat(), &new).unwrap();
+                shelf.take_away(&[&format!("more{step}")]);
+                said.1
+            } else {
+                shelf.store(&name, &front, &new).unwrap();
+                files.insert(name.clone(), (front, new));
+                said.0
+            };
+            assert_eq!(said, front_read(&shelf) == before, "seed {seed}, step {step}: {name}, behind it {behind}");
+            *(if said { &mut kept } else { &mut gone }) += 1;
+        }
+    }
+    println!("there {kept}, not there {gone}");
+    assert!(kept > 200 && gone > 200, "{kept} {gone}");
+}
+
+#[test]
+fn asking_for_the_list_changes_nothing_that_the_cache_keeps() {
+    let run = |asks: usize| {
+        let mut fixture = Fixture::new();
+        Shelf::limits(&mut fixture, 300, 40);
+        let mut shelf = Shelf::new(&fixture);
+        let texts = a_chain(&mut shelf, 8);
+        let mut seen = Vec::new();
+        for step in 0..12u32 {
+            (0..asks).for_each(|_| drop(texts_said(&mut shelf)));
+            questions(&fixture, &mut shelf, 4000 + step..4001 + step, 40);
+            (0..asks).for_each(|_| drop(texts_said(&mut shelf)));
+            let file = 1 + step as usize % 8;
+            shelf.store(&format!("chain{file}"), &texts[file - 1], &text_of(5000 + step, 3)).unwrap();
+            let stats = shelf.worker.scheduler.stats();
+            seen.push((front_read(&shelf), shelf.free(), stats.cached_checkpoints, stats.snapshot_evictions));
+        }
+        seen
+    };
+    let quiet = run(0);
+    assert!(quiet.last().unwrap().0 > 0, "nothing was pushed out");
+    assert_eq!(quiet, run(3));
+}
+
+/// What the look at the texts adds to the list, with 5,000 files. By hand: --ignored --nocapture
+#[test]
+#[ignore]
+fn how_long_the_look_at_the_texts_takes() {
+    let mut fixture = Fixture::new();
+    Shelf::limits(&mut fixture, 700, 60);
+    let mut shelf = Shelf::new(&fixture);
+    let name = |n: u64| crate::cache::PrefixKey { consumed_tokens: 64 * n, digest: (n as u128 * 0x9E3779B97F4A7C15F39CC0605CEDC835).to_le_bytes() };
+    for file in 1..=5000u64 {
+        let mut record = crate::kvlink::BrickRecord::new(
+            format!("file{file}"), vec![], flare_selene::StateSlotId(0), None, 64 * file, 64, vec![0; 64], Default::default(),
+        );
+        (record.tier, record.n_pages) = (crate::kvlink::BrickTier::Ram, 1);
+        (record.front_start, record.front_end) = (Some(name(file)), Some(name(file + 1)));
+        shelf.worker.kvlink.bricks.register(record).unwrap();
+    }
+    for card in [None, Some(200)] {
+        card.into_iter().for_each(|card| with_host_pages(&mut shelf, card));
+        for _ in 0..4 {
+            let began = std::time::Instant::now();
+            let files = texts_said(&mut shelf).len();
+            let whole = began.elapsed();
+            let began = std::time::Instant::now();
+            let kept = shelf.worker.kept_texts().len();
+            println!("{files} files: the list {whole:?}, of these the texts {:?} ({kept} there), {card:?}", began.elapsed());
+        }
+    }
+}
+
 impl<'a> Shelf<'a> {
     /// Calls `/v1/kv/extract` for a text behind the joined `files`.
     fn begin_behind(&mut self, name: &str, files: &[&str], body: &[u32]) -> std::rc::Rc<std::cell::RefCell<Caller<'a>>> {

@@ -2387,7 +2387,28 @@ impl<'a> Worker<'a> {
         (used, cap)
     }
 
+    /// The texts, by name, behind which a storing would go on without reading them again: the cache has the state at their end,
+    /// or it would be put together from the files ([`Self::front_from_files`]). Of all texts that stand in front of a file or
+    /// end with one. The names are looked up, each once or twice, and nothing is touched.
+    pub(super) fn kept_texts(&self) -> HashSet<crate::cache::PrefixKey> {
+        let cache = self.scheduler.cache();
+        let mut files: Vec<_> = self.kvlink.bricks.iter().filter(|brick| brick.front_end.is_some()).collect();
+        files.sort_unstable_by_key(|brick| brick.orig_pos_offset); // a file comes after those that its front is made of
+        let names = files.iter().flat_map(|brick| [brick.front_start, brick.front_end]).flatten();
+        let mut kept: HashSet<_> = names.filter(|text| cache.ready_by_prefix(text).is_some()).collect();
+        if self.scheduler.has_host_pages() {
+            for brick in files {
+                let front = brick.orig_pos_offset == 0 || brick.front_start.is_some_and(|text| kept.contains(&text));
+                if front && brick.checkpoint_id.is_some() && brick.state.slot().is_some() {
+                    kept.extend(brick.front_end);
+                }
+            }
+        }
+        kept
+    }
+
     fn handle_kv_bricks(&mut self) -> crate::kvlink::KvBricksInventoryResponse {
+        let kept = self.kept_texts();
         let mut bricks: Vec<crate::kvlink::KvBrickInfo> = self
             .kvlink
             .bricks
@@ -2398,6 +2419,8 @@ impl<'a> Worker<'a> {
                 n_tokens: b.n_tokens,
                 n_pages: b.n_pages,
                 orig_pos_offset: b.orig_pos_offset,
+                front_kept: b.front_start.is_some_and(|text| kept.contains(&text)),
+                end_kept: b.front_end.is_some_and(|text| kept.contains(&text)),
                 vram_bytes: b.vram_bytes,
                 ram_bytes: b.ram_bytes,
                 disk_bytes: b.disk_bytes,
@@ -3099,6 +3122,7 @@ impl<'a> Worker<'a> {
         .with_immutable(immutable)
         .with_build_ms(extract_ms);
         record.front_end = history.key_at(endpoint_len as u64);
+        record.front_start = if view.is_none() && primer_len > 0 { history.key_at(primer_len as u64) } else { None };
         record.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
         self.scheduler.mark_skip_host_offload(cp_id);
         self.scheduler.pin_checkpoint(cp_id)?;

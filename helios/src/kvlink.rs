@@ -3724,6 +3724,9 @@ pub struct BrickRecord {
     /// The name of all text up to the end of this one: what stood in front when it was read, and itself.
     /// Two texts with the same name have the same pages and the same state. None if it was not read here.
     pub front_end: Option<crate::cache::PrefixKey>,
+    /// The name of the text that stood in front of this one, without itself. None if there was none, or if joined files
+    /// stood there.
+    pub front_start: Option<crate::cache::PrefixKey>,
     /// Starting token position at which this brick was originally prefilled (e.g. primer length).
     pub orig_pos_offset: u64,
     pub n_tokens: u64,
@@ -3796,6 +3799,7 @@ impl BrickRecord {
             checkpoint_handle,
             front_checkpoint: None,
             front_end: None,
+            front_start: None,
             orig_pos_offset,
             n_tokens,
             vram_bytes: 0,
@@ -7967,6 +7971,13 @@ pub struct KvBrickInfo {
     pub n_tokens: u64,
     pub n_pages: usize,
     pub orig_pos_offset: u64,
+    /// Whether a text that is stored behind the very text in front of this file would be read alone, at this moment. False too
+    /// if joined files stood in front, or nothing.
+    #[serde(default)]
+    pub front_kept: bool,
+    /// The same for a text that is stored behind this file, with all that stood in front of it.
+    #[serde(default)]
+    pub end_kept: bool,
     pub vram_bytes: u64,
     pub ram_bytes: u64,
     pub disk_bytes: u64,
