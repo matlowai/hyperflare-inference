@@ -2576,6 +2576,20 @@ impl<'a> Worker<'a> {
                 snapshot.vram_bytes.max((snapshot.n_pages as u64) * 64)
             };
 
+            // Files leave the card through a fixed piece of pinned memory. It is taken with the first file, if it has room
+            // beside that file: no other file leaves for it, and from then on it counts as used in what is read below.
+            let lacks = self.kvlink.geometry.is_some()
+                && self.kvlink.composer.as_ref().is_some_and(|composer| composer.lacks_out_buffer());
+            if lacks
+                && self.ram_offload_room().is_ok_and(|room| {
+                    room.missing_bytes(est_bytes.saturating_add(crate::kvlink::OUT_BUFFER_BYTES)) == 0
+                })
+                && let Some(composer) = &mut self.kvlink.composer
+                && let Err(err) = composer.pin_out_buffer()
+            {
+                eprintln!("[kvlink] no pinned memory for files that leave the card, so they leave more slowly: {err}");
+            }
+
             if target == crate::kvlink::BrickTier::Ram {
                 // As `MemAvailable`, but not more than the cgroup limits of this process leave.
                 let room = self.ram_offload_room().and_then(|room| {

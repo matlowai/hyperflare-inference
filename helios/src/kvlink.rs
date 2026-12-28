@@ -10,10 +10,12 @@
 use std::{
     collections::{HashMap, VecDeque},
     ffi::{CStr, c_void},
+    mem::MaybeUninit,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -27,7 +29,7 @@ use rayon::prelude::*;
 
 use crate::{
     AdmissionError, Error, ExecutionError, Result,
-    cuda::{DeviceBuffer, Event, LoadedModule, Stream},
+    cuda::{BATCH_ENTRIES, DeviceBuffer, Event, LoadedModule, PinnedHost, Stream},
     model::{CoreParameters, contract::PreparedContract},
 };
 
@@ -5032,6 +5034,134 @@ struct LoadedKvLinkKernels {
     d_ortho_workspace: Option<DeviceBuffer>,
     d_ortho_workspace_cap: usize,
     staging_host: Vec<u8>,
+    out_buffer: Option<OutBuffer>,
+}
+
+/// A file leaves the card in pieces of this size, and so many of them have a place in pinned host memory.
+const OUT_PIECE_BYTES: usize = 1 << 20;
+const OUT_PLACES: usize = 32;
+/// The pinned host memory that [`KvLinkGpuComposer::pin_out_buffer`] takes, once and for good.
+pub const OUT_BUFFER_BYTES: u64 = (OUT_PIECE_BYTES * OUT_PLACES) as u64;
+
+/// Pinned memory on the way from the card to host memory.
+struct OutBuffer {
+    host: PinnedHost,
+    /// One for each place: the card has filled it.
+    filled: Vec<Event>,
+    helpers: usize,
+}
+
+/// Memory for a file from the card, not cleared. glibc keeps what is asked for in pieces of up to 32 MiB on its heap, and
+/// after a file has left it there, a small piece of something else above it is enough that the system does not get it
+/// back. A larger one has a mapping of its own, unless the heap already holds that much room in one piece. What is not
+/// written to costs nothing.
+fn host_memory_for(bytes: usize) -> Vec<u8> {
+    Vec::with_capacity(if bytes == 0 { 0 } else { bytes.max(33 << 20) })
+}
+
+/// A part of a file in host memory, and where its bytes lie on the card, in this order.
+struct OutPiece<'a> {
+    to: &'a mut [MaybeUninit<u8>],
+    from: Vec<(u64, usize)>,
+}
+
+/// Cuts `to`, which takes up all `ranges` of the card one after the other, into pieces. Ranges that touch become one.
+fn out_pieces(mut to: &mut [MaybeUninit<u8>], ranges: impl IntoIterator<Item = (u64, usize)>) -> Vec<OutPiece<'_>> {
+    let mut pieces = Vec::new();
+    let (mut from, mut held) = (Vec::<(u64, usize)>::new(), 0);
+    let mut cut = |from: &mut Vec<(u64, usize)>, held: &mut usize| {
+        let (piece, rest) = std::mem::take(&mut to).split_at_mut(std::mem::take(held));
+        to = rest;
+        pieces.push(OutPiece { to: piece, from: std::mem::take(from) });
+    };
+    for (mut address, mut bytes) in ranges {
+        while bytes > 0 {
+            let part = bytes.min(OUT_PIECE_BYTES - held);
+            match from.last_mut() {
+                Some((start, length)) if *start + *length as u64 == address => *length += part,
+                _ => from.push((address, part)),
+            }
+            held += part;
+            address += part as u64;
+            bytes -= part;
+            if held == OUT_PIECE_BYTES || from.len() == BATCH_ENTRIES {
+                cut(&mut from, &mut held);
+            }
+        }
+    }
+    if held > 0 {
+        cut(&mut from, &mut held);
+    }
+    pieces
+}
+
+/// Brings `pieces` to host memory by way of `places` places of `OUT_PIECE_BYTES` each at `buffer`. This thread orders
+/// them from the card with `order(place, ranges)` and waits for them with `wait(place)`; `helpers` threads copy them on.
+/// Their time goes into memory that is new: the system hands it out page by page and clears each one, and several
+/// threads do that side by side. Without an error every byte of the pieces is written. With one, some are not, and the
+/// card may still be writing into the buffer.
+///
+/// # Safety
+/// The buffer is that large, and nobody else uses it until this returns.
+unsafe fn bring_out(
+    buffer: usize,
+    places: usize,
+    helpers: usize,
+    pieces: Vec<OutPiece<'_>>,
+    mut order: impl FnMut(usize, &[(u64, usize)]) -> Result<()>,
+    mut wait: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    let copy = |place: usize, to: &mut [MaybeUninit<u8>]| {
+        let from = (buffer + place * OUT_PIECE_BYTES) as *const MaybeUninit<u8>;
+        // SAFETY: The place is filled and is ordered again only after this copy; no piece is longer than a place.
+        unsafe { std::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), to.len()) };
+    };
+    let (filled, work) = mpsc::channel::<(usize, &mut [MaybeUninit<u8>])>();
+    let work = Mutex::new(work);
+    let (emptied, empty) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let filled = filled; // Dropped at the end of this block, and the helpers stop.
+        let mut help = 0;
+        for _ in 0..helpers {
+            let (work, copy, emptied) = (&work, &copy, emptied.clone());
+            let helper = move || {
+                loop {
+                    let next = work.lock().unwrap().recv();
+                    let Ok((place, to)) = next else { return };
+                    copy(place, to);
+                    let _ = emptied.send(place);
+                }
+            };
+            let started = std::thread::Builder::new().name("flare-kv-out".into()).spawn_scoped(scope, helper);
+            help += usize::from(started.is_ok());
+        }
+        let mut free: Vec<usize> = (0..places).rev().collect();
+        let mut ordered = VecDeque::new();
+        let mut pieces = pieces.into_iter().peekable();
+        loop {
+            free.extend(empty.try_iter());
+            while pieces.peek().is_some()
+                && let Some(place) = free.pop()
+            {
+                let piece = pieces.next().unwrap();
+                order(place, &piece.from)?;
+                ordered.push_back((place, piece.to));
+            }
+            if let Some((place, to)) = ordered.pop_front() {
+                wait(place)?;
+                if help == 0 {
+                    copy(place, to);
+                    free.push(place);
+                } else {
+                    let _ = filled.send((place, to));
+                }
+            } else if pieces.peek().is_some() {
+                free.extend(empty.recv());
+            } else {
+                return Ok(()); // The scope waits until the last piece is copied.
+            }
+        }
+    })
 }
 
 struct GdnOrthoGpuPlan<'a> {
@@ -5158,6 +5288,7 @@ impl KvLinkGpuComposer {
                 d_ortho_workspace: None,
                 d_ortho_workspace_cap: 0,
                 staging_host: Vec::with_capacity(64 * 1024),
+                out_buffer: None,
             });
         }
         Ok(self.loaded.as_mut().unwrap())
@@ -7276,9 +7407,26 @@ impl KvLinkGpuComposer {
         Ok(ptr)
     }
 
-    /// Copies a brick's raw GPU KV pages across all planes + optionally its `STATE_ROWS` slot
-    /// off GPU into host memory via `cuMemcpyDtoHAsync` and synchronizes before returning.
-    /// When `strip_state == true` (or `state_slot.is_none()`), skips copying `STATE_ROWS`
+    /// Whether files still leave the card without the pinned memory that makes it fast.
+    pub fn lacks_out_buffer(&self) -> bool {
+        self.loaded.as_ref().is_none_or(|loaded| loaded.out_buffer.is_none())
+    }
+
+    /// Takes the pinned memory through which files leave the card, [`OUT_BUFFER_BYTES`]. The caller has looked that there
+    /// is room for it. Without it files still leave, more slowly.
+    pub fn pin_out_buffer(&mut self) -> Result<()> {
+        let loaded = self.ensure_loaded()?;
+        let host = loaded.stream.host_buffer(OUT_BUFFER_BYTES as usize)?;
+        let filled = (0..OUT_PLACES).map(|_| loaded.stream.blocking_event()).collect::<Result<_>>()?;
+        // Half of the processors, so that a small computer stays usable. More than 16 brought little where it was measured.
+        let helpers = std::thread::available_parallelism().map_or(0, |all| (all.get() / 2).min(16));
+        loaded.out_buffer = Some(OutBuffer { host, filled, helpers });
+        Ok(())
+    }
+
+    /// Copies a brick's raw GPU KV pages across all planes + optionally its `STATE_ROWS` slot off GPU into host memory
+    /// and waits for them. They go through the pinned memory of [`Self::pin_out_buffer`] if that is there, else each range
+    /// straight to its place. When `strip_state == true` (or `state_slot.is_none()`), skips copying `STATE_ROWS`
     /// (`state_stripped = true`, saving ~62 MiB/brick in Host RAM/NVMe).
     ///
     /// # Safety
@@ -7291,12 +7439,9 @@ impl KvLinkGpuComposer {
         strip_state: bool,
     ) -> Result<OffloadedBrickPayload> {
         let loaded = self.ensure_loaded()?;
-        let (pages_bytes, row_bytes) = brick_geometry_bytes(geometry, page_ids.len());
-        let pages_len = usize::try_from(pages_bytes).map_err(|_| "offload pages_bytes exceeds usize")?;
-        let mut pages_blob = vec![0u8; pages_len];
-        let plane_unit_bytes: Vec<u64> = geometry.planes.iter().map(|p| p.unit_bytes).collect();
-
-        let mut cursor = 0usize;
+        let (_, row_bytes) = brick_geometry_bytes(geometry, page_ids.len());
+        let row_len = usize::try_from(row_bytes).map_err(|_| "offload row_bytes exceeds usize")?;
+        let mut page_ranges = Vec::with_capacity(geometry.planes.len() * page_ids.len());
         for plane in &geometry.planes {
             let unit_usize =
                 usize::try_from(plane.unit_bytes).map_err(|_| "plane unit_bytes exceeds usize")?;
@@ -7305,46 +7450,75 @@ impl KvLinkGpuComposer {
                     .address
                     .checked_add((page.0 as u64).saturating_mul(plane.unit_bytes))
                     .ok_or("offload page GPU address overflow")?;
-                unsafe {
-                    loaded.stream.copy_dtoh_async(
-                        pages_blob[cursor..cursor + unit_usize].as_mut_ptr().cast::<c_void>(),
-                        src_addr,
-                        unit_usize,
-                    )?;
-                }
-                cursor += unit_usize;
+                page_ranges.push((src_addr, unit_usize));
             }
         }
-        let effective_strip = strip_state || state_slot.is_none();
-        let (state_row_blob, stored_row_bytes) = if effective_strip {
-            (Vec::new(), 0u64)
-        } else {
-            let slot = state_slot.unwrap();
-            let row_len =
-                usize::try_from(row_bytes).map_err(|_| "offload row_bytes exceeds usize")?;
-            let mut blob = vec![0u8; row_len];
-            let row_src_addr = geometry
-                .row
-                .address
-                .checked_add((slot.0 as u64).saturating_mul(row_bytes))
-                .ok_or("offload STATE_ROWS GPU address overflow")?;
-            unsafe {
-                loaded.stream.copy_dtoh_async(
-                    blob.as_mut_ptr().cast::<c_void>(),
-                    row_src_addr,
-                    row_len,
-                )?;
-            }
-            (blob, row_bytes)
+        let state_range = match state_slot.filter(|_| !strip_state) {
+            Some(slot) => Some((
+                geometry
+                    .row
+                    .address
+                    .checked_add((slot.0 as u64).saturating_mul(row_bytes))
+                    .ok_or("offload STATE_ROWS GPU address overflow")?,
+                row_len,
+            )),
+            None => None,
         };
-        loaded.stream.record(&loaded.sync_event)?;
-        loaded.sync_event.synchronize()?;
+
+        // Not cleared: the ranges fill all of it.
+        let pages_len = page_ranges.iter().map(|&(_, bytes)| bytes).sum();
+        let state_len = state_range.map_or(0, |(_, bytes)| bytes);
+        let mut pages_blob = host_memory_for(pages_len);
+        let mut state_row_blob = host_memory_for(state_len);
+        let mut pieces = out_pieces(&mut pages_blob.spare_capacity_mut()[..pages_len], page_ranges);
+        pieces.extend(out_pieces(&mut state_row_blob.spare_capacity_mut()[..state_len], state_range));
+        if let Some(out) = &loaded.out_buffer {
+            let (stream, buffer) = (&loaded.stream, out.host.address());
+            let order = |place: usize, ranges: &[(u64, usize)]| {
+                let (sources, sizes): (Vec<u64>, Vec<usize>) = ranges.iter().copied().unzip();
+                let mut next = (buffer + place * OUT_PIECE_BYTES) as u64;
+                let mut to = Vec::with_capacity(sizes.len());
+                for &bytes in &sizes {
+                    to.push(next);
+                    next += bytes as u64;
+                }
+                // SAFETY: The caller vouches for the card's side, and the buffer is not freed or reused before the card is done.
+                unsafe { stream.copy_batch(&to, &sources, &sizes)? };
+                stream.record(&out.filled[place])
+            };
+            // SAFETY: The buffer has `OUT_PLACES` places, and only this call uses it.
+            let brought = unsafe {
+                bring_out(buffer, OUT_PLACES, out.helpers, pieces, order, |place| out.filled[place].synchronize())
+            };
+            if let Err(err) = brought {
+                if loaded.stream.synchronize().is_err() {
+                    // Whether the card still writes there is not known, so nobody may get this memory again.
+                    std::mem::forget(loaded.out_buffer.take());
+                }
+                return Err(err);
+            }
+        } else {
+            for OutPiece { mut to, from } in pieces {
+                for (src_addr, bytes) in from {
+                    let (part, rest) = to.split_at_mut(bytes);
+                    unsafe { loaded.stream.copy_dtoh_async(part.as_mut_ptr().cast::<c_void>(), src_addr, bytes)? };
+                    to = rest;
+                }
+            }
+            loaded.stream.record(&loaded.sync_event)?;
+            loaded.sync_event.synchronize()?;
+        }
+        // SAFETY: All pieces have been brought, and together they are these bytes.
+        unsafe {
+            pages_blob.set_len(pages_len);
+            state_row_blob.set_len(state_len);
+        }
         Ok(OffloadedBrickPayload {
             pages_blob,
             state_row_blob,
-            plane_unit_bytes,
-            row_unit_bytes: stored_row_bytes,
-            state_stripped: effective_strip,
+            plane_unit_bytes: geometry.planes.iter().map(|p| p.unit_bytes).collect(),
+            row_unit_bytes: if state_range.is_some() { row_bytes } else { 0 },
+            state_stripped: state_range.is_none(),
         })
     }
 
@@ -8030,6 +8204,139 @@ mod tests {
         );
         let refusal = full.refusal(1);
         assert!(matches!(refusal, Error::Admission(AdmissionError::InsufficientStorage(_))));
+    }
+
+    /// Memory of a pretended card. An ordered piece is in its place only once somebody has waited for it, as late as the
+    /// real card may bring it.
+    struct Card {
+        bytes: Vec<u8>,
+        ordered: Vec<(usize, Vec<(u64, usize)>)>,
+        /// The order or the wait with this number fails.
+        fails: Option<(bool, usize)>,
+        calls: [usize; 2],
+    }
+
+    impl Card {
+        fn new(bytes: usize) -> Self {
+            let bytes = (0..bytes).map(|i| (i.wrapping_mul(0x9E37_79B9) >> 11) as u8).collect();
+            Self { bytes, ordered: Vec::new(), fails: None, calls: [0; 2] }
+        }
+
+        fn call(&mut self, wait: bool) -> Result<()> {
+            self.calls[usize::from(wait)] += 1;
+            if self.fails == Some((wait, self.calls[usize::from(wait)])) { Err("the card fails".into()) } else { Ok(()) }
+        }
+
+        fn bring_out(&mut self, buffer: &mut [u8], helpers: usize, ranges: &[(u64, usize)]) -> Result<Vec<u8>> {
+            let mut out = vec![MaybeUninit::new(0xEE); ranges.iter().map(|range| range.1).sum()];
+            let (places, base) = (buffer.len() / OUT_PIECE_BYTES, buffer.as_mut_ptr() as usize);
+            let card = std::cell::RefCell::new(self);
+            let order = |place: usize, from: &[(u64, usize)]| {
+                card.borrow_mut().call(false)?;
+                // What lay there before is gone from now on.
+                unsafe { std::ptr::write_bytes((base + place * OUT_PIECE_BYTES) as *mut u8, 0xAA, OUT_PIECE_BYTES) };
+                card.borrow_mut().ordered.push((place, from.to_vec()));
+                Ok(())
+            };
+            let wait = |place: usize| {
+                let mut card = card.borrow_mut();
+                card.call(true)?;
+                let (first, from) = card.ordered.remove(0);
+                assert_eq!(first, place, "waited for in the order in which they were ordered");
+                let mut to = base + place * OUT_PIECE_BYTES;
+                for (address, bytes) in from {
+                    let part = &card.bytes[address as usize..][..bytes];
+                    unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), to as *mut u8, bytes) };
+                    to += bytes;
+                }
+                Ok(())
+            };
+            let pieces = out_pieces(&mut out, ranges.iter().copied());
+            unsafe { bring_out(base, places, helpers, pieces, order, wait)? };
+            Ok(out.into_iter().map(|byte| unsafe { byte.assume_init() }).collect())
+        }
+    }
+
+    /// Pages of two sizes all over the card, and a state of more than five pieces.
+    fn ranges_of_a_file() -> Vec<(u64, usize)> {
+        let pages = |start: u64, unit: usize| (0..300u64).map(move |i| (start + (i * 7 % 300) * unit as u64, unit));
+        pages(5, 32768).chain(pages(10_000_000, 4096)).chain([(12_000_001, 5 * OUT_PIECE_BYTES + 777)]).collect()
+    }
+
+    #[test]
+    fn a_file_leaves_the_card_whole_whoever_helps() {
+        let mut card = Card::new(40 << 20);
+        let ranges = ranges_of_a_file();
+        let whole: Vec<u8> =
+            ranges.iter().flat_map(|&(address, bytes)| card.bytes[address as usize..][..bytes].to_vec()).collect();
+        for places in [1, 3, OUT_PLACES] {
+            let mut buffer = vec![0u8; places * OUT_PIECE_BYTES];
+            for helpers in [0, 1, 7] {
+                let out = card.bring_out(&mut buffer, helpers, &ranges).unwrap();
+                assert!(out == whole, "{places} places, {helpers} helpers");
+                assert!(card.ordered.is_empty());
+            }
+        }
+        assert!(card.bring_out(&mut [], 3, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+    fn the_memory_of_a_small_file_goes_back_to_the_system() {
+        // In a process of its own: other tests can leave so much room on the heap that no mapping is needed.
+        if std::env::var_os("KVLINK_ALONE").is_none() {
+            let name = "kvlink::tests::the_memory_of_a_small_file_goes_back_to_the_system";
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact", "--test-threads=1"])
+                .env("KVLINK_ALONE", "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        // The lowest bits of the word in front of what malloc gives: 2 means a mapping of its own.
+        let own_mapping = |memory: &Vec<u8>| unsafe { *memory.as_ptr().cast::<usize>().sub(1) & 2 != 0 };
+        // The first large piece that is given back raises the limit up to which malloc uses the heap.
+        drop(std::hint::black_box(Vec::<u8>::with_capacity(31 << 20)));
+        for bytes in [1, 8 << 20, 32 << 20, 120 << 20] {
+            let memory = std::hint::black_box(host_memory_for(bytes));
+            assert!(memory.capacity() >= bytes && own_mapping(&memory), "{bytes} bytes");
+        }
+        assert_eq!(host_memory_for(0).capacity(), 0);
+    }
+
+    #[test]
+    fn a_fault_of_the_card_in_the_middle_of_a_file_is_told_and_nobody_waits_for_ever() {
+        let ranges = ranges_of_a_file();
+        let mut buffer = vec![0u8; 3 * OUT_PIECE_BYTES];
+        for helpers in [0, 4] {
+            for fails in [(false, 1), (false, 5), (true, 1), (true, 4)] {
+                let mut card = Card { fails: Some(fails), ..Card::new(40 << 20) };
+                let err = card.bring_out(&mut buffer, helpers, &ranges).unwrap_err();
+                assert_eq!(err.to_string(), "the card fails");
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_hold_no_more_than_one_order_may_and_miss_nothing() {
+        let sizes = |ranges: &[(u64, usize)]| {
+            let mut to = vec![MaybeUninit::uninit(); ranges.iter().map(|range| range.1).sum()];
+            let pieces = out_pieces(&mut to, ranges.iter().copied());
+            for piece in &pieces {
+                assert_eq!(piece.to.len(), piece.from.iter().map(|range| range.1).sum::<usize>());
+            }
+            pieces.iter().map(|piece| (piece.to.len(), piece.from.len())).collect::<Vec<_>>()
+        };
+        // Pages behind each other become one range.
+        assert_eq!(sizes(&[(0, 4096), (4096, 4096), (12288, 4096)]), [(12288, 2)]);
+        // One range over several pieces, the rest shares its piece with the next one.
+        assert_eq!(sizes(&[(0, 2 * OUT_PIECE_BYTES + 5), (1 << 40, 9)]), [(OUT_PIECE_BYTES, 1), (OUT_PIECE_BYTES, 1), (14, 2)]);
+        // Many small ranges: the number is the limit.
+        let small: Vec<_> = (0..BATCH_ENTRIES as u64 + 3).map(|i| (i * 100, 10)).collect();
+        assert_eq!(sizes(&small), [(BATCH_ENTRIES * 10, BATCH_ENTRIES), (30, 3)]);
+        assert!(sizes(&[]).is_empty());
     }
 
     /// A copy of each file before its transfer took four fifths of the way back to the card.
