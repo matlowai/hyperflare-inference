@@ -2394,23 +2394,32 @@ impl BrickTier {
     }
 }
 
-/// Typed state-row residency for a `.kvb` brick: either a live GPU `STATE_ROWS` slot or
-/// explicitly `Stripped` (e.g. offloaded with `strip_state=true` to save ~62 MiB/brick).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where the state of a `.kvb` brick is that lies on the card: in a live GPU `STATE_ROWS` slot, in host memory, from where it
+/// comes back when a joining reads it, or explicitly `Stripped` (e.g. offloaded with `strip_state=true` to save ~62 MiB/brick)
+/// and gone. A brick that is not on the card has its state with its pages; `Present` says only that there is one then.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrickState {
     Present(StateSlotId),
+    InHostMemory(Arc<Vec<u8>>),
     Stripped,
 }
 
 impl BrickState {
-    pub fn slot(self) -> Option<StateSlotId> {
+    pub fn slot(&self) -> Option<StateSlotId> {
         match self {
-            Self::Present(slot) => Some(slot),
-            Self::Stripped => None,
+            Self::Present(slot) => Some(*slot),
+            Self::InHostMemory(_) | Self::Stripped => None,
         }
     }
 
-    pub fn is_stripped(self) -> bool {
+    pub fn in_host_memory(&self) -> Option<&Arc<Vec<u8>>> {
+        match self {
+            Self::InHostMemory(bytes) => Some(bytes),
+            Self::Present(_) | Self::Stripped => None,
+        }
+    }
+
+    pub fn is_stripped(&self) -> bool {
         matches!(self, Self::Stripped)
     }
 }
@@ -2421,8 +2430,9 @@ impl BrickState {
 pub struct OffloadedBrickPayload {
     /// Concatenated page bytes ordered plane-major: `[plane_0 page_0..n][plane_1 page_0..n]...`.
     pub pages_blob: Vec<u8>,
-    /// Raw `STATE_ROWS` row bytes for the brick's `state_slot_id` (empty when `state_stripped`).
-    pub state_row_blob: Vec<u8>,
+    /// Raw `STATE_ROWS` row bytes for the brick's `state_slot_id` (empty when `state_stripped`). Lent: the state can stay in
+    /// host memory when the pages go back to the card.
+    pub state_row_blob: Arc<Vec<u8>>,
     /// Per-plane `unit_bytes` snapshot for strict reload geometry verification.
     pub plane_unit_bytes: Vec<u64>,
     /// `STATE_ROWS` `unit_bytes` snapshot (`0` when `state_stripped == true`).
@@ -2538,6 +2548,10 @@ impl EphemeralViewTracker {
             self.views.insert(handle, (cp_id, 1));
             true
         }
+    }
+
+    pub fn holds(&self, handle: &str) -> bool {
+        self.views.contains_key(handle)
     }
 
     /// Increments the refcount of an existing ephemeral view (returns `false` if unknown).
@@ -2709,6 +2723,8 @@ pub struct ManifestViewEntry {
     /// Made to store a file behind it, and no question has read it since. It leaves with the last of the storings: the
     /// next one stands behind one file more and would not find it.
     pub storings_only: bool,
+    /// The files whose states it was made from.
+    pub states_of: Vec<String>,
 }
 
 /// Bounded LRU cache of composed `H_bus` root view checkpoints enabling `(H_bus, tail_token_ids)`
@@ -2809,6 +2825,21 @@ impl ManifestViewCache {
         }
     }
 
+    /// Says which files gave their states to the copy.
+    pub fn made_from_states_of(&mut self, checkpoint_handle: &str, files: Vec<String>) {
+        if let Some(h_bus) = self.by_handle.get(checkpoint_handle)
+            && let Some(entry) = self.active.get_mut(h_bus)
+        {
+            entry.states_of = files;
+        }
+    }
+
+    /// Whether a copy that somebody reads at this moment was made from the state of this file.
+    pub fn state_is_in_use(&self, brick_id: &str) -> bool {
+        let entries = self.active.values().chain(self.draining.values());
+        entries.filter(|entry| entry.active_borrows > 0).any(|entry| entry.states_of.iter().any(|id| id == brick_id))
+    }
+
     /// Whether the copy is still held here, by its callers or for the next question.
     pub fn holds(&self, checkpoint_handle: &str) -> bool {
         self.by_handle.contains_key(checkpoint_handle) || self.draining.contains_key(checkpoint_handle)
@@ -2846,6 +2877,7 @@ impl ManifestViewCache {
             last_used_seq: self.clock,
             active_borrows: 1,
             storings_only: false,
+            states_of: Vec::new(),
         };
         self.by_handle.insert(checkpoint_handle, h_bus);
         self.active.insert(h_bus, entry);
@@ -3564,7 +3596,7 @@ pub fn read_kvb2_offload_file(path: &Path) -> Result<(Kvb2OffloadHeader, Offload
     }
     let payload = OffloadedBrickPayload {
         pages_blob,
-        state_row_blob,
+        state_row_blob: Arc::new(state_row_blob),
         plane_unit_bytes: header.plane_unit_bytes.clone(),
         row_unit_bytes: header.row_unit_bytes,
         state_stripped: header.state_stripped,
@@ -3716,6 +3748,9 @@ pub struct BrickRecord {
     pub n_pages: usize,
     pub state_slot_id: StateSlotId,
     pub state: BrickState,
+    /// Files were joined with this one since it is on the card. Before, it may be one of the last of a list that is still
+    /// being stored, see `Worker::states_leave_after_storing`.
+    pub joined: bool,
     pub checkpoint_id: Option<CheckpointId>,
     pub checkpoint_handle: Option<String>,
     /// The state behind the front and this text, which this brick was made from. It is ordinary cache:
@@ -3795,6 +3830,7 @@ impl BrickRecord {
             n_pages,
             state_slot_id,
             state: BrickState::Present(state_slot_id),
+            joined: false,
             checkpoint_id,
             checkpoint_handle,
             front_checkpoint: None,
@@ -3829,6 +3865,12 @@ impl BrickRecord {
         self.page_tokens = align;
         self.aligned_64 = self.n_tokens > 0 && self.n_tokens.is_multiple_of(align as u64);
         self
+    }
+
+    /// Without a card no state has a content. In tests it is the name of the text that it was read from.
+    #[cfg(test)]
+    pub(crate) fn state_mark(&self) -> u32 {
+        self.front_end.map_or(0, |end| u32::from_le_bytes(*end.digest.first_chunk().unwrap()))
     }
 
     pub fn state_stripped(&self) -> bool {
@@ -3874,10 +3916,10 @@ impl BrickRecord {
     }
 
     pub fn with_state(mut self, state: BrickState) -> Self {
-        self.state = state;
         if let BrickState::Present(slot) = state {
             self.state_slot_id = slot;
         }
+        self.state = state;
         self
     }
 }
@@ -4805,6 +4847,30 @@ pub fn compose_state_row_bytes_host_with_warm_and_damping(
         dst_row[start..end].copy_from_slice(&anchor_val.to_le_bytes());
     }
     Ok(())
+}
+
+/// So many of the last bricks give their state to a `decay_blend`, beside the first one.
+pub const STATES_OF_THE_LAST: usize = 4;
+
+/// The bricks, by their place in the list, whose states a joining reads. `decay_blend` reads the first one and the last
+/// [`STATES_OF_THE_LAST`]: with 16 and with 64 files answers were as good as with all states (within 1.3 points of 100). It
+/// takes what is there if none of these has a state any more. `local_rings`: the model
+/// keeps the last text itself in the state (Inkling 2), and that of any brick may be wanted.
+pub fn states_read(bricks: &[BrickRecord], mode: ComposeMode, local_rings: bool) -> Vec<usize> {
+    let with_state = |places: &mut dyn Iterator<Item = usize>| -> Vec<usize> {
+        places.filter(|&place| !bricks[place].state_stripped()).collect()
+    };
+    let all = || with_state(&mut (0..bricks.len()));
+    match mode {
+        _ if local_rings => all(),
+        ComposeMode::NaiveLast | ComposeMode::NaiveZero => all().pop().into_iter().collect(),
+        ComposeMode::DecayBlend { .. } => {
+            let last = bricks.len().saturating_sub(STATES_OF_THE_LAST);
+            let some = with_state(&mut (0..bricks.len()).filter(|&place| place == 0 || place >= last));
+            if some.is_empty() { all() } else { some }
+        }
+        ComposeMode::JepaGdnOrthoNorm | ComposeMode::JepaGdnOrthoSymNorm => all(),
+    }
 }
 
 /// Computes the exact single-pass brick weights matching sequential GDN composition across
@@ -7519,7 +7585,7 @@ impl KvLinkGpuComposer {
         }
         Ok(OffloadedBrickPayload {
             pages_blob,
-            state_row_blob,
+            state_row_blob: Arc::new(state_row_blob),
             plane_unit_bytes: geometry.planes.iter().map(|p| p.unit_bytes).collect(),
             row_unit_bytes: if state_range.is_some() { row_bytes } else { 0 },
             state_stripped: state_range.is_none(),
@@ -7528,6 +7594,7 @@ impl KvLinkGpuComposer {
 
     /// Restores an offloaded brick's raw KV pages + optional `STATE_ROWS` slot back onto freshly
     /// allocated GPU pages and state slot via `cuMemcpyHtoDAsync` and synchronizes before returning.
+    /// Without a slot the state stays in host memory.
     ///
     /// # Safety
     /// All plane/row addresses in `geometry`, `dst_page_ids`, and `dst_state_slot` must be live GPU memory.
@@ -7560,12 +7627,6 @@ impl KvLinkGpuComposer {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
                     "offloaded brick STATE_ROWS payload size does not match active model CacheGeometry",
-                ));
-            }
-            if dst_state_slot.is_none() {
-                return Err(Error::execution(
-                    ExecutionError::State,
-                    "reload of state-bearing brick requires a destination STATE_ROWS slot",
                 ));
             }
         }
@@ -7982,6 +8043,10 @@ pub struct KvBrickInfo {
     pub ram_bytes: u64,
     pub disk_bytes: u64,
     pub state_slot_id: Option<u32>,
+    /// Where its state lies: beside the text of a brick on the card it can be in host memory, and it comes back by itself when a
+    /// joining reads it. `null`: it was thrown away. A server without this field leaves every state where the brick is.
+    #[serde(default)]
+    pub state_tier: Option<BrickTier>,
     pub checkpoint_id: Option<String>,
     pub aligned_64: bool,
     pub core_parameters_digest: String,
@@ -8014,6 +8079,9 @@ pub struct KvArenaStats {
     pub snapshot_backing_pages: usize,
     pub kvlink_brick_pages: usize,
     pub kvlink_brick_count: usize,
+    /// Bricks on the card whose states lie in host memory. A server that does not send this keeps every state with its brick.
+    #[serde(default)]
+    pub states_in_host_memory: usize,
     pub host_cache_bytes: u64,
     pub host_cache_cap_bytes: u64,
 }
@@ -8357,7 +8425,7 @@ mod tests {
         let payload = OffloadedBrickPayload {
             plane_unit_bytes: vec![96],
             pages_blob: vec![7; 96],
-            state_row_blob: vec![8; 32],
+            state_row_blob: vec![8; 32].into(),
             row_unit_bytes: 32,
             state_stripped: false,
         };
@@ -8379,7 +8447,7 @@ mod tests {
         let payload = OffloadedBrickPayload {
             plane_unit_bytes: vec![5000],
             pages_blob: (0..5000u32).map(|i| i as u8).collect(),
-            state_row_blob: (0..777u32).map(|i| (i * 3) as u8).collect(),
+            state_row_blob: Arc::new((0..777u32).map(|i| (i * 3) as u8).collect()),
             row_unit_bytes: 777,
             state_stripped: false,
         };
@@ -8432,7 +8500,7 @@ mod tests {
         let of = |bytes: usize| OffloadedBrickPayload {
             plane_unit_bytes: vec![bytes as u64],
             pages_blob: vec![7; bytes],
-            state_row_blob: vec![8; 32],
+            state_row_blob: vec![8; 32].into(),
             row_unit_bytes: 32,
             state_stripped: false,
         };
@@ -8460,7 +8528,7 @@ mod tests {
         let payload = OffloadedBrickPayload {
             plane_unit_bytes: vec![96],
             pages_blob: vec![7; 96],
-            state_row_blob: vec![8; 32],
+            state_row_blob: vec![8; 32].into(),
             row_unit_bytes: 32,
             state_stripped: false,
         };
@@ -8500,7 +8568,7 @@ mod tests {
             let payload = OffloadedBrickPayload {
                 plane_unit_bytes: vec![need],
                 pages_blob: vec![7; need as usize],
-                state_row_blob: Vec::new(),
+                state_row_blob: Default::default(),
                 row_unit_bytes: 0,
                 state_stripped: true,
             };

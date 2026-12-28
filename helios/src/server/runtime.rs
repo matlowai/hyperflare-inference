@@ -3329,6 +3329,8 @@ impl<'a> Worker<'a> {
             if defer_store {
                 progress |= self.service_store()?;
             }
+            // Beside the step that was just sent to the card.
+            progress |= self.states_go_beside_answers()?;
             if progress {
                 self.update_metrics();
             }
@@ -6759,6 +6761,7 @@ impl<'a> Worker<'a> {
                                 self.drop_end_behind_view(&stored.brick_id)?;
                             }
                             self.keep_one_state(&stored.brick_id)?;
+                            self.states_leave_after_storing();
                             self.metrics.front_read(extract_reused, stored.orig_pos_offset);
                             Ok(stored)
                         });

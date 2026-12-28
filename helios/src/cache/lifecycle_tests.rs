@@ -248,7 +248,7 @@ impl Fixture {
                 let expected_snapshots: BTreeSet<_> = pending
                     .iter()
                     .filter(|r| r.retire_after.0 <= value)
-                    .map(|r| r.snapshot)
+                    .filter_map(|r| r.snapshot)
                     .collect();
                 assert_eq!(
                     update
@@ -367,7 +367,7 @@ impl Fixture {
         let mut pages = HashSet::new();
         let mut snapshots = HashSet::new();
         for checkpoint in self.cache.nodes.values() {
-            assert!(snapshots.insert(checkpoint.snapshot));
+            assert!(snapshots.insert(checkpoint.snapshot.unwrap()));
             for page in &checkpoint.tail_pages {
                 assert!(pages.insert(*page), "live page owners overlap");
             }
@@ -413,7 +413,7 @@ impl Fixture {
         }
         for retired in &self.cache.retirement {
             assert!(
-                snapshots.insert(retired.snapshot),
+                retired.snapshot.is_none_or(|snapshot| snapshots.insert(snapshot)),
                 "retired snapshot still has live owner"
             );
             for page in &retired.pages {
@@ -702,7 +702,7 @@ fn reclaimable_projection_matches_eviction_with_pins() {
                     let snapshots: BTreeSet<_> = report
                         .retired
                         .iter()
-                        .map(|record| record.snapshot)
+                        .filter_map(|record| record.snapshot)
                         .collect();
                     assert_eq!(
                         predicted.pages.iter().copied().collect::<BTreeSet<_>>(),

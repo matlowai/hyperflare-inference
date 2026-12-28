@@ -224,11 +224,18 @@ pub(super) struct KvLinkWorkerState {
     pub waiting_mounts_seen: Option<ComeFree>,
     /// The mark of the question that nobody will give room, see [`Worker::find_one_in_vain`].
     in_vain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Files whose states are to leave the card, one for each pass of the worker, see [`Worker::states_go_beside_answers`].
+    pub states_to_go: VecDeque<String>,
+    /// The copy that was joined last. Its question is on its way or is being read, see [`Worker::states_go_beside_answers`].
+    joined_last: Option<String>,
     /// Counts the callers that have given a joined copy back. A copy that nobody reads any more changes no free page.
     copies_given_back: u64,
     /// Without a card no state has a content. A test gives each one a mark, and a copy has the mark of what it was made of.
     #[cfg(test)]
     pub state_marks: HashMap<u32, u32>,
+    /// The marks that the last joining has read, one for each file of its list. None: that state was not looked at.
+    #[cfg(test)]
+    pub marks_joined: Vec<Option<u32>>,
 }
 
 /// Changes when a joining that found no room may find some.
@@ -240,6 +247,8 @@ pub(super) struct ComeFree {
     slots: usize,
     queued: usize,
     copies_given_back: u64,
+    /// States that are to leave the card.
+    leaving: usize,
 }
 
 /// A joining whose caller waits for room.
@@ -287,6 +296,8 @@ enum Helps {
     LettingFrontsGo,
     /// There are enough pages, but none in a row for the state.
     MovingPages,
+    /// States are to leave the card anyway, and with them, or with them and the texts in front, there are enough pages.
+    LettingStatesGo,
 }
 
 const NVME_DISABLED_ERROR_MSG: &str = "KVLink NVMe offload is disabled by default (0 B/day consumer SSD wear); restart flare with --kvlink-nvme-offload-dir (bricks then go to ~/.cache/flare/kvlink-bricks) or --kvlink-nvme-offload-dir <folder> to opt in";
@@ -1397,6 +1408,8 @@ impl<'a> Worker<'a> {
             params_digest: digest,
         };
 
+        let reads = crate::kvlink::states_read(&bricks, mode, self.keeps_all_states());
+
         // Level-1 Canonical View Dedup: concurrent agents mounting identical brick lists share
         // ONE `CheckpointId` and 1x physical VRAM pages (0 copies, 0 extra STATE_ROWS slots).
         if !cache_manifest && let Some(entry) = self.kvlink.mounted_views.get_mut(&view_key) {
@@ -1437,6 +1450,7 @@ impl<'a> Worker<'a> {
                         rec.stamp_gdsf_h(gdsf_clock);
                     }
                 }
+                self.states_leave_after_joining(&request.brick_ids, &reads, &handle);
                 return Ok(crate::kvlink::KvMountResponse {
                     checkpoint_id: handle,
                     total_tokens: cached_tokens,
@@ -1482,6 +1496,7 @@ impl<'a> Worker<'a> {
                             rec.stamp_gdsf_h(gdsf_clock);
                         }
                     }
+                    self.states_leave_after_joining(&request.brick_ids, &reads, &hit.checkpoint_handle);
                     return Ok(crate::kvlink::KvMountResponse {
                         checkpoint_id: hit.checkpoint_handle,
                         total_tokens: hit.total_tokens,
@@ -1596,6 +1611,7 @@ impl<'a> Worker<'a> {
             pos_target += brick.n_tokens as i64;
         }
 
+        let away = reads.iter().filter(|&&place| bricks[place].state.in_host_memory().is_some()).count();
         if let Some(check) = check {
             let own_tokens = if request.own_tokens_hold_files {
                 request.own_tokens.saturating_sub(total_tokens as usize)
@@ -1607,7 +1623,45 @@ impl<'a> Worker<'a> {
             } else {
                 0
             };
-            self.look_for_room(check, copy_needed_pages, behind)?;
+            self.look_for_room(check, copy_needed_pages, behind, away)?;
+        } else if away > 0 {
+            // Nobody waits here. No state moves for a joining that will be refused.
+            let (needs, room) = (copy_needed_pages + (away + 1) * self.scheduler.state_page_count(), self.room_pages());
+            if room < needs {
+                return Err(Error::admission(
+                    AdmissionError::Capacity,
+                    format!("{needs} KV pages needed to join the files, with {away} states from host memory; {room} can be had"),
+                ));
+            }
+        }
+        // What this joining reads comes back to the card, and what it does not read is not looked at: with a mode that
+        // weighs the states, those that are left weigh so much more that all add up to one.
+        let mut done_with = Vec::new();
+        for &place in &reads {
+            done_with.extend(self.bring_state_back(&request.brick_ids[place])?);
+        }
+        if !done_with.is_empty() {
+            self.free_beside(done_with); // not before the last one is there: both want the same lock of the system
+        }
+        let mut bricks = bricks;
+        for (place, brick) in bricks.iter_mut().enumerate() {
+            brick.state = if reads.contains(&place) {
+                self.kvlink.bricks.get(&brick.brick_id).map_or(crate::kvlink::BrickState::Stripped, |now| now.state.clone())
+            } else {
+                crate::kvlink::BrickState::Stripped
+            };
+        }
+        #[cfg(test)]
+        {
+            let mark = |brick: &crate::kvlink::BrickRecord| self.kvlink.state_marks.get(&brick.state.slot()?.0).copied();
+            self.kvlink.marks_joined = bricks.iter().map(mark).collect();
+            // In every test: what is joined is the state of that very text, wherever it has been meanwhile.
+            for (brick, mark) in bricks.iter().zip(&self.kvlink.marks_joined) {
+                assert!(mark.is_none() || brick.front_end.is_none() || *mark == Some(brick.state_mark()), "a wrong state for {}", brick.brick_id);
+            }
+            for &place in &reads {
+                assert!(bricks[place].state.slot().is_some(), "the state of {} was left out", bricks[place].brick_id);
+            }
         }
         let (fresh_pages, dst_snaps) =
             self.allocate_kvlink_storage_with_view_eviction(copy_needed_pages, 1)?;
@@ -1681,6 +1735,7 @@ impl<'a> Worker<'a> {
                 total_pages,
             );
             self.kvlink.manifest_views.borrowed_by(&handle, request.for_storing, true);
+            self.kvlink.manifest_views.made_from_states_of(&handle, reads.iter().map(|&place| request.brick_ids[place].clone()).collect());
             self.reclaim_manifest_view_entries(evicted);
         } else if ephemeral {
             if self.kvlink.ephemeral_views.register(handle.clone(), cp_id) {
@@ -1718,6 +1773,7 @@ impl<'a> Worker<'a> {
                 rec.stamp_gdsf_h(gdsf_clock);
             }
         }
+        self.states_leave_after_joining(&request.brick_ids, &reads, &handle);
         self.kvlink.synthetic_tokens.insert(handle.clone(), combined_tokens);
         self.kvlink.synthetic_params.insert(handle.clone(), digest);
         Ok(crate::kvlink::KvMountResponse {
@@ -1735,13 +1791,13 @@ impl<'a> Worker<'a> {
     }
 
     /// Something waits for room, and nothing that the scheduler may evict is left. What only looks taken gives
-    /// way, one thing at a time: the text in front of a stored file, the joined copy of an old question, pages
-    /// that lie in the way of a state. True if there is something new to try. `bricks`: they may be touched too.
+    /// way, one thing at a time: a state that is to leave anyway, the text in front of a stored file, the joined copy of an
+    /// old question, pages that lie in the way of a state. True if there is something new to try. `bricks`: they may be touched too.
     pub(super) fn give_way(&mut self, bricks: bool) -> Result<bool> {
         if self.scheduler.retirement_pending() {
             return Ok(false); // more is on its way already
         }
-        if bricks && self.let_a_front_go()? {
+        if bricks && (self.let_a_state_go()? || self.let_a_front_go()?) {
             return Ok(true);
         }
         if let Some(victim) = self.kvlink.manifest_views.evict_lru_idle() {
@@ -1885,15 +1941,19 @@ impl<'a> Worker<'a> {
         self.scheduler.has_starved_request() || (aside > 0 && room < needs + self.scheduler.state_page_count() + aside)
     }
 
-    /// `behind`: pages that the question itself takes beside the copy.
-    fn look_for_room(&self, check: &mut RoomCheck, copy: usize, behind: usize) -> Result<()> {
-        let needs = copy + behind;
+    /// `behind`: pages that the question itself takes beside the copy. `away`: states that have to come back from host memory.
+    fn look_for_room(&self, check: &mut RoomCheck, copy: usize, behind: usize, away: usize) -> Result<()> {
+        let one = self.scheduler.state_page_count();
+        // With the state of the copy itself, so that none of them moves if they do not all fit.
+        let states = if away > 0 { (away + 1) * one } else { 0 };
+        let needs = copy + behind + states;
         check.needs = Some(needs);
         let room = *check.room.get_or_insert_with(|| self.room_pages());
         let no_room = |why: &str| {
             Err(Error::admission(
                 AdmissionError::Capacity,
-                format!("{copy} KV pages needed to join the files, {behind} for the question and a place for a state; {room} can be had{why}"),
+                format!("{copy} KV pages needed to join the files, {behind} for the question{} and a place for a state; {room} can be had{why}",
+                    if away > 0 { format!(", {} for {away} states from host memory", states - one) } else { String::new() }),
             ))
         };
         check.never = needs > self.config.limits.pages as usize;
@@ -1901,15 +1961,17 @@ impl<'a> Worker<'a> {
             return no_room(", and the whole card has fewer");
         }
         if room < needs {
-            if room + self.held_front_pages() >= needs {
-                check.helps = Helps::LettingFrontsGo;
+            // In the order of `give_way`. How many of the states can really leave is only known when they are asked to.
+            let leaving = self.kvlink.states_to_go.len() * one;
+            if room + leaving + self.held_front_pages() >= needs {
+                check.helps = if leaving > 0 { Helps::LettingStatesGo } else { Helps::LettingFrontsGo };
             }
             return no_room("");
         }
         if self.answers_come_first(room, needs) {
             return no_room(", and an answer that has begun needs them first");
         }
-        if !self.scheduler.has_room_for(&self.kvlink.manifest_views.idle(), needs) && !check.last {
+        if !self.scheduler.has_room_for(&self.kvlink.manifest_views.idle(), needs.saturating_sub(if away > 0 { one } else { 0 })) && !check.last {
             check.helps = Helps::MovingPages;
             return no_room(", but no place in a row for the state");
         }
@@ -1936,6 +1998,7 @@ impl<'a> Worker<'a> {
         let mut check = RoomCheck { room: *room, last: over || in_vain, ..Default::default() };
         if let Some((_, needs)) = mount.needs.filter(|&(changes, _)| changes == self.scheduler.cache().changes())
             && !check.last
+            && self.kvlink.states_to_go.is_empty()
         {
             let there = *room.get_or_insert_with(|| self.room_pages());
             if there < needs
@@ -1963,6 +2026,9 @@ impl<'a> Worker<'a> {
             // Text that stored files hold in front of them is not in the number. It becomes cache when they let go.
             let more = if check.tried {
                 self.give_way(true)?
+            } else if check.helps == Helps::LettingStatesGo {
+                self.let_a_state_go()?;
+                true // each time at least one fewer is left to go
             } else if check.helps == Helps::LettingFrontsGo || check.last && !check.never {
                 self.let_a_front_go()?
             } else if check.helps == Helps::MovingPages && mount.place_sought != Some(self.where_places_come_from()) {
@@ -2021,6 +2087,7 @@ impl<'a> Worker<'a> {
             slots: self.scheduler.free_slot_count(),
             queued: self.pending.len() + self.parked.len(),
             copies_given_back: self.kvlink.copies_given_back,
+            leaving: self.kvlink.states_to_go.len(),
         };
         let changed = self.kvlink.waiting_mounts_seen.replace(come_free) != Some(come_free);
         let now = std::time::Instant::now();
@@ -2255,7 +2322,7 @@ impl<'a> Worker<'a> {
                 "patched checkpoint length is invalid or exceeds model context",
             ));
         }
-        let base_snap = self.scheduler.cache().checkpoint(base_id)?.snapshot();
+        let base_snap = self.scheduler.cache().checkpoint(base_id)?.snapshot().ok_or("this checkpoint only holds pages and has no state")?;
         let base_slot = self.scheduler.snapshot_slot(base_snap);
         self.scheduler.pin_checkpoint(base_id)?;
         let (cow_pages, cow_snaps) =
@@ -2399,7 +2466,7 @@ impl<'a> Worker<'a> {
         if self.scheduler.has_host_pages() {
             for brick in files {
                 let front = brick.orig_pos_offset == 0 || brick.front_start.is_some_and(|text| kept.contains(&text));
-                if front && brick.checkpoint_id.is_some() && brick.state.slot().is_some() {
+                if front && brick.checkpoint_id.is_some() && !brick.state_stripped() {
                     kept.extend(brick.front_end);
                 }
             }
@@ -2424,8 +2491,12 @@ impl<'a> Worker<'a> {
                 vram_bytes: b.vram_bytes,
                 ram_bytes: b.ram_bytes,
                 disk_bytes: b.disk_bytes,
-                state_slot_id: (b.tier == crate::kvlink::BrickTier::Vram && !b.state_stripped())
-                    .then_some(b.state_slot_id.0),
+                state_slot_id: b.state.slot().filter(|_| b.tier == crate::kvlink::BrickTier::Vram).map(|slot| slot.0),
+                state_tier: match b.state {
+                    crate::kvlink::BrickState::Present(_) => Some(b.tier),
+                    crate::kvlink::BrickState::InHostMemory(_) => Some(crate::kvlink::BrickTier::Ram),
+                    crate::kvlink::BrickState::Stripped => None,
+                },
                 checkpoint_id: b.checkpoint_handle.clone(),
                 aligned_64: b.aligned_64,
                 core_parameters_digest: crate::kvlink::hex_digest16(&b.core_parameters_digest),
@@ -2444,11 +2515,7 @@ impl<'a> Worker<'a> {
             .filter(|b| b.tier == crate::kvlink::BrickTier::Vram)
             .map(|b| b.n_pages)
             .sum();
-        let ram_offload_bytes: u64 = bricks
-            .iter()
-            .filter(|b| b.tier == crate::kvlink::BrickTier::Ram)
-            .map(|b| b.ram_bytes)
-            .sum();
+        let ram_offload_bytes: u64 = bricks.iter().map(|b| b.ram_bytes).sum(); // of a brick on the card: its state
         let (selene_mem_bytes, selene_mem_cap) = self
             .store
             .as_ref()
@@ -2475,6 +2542,7 @@ impl<'a> Worker<'a> {
                 snapshot_backing_pages: self.scheduler.snapshot_backing_pages_count(),
                 kvlink_brick_pages,
                 kvlink_brick_count: bricks.len(),
+                states_in_host_memory: self.kvlink.bricks.iter().filter(|b| b.state.in_host_memory().is_some()).count(),
                 host_cache_bytes: selene_mem_bytes.saturating_add(ram_offload_bytes),
                 host_cache_cap_bytes: selene_mem_cap,
             },
@@ -2486,10 +2554,10 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Gives the host memory of a file that is on the card again back to the system, on a thread of its own: for a file of
+    /// Gives the host memory of a file or a state that is on the card again back to the system, on a thread of its own: for a file of
     /// 120 MB that takes about 10 ms, as long as its transfer. One file after the other, so for a moment after a large
     /// reload `/metrics` can show less room than there is.
-    fn free_beside(&mut self, payload: Arc<crate::kvlink::OffloadedBrickPayload>) {
+    fn free_beside(&mut self, payload: impl Send + 'static) {
         let before = self.kvlink.freeing.take();
         let free = move || {
             if let Some(before) = before {
@@ -2592,25 +2660,18 @@ impl<'a> Worker<'a> {
             }
 
             let strip_state = request.strip_state || snapshot.state_stripped();
+            // Its state is in host memory already. The text joins it there, or both go on to the disk.
+            let state_there = snapshot.state.in_host_memory().filter(|_| !strip_state).cloned();
             let est_bytes = if let Some(geometry) = &self.kvlink.geometry {
                 let (pb, rb) = crate::kvlink::brick_geometry_bytes(geometry, snapshot.n_pages);
-                if strip_state { pb } else { pb.saturating_add(rb) }
+                let state_comes = !strip_state && (state_there.is_none() || target == crate::kvlink::BrickTier::Nvme);
+                if state_comes { pb.saturating_add(rb) } else { pb }
             } else {
                 snapshot.vram_bytes.max((snapshot.n_pages as u64) * 64)
             };
-
-            // Files leave the card through a fixed piece of pinned memory. It is taken with the first file, if it has room
-            // beside that file: no other file leaves for it, and from then on it counts as used in what is read below.
-            let lacks = self.kvlink.geometry.is_some()
-                && self.kvlink.composer.as_ref().is_some_and(|composer| composer.lacks_out_buffer());
-            if lacks
-                && self.ram_offload_room().is_ok_and(|room| {
-                    room.missing_bytes(est_bytes.saturating_add(crate::kvlink::OUT_BUFFER_BYTES)) == 0
-                })
-                && let Some(composer) = &mut self.kvlink.composer
-                && let Err(err) = composer.pin_out_buffer()
-            {
-                eprintln!("[kvlink] no pinned memory for files that leave the card, so they leave more slowly: {err}");
+            self.pin_the_way_out(est_bytes);
+            if target == crate::kvlink::BrickTier::Ram {
+                self.states_make_room(brick_id, est_bytes);
             }
 
             if target == crate::kvlink::BrickTier::Ram {
@@ -2661,7 +2722,7 @@ impl<'a> Worker<'a> {
                         geometry,
                         &snapshot.page_ids,
                         snapshot.state.slot(),
-                        strip_state,
+                        strip_state || state_there.is_some(),
                     )
                 };
                 match fetched {
@@ -2674,11 +2735,21 @@ impl<'a> Worker<'a> {
             } else {
                 crate::kvlink::OffloadedBrickPayload {
                     pages_blob: vec![0u8; snapshot.n_pages * 64],
-                    state_row_blob: if strip_state { Vec::new() } else { vec![0u8; 64] },
+                    state_row_blob: Arc::new(if strip_state { Vec::new() } else { self.state_without_a_card(&snapshot.state) }),
                     plane_unit_bytes: vec![64],
                     row_unit_bytes: if strip_state { 0 } else { 64 },
                     state_stripped: strip_state,
                 }
+            };
+            let left_the_card = snapshot.vram_bytes.max(payload.byte_len());
+            let payload = match state_there {
+                Some(state) => crate::kvlink::OffloadedBrickPayload {
+                    row_unit_bytes: state.len() as u64,
+                    state_row_blob: state,
+                    state_stripped: false,
+                    ..payload
+                },
+                None => payload,
             };
             let payload_bytes = payload.byte_len();
 
@@ -2686,9 +2757,13 @@ impl<'a> Worker<'a> {
             self.invalidate_mounted_views_for_brick(brick_id);
             updated.tier = target;
             updated.immutable |= request.immutable || target == crate::kvlink::BrickTier::Nvme;
-            if strip_state {
-                updated.state = crate::kvlink::BrickState::Stripped;
-            }
+            // From here on its state is with its pages, wherever these are.
+            updated.state = if strip_state {
+                crate::kvlink::BrickState::Stripped
+            } else {
+                crate::kvlink::BrickState::Present(updated.state_slot_id)
+            };
+            updated.joined = false;
             updated.vram_bytes = 0;
             updated.page_ids.clear();
             updated.checkpoint_id = None;
@@ -2746,7 +2821,7 @@ impl<'a> Worker<'a> {
             }
 
             reclaimed_vram_bytes =
-                reclaimed_vram_bytes.saturating_add(snapshot.vram_bytes.max(payload_bytes));
+                reclaimed_vram_bytes.saturating_add(left_the_card);
             reclaimed_pages = reclaimed_pages.saturating_add(snapshot.n_pages);
             offloaded.push(brick_id.clone());
             results.push(crate::kvlink::KvOffloadBrickResult {
@@ -2881,7 +2956,9 @@ impl<'a> Worker<'a> {
             crate::kvlink::BrickTier::Vram => unreachable!(),
         };
 
-        let needed_snaps = usize::from(!payload.state_stripped);
+        // A state that lies in host memory stays there until a joining reads it.
+        let state_stays = snapshot.tier == crate::kvlink::BrickTier::Ram && !payload.state_stripped && !self.keeps_all_states();
+        let needed_snaps = usize::from(!payload.state_stripped && !state_stays);
         let (dst_pages, dst_snaps) =
             self.allocate_kvlink_storage_with_view_eviction(snapshot.n_pages, needed_snaps)?;
         let dst_snap = dst_snaps.first().copied();
@@ -2899,6 +2976,11 @@ impl<'a> Worker<'a> {
                     .release_kvlink_storage(dst_pages, dst_snaps);
                 return Err(err);
             }
+        }
+
+        #[cfg(test)]
+        if let (Some(slot), Some(mark)) = (reload_slot, payload.state_row_blob.first_chunk::<4>()) {
+            self.kvlink.state_marks.insert(slot.0, u32::from_le_bytes(*mark));
         }
 
         let consumed_tokens = snapshot.n_tokens;
@@ -2924,6 +3006,14 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
             (Some(id), Some(handle))
+        } else if state_stays {
+            match self.scheduler.hold_pages(&dst_pages) {
+                Ok(id) => (Some(id), None),
+                Err(err) => {
+                    self.scheduler.release_kvlink_storage(dst_pages, Vec::new());
+                    return Err(err);
+                }
+            }
         } else {
             // `BrickState::Stripped`: 0 STATE_ROWS snapshot slots reserved (~62 MiB saved);
             // `dst_pages` are owned directly by `BrickRecord` and released symmetrically on
@@ -2933,7 +3023,7 @@ impl<'a> Worker<'a> {
 
         let vram_bytes = if let Some(geometry) = &self.kvlink.geometry {
             let (pb, rb) = crate::kvlink::brick_geometry_bytes(geometry, snapshot.n_pages);
-            if payload.state_stripped {
+            if payload.state_stripped || state_stays {
                 pb
             } else {
                 pb.saturating_add(rb)
@@ -2948,13 +3038,15 @@ impl<'a> Worker<'a> {
         updated.state_slot_id = dst_slot;
         updated.state = if payload.state_stripped {
             crate::kvlink::BrickState::Stripped
+        } else if state_stays {
+            crate::kvlink::BrickState::InHostMemory(payload.state_row_blob.clone())
         } else {
             crate::kvlink::BrickState::Present(dst_slot)
         };
         updated.checkpoint_id = cp_id;
         updated.checkpoint_handle = cp_handle;
         updated.vram_bytes = vram_bytes;
-        updated.ram_bytes = 0;
+        updated.ram_bytes = if state_stays { payload.state_row_blob.len() as u64 } else { 0 };
         updated.freq = updated.freq.saturating_add(1);
         updated.last_used_ms = crate::kvlink::unix_now_ms();
         updated.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
@@ -2970,6 +3062,9 @@ impl<'a> Worker<'a> {
         }
 
         self.free_beside(payload);
+        if reload_slot.is_some() {
+            self.states_leave_after_storing();
+        }
         Ok(Some((vram_bytes, snapshot.n_pages)))
     }
 
@@ -3123,6 +3218,8 @@ impl<'a> Worker<'a> {
         .with_build_ms(extract_ms);
         record.front_end = history.key_at(endpoint_len as u64);
         record.front_start = if view.is_none() && primer_len > 0 { history.key_at(primer_len as u64) } else { None };
+        #[cfg(test)]
+        self.kvlink.state_marks.insert(state_slot.0, record.state_mark());
         record.stamp_gdsf_h(self.kvlink.ram_gdsf_clock);
         self.scheduler.mark_skip_host_offload(cp_id);
         self.scheduler.pin_checkpoint(cp_id)?;
@@ -3151,6 +3248,7 @@ impl<'a> Worker<'a> {
         }
         self.invalidate_mounted_views_for_brick(&brick_id_for_inval);
         self.invalidate_manifest_views_for_bricks(std::slice::from_ref(&brick_id));
+        self.kvlink.states_to_go.retain(|gone| *gone != brick_id); // that was said of the old text
         if replaced_cp == Some(cp_id) {
             // The same text behind the same primer again: the checkpoint is pinned twice now, and
             // evicting the brick lets go of one pin only. Its pages would stay taken for good.
@@ -3204,7 +3302,7 @@ impl<'a> Worker<'a> {
             }
             // Not one place more on the card: the file takes over the state it has. Its front is not kept then.
             Err(Error::Admission(AdmissionError::Capacity(_))) => {
-                let place = self.scheduler.cache().checkpoint(whole)?.snapshot();
+                let place = self.scheduler.cache().checkpoint(whole)?.snapshot().ok_or("this checkpoint only holds pages and has no state")?;
                 self.scheduler.unpin_checkpoint(whole)?;
                 if !self.scheduler.take_over_kvlink_storage(whole, &pages, place)? {
                     return self.scheduler.pin_checkpoint(whole);
@@ -3264,6 +3362,245 @@ impl<'a> Worker<'a> {
         Ok(())
     }
 
+    /// Brings a state from host memory into a free place on the card and waits until it is there.
+    fn state_to_the_card(&mut self, bytes: &Arc<Vec<u8>>, to: flare_selene::StateSlotId) -> Result<()> {
+        #[cfg(test)]
+        if let Some(mark) = bytes.first_chunk::<4>() {
+            self.kvlink.state_marks.insert(to.0, u32::from_le_bytes(*mark));
+        }
+        if let (Some(geometry), Some(composer)) = (&self.kvlink.geometry, &mut self.kvlink.composer) {
+            let only_the_state = crate::kvlink::OffloadedBrickPayload {
+                pages_blob: Vec::new(),
+                state_row_blob: bytes.clone(),
+                plane_unit_bytes: geometry.planes.iter().map(|plane| plane.unit_bytes).collect(),
+                row_unit_bytes: bytes.len() as u64,
+                state_stripped: false,
+            };
+            unsafe { composer.reload_brick_gpu(geometry, &only_the_state, &[], Some(to))? };
+        }
+        Ok(())
+    }
+
+    /// What stands for a state where there is no card: in tests its mark.
+    fn state_without_a_card(&self, state: &crate::kvlink::BrickState) -> Vec<u8> {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut bytes = vec![0u8; 64];
+        #[cfg(test)]
+        if let Some(mark) = state.slot().and_then(|slot| self.kvlink.state_marks.get(&slot.0)) {
+            bytes[..4].copy_from_slice(&mark.to_le_bytes());
+        }
+        let _ = state;
+        bytes
+    }
+
+    /// A model whose state holds the last text itself (local rings): joining may read the state of any file.
+    fn keeps_all_states(&self) -> bool {
+        !self.kvlink.state_layout.local_ring_offsets.is_empty()
+    }
+
+    /// Files and states leave the card through a fixed piece of pinned memory. It is taken with the first one, if it has room
+    /// beside its `bytes`: nobody else leaves for it, and from then on it counts as used.
+    fn pin_the_way_out(&mut self, bytes: u64) {
+        let lacks = self.kvlink.geometry.is_some()
+            && self.kvlink.composer.as_ref().is_some_and(|composer| composer.lacks_out_buffer());
+        if lacks
+            && self.ram_offload_room().is_ok_and(|room| {
+                room.missing_bytes(bytes.saturating_add(crate::kvlink::OUT_BUFFER_BYTES)) == 0
+            })
+            && let Some(composer) = &mut self.kvlink.composer
+            && let Err(err) = composer.pin_out_buffer()
+        {
+            eprintln!("[kvlink] no pinned memory for files that leave the card, so they leave more slowly: {err}");
+        }
+    }
+
+    /// A file or a list of files is stored: of those that nobody has asked about yet, the ones stored last keep their states on
+    /// the card, because a joining reads the states of the last ones. So does one at the beginning of all text, which every
+    /// joining reads.
+    pub(super) fn states_leave_after_storing(&mut self) {
+        if self.keeps_all_states() {
+            return;
+        }
+        let mut new: Vec<_> = self
+            .kvlink
+            .bricks
+            .iter()
+            .filter(|brick| {
+                brick.tier == crate::kvlink::BrickTier::Vram
+                    && !brick.joined
+                    && brick.orig_pos_offset > 0
+                    && brick.state.slot().is_some()
+            })
+            .map(|brick| (brick.revision, brick.brick_id.clone()))
+            .collect();
+        new.sort_unstable();
+        new.truncate(new.len().saturating_sub(crate::kvlink::STATES_OF_THE_LAST));
+        for (_, brick_id) in new {
+            self.state_is_to_go(brick_id);
+        }
+    }
+
+    /// Files were joined to `copy`, now or before, and the states at `reads` are in it. Those of the others are not needed for
+    /// this list.
+    fn states_leave_after_joining(&mut self, brick_ids: &[String], reads: &[usize], copy: &str) {
+        self.kvlink.joined_last = Some(copy.to_owned());
+        let read: HashSet<_> = reads.iter().map(|&place| &brick_ids[place]).collect();
+        self.kvlink.states_to_go.retain(|brick_id| !read.contains(brick_id));
+        for brick_id in brick_ids {
+            let Some(brick) = self.kvlink.bricks.get_mut(brick_id) else { continue };
+            brick.joined = true;
+            if !read.contains(brick_id) && brick.state.slot().is_some() {
+                self.state_is_to_go(brick_id.clone());
+            }
+        }
+    }
+
+    fn state_is_to_go(&mut self, brick_id: String) {
+        if !self.kvlink.states_to_go.contains(&brick_id) {
+            self.kvlink.states_to_go.push_back(brick_id);
+        }
+    }
+
+    /// Called once for each pass of the worker, so that running answers wait for one state at most and not for all. While the
+    /// question behind the copy that was joined last has no word of its answer yet, none leaves: four would cost it 45 ms.
+    /// If somebody wants the room meanwhile, [`Self::give_way`] lets them go.
+    pub(super) fn states_go_beside_answers(&mut self) -> Result<bool> {
+        if let Some(copy) = &self.kvlink.joined_last {
+            let held = self.kvlink.ephemeral_views.holds(copy)
+                || self.kvlink.manifest_views.borrows().any(|(handle, callers)| handle == copy && callers > 0);
+            let asks = |incoming: &Incoming| incoming.prompt.kvlink_checkpoint_id.as_ref() == Some(copy);
+            let mut asked = self.active.iter().flatten().filter(|request| asks(&request.incoming)).peekable();
+            // Another question can have the same copy and speak already.
+            let speaks = asked.peek().is_some() && asked.all(|request| request.last_token.is_some());
+            if held && (!speaks || self.pending.iter().any(asks)) {
+                return Ok(false);
+            }
+            self.kvlink.joined_last = None;
+        }
+        self.let_a_state_go()
+    }
+
+    /// Moves one state that is not needed on the card to host memory, if there is one.
+    pub(super) fn let_a_state_go(&mut self) -> Result<bool> {
+        while let Some(brick_id) = self.kvlink.states_to_go.pop_front() {
+            // An agent whose answer is being written asks again soon, mostly with one file more.
+            if !self.kvlink.manifest_views.state_is_in_use(&brick_id) && self.state_to_host_memory(&brick_id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Moves the state of a file on the card to host memory. The file keeps its pages, and others can go on sharing them.
+    /// False: it stays, because there is no room for it without somebody leaving, or because the card failed.
+    fn state_to_host_memory(&mut self, brick_id: &str) -> Result<bool> {
+        let Some(brick) = self.kvlink.bricks.get(brick_id) else { return Ok(false) };
+        let (Some(slot), Some(old)) = (brick.state.slot(), brick.checkpoint_id) else { return Ok(false) };
+        if brick.tier != crate::kvlink::BrickTier::Vram || !self.scheduler.state_is_on_the_card(slot) {
+            return Ok(false);
+        }
+        let (pages, state, front) = (brick.page_ids.clone(), brick.state.clone(), brick.front().map(|(id, _)| id));
+        let (whole, handle) = (self.holds_front(brick), brick.checkpoint_handle.clone());
+        let bytes = self.kvlink.geometry.as_ref().map_or(64, |geometry| geometry.row.unit_bytes);
+        self.pin_the_way_out(bytes);
+        if self.ram_offload_room().map_or(true, |room| room.missing_bytes(bytes) > 0) {
+            return Ok(false);
+        }
+        let bytes = if let (Some(geometry), Some(composer)) = (&self.kvlink.geometry, &mut self.kvlink.composer) {
+            match unsafe { composer.offload_brick_gpu(geometry, &[], Some(slot), false) } {
+                Ok(payload) => payload.state_row_blob,
+                Err(err) => {
+                    eprintln!("[kvlink] the state of {brick_id:?} stays on the card: {err}");
+                    return Ok(false);
+                }
+            }
+        } else {
+            Arc::new(self.state_without_a_card(&state))
+        };
+        let held = self.scheduler.hold_pages(&pages)?;
+        self.scheduler.unpin_checkpoint(old)?;
+        // Text that goes on from it, or the text in front of it, is ordinary cache from now on and leaves when room is needed.
+        let ends_here = !whole && self.scheduler.cache().checkpoint(old).is_ok_and(|node| node.child_count() == 0);
+        if !ends_here {
+            self.scheduler.mark_front_of_files(old, true);
+        } else if self.scheduler.try_reclaim_unpinned_checkpoint(old)?.1 && let Some(handle) = handle {
+            self.kvlink.synthetic_tokens.remove(&handle);
+            self.kvlink.synthetic_params.remove(&handle);
+        }
+        let state_bytes = bytes.len() as u64;
+        if let Some(brick) = self.kvlink.bricks.get_mut(brick_id) {
+            brick.front_checkpoint = front;
+            brick.checkpoint_id = Some(held);
+            brick.checkpoint_handle = None;
+            brick.vram_bytes = brick.vram_bytes.saturating_sub(state_bytes);
+            brick.ram_bytes = state_bytes;
+            brick.state = crate::kvlink::BrickState::InHostMemory(bytes);
+        }
+        Ok(true)
+    }
+
+    /// Brings the state of a file back from host memory, if it lies there, and gives what lay there to the caller to free.
+    /// Without a place on the card it is refused like any joining without room, and the state stays where it is.
+    fn bring_state_back(&mut self, brick_id: &str) -> Result<Option<Arc<Vec<u8>>>> {
+        let Some(brick) = self.kvlink.bricks.get(brick_id) else { return Ok(None) };
+        let (Some(bytes), Some(held)) = (brick.state.in_host_memory().cloned(), brick.checkpoint_id) else { return Ok(None) };
+        let (_, places) = self.allocate_kvlink_storage_with_view_eviction(0, 1)?;
+        let slot = self.scheduler.snapshot_slot(places[0]);
+        if let Err(error) = self.state_to_the_card(&bytes, slot) {
+            self.scheduler.release_kvlink_storage(Vec::new(), places);
+            return Err(error);
+        }
+        let Some(brick) = self.kvlink.bricks.get(brick_id) else { return Ok(None) };
+        let state = crate::cache::StateSnapshot { id: places[0], consumed_tokens: brick.n_tokens };
+        let (own, handle) = match self.scheduler.publish_synthetic_checkpoint(None, &brick.page_ids, state, brick.core_parameters_digest) {
+            Ok(published) => published,
+            Err(error) => {
+                self.scheduler.release_kvlink_storage(Vec::new(), places);
+                return Err(error);
+            }
+        };
+        self.scheduler.pin_checkpoint(own)?;
+        self.scheduler.unpin_checkpoint(held)?;
+        self.scheduler.try_reclaim_unpinned_checkpoint(held)?;
+        if let Some(brick) = self.kvlink.bricks.get_mut(brick_id) {
+            brick.checkpoint_id = Some(own);
+            // Under this name a question can go on from the file alone, but only if it stood at the beginning when it was read.
+            brick.checkpoint_handle = (brick.orig_pos_offset == 0).then(|| handle.clone());
+            if brick.orig_pos_offset == 0 {
+                self.kvlink.synthetic_tokens.insert(handle.clone(), brick.tokens.clone());
+                self.kvlink.synthetic_params.insert(handle, brick.core_parameters_digest);
+            }
+            brick.state_slot_id = slot;
+            brick.state = crate::kvlink::BrickState::Present(slot);
+            brick.vram_bytes = brick.vram_bytes.saturating_add(bytes.len() as u64);
+            brick.ram_bytes = 0;
+        }
+        Ok(Some(bytes))
+    }
+
+    /// `bytes` of `brick_id` want to go to host memory. Before other files are given up for them, states of files on the card go
+    /// back there, as many as it takes, if that is enough and as long as they find a place.
+    fn states_make_room(&mut self, brick_id: &str, bytes: u64) {
+        let there: Vec<_> = self
+            .kvlink
+            .bricks
+            .iter()
+            .filter(|brick| brick.brick_id != brick_id && brick.state.in_host_memory().is_some())
+            .map(|brick| (brick.brick_id.clone(), brick.ram_bytes))
+            .collect();
+        // Only if fewer bytes come back to the card than leave it, or moving the file would make the card fuller.
+        let one = there.iter().map(|(_, bytes)| *bytes).max().unwrap_or(0);
+        for (at, (other, _)) in there.iter().enumerate() {
+            let missing = self.ram_offload_room().map_or(0, |room| room.missing_bytes(bytes));
+            let back = missing.div_ceil(one.max(1));
+            if missing == 0 || back > (there.len() - at) as u64 || back * one >= bytes {
+                return;
+            }
+            let Ok(done_with) = self.bring_state_back(other) else { return };
+            self.free_beside(done_with);
+        }
+    }
+
     /// With the computer's memory behind the card: the state behind a file is kept twice, once with the file and once as
     /// the end of the text that the next one is stored behind. In the middle of a chain the second one is of no use any
     /// more, because [`Self::front_from_files`] makes it again from the first.
@@ -3279,7 +3616,7 @@ impl<'a> Worker<'a> {
             // Only if a file on hand has the same state.
             let again = of_files
                 && self.kvlink.bricks.iter().any(|brick| {
-                    brick.front_end == Some(end) && brick.checkpoint_id.is_some() && brick.state.slot().is_some()
+                    brick.front_end == Some(end) && brick.checkpoint_id.is_some() && !brick.state_stripped()
                 });
             if again {
                 self.scheduler.drop_state_in_the_middle(id)?;
@@ -3326,8 +3663,8 @@ impl<'a> Worker<'a> {
             let Some(brick) = next else { break };
             pages.extend_from_slice(&brick.page_ids);
             at += brick.n_tokens;
-            if let Some(slot) = brick.state.slot() {
-                best = Some((at, pages.len(), slot, brick.brick_id.clone()));
+            if !brick.state_stripped() {
+                best = Some((at, pages.len(), brick.state.clone(), brick.brick_id.clone()));
             }
         }
         let Some((end, count, from, brick_id)) = best else { return Ok(false) };
@@ -3335,7 +3672,7 @@ impl<'a> Worker<'a> {
         if let Some(id) = found.checkpoint {
             self.scheduler.pin_checkpoint(id)?; // making room must not take it away
         }
-        let made = self.publish_front(&history, found.checkpoint, &pages, end, from);
+        let made = self.publish_front(&history, found.checkpoint, &pages, end, &from);
         if let Some(id) = found.checkpoint {
             self.scheduler.unpin_checkpoint(id)?;
         }
@@ -3359,11 +3696,16 @@ impl<'a> Worker<'a> {
         parent: Option<crate::cache::CheckpointId>,
         pages: &[crate::cache::PageId],
         consumed_tokens: u64,
-        from: flare_selene::StateSlotId,
+        from: &crate::kvlink::BrickState,
     ) -> Result<crate::cache::CheckpointId> {
         let (_, places) = self.allocate_kvlink_storage_with_view_eviction(0, 1)?;
         let to = self.scheduler.snapshot_slot(places[0]);
-        if let Err(error) = self.copy_state(from, to) {
+        let there = match from {
+            crate::kvlink::BrickState::Present(slot) => self.copy_state(*slot, to),
+            crate::kvlink::BrickState::InHostMemory(bytes) => self.state_to_the_card(bytes, to),
+            crate::kvlink::BrickState::Stripped => Err("a front cannot be made from a file without a state".into()),
+        };
+        if let Err(error) = there {
             self.scheduler.release_kvlink_storage(Vec::new(), places);
             return Err(error);
         }
@@ -4409,7 +4751,7 @@ impl<'a> Worker<'a> {
             let excised_pages = live.private_pages_count();
             let base_chain = self.scheduler.cache().page_chain(base_id)?;
             let base_consumed = self.scheduler.cache().checkpoint(base_id)?.prefix().consumed_tokens;
-            let base_snap = self.scheduler.cache().checkpoint(base_id)?.snapshot();
+            let base_snap = self.scheduler.cache().checkpoint(base_id)?.snapshot().ok_or("this checkpoint only holds pages and has no state")?;
             let base_slot = self.scheduler.snapshot_slot(base_snap);
 
             let mut patched_pages = base_chain.clone();

@@ -2848,13 +2848,12 @@ impl RequestScheduler {
     /// A state lies over a fixed run of pages, and one page in use there takes the place away from all states.
     /// If that is why there is none, although pages are free: the free place with the fewest pages in the way,
     /// all of them `movable`, as (from, to). They go to the lowest free pages, away from the states.
+    /// Two states can lie over the same page. So one that would take fewer pages than any that is clear is cleared too.
     pub(crate) fn pages_in_the_way_of_a_state(
         &self,
         movable: &std::collections::HashSet<PageId>,
     ) -> Option<Vec<(PageId, PageId)>> {
-        if self.available_snapshot(0).is_some() {
-            return None;
-        }
+        let takes = |run: &std::ops::Range<u32>| run.clone().filter(|&page| self.page_snapshot_refs[page as usize] == 0).count();
         let in_the_way = |run: &std::ops::Range<u32>| {
             let mut pages = Vec::new();
             for page in run.clone().map(PageId) {
@@ -2867,14 +2866,23 @@ impl RequestScheduler {
             }
             Some(pages)
         };
-        let (run, from) = self
+        let places: Vec<_> = self
             .free_snapshots
             .iter()
             .filter_map(|id| self.snapshot_pages.get(id.0 as usize))
             .filter_map(|run| Some((run, in_the_way(run)?)))
+            .collect();
+        let clear = places.iter().filter(|(_, pages)| pages.is_empty()).map(|(run, _)| takes(run)).min();
+        // They have to fit beside it: a place that is nearly clear can hold nearly all free pages itself.
+        let fits_beside = |run: &std::ops::Range<u32>, pages: usize| {
+            pages <= self.free_pages.iter().filter(|page| !run.contains(&page.0)).take(pages).count()
+        };
+        let (run, from) = places
+            .into_iter()
+            .filter(|(run, pages)| !pages.is_empty() && clear.is_none_or(|clear| takes(run) < clear) && fits_beside(run, pages.len()))
             .min_by_key(|(_, pages)| pages.len())?;
         let to: Vec<_> = self.free_pages.iter().copied().filter(|page| !run.contains(&page.0)).take(from.len()).collect();
-        (to.len() == from.len()).then(|| from.into_iter().zip(to).collect())
+        Some(from.into_iter().zip(to).collect())
     }
 
     /// `id` holds the second page of each pair instead of the first from now on; the copies are there.
@@ -3231,7 +3239,7 @@ impl RequestScheduler {
                             checkpoint: Some(cp_id),
                             consumed_tokens: consumed,
                             pages: self.cache.page_chain(cp_id)?,
-                            snapshot: Some(node.snapshot()),
+                            snapshot: node.snapshot(),
                         }
                     }
                 } else {
@@ -3239,7 +3247,7 @@ impl RequestScheduler {
                         checkpoint: Some(cp_id),
                         consumed_tokens: consumed,
                         pages: self.cache.page_chain(cp_id)?,
-                        snapshot: Some(node.snapshot()),
+                        snapshot: node.snapshot(),
                     }
                 };
                 (history, lookup)
@@ -3260,7 +3268,7 @@ impl RequestScheduler {
                         checkpoint: Some(cp_id),
                         consumed_tokens: consumed,
                         pages: self.cache.page_chain(cp_id)?,
-                        snapshot: Some(node.snapshot()),
+                        snapshot: node.snapshot(),
                     }
                 };
                 (history, lookup)
@@ -3738,7 +3746,7 @@ impl RequestScheduler {
             }
         }
         self.record_publication(id);
-        let snapshot = self.cache.checkpoint(id)?.snapshot();
+        let snapshot = self.cache.checkpoint(id)?.snapshot().ok_or("this checkpoint only holds pages and has no state")?;
         let shared_pages = self.cache.page_chain(id)?;
         for (handle, _) in ticket.waiters {
             self.request(handle)?;
@@ -3820,7 +3828,7 @@ impl RequestScheduler {
             tail_pages: (checkpoint.prefix().consumed_tokens / page_tokens
                 - parent.map_or(0, |key| key.consumed_tokens / page_tokens))
                 as usize,
-            slot: self.snapshot_slot(checkpoint.snapshot()),
+            slot: self.snapshot_slot(checkpoint.snapshot()?),
             prefill_saved_ns: 0,
         })
     }
@@ -4877,6 +4885,23 @@ impl RequestScheduler {
         Ok((id, handle))
     }
 
+    /// Holds the pages of a stored file whose state lies in host memory, for one pin of the caller. See
+    /// [`PrefixCheckpointCache::hold_pages`].
+    pub(crate) fn hold_pages(&mut self, pages: &[PageId]) -> Result<CheckpointId> {
+        let epoch = self.cache.new_use_epoch()?;
+        let id = self.cache.hold_pages(pages, epoch)?;
+        self.mark_skip_host_offload(id);
+        self.cache.pin(id)?;
+        Ok(id)
+    }
+
+    /// Whether a state lies on the card, and not in the host part of the pages.
+    pub(crate) fn state_is_on_the_card(&self, slot: StateSlotId) -> bool {
+        let first = self.snapshot_slot(SnapshotId(0)).0;
+        let run = slot.0.checked_sub(first).and_then(|id| self.snapshot_pages.get(id as usize));
+        run.is_none_or(|run| run.start < self.device_pages)
+    }
+
     /// See [`PrefixCheckpointCache::publish_front_of_files`]. The state must be there already.
     pub(crate) fn publish_front_of_files(
         &mut self,
@@ -5854,7 +5879,7 @@ impl RequestScheduler {
             {
                 self.cache.pin(id)?;
                 if let Some(parent) = self.request(handle)?.prefix { self.cache.unpin(parent)?; }
-                let snapshot = self.cache.checkpoint(id)?.snapshot();
+                let snapshot = self.cache.checkpoint(id)?.snapshot().ok_or("this checkpoint only holds pages and has no state")?;
                 let shared_pages = self.cache.page_chain(id)?;
                 let request = self.request_mut(handle)?;
                 request.prefix = Some(id);

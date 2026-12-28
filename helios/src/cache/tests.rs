@@ -1038,7 +1038,7 @@ fn evicted_after_pin(cache: &mut PrefixCheckpointCache, id: CheckpointId) -> Rec
         snapshots: usize::MAX,
     });
     for retired in report.retired {
-        out.snapshots.push(retired.snapshot);
+        out.snapshots.extend(retired.snapshot);
         out.pages.extend(retired.pages);
     }
     out

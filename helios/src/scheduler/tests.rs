@@ -3613,7 +3613,7 @@ fn finish_inbound_attaches_to_an_existing_checkpoint_and_frees_the_ticket() {
     assert_eq!(request.prefix(), Some(existing));
     assert_eq!(
         request.prefix_snapshot(),
-        Some(scheduler.cache().checkpoint(existing).unwrap().snapshot())
+        scheduler.cache().checkpoint(existing).unwrap().snapshot()
     );
     assert_eq!(
         request.pages().collect::<Vec<_>>(),
@@ -4291,7 +4291,7 @@ fn take_publications_reports_boundaries_and_defers_terminals() {
             bucket: history.key_at(64).unwrap().digest,
             chain_pages: first_page.clone(),
             tail_pages: 1,
-            slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(system).unwrap().snapshot()),
+            slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(system).unwrap().snapshot().unwrap()),
             prefill_saved_ns: 0,
         }]
     );
@@ -4344,7 +4344,7 @@ fn take_publications_reports_boundaries_and_defers_terminals() {
             bucket: history.key_at(128).unwrap().digest,
             chain_pages: pages[..2].to_vec(),
             tail_pages: 1,
-            slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(prompt).unwrap().snapshot()),
+            slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(prompt).unwrap().snapshot().unwrap()),
             prefill_saved_ns: 0,
         }]
     );

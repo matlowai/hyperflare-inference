@@ -370,7 +370,7 @@ impl<'a> SnapshotQuotePool<'a> {
             let update = self.cache.advance_completed(scheduler.completed).ok()?;
             if !update.published.is_empty()
                 || update.reusable.snapshots.len() != 1
-                || update.reusable.snapshots[0] != evicted_snapshot
+                || Some(update.reusable.snapshots[0]) != evicted_snapshot
             {
                 prefix_state = None;
             }
@@ -603,10 +603,10 @@ fn fill_freeable_page_prefix(
 fn freeable_snapshot_pages_for(
     snapshot_pages: &[std::ops::Range<u32>],
     freeable_prefix: Option<&[i32]>,
-    snapshot: SnapshotId,
+    snapshot: Option<SnapshotId>,
 ) -> usize {
-    snapshot_pages
-        .get(snapshot.0 as usize)
+    snapshot
+        .and_then(|snapshot| snapshot_pages.get(snapshot.0 as usize))
         .map_or(0usize, |range| {
             if range.start >= range.end {
                 0
@@ -1037,7 +1037,7 @@ impl RequestScheduler {
                     available_pages += 1;
                 }
             }
-            scratch.retiring_snapshots.push(retirement.snapshot);
+            scratch.retiring_snapshots.extend(retirement.snapshot);
         }
         for retirement in &self.retired {
             for &page in &retirement.pages {
@@ -1318,7 +1318,7 @@ impl RequestScheduler {
                         self.cache
                             .pending_retirement()
                             .iter()
-                            .map(|retirement| retirement.snapshot)
+                            .filter_map(|retirement| retirement.snapshot)
                             .chain(self.retired.iter().flat_map(|retirement| {
                                 retirement.snapshots.iter().flatten().copied()
                             }))
@@ -1995,7 +1995,7 @@ mod tests {
                         |node, role_preserving, spends_protected_budget| {
                             let freeable_snap = s
                                 .snapshot_pages
-                                .get(node.snapshot().0 as usize)
+                                .get(node.snapshot().unwrap().0 as usize)
                                 .map_or(0usize, |range| {
                                     (range.start..range.end)
                                         .filter(|&page| blocked_owners[page as usize] == 0)
@@ -3148,6 +3148,47 @@ mod tests {
     }
 
     #[test]
+    fn a_place_that_takes_fewer_pages_is_cleared_when_the_clear_one_leaves_too_few() {
+        // One state is there and lies over 0..2. The next place shares page 1 with it, but a file has page 2.
+        let mut s = super::super::tests::scheduler(2, 8, 3);
+        s.share_snapshot_pages(&[0..2, 1..3, 4..8]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        s.remove_free_page(PageId(2));
+        assert_eq!(s.free_page_count(), 5);
+        assert!(s.available_snapshot(4).is_none() && s.available_snapshot(0).is_some());
+        let movable = std::collections::HashSet::from([PageId(2)]);
+        assert_eq!(s.pages_in_the_way_of_a_state(&movable), Some(vec![(PageId(2), PageId(3))]));
+        assert_eq!(s.pages_in_the_way_of_a_state(&Default::default()), None);
+        s.remove_free_page(PageId(3));
+        s.insert_free_page(PageId(2));
+        assert_eq!(s.available_snapshot(4), Some(SnapshotId(1)));
+        // Nothing would be better than this one, so nobody moves any more.
+        assert_eq!(s.pages_in_the_way_of_a_state(&std::collections::HashSet::from([PageId(3)])), None);
+    }
+
+    #[test]
+    fn a_place_that_holds_the_free_pages_itself_is_passed_by_for_one_that_can_be_cleared() {
+        // A state lies over 0..2, and files have the pages 2, 3 and 5. All free pages but one belong to the last place.
+        let mut s = super::super::tests::scheduler(2, 12, 3);
+        s.share_snapshot_pages(&[0..2, 1..5, 5..12]).unwrap();
+        s.reserve_snapshot_id(SnapshotId(0));
+        for page in [2, 3, 4, 5] {
+            s.remove_free_page(PageId(page));
+        }
+        s.insert_free_page(PageId(4));
+        let movable = std::collections::HashSet::from([2, 3, 5].map(PageId));
+        // One page would have to leave 5..12 and finds a place beside it.
+        assert_eq!(s.pages_in_the_way_of_a_state(&movable), Some(vec![(PageId(5), PageId(4))]));
+        // Now there is none beside it, but those of 1..5 find one in it.
+        s.remove_free_page(PageId(4));
+        let movable = std::collections::HashSet::from([2, 3, 4, 5].map(PageId));
+        assert_eq!(
+            s.pages_in_the_way_of_a_state(&movable),
+            Some(vec![(PageId(2), PageId(6)), (PageId(3), PageId(7)), (PageId(4), PageId(8))])
+        );
+    }
+
+    #[test]
     fn backing_conflict_with_sufficient_free_pages_preserves_hot_leaf_and_reclaims_cold_snapshot() {
         use crate::cache::RetentionRole;
         // s0 & s1 overlap on 8..12 (s1 is pinned). s2 is a hot Anchor leaf on 12..16.
@@ -3542,7 +3583,7 @@ mod tests {
             for page in &retirement.pages {
                 available[page.0 as usize] = true;
             }
-            snapshots.push(retirement.snapshot);
+            snapshots.extend(retirement.snapshot);
         }
         for retirement in &s.retired {
             for page in &retirement.pages {

@@ -874,7 +874,7 @@ pub fn encode_flare_kvb3(
             rows: 1,
             offset: 0,
             crc32c_val: 0,
-            payload: payload.state_row_blob.clone(),
+            payload: payload.state_row_blob.to_vec(),
         });
     }
 
@@ -1001,7 +1001,7 @@ pub fn extract_flare_offload_payload(
         n_pages,
         OffloadedBrickPayload {
             pages_blob,
-            state_row_blob,
+            state_row_blob: std::sync::Arc::new(state_row_blob),
             plane_unit_bytes,
             row_unit_bytes,
             state_stripped: effective_stripped,

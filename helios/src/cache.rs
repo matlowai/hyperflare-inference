@@ -89,7 +89,8 @@ pub struct Checkpoint {
     prefix: PrefixKey,
     bucket: [u8; 16],
     tail_pages: Vec<PageId>,
-    snapshot: SnapshotId,
+    /// None: it only holds pages, see [`PrefixCheckpointCache::hold_pages`].
+    snapshot: Option<SnapshotId>,
     ready_after: Fence,
     ready: bool,
     last_use: Fence,
@@ -137,7 +138,8 @@ impl Checkpoint {
     pub fn tail_pages(&self) -> &[PageId] {
         &self.tail_pages
     }
-    pub fn snapshot(&self) -> SnapshotId {
+    /// None: it only holds pages. Nobody finds such a one by a text or a name, only its owner by its number.
+    pub fn snapshot(&self) -> Option<SnapshotId> {
         self.snapshot
     }
     pub fn ready(&self) -> bool {
@@ -187,7 +189,7 @@ pub struct RetiredResources {
     /// The single child that took this checkpoint's pages when it was compacted.
     pub heir: Option<CheckpointId>,
     pub pages: Vec<PageId>,
-    pub snapshot: SnapshotId,
+    pub snapshot: Option<SnapshotId>,
     pub retire_after: Fence,
 }
 
@@ -710,7 +712,7 @@ impl PrefixCheckpointCache {
             prefix,
             bucket,
             tail_pages: proposal.tail_pages.clone(),
-            snapshot: proposal.snapshot.id,
+            snapshot: Some(proposal.snapshot.id),
             ready_after: proposal.ready_after,
             ready,
             last_use: proposal.ready_after,
@@ -768,6 +770,7 @@ impl PrefixCheckpointCache {
             .values()
             .filter(|node| {
                 node.ready
+                    && node.snapshot.is_some()
                     && node.prefix.consumed_tokens <= max_consumed_tokens
                     && history.key_at(node.prefix.consumed_tokens) == Some(node.prefix)
             })
@@ -781,7 +784,7 @@ impl PrefixCheckpointCache {
                     checkpoint: Some(id),
                     consumed_tokens: node.prefix.consumed_tokens,
                     pages: self.page_chain(id)?,
-                    snapshot: Some(node.snapshot),
+                    snapshot: node.snapshot,
                 })
             }
         }
@@ -948,7 +951,7 @@ impl PrefixCheckpointCache {
             prefix,
             bucket,
             tail_pages: pages.to_vec(),
-            snapshot: snapshot.id,
+            snapshot: Some(snapshot.id),
             ready_after,
             ready,
             last_use: ready_after,
@@ -975,6 +978,55 @@ impl PrefixCheckpointCache {
         self.count(&node);
         self.nodes.insert(id, node);
         Ok((id, handle))
+    }
+
+    /// Holds the pages of a stored file whose state lies in host memory. Like [`Self::publish_synthetic_checkpoint`] it shares
+    /// pages with others that have them. It has no state and no name, so no text goes on from it: it is only pinned by the
+    /// file, and evicted when the file lets go.
+    pub(crate) fn hold_pages(&mut self, pages: &[PageId], use_epoch: u64) -> Result<CheckpointId> {
+        let own: HashSet<_> = pages.iter().copied().collect();
+        if pages.is_empty() || own.len() != pages.len() || pages.iter().any(|page| page.0 >= self.page_capacity) {
+            return Err("pages to hold must be there, each once".into());
+        }
+        let next_id = self.next_id.checked_add(1).ok_or("checkpoint ID counter exhausted")?;
+        let id = CheckpointId::new(self.next_id);
+        for &page in pages {
+            if !self.owned_pages.insert(page) {
+                self.shared_pages.entry(page).or_insert(SharedPage { refs: 1, max_fence: Fence(0) }).refs += 1;
+                self.shared_again += 1;
+            }
+        }
+        let consumed_tokens = (pages.len() * self.page_tokens) as u64;
+        // Not entered under `prefixes`: a key that no text has.
+        let prefix = Self::synthetic_prefix_key(self.identity, &format!("kvlink-pages-{}", id.value()), consumed_tokens, [0; 16]);
+        let node = Checkpoint {
+            id,
+            parent: None,
+            prefix,
+            bucket: prefix.digest,
+            tail_pages: pages.to_vec(),
+            snapshot: None,
+            ready_after: self.completed,
+            ready: true,
+            last_use: self.completed,
+            child_count: 0,
+            only_child: None,
+            direct_pins: 0,
+            pins: 0,
+            accessed: use_epoch,
+            role: RetentionRole::Anchor,
+            preserve_boundary: false,
+            front_of_files: false,
+            reused: false,
+            prefill_ns: 0,
+            snapshot_backing_pages: 0,
+            host_restore_ns: None,
+            clock_base_l: self.inflation_l,
+        };
+        self.next_id = next_id;
+        self.count(&node);
+        self.nodes.insert(id, node);
+        Ok(id)
     }
 
     /// The text in front of stored files as a checkpoint of its own again, made of the pages that the files hold.
@@ -1037,7 +1089,7 @@ impl PrefixCheckpointCache {
             prefix,
             bucket,
             tail_pages: pages.to_vec(),
-            snapshot: snapshot.id,
+            snapshot: Some(snapshot.id),
             ready_after,
             ready: ready_after <= self.completed,
             last_use: ready_after,
@@ -1111,7 +1163,7 @@ impl PrefixCheckpointCache {
             checkpoint: Some(id),
             consumed_tokens: node.prefix.consumed_tokens,
             pages: self.page_chain(id)?,
-            snapshot: Some(node.snapshot),
+            snapshot: node.snapshot,
         }))
     }
 
@@ -1209,7 +1261,7 @@ impl PrefixCheckpointCache {
             prefix,
             bucket,
             tail_pages: tail_pages.to_vec(),
-            snapshot: snapshot.id,
+            snapshot: Some(snapshot.id),
             ready_after,
             ready,
             last_use: ready_after,
@@ -1427,7 +1479,7 @@ impl PrefixCheckpointCache {
             prefix,
             bucket,
             tail_pages,
-            snapshot: new_snapshot.id,
+            snapshot: Some(new_snapshot.id),
             ready_after,
             ready,
             last_use: ready_after,
@@ -1973,7 +2025,7 @@ impl PrefixCheckpointCache {
             protected_token_budget,
             track_role_preserving,
         )
-        .map(|(node, _, _)| node.snapshot)
+        .filter_map(|(node, _, _)| node.snapshot)
     }
 
     fn select_eviction_candidate<K: Ord>(
@@ -2239,7 +2291,7 @@ impl PrefixCheckpointCache {
             let children = live[&next];
             if pinned(node) == 0 && children == 0 {
                 removed.insert(next);
-                out.snapshots.push(node.snapshot);
+                out.snapshots.extend(node.snapshot);
                 push_reclaimable(&node.tail_pages);
                 for from in absorbed.remove(&next).unwrap_or_default() {
                     push_reclaimable(&self.nodes[&from].tail_pages);
@@ -2255,7 +2307,7 @@ impl PrefixCheckpointCache {
                     .find(|child| !removed.contains(child) && parent[child] == Some(next))
                     .unwrap();
                 removed.insert(next);
-                out.snapshots.push(node.snapshot);
+                out.snapshots.extend(node.snapshot);
                 let mut moved = absorbed.remove(&next).unwrap_or_default();
                 moved.push(next);
                 absorbed.entry(heir).or_default().extend(moved);
@@ -2298,9 +2350,11 @@ impl PrefixCheckpointCache {
             for page in &record.pages {
                 self.owned_pages.remove(page);
             }
-            self.owned_snapshots.remove(&record.snapshot);
+            if let Some(snapshot) = record.snapshot {
+                self.owned_snapshots.remove(&snapshot);
+            }
             update.reusable.pages.extend_from_slice(&record.pages);
-            update.reusable.snapshots.push(record.snapshot);
+            update.reusable.snapshots.extend(record.snapshot);
             false
         });
         Ok(update)

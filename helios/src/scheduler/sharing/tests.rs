@@ -349,7 +349,7 @@ fn the_export_chain_is_trimmed_to_the_physical_start() {
     assert_eq!(shape(&all), (keys.clone(), 0));
     assert_eq!(all.nodes[1].key, keys[1]);
     assert_eq!(all.nodes[1].pages, [PageId(1), PageId(2)]);
-    let slot = s.snapshot_slot(s.cache.checkpoint(c).unwrap().snapshot());
+    let slot = s.snapshot_slot(s.cache.checkpoint(c).unwrap().snapshot().unwrap());
     assert_eq!(all.row, Some(slot));
     // Page 2 starts in the middle of b's record, and the row is optional.
     let middle = s.export_chain(c, 130, false).unwrap();

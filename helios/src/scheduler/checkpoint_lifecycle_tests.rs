@@ -62,7 +62,7 @@ impl Observation {
         }
         for (id, owner) in &self.published {
             if let Ok(checkpoint) = scheduler.cache.checkpoint(*id) {
-                let row = checkpoint.snapshot().0 as usize;
+                let row = checkpoint.snapshot().unwrap().0 as usize;
                 result[4 + row * 4..8 + row * 4].copy_from_slice(&[
                     4,
                     *owner,
@@ -83,7 +83,7 @@ impl Observation {
             }
         }
         for retirement in scheduler.cache.pending_retirement() {
-            let row = retirement.snapshot.0 as usize;
+            let row = retirement.snapshot.unwrap().0 as usize;
             result[4 + row * 4..8 + row * 4].copy_from_slice(&[
                 5,
                 self.owners[row],

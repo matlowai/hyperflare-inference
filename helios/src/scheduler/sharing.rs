@@ -187,7 +187,7 @@ impl RequestScheduler {
                 if end < start {
                     return None;
                 }
-                row = want_row.then(|| self.snapshot_slot(checkpoint.snapshot()));
+                row = if want_row { Some(self.snapshot_slot(checkpoint.snapshot()?)) } else { None };
             } else if end <= start {
                 continue;
             }
