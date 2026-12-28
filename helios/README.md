@@ -224,6 +224,11 @@ consumer fences, protected by approximate usage counts with recency tie-breaks
 and periodic decay. Each server start creates an empty cache: demand gathers
 stage cache hits and direct-I/O misses into the pinned frame, signal
 `engram_ready`, and then insert misses into the cache with no persistent files.
+On Linux each table keeps up to 128 direct reads in flight through `io_uring`,
+with registered staging buffers where `RLIMIT_MEMLOCK` admits them (8 MiB per
+table plus the ring) and ordinary buffers otherwise. Where the kernel refuses
+`io_uring` itself, rows are read one at a time;
+`flare_engram_disk_submit_nanoseconds_total` then stays 0.
 `/metrics` exposes `flare_engram_gather_nanoseconds_total`, `flare_engram_gather_source_nanoseconds_total`, `flare_engram_gather_outcomes_total` (pre-signal gather
 time excluding deferred insertion), disk traffic, hits, misses, evictions,
 occupancy, capacity, bytes, `flare_engram_prefetch_rows_loaded_total`, and

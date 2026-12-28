@@ -1004,6 +1004,8 @@ impl Drop for Aligned {
 struct UnixLane {
     // Drop the ring before releasing the registered staging allocation.
     ring: Option<IoUring>,
+    /// True when `ring` holds `staging` as registered buffers, one per slot.
+    fixed_buffers: bool,
     staging: Aligned,
     pread_fds: Vec<std::os::fd::RawFd>,
     free_slots: Vec<u16>,
@@ -1055,8 +1057,34 @@ impl Drop for UnixLane {
 }
 
 #[cfg(unix)]
+type RegisterStaging = fn(&IoUring, &[libc::iovec]) -> std::io::Result<()>;
+
+#[cfg(unix)]
+fn register_staging(ring: &IoUring, buffers: &[libc::iovec]) -> std::io::Result<()> {
+    // SAFETY: `UnixLane` passes descriptors that each address `CHUNK` bytes inside `staging`,
+    // which is declared after `ring` so the kernel releases registered buffers first.
+    unsafe { ring.submitter().register_buffers(buffers) }
+}
+
+/// Whether the kernel accepts `IORING_OP_READ` (Linux 5.6), which needs no registered buffer.
+#[cfg(unix)]
+fn supports_plain_read(ring: &IoUring) -> bool {
+    let mut probe = io_uring::Probe::new();
+    ring.submitter().register_probe(&mut probe).is_ok()
+        && probe.is_supported(opcode::Read::CODE)
+}
+
+#[cfg(unix)]
 impl UnixLane {
     fn new(depth: usize, files: &[Arc<File>]) -> Result<Self> {
+        Self::with_registration(depth, files, register_staging)
+    }
+
+    fn with_registration(
+        depth: usize,
+        files: &[Arc<File>],
+        register: RegisterStaging,
+    ) -> Result<Self> {
         let raw_fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
         let can_fallback = |e: &std::io::Error| {
             matches!(
@@ -1064,69 +1092,51 @@ impl UnixLane {
                 Some(libc::ENOSYS | libc::ENOMEM | libc::EPERM)
             )
         };
-        match IoUring::new(depth as u32) {
-            Ok(ring) => {
-                let staging = Aligned::new(depth * CHUNK)?;
-                let buffers: Vec<_> = (0..depth)
-                    .map(|i| libc::iovec {
-                        iov_base: staging.at(i).cast(),
-                        iov_len: CHUNK,
-                    })
-                    .collect();
-                // SAFETY: Each descriptor addresses `CHUNK` bytes inside `staging`, which
-                // is declared after `ring` so the kernel releases registered buffers first.
-                match unsafe { ring.submitter().register_buffers(&buffers) } {
-                    Ok(()) => {
-                        ring.submitter()
-                            .register_files(&raw_fds)
-                            .map_err(|e| format!("register Engram files: {e}"))?;
-                        Ok(Self {
-                            ring: Some(ring),
-                            staging,
-                            pread_fds: raw_fds,
-                            free_slots: (0..depth as u16).rev().collect(),
-                            slot_read: vec![0; depth],
-                            #[cfg(test)]
-                            completed_reads: 0,
-                            in_flight: 0,
-                            broken: None,
-                        })
-                    }
-                    Err(e) if can_fallback(&e) => {
-                        drop(ring);
-                        drop(staging);
-                        let staging = Aligned::new(CHUNK)?;
-                        Ok(Self {
-                            ring: None,
-                            staging,
-                            pread_fds: raw_fds,
-                            free_slots: (0..depth as u16).rev().collect(),
-                            slot_read: vec![0; depth],
-                            #[cfg(test)]
-                            completed_reads: 0,
-                            in_flight: 0,
-                            broken: None,
-                        })
-                    }
-                    Err(e) => Err(format!("register Engram staging: {e}").into()),
-                }
+        let lane = |ring, fixed_buffers, staging| Self {
+            ring,
+            fixed_buffers,
+            staging,
+            pread_fds: raw_fds.clone(),
+            free_slots: (0..depth as u16).rev().collect(),
+            slot_read: vec![0; depth],
+            #[cfg(test)]
+            completed_reads: 0,
+            in_flight: 0,
+            broken: None,
+        };
+        let ring = match IoUring::new(depth as u32) {
+            Ok(ring) => ring,
+            Err(e) if can_fallback(&e) => return Ok(lane(None, false, Aligned::new(CHUNK)?)),
+            Err(e) => return Err(format!("Engram io_uring: {e}").into()),
+        };
+        let staging = Aligned::new(depth * CHUNK)?;
+        let buffers: Vec<_> = (0..depth)
+            .map(|i| libc::iovec {
+                iov_base: staging.at(i).cast(),
+                iov_len: CHUNK,
+            })
+            .collect();
+        let fixed_buffers = match register(&ring, &buffers) {
+            Ok(()) => {
+                ring.submitter()
+                    .register_files(&raw_fds)
+                    .map_err(|e| format!("register Engram files: {e}"))?;
+                true
             }
+            // Registered buffers count toward RLIMIT_MEMLOCK, which all processes of one user
+            // share and which is often no larger than `DEPTH * CHUNK`. Unregistered buffers keep
+            // the full queue depth; the kernel then pins the target pages of each read.
             Err(e) if can_fallback(&e) => {
-                let staging = Aligned::new(CHUNK)?;
-                Ok(Self {
-                    ring: None,
-                    staging,
-                    pread_fds: raw_fds,
-                    free_slots: (0..depth as u16).rev().collect(),
-                    slot_read: vec![0; depth],
-                    #[cfg(test)]
-                    completed_reads: 0,
-                    in_flight: 0,
-                    broken: None,
-                })
+                if !supports_plain_read(&ring)
+                    || ring.submitter().register_files(&raw_fds).is_err()
+                {
+                    return Ok(lane(None, false, Aligned::new(CHUNK)?));
+                }
+                false
             }
-            Err(e) => Err(format!("Engram io_uring: {e}").into()),
-        }
+            Err(e) => return Err(format!("register Engram staging: {e}").into()),
+        };
+        Ok(lane(Some(ring), fixed_buffers, staging))
     }
 
     fn gather(
@@ -1301,17 +1311,21 @@ impl UnixLane {
                             break;
                         };
                         let read = &reads[next_read];
-                        let entry = opcode::ReadFixed::new(
-                            types::Fixed(read.file as u32),
-                            self.staging.at(slot as usize),
-                            read.nbytes as u32,
-                            slot,
-                        )
-                        .offset(read.offset)
-                        .build()
+                        let file = types::Fixed(read.file as u32);
+                        let buffer = self.staging.at(slot as usize);
+                        let nbytes = read.nbytes as u32;
+                        let entry = if self.fixed_buffers {
+                            opcode::ReadFixed::new(file, buffer, nbytes, slot)
+                                .offset(read.offset)
+                                .build()
+                        } else {
+                            opcode::Read::new(file, buffer, nbytes)
+                                .offset(read.offset)
+                                .build()
+                        }
                         .user_data(slot as u64);
                         // SAFETY: `slot` came from `free_slots`, so no in-flight read
-                        // references its registered buffer.
+                        // references its staging buffer.
                         if unsafe { sq.push(&entry) }.is_err() {
                             self.free_slots.push(slot);
                             failure = Some("Engram submission queue full".to_string());
@@ -4399,8 +4413,21 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn unix_lane_fixed_files_and_mid_window_panic_drain_and_poison() {
+        check_unix_lane_drain_and_poison("registered", register_staging);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_lane_keeps_its_queue_when_the_kernel_refuses_to_lock_staging() {
+        check_unix_lane_drain_and_poison("unregistered", |_, _| {
+            Err(std::io::Error::from_raw_os_error(libc::ENOMEM))
+        });
+    }
+
+    #[cfg(unix)]
+    fn check_unix_lane_drain_and_poison(name: &str, register: RegisterStaging) {
         let root = std::env::temp_dir().join(format!(
-            "helios-engram-unix-drain-{}",
+            "helios-engram-unix-drain-{name}-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).unwrap();
@@ -4420,7 +4447,7 @@ mod tests {
             .map(|p| Arc::new(open_file(p).unwrap()))
             .collect();
         let stats = Arc::new(Stats::default());
-        let mut lane = UnixLane::new(8, &files).unwrap();
+        let mut lane = UnixLane::with_registration(8, &files, register).unwrap();
         let reads: Vec<Read> = (0..64)
             .map(|i| Read {
                 file: i % 2,
