@@ -6,6 +6,7 @@
 
 //! Incremental think/tool envelopes with statically selected model payload syntax.
 
+use super::quoted::Code;
 use super::{Event, Input, ModelOutput, Progress, ReasoningParser, Termination, ToolCallParser};
 use crate::Result;
 use serde_json::Value;
@@ -83,9 +84,14 @@ pub struct ThinkReasoning<D: ToolDialect> {
     tool_ends_reasoning: bool,
     tool_undecided: bool,
     finishing: bool,
+    /// A grammar constrains the reply, and decides itself where a call begins.
+    structured: bool,
     /// Delimiters with a token count only at `offsets`; other spellings are text.
     open_token: bool,
     close_token: bool,
+    tool_token: bool,
+    /// Follows the published reasoning, where a quoted opener is text.
+    code: Code,
     /// Ascending byte offsets, in the composer's concatenated text, where a
     /// delimiter token's text begins. Buffers hold plain text because tool dialects
     /// and logprob spans index it directly, so token identity sits beside the text
@@ -112,6 +118,10 @@ impl<D: ToolDialect> ThinkReasoning<D> {
                 text.get(at..)
                     .is_some_and(|rest| rest.starts_with(marker.as_str()))
             })
+    }
+    /// Whether the tool opener at composer offset `at` is only spelled out.
+    fn tool_spelled(&self, at: usize) -> bool {
+        self.tool_token && !self.offsets.contains(&at)
     }
     fn without_open(&self, text: &str, start: usize) -> String {
         if !self.tool_ends_reasoning {
@@ -161,9 +171,17 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
             .map(|at| (at, self.close.len()));
         let mut undecided = None;
         if self.tools && self.tool_ends_reasoning && !self.tool_open.is_empty() {
+            let mut code = None;
+            let mut seen = 0;
             for (at, _) in self.buffer.match_indices(self.tool_open.as_str()) {
                 if boundary.is_some_and(|(end, _)| end < at) {
                     break;
+                }
+                let code = code.get_or_insert_with(|| self.code.clone());
+                code.push(&self.buffer[seen..at]);
+                seen = at;
+                if !self.structured && (self.tool_spelled(start + at) || code.inside(self.tool_token)) {
+                    continue;
                 }
                 match D::starts_call(&self.buffer[at..]) {
                     Some(false) => continue,
@@ -211,6 +229,7 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
             }
             let visible = self.buffer.len() - hold;
             let text = self.without_open(&self.buffer[..visible], start);
+            self.code.push(&self.buffer[..visible]);
             self.buffer.drain(..visible);
             if !text.is_empty() {
                 progress.events.push(Event::Reasoning(text));
@@ -478,6 +497,8 @@ pub struct TaggedOutput<D: ToolDialect> {
     tool: Option<TaggedTools<D>>,
     calls: usize,
     finishing: bool,
+    /// Follows the published answer, where a quoted opener is text.
+    code: Code,
     delimiter_tokens: Vec<(u32, String)>,
     pending_delimiters: VecDeque<String>,
     pending_text: String,
@@ -506,16 +527,24 @@ impl<D: ToolDialect> TaggedOutput<D> {
         control_tokens: &[(u32, String)],
     ) -> Self {
         self.reasoning_enabled = syntax.is_some();
+        self.delimiter_tokens = control_tokens
+            .iter()
+            .filter(|(_, marker)| {
+                (!self.tool_open.is_empty()
+                    && (*marker == self.tool_open || *marker == self.tool_close))
+                    || syntax.is_some_and(|s| *marker == s.open || *marker == s.close)
+            })
+            .cloned()
+            .collect();
+        self.reasoning.tool_token = self
+            .delimiter_tokens
+            .iter()
+            .any(|(_, m)| *m == self.tool_open);
         if let Some(syntax) = syntax {
             self.reasoning.open.clone_from(&syntax.open);
             self.reasoning.close.clone_from(&syntax.close);
             self.initial_close = matches!(self.mode, Mode::Content)
                 && syntax.kind == crate::model::contract::ReasoningParserKind::MmThink;
-            self.delimiter_tokens = control_tokens
-                .iter()
-                .filter(|(_, marker)| *marker == syntax.open || *marker == syntax.close)
-                .cloned()
-                .collect();
             self.reasoning.open_token =
                 self.delimiter_tokens.iter().any(|(_, m)| *m == syntax.open);
             self.reasoning.close_token = self
@@ -564,9 +593,12 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
                 tool_ends_reasoning: D::TOOL_ENDS_REASONING,
                 tool_undecided: false,
                 finishing: false,
+                structured: config.structured,
                 dialect: std::marker::PhantomData,
                 open_token: false,
                 close_token: false,
+                tool_token: false,
+                code: Code::default(),
                 offsets: vec![],
                 end: 0,
             },
@@ -585,6 +617,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
             }),
             calls: 0,
             finishing: false,
+            code: Code::default(),
             delimiter_tokens: vec![],
             pending_delimiters: VecDeque::new(),
             pending_text: String::new(),
@@ -691,7 +724,108 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
     }
 }
 
+/// What `TaggedOutput::next_call` found in the unpublished answer.
+enum Opener {
+    None,
+    /// An opener whose following text does not tell yet.
+    Undecided(usize),
+    Call {
+        at: usize,
+        bare_function: bool,
+        confirmed: bool,
+    },
+}
+
 impl<D: ToolDialect> TaggedOutput<D> {
+    /// The first opener in `buffer` that begins a call; the rule is in `super::quoted`.
+    fn next_call(&self, start: usize) -> Opener {
+        if self.tools.is_empty() || self.tool_open.is_empty() {
+            return Opener::None;
+        }
+        let mut openers: Vec<_> = self
+            .buffer
+            .match_indices(self.tool_open.as_str())
+            .chain(
+                D::FUNCTION
+                    .into_iter()
+                    .flat_map(|(open, _)| self.buffer.match_indices(open)),
+            )
+            .collect();
+        if openers.is_empty() {
+            return Opener::None;
+        }
+        openers.sort_unstable();
+        let mut code = self.code.clone();
+        let mut seen = 0;
+        for (at, opener) in openers {
+            let bare_function = opener != self.tool_open.as_str();
+            code.push(&self.buffer[seen..at]);
+            seen = at;
+            let by_closer = bare_function && self.reasoning.tool_token && !self.structured;
+            let spelled = !bare_function && self.reasoning.tool_spelled(start + at);
+            if !self.structured
+                && (spelled || code.inside(self.reasoning.tool_token && !bare_function))
+            {
+                continue;
+            }
+            let mut decision = D::starts_call(&self.buffer[at..]);
+            if by_closer && decision == Some(true) {
+                decision = self.closed_by_token(start, at);
+            }
+            if by_closer && decision.is_none() && self.finishing {
+                continue;
+            }
+            if decision == Some(false) {
+                continue;
+            }
+            if decision.is_none() && !self.finishing {
+                return Opener::Undecided(at);
+            }
+            return Opener::Call {
+                at,
+                bare_function,
+                confirmed: decision == Some(true),
+            };
+        }
+        Opener::None
+    }
+
+    /// Whether the functions at `at` end with the closer generated as its token; `None`
+    /// until more text tells.
+    fn closed_by_token(&self, start: usize, at: usize) -> Option<bool> {
+        let (open, close) = D::FUNCTION?;
+        let mut from = at;
+        loop {
+            from += self.buffer[from..].find(close)? + close.len();
+            let tail = self.buffer[from..].trim_start();
+            from = self.buffer.len() - tail.len();
+            if tail.starts_with(self.tool_close.as_str()) {
+                return Some(self.reasoning.offsets.contains(&(start + from)));
+            }
+            if [open, self.tool_close.as_str()]
+                .iter()
+                .any(|marker| marker.len() > tail.len() && marker.starts_with(tail))
+            {
+                return None;
+            }
+            if !tail.starts_with(open) {
+                return Some(false);
+            }
+        }
+    }
+
+    /// Publish the first `end` bytes of `buffer` as answer text.
+    fn publish(&mut self, end: usize, output: &mut Vec<Event>) {
+        if end == 0 {
+            return;
+        }
+        let start = self.received - self.buffer.len();
+        let text: String = self.buffer.drain(..end).collect();
+        self.code.push(&text);
+        self.spans.push(Some(start..start + end));
+        output.push(Event::Content(text));
+    }
+
     fn parse(&mut self, text: &str) -> Result<Vec<Event>> {
         self.received += text.len();
         self.buffer.push_str(text);
@@ -782,6 +916,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                         if D::FUNCTION.is_some_and(|(open, _)| text.starts_with(open)) {
                             let whitespace = self.buffer.len() - text.len();
                             self.buffer.drain(..whitespace);
+                            continue;
                         }
                     }
                     let start = self.received - self.buffer.len();
@@ -812,6 +947,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             continue;
                         }
                     }
+                    let next_call = self.next_call(start);
                     // Reasoning consumes the first close delimiter. A later one that
                     // arrives as its delimiter token is protocol markup as well, so it
                     // is dropped instead of becoming answer text. An opener before it
@@ -823,24 +959,14 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             .reasoning
                             .find_delimiter(&self.buffer, start, false)
                             .is_some_and(|opener| opener < at)
-                            || (!self.tools.is_empty()
-                                && [
-                                    self.tool_open.as_str(),
-                                    D::FUNCTION.map_or(self.tool_open.as_str(), |(open, _)| open),
-                                ]
-                                .iter()
-                                .filter(|marker| !marker.is_empty())
-                                .flat_map(|marker| self.buffer[..at].match_indices(marker))
-                                .any(|(open, _)| {
-                                    D::starts_call(&self.buffer[open..]) != Some(false)
-                                }));
+                            || matches!(
+                                next_call,
+                                Opener::Undecided(open) | Opener::Call { at: open, .. }
+                                    if open < at
+                            );
                         if !earlier {
-                            let prefix: String = self.buffer.drain(..at).collect();
+                            self.publish(at, &mut output);
                             self.buffer.drain(..self.reasoning.close.len());
-                            if !prefix.is_empty() {
-                                self.spans.push(Some(start..start + prefix.len()));
-                                output.push(Event::Content(prefix));
-                            }
                             continue;
                         }
                     }
@@ -852,36 +978,24 @@ impl<D: ToolDialect> TaggedOutput<D> {
                     let mut bare_function = false;
                     let mut confirmed = true;
                     let mut undecided = None;
-                    if !self.tools.is_empty() && !self.tool_open.is_empty() {
-                        let mut openers: Vec<_> = self
-                            .buffer
-                            .match_indices(self.tool_open.as_str())
-                            .chain(
-                                D::FUNCTION
-                                    .into_iter()
-                                    .flat_map(|(open, _)| self.buffer.match_indices(open)),
-                            )
-                            .collect();
-                        openers.sort_unstable();
-                        for (at, opener) in openers {
-                            if marker.is_some_and(|(first, _)| first < at) {
-                                break;
-                            }
-                            match D::starts_call(&self.buffer[at..]) {
-                                Some(false) => continue,
-                                None if !self.finishing => undecided = Some(at),
-                                decision => {
-                                    marker = Some((at, true));
-                                    bare_function = opener != self.tool_open.as_str();
-                                    confirmed = decision == Some(true);
-                                }
-                            }
-                            break;
+                    match next_call {
+                        Opener::Undecided(at) if marker.is_none_or(|(first, _)| at <= first) => {
+                            undecided = Some(at);
                         }
+                        Opener::Call {
+                            at,
+                            bare_function: bare,
+                            confirmed: sure,
+                        } if marker.is_none_or(|(first, _)| at <= first) => {
+                            marker = Some((at, true));
+                            bare_function = bare;
+                            confirmed = sure;
+                        }
+                        _ => {}
                     }
                     if let Some((at, tool)) = marker {
                         let prefix = &self.buffer[..at];
-                        let prefix = if tool && D::TRIM_NEWLINES {
+                        let kept = if tool && D::TRIM_NEWLINES {
                             if self.calls == 0 {
                                 prefix.strip_suffix("\n\n").unwrap_or(prefix)
                             } else {
@@ -889,14 +1003,12 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             }
                         } else {
                             prefix
-                        };
-                        if !prefix.is_empty() {
-                            let start = self.received - self.buffer.len();
-                            self.spans.push(Some(start..start + prefix.len()));
-                            output.push(Event::Content(prefix.to_owned()));
                         }
+                        .len();
+                        self.publish(kept, &mut output);
+                        self.code = Code::default();
                         self.buffer.drain(
-                            ..at + if bare_function {
+                            ..at - kept + if bare_function {
                                 0
                             } else if tool {
                                 self.tool_open.len()
@@ -932,8 +1044,11 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 tool_undecided: false,
                                 tools: !self.tools.is_empty(),
                                 finishing: self.finishing,
+                                structured: self.structured,
                                 open_token: self.reasoning.open_token,
                                 close_token: self.reasoning.close_token,
+                                tool_token: self.reasoning.tool_token,
+                                code: Code::default(),
                                 offsets: std::mem::take(&mut self.reasoning.offsets),
                                 end: self.received,
                             };
@@ -968,12 +1083,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 self.buffer.len() - self.buffer[..at].trim_end_matches('\n').len(),
                             );
                         }
-                        let start = self.received - self.buffer.len();
-                        let text: String = self.buffer.drain(..self.buffer.len() - hold).collect();
-                        if !text.is_empty() {
-                            self.spans.push(Some(start..start + text.len()));
-                            output.push(Event::Content(text));
-                        }
+                        self.publish(self.buffer.len() - hold, &mut output);
                         return Ok(output);
                     }
                 }

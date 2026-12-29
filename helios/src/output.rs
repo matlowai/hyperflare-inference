@@ -18,6 +18,7 @@ pub(crate) mod delimited_args;
 pub mod chatml;
 #[cfg(feature = "server")]
 mod pipeline;
+mod quoted;
 #[cfg(feature = "server")]
 mod recipient;
 #[cfg(feature = "server")]

@@ -498,7 +498,11 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   implicitly ends reasoning; Qwen `<tool_call>`/`<function=` and GLM
   `<tool_call>` open a call only with a valid header + parameter/closer (Gemma 4
   `<|tool_call>`, MiniMax, and `TAGGED_JSON` always open; missing `</parameter>`
-  closes at the next parameter/function boundary). Output limits report `length`
+  closes at the next parameter/function boundary). Where the tokenizer has Qwen's
+  `<tool_call>` as one token, only that token opens a call, and a bare `<function=`
+  only if `</tool_call>` comes as its token; spelled marks, and marks in Markdown
+  code or behind `>`, are text. A chat reply to which this applies says
+  `"kvlink_calls_by_token": true`. Output limits report `length`
   (Chat/Completions), `max_tokens` (Messages), or `incomplete`/`max_output_tokens`
   (Responses), overriding completed tool calls; otherwise completed calls
   report `tool_calls`/`tool_use`, string stops report Messages `stop_sequence`,

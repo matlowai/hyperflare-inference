@@ -5062,3 +5062,36 @@ fn a_time_to_wait_for_room_is_a_finite_number_and_not_negative() {
         assert!(error.contains("finite number of seconds") && error.contains("no upper limit"), "{error}");
     }
 }
+
+#[test]
+fn a_chat_reply_says_before_its_text_that_the_text_has_no_calls() {
+    for protocol in [
+        Protocol::Chat,
+        Protocol::Completions,
+        Protocol::Messages,
+        Protocol::Responses,
+    ] {
+        for holds in [false, true] {
+            let mut encoder = encoder(protocol);
+            encoder.set_calls_by_token(holds);
+            let mut frames = encoder.start();
+            let first = frames.len();
+            frames.extend(encoder.apply(0, vec![Event::Content("Hi".into())]).unwrap());
+            frames.extend(encoder.finish(0, Termination::Eos, 1, 0, None).unwrap());
+            let says: Vec<_> = frames
+                .iter()
+                .map(|frame| frame.data.to_string().contains("kvlink_calls_by_token"))
+                .collect();
+            let expected = holds && protocol == Protocol::Chat;
+            assert_eq!(says.iter().filter(|says| **says).count(), usize::from(expected));
+            let whole = encoder.complete_response();
+            if expected {
+                assert!(first == 1 && says[0]);
+                assert_eq!(frames[0].data["kvlink_calls_by_token"], json!(true));
+                assert_eq!(whole["kvlink_calls_by_token"], json!(true));
+            } else {
+                assert!(!whole.to_string().contains("kvlink_calls_by_token"));
+            }
+        }
+    }
+}

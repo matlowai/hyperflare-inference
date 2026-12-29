@@ -167,6 +167,21 @@ impl OutputPipeline {
         }
     }
 
+    /// Whether only the opener's token begins a tool call in this reply, so that whatever
+    /// looks like a call in its text is text (`super::quoted`). `Encoder` tells the client.
+    pub fn calls_by_token(config: &OutputConfig) -> bool {
+        use super::{chatml::FunctionTags, tagged::ToolDialect};
+        let open = <FunctionTags<true> as ToolDialect>::OPEN;
+        config
+            .syntax
+            .tools
+            .as_ref()
+            .is_some_and(|tool| tool.kind == ToolParserKind::QwenCoder)
+            && !config.content.tools.is_empty()
+            && !config.content.structured
+            && config.control_tokens.iter().any(|(_, marker)| marker == open)
+    }
+
     /// The markers of the framing that `tool` writes, each of which must be one tokenizer token.
     pub(crate) fn envelope_markers(tool: &ToolParser) -> Vec<&str> {
         match tool.kind {

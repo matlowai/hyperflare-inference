@@ -374,6 +374,19 @@ pub fn prepare_output(
             }
         }
     }
+    if syntax.tools.as_ref().is_some_and(|tool| tool.kind == super::contract::ToolParserKind::QwenCoder) {
+        // These models write their own calls with the token, and a call that they quote in
+        // ordinary pieces: the prompt has it in such pieces. See `output::quoted`.
+        use crate::output::{chatml::FunctionTags, tagged::ToolDialect};
+        type Tags = FunctionTags<true>;
+        for marker in [<Tags as ToolDialect>::OPEN, <Tags as ToolDialect>::CLOSE] {
+            if let [id] = frontend.encode(marker, false)?[..] {
+                if frontend.decode(&[id], false)? == marker {
+                    control_tokens.push((id, marker.to_owned()));
+                }
+            }
+        }
+    }
     control_tokens.extend_from_slice(delimiters);
     let recipient = syntax.tools.as_ref().is_some_and(|t| t.kind == super::contract::ToolParserKind::Atem);
     if recipient {
@@ -823,6 +836,10 @@ mod tests {
             output.control_tokens,
             [(128, "<think>".to_owned()), (129, "</think>".to_owned())]
         );
+        let marked = prepare(&ascii_frontend(&["<tool_call>", "</tool_call>", "<think>", "</think>"]));
+        assert_eq!(marked.control_tokens[0], (128, "<tool_call>".to_owned()));
+        assert_eq!(marked.control_tokens[1], (129, "</tool_call>".to_owned()));
+        assert_eq!(marked.control_tokens.len(), 4);
         let unknown = tokenizers::models::wordlevel::WordLevel::builder()
             .vocab([("[UNK]".to_owned(), 0)].into_iter().collect())
             .unk_token("[UNK]".into())

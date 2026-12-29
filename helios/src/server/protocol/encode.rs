@@ -154,6 +154,7 @@ pub(crate) struct Encoder {
     pub created: u64,
     pub include_usage: bool,
     continuous_usage: bool,
+    calls_by_token: bool,
     pub outputs: Vec<ResponseOutput>,
     chats: Vec<Accumulator>,
     tools: Vec<Tool>,
@@ -233,6 +234,7 @@ impl Encoder {
             choices_per_prompt,
             include_usage,
             continuous_usage: false,
+            calls_by_token: false,
             stop: None,
             sequence: 0,
             metadata,
@@ -342,6 +344,13 @@ impl Encoder {
         self.continuous_usage = self.include_usage && enabled;
     }
 
+    /// Say in the reply that its calls were told by the token (`OutputPipeline::calls_by_token`):
+    /// `kvlink_calls_by_token` in the first chunk, so that a client knows it before any text,
+    /// and in a whole answer. Chat only. Where it does not hold there is no such field.
+    pub fn set_calls_by_token(&mut self, holds: bool) {
+        self.calls_by_token = holds && self.protocol == Protocol::Chat;
+    }
+
     /// Count raw generated tokens before text decoding can merge or hide them.
     pub fn observe_generated_token(&mut self, index: usize) {
         self.usage[index].generated += 1;
@@ -404,7 +413,13 @@ impl Encoder {
     }
     pub fn start(&mut self) -> Vec<Frame> {
         match self.protocol {
-            Protocol::Chat => vec![self.start_choice(0)],
+            Protocol::Chat => {
+                let mut first = self.start_choice(0);
+                if self.calls_by_token {
+                    first.data["kvlink_calls_by_token"] = json!(true);
+                }
+                vec![first]
+            }
             Protocol::Completions => vec![],
             Protocol::Messages => {
                 let mut message = self.response();
@@ -979,6 +994,7 @@ impl Encoder {
                     .collect();
                 let mut response = json!({"id":self.id,"object":"chat.completion","created":self.created,"model":self.model,"choices":choices,"usage":self.usage_value()});
                 if self.prompt_format.is_some() { response["prompt_logprobs"] = json!(self.prompt_values[0]); }
+                if self.calls_by_token { response["kvlink_calls_by_token"] = json!(true); }
                 response
             }
             Protocol::Completions => {

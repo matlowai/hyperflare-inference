@@ -785,6 +785,11 @@ pub(super) async fn start_generation(
     encoder.set_tool_grammars(tool_grammars);
     encoder.set_strict_validators(strict_validators);
     encoder.set_continuous_usage(continuous_usage);
+    encoder.set_calls_by_token(configs.iter().all(|config| {
+        config
+            .as_ref()
+            .is_some_and(crate::output::OutputPipeline::calls_by_token)
+    }));
     let streaming = decoded.stream;
     let stream_state = state.clone();
     let stream_id = id.clone();

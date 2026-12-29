@@ -5629,8 +5629,11 @@ mod tests {
         ] {
             assert!(accepts(text), "{text:?}");
         }
+        let quoted = "Use `<tool_call><function=weather><parameter=city>NYC</parameter></function></tool_call>` to call.";
+        assert!(accepts(&quoted.replace("<tool_call>", "\x01").replace("</tool_call>", "\x02")));
+        assert_prose_at_eos(&config, quoted);
         for inline_call in [
-            "Use `\x01<function=weather><parameter=city>NYC</parameter></function>\x02` to call.",
+            "Use \x01<function=weather><parameter=city>NYC</parameter></function>\x02 to call.",
             "Use \x01<\x01<function=weather><parameter=city>NYC</parameter></function>\x02",
             "Use <function=weather>\x01<function=weather><parameter=city>NYC</parameter></function>\x02",
             "Use <function=weather> <\x01<function=weather><parameter=city>NYC</parameter></function>\x02",
@@ -5721,9 +5724,13 @@ mod tests {
             assert!(accepts_bytes(&compiler, &env, &plan, text, 256), "{text}");
             assert_prose_at_eos(&out_cfg, text);
         }
-        // Backticks and chained `<` before `<tool_call>` do not escape a complete native invocation.
+        // The grammar does not know about code; the parser takes nothing in it for a call.
+        let quoted = "Use `<tool_call><function=weather><parameter=city>NYC</parameter></function></tool_call>` to call.";
+        assert!(accepts_bytes(&compiler, &env, &plan, quoted, 256));
+        assert_prose_at_eos(&out_cfg, quoted);
+        // Chained `<` before `<tool_call>` do not escape a complete native invocation.
         for inline_call in [
-            "Use `<tool_call><function=weather><parameter=city>NYC</parameter></function></tool_call>` to call.",
+            "Use <tool_call><function=weather><parameter=city>NYC</parameter></function></tool_call> to call.",
             "Use <tool_call><<tool_call><function=weather><parameter=city>NYC</parameter></function></tool_call>",
             "Use <function=weather><tool_call><function=weather><parameter=city>NYC</parameter></function></tool_call>",
             "Use <function=weather><function=weather><parameter=city>NYC</parameter></function>",
@@ -5879,7 +5886,6 @@ mod tests {
             "Avoid <tool_call>\u{a0}",
             "Avoid <tool_call>weather",
             "Avoid <tool_call>weather   ",
-            "Avoid `<tool_call>`",
             "Avoid <tool_call><tool_call>",
             "Avoid <tool_call><<tool_call>",
             "Avoid <tool_call><tool_<tool_call>",
@@ -5892,6 +5898,14 @@ mod tests {
             assert_unfinished_at_eos(&out_cfg, text);
         }
 
+        // The grammar does not know about code; the parser takes nothing in it for a call.
+        let quoted = "Avoid `<tool_call>`";
+        assert!(!accepts_bytes(&compiler, &env, &plan, quoted, 256));
+        assert_prose_at_eos(&out_cfg, quoted);
+        let quoted = "Use `<tool_call>weather</tool_call>` to call.";
+        assert!(accepts_bytes(&compiler, &env, &plan, quoted, 256));
+        assert_prose_at_eos(&out_cfg, quoted);
+
         for tag in ["<arg_key>", "</tool_call>"] {
             for end in 1..tag.len() {
                 for gap in ["", " \t", "\u{a0}"] {
@@ -5903,7 +5917,7 @@ mod tests {
         }
 
         for inline_call in [
-            "Use `<tool_call>weather</tool_call>` to call.".to_owned(),
+            "Use <tool_call>weather</tool_call> to call.".to_owned(),
             "Mention <tool_call><tool_call>weather</tool_call>".to_owned(),
         ]
         .into_iter()
